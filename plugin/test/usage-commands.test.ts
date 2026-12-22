@@ -366,8 +366,19 @@ describe("Pi adapter usage & commands", () => {
       totalCostUsd: 0.17,
       contextWindowUsedTokens: 12500,
       contextWindowMaxTokens: 200_000,
+      contextWindowMaxInferred: true,
     });
+
+    // A compaction makes the last reply's size stale; Pi itself reports it as unknown until the next reply.
+    const compacted = [
+      ...lines,
+      JSON.stringify({ type: "compaction", id: "e4", parentId: "e3", timestamp: "2026-12-06T00:00:06.000Z", summary: "s", firstKeptEntryId: "e3", tokensBefore: 12700 }),
+    ];
+    const afterCompaction = observePiBranch(parsePiTranscript(compacted)!.entries).transcriptUsage;
+    expect(afterCompaction).toMatchObject({ inputTokens: 4000, contextWindowMaxTokens: 200_000 });
+    expect(afterCompaction).not.toHaveProperty("contextWindowUsedTokens");
     expect(piModelContextWindow("anthropic/claude-opus-4-6[1m]")).toBe(1_000_000);
+    expect(piModelContextWindow("anthropic/claude-opus-5-5")).toBe(1_000_000);
     expect(piModelContextWindow("google/gemini-2.5-pro")).toBe(1_000_000);
     expect(piModelContextWindow("openai/gpt-5.4")).toBe(400_000);
   });

@@ -18,12 +18,16 @@ import {
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { ApprovalContext, PaneObservation } from "../server/harness/types.js";
 import { launchAgent } from "../server/launch.js";
+import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground, isShellProcess } from "../server/shell.js";
 import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
+import { readTtyInputMode } from "../server/tmux/launch-settle.js";
+import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import {
   launchTmuxReplayPane,
   loadRecordedTuiSequence,
@@ -454,7 +458,7 @@ describe("TmuxClient real tmux integration smoke", () => {
     });
     const claudeReplay = await launchTmuxReplayPane(claudeClient, claudeScript, {
       workDir,
-      readyNeedle: "Is this a project you created or one you trust?",
+      readyNeedle: "Trust this folder?",
       label: "replay-claude",
     });
     try {
@@ -475,7 +479,7 @@ describe("TmuxClient real tmux integration smoke", () => {
       const pending = snap1.pending[0]!;
       expect(pending.kind).toBe("tool");
       if (pending.kind === "tool") {
-        expect(pending.title).toBe("Claude Code: Is this a project you created or one you trust?");
+        expect(pending.title).toBe("Claude Code: Trust this folder?");
       }
 
       // Allow must send Down, wait through the 150ms PTY redraw to verify "Yes, I trust this folder", then send Enter.
@@ -496,9 +500,9 @@ describe("TmuxClient real tmux integration smoke", () => {
       expect(midRedraw !== "unsupported" && midRedraw.pending).toEqual([]);
 
       // Wait for the real tmux PTY to finish rendering the recorded post-trust idle frame.
-      const idleScreen = await waitForOutput(claudeReplay.readVisible, "Claude Code v2.1.332");
+      const idleScreen = await waitForOutput(claudeReplay.readVisible, "Claude Code v");
       expect(idleScreen).toContain("manual mode on");
-      expect(idleScreen).not.toContain("Is this a project you created or one you trust?");
+      expect(idleScreen).not.toMatch(/Is this a project you created or one you trust\?|Trust this folder\?/i);
 
       const keyEvents = (await claudeReplay.readKeyLog()).filter((e) => e.type === "key").map((e) => e.key);
       expect(keyEvents).toEqual(["down", "enter"]);
@@ -1023,6 +1027,55 @@ describe("TmuxClient real tmux integration smoke", () => {
     }
   }, 20_000);
 
+  it("reads the terminal input mode and reports an agent that exits without reading input as exited, not ready", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-early-exit"), home: smokeRoot, env: {} },
+      snapshotCacheTtlMs: 0,
+    });
+    const binDir = await mkdtemp(join(smokeRoot, "bin-"));
+    const cwd = await realpath(await mkdtemp(join(smokeRoot, "early-exit-")));
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+    const holder = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "holder" }));
+    const tmux = (...args: string[]) => execFileAsync("tmux", args, { env: tmuxEnv, timeout: 5000 });
+    const ttyOf = async (paneId: string) =>
+      (await tmux("display-message", "-p", "-t", parseTmuxPaneId(paneId)!, "#{pane_tty}")).stdout.trim();
+    const modeBecomes = async (tty: string, mode: string) => {
+      for (const end = Date.now() + 5000; Date.now() < end; ) {
+        if ((await readTtyInputMode(tty)) === mode) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    };
+    try {
+      const tty = await ttyOf(holder.root_pane.pane_id);
+      await client.sendText(holder.root_pane.pane_id, "sleep 2; stty raw; sleep 30", {}, false);
+      await client.paneSendKeys(holder.root_pane.pane_id, ["Enter"]);
+      expect(await modeBecomes(tty, "line")).toBe(true);
+      expect(await modeBecomes(tty, "raw")).toBe(true);
+      expect(await readTtyInputMode("/dev/pmx-no-such-tty")).toBe("unknown");
+
+      const codex = join(binDir, "codex");
+      await writeFile(codex, "#!/bin/bash\nexec -a codex sleep 2\n", "utf8");
+      await chmod(codex, 0o755);
+      // A login shell may reset PATH from /etc/profile, so start panes with a shell that reads no startup files.
+      await tmux("set-option", "-g", "default-command", `PATH="${binDir}:$PATH" exec bash --norc --noprofile`);
+      await expect(
+        launchAgent(
+          { request: client.request.bind(client) },
+          codexAdapter,
+          { cwd, env: {}, mcpServers: {}, settings: {}, persist: true },
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "exited" });
+    } finally {
+      await tmux("set-option", "-gu", "default-command").catch(() => undefined);
+      for (const ws of WorkspaceListResultSchema.parse(await client.listWorkspaces()).workspaces) {
+        await client.request("workspace.close", { workspace_id: ws.workspace_id }).catch(() => undefined);
+      }
+    }
+  }, 30_000);
+
   it("refuses startAgent in a real tmux pane running sh -c 'sleep 30; true' with zero command injected (#271 P0-3)", async () => {
     const client = createTmuxClient({
       hookStore: { stateDir: join(smokeRoot, "hooks-sh-c-busy"), home: smokeRoot, env: {} },
@@ -1090,4 +1143,141 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 15_000);
+
+  it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh under extended-keys on + csi-u with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
+    const fakeCodex = await createDirtyModeFakeCodex(workDir);
+    const sessionUuid = "55555555-6666-4777-8888-999999999999";
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-dirty-sh"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([
+        {
+          kind: "codex",
+          appHints: ["codex"],
+          isProcess: (proc) => codexAdapter.isOccupant(proc),
+        },
+      ]),
+    });
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+    const tmux = (...args: string[]) => execFileAsync("tmux", args, { env: tmuxEnv, timeout: 5000 });
+
+    let workspaceId: string | null = null;
+    try {
+      const { stdout } = await tmux(
+        "new-session",
+        "-d",
+        "-s",
+        "dirty-sh",
+        "-c",
+        workDir,
+        "-P",
+        "-F",
+        "#{session_id}\t#{pane_id}",
+        "--",
+        "/bin/sh",
+      );
+      const [wsRaw, paneRaw] = stdout.trim().split("\t");
+      workspaceId = `tmux:ws:${wsRaw}`;
+      const paneId = `tmux:${paneRaw}`;
+
+      // Enable extended-keys + csi-u (common ~/.tmux.conf that triggers CSI-u encoding of C-e/C-u/Enter when modifyOtherKeys=2 is left dirty).
+      await tmux("set-option", "-s", "extended-keys", "on");
+      await tmux("set-option", "-s", "extended-keys-format", "csi-u");
+
+      const waitForCodexPid = async (excludePid = 0, expectSession?: string): Promise<number> => {
+        const deadline = Date.now() + 12_000;
+        let lastAgent: unknown = null;
+        let lastProc: unknown = null;
+        while (Date.now() < deadline) {
+          const listed = await client.agentList({}, paneId, true);
+          const agent = listed.agents.find((a) => a.pane_id === paneId);
+          const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+          lastAgent = agent ?? null;
+          lastProc = proc;
+          const pid = proc.foreground_process_group_id ?? 0;
+          if (
+            agent?.agent === "codex" &&
+            agent.agent_status === "idle" &&
+            !agent.launch_pending &&
+            pid > 0 &&
+            pid !== excludePid &&
+            codexAdapter.isOccupant(proc) &&
+            (!expectSession || agent.agent_session?.value === expectSession)
+          ) {
+            return pid;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        const screen = await client.readPane(paneId, { source: "recent", lines: 40 }).then((r) => r.read.text).catch(() => "");
+        throw new Error(`Timed out waiting for fake codex on ${paneId}: agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; screen=${JSON.stringify(screen)}`);
+      };
+
+      await client.sendText(paneId, `export PATH='${fakeCodex.binDir}':"$PATH"; codex --no-daemon resume ${sessionUuid}`, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      const pid1 = await waitForCodexPid(0, sessionUuid);
+
+      // 1. Restart via `restartAgent` under extended-keys on + csi-u + dirty modifyOtherKeys=2 / 2004 / 1049h.
+      const restarted = await restartAgent(
+        { request: client.request.bind(client), capabilities: client.capabilities.bind(client) },
+        codexAdapter,
+        { terminalId: paneId, paneId },
+      );
+      expect(restarted.pid).not.toBe(pid1);
+
+      // 2. Stage 2 `/clear` reset via `resetAgentInPane`.
+      const stage2Adapter = { ...codexAdapter, checkPromptInput: async () => null, checkResetInput: async () => null };
+      const resetRes = await resetAgentInPane(
+        { request: client.request.bind(client), capabilities: client.capabilities.bind(client) },
+        stage2Adapter,
+        { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
+        { terminalId: paneId, paneId },
+        new AbortController().signal,
+      );
+      expect(resetRes).not.toBeNull();
+      const pid3 = await waitForCodexPid(restarted.pid);
+
+      // 3. Stale shell buffer + dirty modes + quoted/spaced args via `startAgent` (-H 05 15, -l, -H 0d).
+      process.kill(pid3, "SIGTERM");
+      const shellDeadline = Date.now() + 5_000;
+      let shellPid = 0;
+      while (Date.now() < shellDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        if (!proc.foreground_unknown && isPlainShellForeground(proc) && proc.foreground_process_group_id) {
+          shellPid = proc.foreground_process_group_id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(shellPid).toBeGreaterThan(0);
+      await client.sendText(paneId, "STALE_JUNK_TMUX_LINE", { expectedPid: shellPid }, false);
+      await client.startAgent({
+        paneId,
+        kind: "codex",
+        name: "codex-quoted-tmux",
+        args: ["-c", "approval_policy=on-request", "resume", "sess with space"],
+        expectedPid: shellPid,
+      });
+      const pid4 = await waitForCodexPid(pid3);
+
+      const launches = await fakeCodex.readLaunches();
+      expect(launches.length).toBeGreaterThanOrEqual(4);
+      expect(launches.at(-1)).toEqual({
+        pid: pid4,
+        argv: ["--no-daemon", "-c", "approval_policy=on-request", "resume", "sess with space"],
+      });
+      const screen = PaneReadResultSchema.parse(await client.readPane(paneId, { source: "recent", lines: 80 })).read.text;
+      expect(screen).not.toContain("command not found");
+      expect(screen).not.toContain("01;5u");
+      expect(screen).not.toContain("STALE_JUNK_TMUX_LINE");
+    } finally {
+      await tmux("set-option", "-su", "extended-keys").catch(() => undefined);
+      await tmux("set-option", "-su", "extended-keys-format").catch(() => undefined);
+      if (workspaceId) {
+        await client.closeWorkspace(workspaceId).catch(() => undefined);
+      }
+      client.dispose();
+    }
+  }, 30_000);
 });

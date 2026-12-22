@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-config-no-results-80x24",
+  "description": "Claude /config panel at 80x24 with non-matching search query and `esc to clear` footer (safe mode, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-20T12:27:55.314Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "e44ba48784eb5670f83311d2c5fb6c0136fa0644600c3943b8b1f285623cbef1"
+}

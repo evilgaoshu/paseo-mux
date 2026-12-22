@@ -39,18 +39,25 @@ import { BackendError } from "./backend/types.js";
 export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
-import { LaunchError, type LaunchResult } from "./launch.js";
+import { createBlockedGate, LaunchError, type LaunchResult } from "./launch.js";
+import { readPaneActivity } from "./origin-pre-reset.js";
 import { isPlainShellForeground } from "./shell.js";
-import { verifySurvivingParentShell } from "./signal-guard.js";
+import {
+  isDefinitePreWriteStartError,
+  isRetryablePreWriteStartError,
+  resetTerminalAfterStop,
+  verifyPaneWritableBeforeStop,
+  verifySurvivingParentShell,
+} from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
-  canStage1TuiSlashConfigure,
+  matchesEagerFreshOrigin,
   normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
   type ResetOrigin,
 } from "./reset-config.js";
-import { syncAfterStage1Reset } from "./reset-post-configure.js";
+import { resolveStage1TuiSlashConfigure, syncAfterStage1Reset } from "./reset-post-configure.js";
 
 export type { ResetOrigin };
 
@@ -119,10 +126,6 @@ function isNotFound(error: unknown): boolean {
   return error instanceof BackendError && error.code === "agent_not_found";
 }
 
-function isIdleShell(proc: PaneProcessInfo): boolean {
-  return isPlainShellForeground(proc);
-}
-
 /**
  * Reset or relaunch a coding agent in-place inside `origin.terminalId` when Paseo's `/clear` or `/new`
  * archived the previous chat and opened a fresh replacement session:
@@ -159,12 +162,12 @@ export async function resetAgentInPane(
   } catch (error) {
     throw new LaunchError(describe(error), "start_rejected");
   }
-  const planOptions =
-    deps.nativeDefaultSelectable !== undefined
-      ? { nativeDefaultSelectable: deps.nativeDefaultSelectable }
-      : undefined;
-
   const kind = launch.kind;
+  const planOptions = {
+    ...(deps.nativeDefaultSelectable !== undefined ? { nativeDefaultSelectable: deps.nativeDefaultSelectable } : {}),
+    ...(deps.catalogModels ? { catalogModels: deps.catalogModels } : {}),
+    agentKind: kind,
+  };
   const now = deps.now ?? Date.now;
   const sleepFn = deps.sleep ?? defaultSleep;
   const kill = deps.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
@@ -264,10 +267,8 @@ export async function resetAgentInPane(
     if (code === "exited" || code === "unreachable") return read ? `${base}; inspect the pane with: ${read}` : base;
     return attach ? `${base}; attach with: ${attach}` : base;
   };
-  const fail = (code: LaunchError["code"], message: string): LaunchError => {
-    const place = where(code);
-    return new LaunchError(place ? `${message} (${place})` : message, code, resources());
-  };
+  const fail = (code: LaunchError["code"], message: string, place = where(code)): LaunchError =>
+    new LaunchError(place ? `${message} (${place})` : message, code, resources());
   const abortedError = (): LaunchError => fail("aborted", "Launch aborted");
 
   const foreground = async (): Promise<PaneProcessInfo> =>
@@ -349,30 +350,26 @@ export async function resetAgentInPane(
 
       const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
       const configCaps = configureCapabilitiesOf(adapter);
-      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal
-      // (only re-syncing over the local companion socket if a companion-configurable adapter drifted).
-      const fresh = origin.freshSessionRef;
-      if (fresh && oldRef && sameRef(oldRef, fresh) && resetConfigPlan.unchanged) {
-        const freshPaneCaps = deps.capabilities?.(target.paneId);
-        await syncCompanionOnFreshBind({
-          adapter,
-          caps: configCaps,
-          changes: resetConfigPlan.syncChanges,
-          pid,
-          ref: oldRef,
-          pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
-          ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}),
-          signal,
-        });
+      // An eager `/clear` already started this conversation (or fresh lazy-ref process): bind it as is, writing nothing.
+      const matchedFresh = matchesEagerFreshOrigin({
+        adapter, origin, liveRef: oldRef, sessionUnreadable: liveAgent.agent_session_unreadable, pid,
+        liveInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
+        liveActivity: origin.freshProcess ? await readPaneActivity(deps.request, liveAgent, signal) : null,
+      });
+      if (matchedFresh && resetConfigPlan.unchanged) {
+        if (oldRef) {
+          const freshPaneCaps = deps.capabilities?.(target.paneId);
+          await syncCompanionOnFreshBind({
+            adapter, caps: configCaps, changes: resetConfigPlan.syncChanges, pid, ref: oldRef,
+            pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
+            ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}), signal,
+          });
+        }
         if (signal.aborted) throw abortedError();
         const name = agentName ?? makeName();
         if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
         return {
-          ...target,
-          agentName: name,
-          createdWorkspace: false,
-          cwd,
-          sessionRef: oldRef,
+          ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef,
           ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
           ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
         };
@@ -406,7 +403,9 @@ export async function resetAgentInPane(
         const preCheck = await checkInput(resetTarget, promptCtx);
         if (signal.aborted) throw abortedError();
         if (preCheck) {
-          throw fail("not_ready", preCheck.message);
+          // A maybe-suggestion refusal is read by people: keep the attach command, not the workspace and tab ids.
+          const attach = preCheck.unverifiedDraft ? attachHint(target.paneId) : null;
+          throw fail("not_ready", preCheck.message, attach ? `attach with: ${attach}` : undefined);
         }
       }
 
@@ -434,17 +433,18 @@ export async function resetAgentInPane(
           .catch(() => null);
         canApplyConfigInProcess = mode === "companion" || mode === true;
       }
-      if (
-        !canApplyConfigInProcess &&
-        canStage1TuiSlashConfigure({
-          plan: resetConfigPlan,
-          caps: configCaps,
-          paneCaps: deps.capabilities?.(target.paneId),
-          catalogModels: deps.catalogModels,
-          requestedThinking: effectiveConfig.thinkingOption,
-        })
-      ) {
-        canApplyConfigInProcess = true;
+      let stage1CatalogModels = deps.catalogModels;
+      if (resetCmd && oldRef !== null && !hasArgvPinnedSession && !canApplyConfigInProcess && configCaps.transport === "tui-slash") {
+        const stage1Tui = await resolveStage1TuiSlashConfigure({
+          adapter, plan: resetConfigPlan, caps: configCaps, paneCaps: deps.capabilities?.(target.paneId),
+          catalogModels: deps.catalogModels, requestedThinking: effectiveConfig.thinkingOption,
+          cwd, ...(deps.host ? { host: deps.host } : {}), signal,
+        });
+        if (signal.aborted) throw abortedError();
+        if (stage1Tui.allowed) {
+          canApplyConfigInProcess = true;
+          stage1CatalogModels = stage1Tui.catalogModels;
+        }
       }
 
       let stage1Wrote = false;
@@ -524,7 +524,7 @@ export async function resetAgentInPane(
                 terminalId: updated.terminal_id,
                 cwd,
                 ...(updatedPaneCaps ? { paneCaps: updatedPaneCaps } : {}),
-                deps,
+                deps: stage1CatalogModels !== deps.catalogModels ? { ...deps, catalogModels: stage1CatalogModels } : deps,
                 listTargetedAgents,
                 foreground,
                 readProcessInstanceId: readInstanceId,
@@ -634,35 +634,29 @@ export async function resetAgentInPane(
         // Verify the pane can accept automated writes (not in copy-mode, dead, or at a hidden password prompt)
         // and still has the expected foreground PID BEFORE sending SIGTERM so nothing is killed unnecessarily.
         try {
-          await call("pane.send_keys", {
-            pane_id: target.paneId,
-            keys: [],
-            check_writable: true,
-            expected_pid: pid,
-          });
+          await verifyPaneWritableBeforeStop({ request: deps.request, paneId: target.paneId, expectedPid: pid, signal });
         } catch (error) {
           if (signal.aborted) throw abortedError();
-          if (!(error instanceof BackendError && error.code === "unknown_method")) {
-            throw fail(
-              "not_ready",
-              `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`,
-            );
-          }
+          throw fail("not_ready", `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`);
         }
         if (signal.aborted) throw abortedError();
         kill(pid, "SIGTERM");
+        let lastForeign: PaneProcessInfo | null = null;
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
           await sleep(POLL_MS);
           if (signal.aborted) throw abortedError();
           const current = await foreground();
           if (!current.foreground_unknown && !adapter.isOccupant(current)) {
-            before = current;
-            break;
+            lastForeign = current;
+            // A prompt hook (`git status` in PS1) may briefly own the foreground: keep polling for the idle shell.
+            if (isPlainShellForeground(current)) break;
           }
           if (now() >= exitDeadline) {
-            throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            if (!lastForeign) throw fail("not_ready", `${adapter.label} didn't exit within ${EXIT_TIMEOUT_MS / 1000}s; nothing was started`);
+            break; // never became an idle shell: fails closed below
           }
         }
+        if (lastForeign) before = lastForeign;
       } else {
         before = preKill;
       }
@@ -671,20 +665,23 @@ export async function resetAgentInPane(
 
   // If the pane is not at an idle shell (e.g. occupied by `vim` or another foreign process), leave it untouched
   // when we never touched it (`previousPid === null`), or fail closed if our own stop left a non-shell foreground.
-  if (!isIdleShell(before) || adapter.isOccupant(before)) {
+  if (!isPlainShellForeground(before) || adapter.isOccupant(before)) {
     if (previousPid === null) return null;
     throw fail("not_ready", `Pane ${target.paneId} is not at an idle shell prompt after stopping ${adapter.label}`);
   }
 
   // Stage 2 Step B: Start a fresh agent session inside the existing shell pane.
-  const { stage2Config, clearArgv } = planInPaneResetConfig(
-    launch.args,
-    effectiveConfig,
-    effectiveOrigin,
-    leaderArgv,
-    planOptions,
-  );
+  const { stage2Config, clearArgv } = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
   const launchArgs = stripSessionArgsFromArgv(kind, leaderArgv, launch.args(stage2Config), clearArgv);
+  const shellPid = before.foreground_process_group_id ?? undefined;
+  if (previousPid !== null) {
+    try {
+      await resetTerminalAfterStop({ request: deps.request, capabilities: deps.capabilities, paneId: target.paneId, expectedPid: shellPid, signal, retry: { now, sleep, windowMs: BUSY_WINDOW_MS, pollMs: POLL_MS } });
+    } catch (error) {
+      if (signal.aborted) throw abortedError();
+      throw fail("not_ready", `${adapter.label} stopped, but resetting the terminal failed: ${describe(error)}. Run \`${[kind, ...launchArgs].join(" ")}\` in the pane`);
+    }
+  }
   let name = agentName ?? makeName();
   let namesUsed = 1;
   let startOk = false;
@@ -734,25 +731,27 @@ export async function resetAgentInPane(
           pane_id: target.paneId,
           args: launchArgs,
           timeout_ms: START_TIMEOUT_MS,
+          ...(shellPid !== undefined ? { expected_pid: shellPid } : {}),
         }),
       );
       startOk = true;
       break;
     } catch (error) {
       if (signal.aborted) throw abortedError();
-      if (!(error instanceof BackendError)) {
-        noteTransportFailure(error);
-        break;
-      }
-      if (error.code === "agent_pane_busy" && now() - paneReadyAt < BUSY_WINDOW_MS) {
+      // Pre-write rejections only (see `isRetryablePreWriteStartError`): never retried once a byte was written.
+      if (isRetryablePreWriteStartError(error) && now() - paneReadyAt < BUSY_WINDOW_MS) {
         await sleep(POLL_MS);
         if (signal.aborted) throw abortedError();
         continue;
       }
-      if (error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
+      if (error instanceof BackendError && error.code === "agent_name_taken" && namesUsed < MAX_NAMES) {
         name = makeName();
         namesUsed += 1;
         continue;
+      }
+      if (!isDefinitePreWriteStartError(error)) {
+        noteTransportFailure(error);
+        break;
       }
       throw fail("start_rejected", `The terminal backend rejected agent.start (${error.code}): ${error.message}`);
     }
@@ -763,6 +762,7 @@ export async function resetAgentInPane(
   let agentEverSet = false;
   let ghostSince: number | null = null;
   const allowBlocked = supportsApprovals(adapter);
+  const blockedCounts = createBlockedGate(now);
 
   const getAgent = async (key: string): Promise<AgentInfo | null> => {
     let reply: unknown;
@@ -781,7 +781,7 @@ export async function resetAgentInPane(
 
   const freshReady = async (info: AgentInfo): Promise<LaunchResult | null> => {
     if (info.agent !== kind) return null;
-    const isBlockedAllowed = info.agent_status === "blocked" && allowBlocked;
+    const isBlockedAllowed = blockedCounts(info) && info.agent_status === "blocked" && allowBlocked;
     const isIdleReady = info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
     if (!isIdleReady && !isBlockedAllowed) return null;
 
@@ -794,16 +794,15 @@ export async function resetAgentInPane(
     if (!after || after.pane_id !== target.paneId) return null;
     const nextPid = after.foreground_process_group_id;
     if (!nextPid || (previousPid !== null && nextPid === previousPid) || !adapter.isOccupant(after)) return null;
+    const nextInstanceId =
+      reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy"
+        ? await readInstanceId(nextPid, { fresh: true }).catch(() => null)
+        : null;
 
     return {
-      agentName: name,
-      terminalId: target.terminalId,
-      paneId: target.paneId,
-      tabId: target.tabId,
-      workspaceId: target.workspaceId,
-      createdWorkspace: false,
-      cwd,
-      sessionRef: reportedRef,
+      agentName: name, terminalId: target.terminalId, paneId: target.paneId,
+      tabId: target.tabId, workspaceId: target.workspaceId, createdWorkspace: false, cwd, sessionRef: reportedRef,
+      ...(nextInstanceId ? { freshProcess: { pid: nextPid, instanceId: nextInstanceId } } : {}),
     };
   };
 
@@ -827,7 +826,7 @@ export async function resetAgentInPane(
       if (byName.agent && byName.agent !== kind) {
         throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
       }
-      if (byName.agent_status === "blocked" && !allowBlocked) {
+      if (byName.agent_status === "blocked" && !allowBlocked && blockedCounts(byName)) {
         throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
       }
       const ready = await freshReady(byName);
@@ -837,7 +836,7 @@ export async function resetAgentInPane(
         let idle = false;
         try {
           const info = await foreground();
-          idle = !info.foreground_unknown && isIdleShell(info) && !adapter.isOccupant(info);
+          idle = !info.foreground_unknown && isPlainShellForeground(info) && !adapter.isOccupant(info);
         } catch {
           if (signal.aborted) throw abortedError();
         }
@@ -878,7 +877,7 @@ export async function resetAgentInPane(
           }
           registered = true;
           agentEverSet = true;
-          if (byPane.agent_status === "blocked" && !allowBlocked) {
+          if (byPane.agent_status === "blocked" && !allowBlocked && blockedCounts(byPane)) {
             throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
           }
           const ready = await freshReady(byPane);

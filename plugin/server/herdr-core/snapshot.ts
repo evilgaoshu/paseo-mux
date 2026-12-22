@@ -9,7 +9,12 @@ import {
   resolveHookFirstStatusWithOutcome,
   type HookEventDirListing,
 } from "../backend/hook-status.js";
-import { detectScreenBlockedPrompt, isScreenBlockedCandidateKind } from "../backend/screen-blocked.js";
+import {
+  detectScreenBlockedPrompt,
+  isAuthBlockedReport,
+  isScreenBlockedCandidateKind,
+  type AuthScreen,
+} from "../backend/screen-blocked.js";
 import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -56,6 +61,7 @@ import {
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
+import { probeHcAuthScreen } from "./auth-screen.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
@@ -537,7 +543,7 @@ export class HerdrCoreSnapshots {
   async mapTerminal(
     term: HcTerminal,
     hookDirListing?: HookEventDirListing,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -550,6 +556,7 @@ export class HerdrCoreSnapshots {
     const agentKind = detectHcAgentKind(term, proc, probes);
     const isRemote = isRemoteHcAddress(term.address);
     let fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    let authScreen: AuthScreen | null | undefined;
     if (
       agentKind !== null &&
       fallbackStatus === "unknown" &&
@@ -562,9 +569,21 @@ export class HerdrCoreSnapshots {
       if (await this.probeUnreportedScreenBlocked(term.address, agentKind)) {
         fallbackStatus = "blocked";
       }
+    } else if (
+      agentKind !== null &&
+      isAuthBlockedReport(term.status) &&
+      term.state !== "finished" &&
+      !isRemote &&
+      !proc.foreground_unknown &&
+      isScreenBlockedCandidateKind(agentKind)
+    ) {
+      // CLIs report `blocked`/`auth` while verifying saved credentials by themselves (`⣷ Signing in...`).
+      authScreen = await probeHcAuthScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
+      if (authScreen === "in_progress") fallbackStatus = "working";
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
+    let sessionUnreadable = false;
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {
@@ -573,7 +592,7 @@ export class HerdrCoreSnapshots {
             foregroundPid: isRemote ? null : (term.foreground?.pid ?? null),
             foregroundArgv: term.foreground?.argv,
           },
-          this.config.sessionResolveOpts,
+          { ...this.config.sessionResolveOpts, onUnreadable: () => { sessionUnreadable = true; } },
         )
       : null;
 
@@ -725,6 +744,10 @@ export class HerdrCoreSnapshots {
           state_labels: {},
           tokens: {},
           agent_session: agentSession,
+          ...(sessionUnreadable ? { agent_session_unreadable: true } : {}),
+          ...(status === "blocked" && isAuthBlockedReport(term.status) && authScreen !== "prompt"
+            ? { blocked_unconfirmed: true }
+            : {}),
           workspace_id: workspaceId,
           tab_id: tabId,
           pane_id: paneId,
@@ -766,7 +789,7 @@ export class HerdrCoreSnapshots {
           }
         : null;
 
-    return { pane, agent };
+    return { pane, agent, ...(authScreen !== undefined ? { authScreen } : {}) };
   }
 
   async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {

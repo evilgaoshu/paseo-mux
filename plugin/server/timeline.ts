@@ -213,3 +213,38 @@ export function isNativeTurnSettled(snapshot: TranscriptSnapshot | null, settled
       snapshot.chainHead === settledWorkingHead,
   );
 }
+
+/**
+ * Bounded confirmation delays before committing an irreversible branch freeze on a strict-prefix truncation
+ * (e.g. a non-atomic `O_TRUNC` + `write` rewrite observed mid-flight).
+ */
+export const TRUNCATION_CONFIRM_DELAYS_MS = [10, 30, 60] as const;
+
+/**
+ * True when `next` is a readable strict prefix of `previous` (e.g. empty or partially rewritten file observed
+ * mid-`O_TRUNC` + `write`). Conflicting entries return `false` so genuine branch divergence freezes immediately.
+ */
+export function isStrictPrefixTruncation(previous: TranscriptSnapshot, next: TranscriptSnapshot): boolean {
+  if (next.unreadable) return false;
+  if (next.chainIds.length >= previous.chainIds.length) return false;
+  for (let i = 0; i < next.chainIds.length; i++) {
+    if (next.chainIds[i] !== previous.chainIds[i]) return false;
+  }
+  return true;
+}
+
+/** Abort-aware delay helper for bounded confirmation re-reads. */
+export function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}

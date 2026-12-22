@@ -506,9 +506,13 @@ describe("Codex runtime model switching", () => {
     expect(timeoutRig.answers("u-timeout")).toMatchObject([
       { type: "request.failed", error: { code: "uncertain", message: expect.stringContaining("Timed out") } },
     ]);
+    // Only an unknown outcome may say the change was applied.
+    expect(timeoutRig.answers("u-timeout")).toMatchObject([
+      { error: { message: expect.stringContaining("The change may have been applied; check the terminal.") } },
+    ]);
     expect(timeoutRig.writes).toHaveLength(2); // 1 paste + 1 enter, zero retries / zero Esc
 
-    // 2. Inline CLI error fast-fails as uncertain with zero extra keys (both ■ unavailable and • startup-disabled)
+    // 2. Inline CLI error fast-fails as a refusal by the agent (not "may have been applied") with zero extra keys (both ■ unavailable and • startup-disabled)
     let errRig!: Awaited<ReturnType<typeof createCodexRig>>;
     errRig = await createCodexRig({
       onGuardedKeys: () => {
@@ -523,8 +527,10 @@ describe("Codex runtime model switching", () => {
     });
     await errRig.session.configure("u-inline-err", { model: "gpt-6-luna" });
     expect(errRig.answers("u-inline-err")).toMatchObject([
-      { type: "request.failed", error: { code: "uncertain", message: expect.stringContaining("unavailable") } },
+      { type: "request.failed", error: { code: "rejected_by_agent", message: expect.stringContaining("unavailable") } },
     ]);
+    // Codex printed its own refusal: the toast must not also claim the change may have been applied.
+    expect(JSON.stringify(errRig.answers("u-inline-err"))).not.toContain("may have been applied");
     expect(errRig.writes).toHaveLength(2);
 
     let startupErrRig!: Awaited<ReturnType<typeof createCodexRig>>;
@@ -541,8 +547,9 @@ describe("Codex runtime model switching", () => {
     });
     await startupErrRig.session.configure("u-startup-disabled", { model: "gpt-6-luna" });
     expect(startupErrRig.answers("u-startup-disabled")).toMatchObject([
-      { type: "request.failed", error: { code: "uncertain", message: expect.stringContaining("disabled until startup") } },
+      { type: "request.failed", error: { code: "rejected_by_agent", message: expect.stringContaining("disabled until startup") } },
     ]);
+    expect(JSON.stringify(startupErrRig.answers("u-startup-disabled"))).not.toContain("may have been applied");
     expect(startupErrRig.writes).toHaveLength(2);
 
     // 3. Unexpected panel opened post-write -> uncertain + sets terminalOverlay = "open", zero extra keys
@@ -560,13 +567,17 @@ describe("Codex runtime model switching", () => {
     expect(panelRig.session.state.terminalOverlay).toBe("open");
     expect(panelRig.writes).toHaveLength(2);
 
-    // 4. guarded_send_keys rejected after paste (written_not_submitted) -> uncertain, never resends or sends Enter/Esc
+    // 4. guarded_send_keys rejected after paste (written_not_submitted) -> uncertain, never writes the command again or sends Esc
     const wnsRig = await createCodexRig({
       onGuardedKeys: () => ({ type: "rejected", mode: "best-effort", code: "screen_changed", message: "Screen changed before Enter" }),
     });
     await wnsRig.session.configure("u-wns", { model: "gpt-6-luna" });
     expect(wnsRig.answers("u-wns")).toMatchObject([{ type: "request.failed", error: { code: "uncertain" } }]);
-    expect(wnsRig.writes).toHaveLength(2);
+    // The command is written once; everything after it is a guarded Enter that the backend refused.
+    const [wnsText, ...wnsKeys] = wnsRig.writes;
+    expect(wnsText?.method).toBe("pane.send_text");
+    expect(wnsKeys.length).toBeGreaterThan(0);
+    expect(wnsKeys.every((w) => w.method === "pane.guarded_send_keys" && String(w.params.keys) === "enter")).toBe(true);
   });
 
   it("handles mid-write process replacement and rejects concurrent configure calls", async () => {

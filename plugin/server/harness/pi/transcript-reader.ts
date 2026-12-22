@@ -99,6 +99,8 @@ const EMPTY_IDLE_SNAPSHOT = emptySnapshot("idle");
 const PI_READ_CHUNK_BYTES = 64 * 1024;
 const PI_TAIL_VERIFY_BYTES = 64;
 const NEWLINE_BUF = Buffer.from([10]);
+/** Bounded retries when a concurrent truncation causes EOF before the size observed at `fstat`. */
+const MAX_PI_SHORT_READ_RETRIES = 2;
 
 interface PiIncrementalReadState {
   identity: string;
@@ -327,6 +329,16 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
   }
 
   async function readSnapshot(signal?: AbortSignal): Promise<PiTranscriptSnapshot> {
+    for (let attempt = 0; ; attempt++) {
+      const outcome = await readSnapshotOnce(signal);
+      if (outcome !== "short_read") return outcome;
+      if (attempt >= MAX_PI_SHORT_READ_RETRIES) {
+        throw Object.assign(new Error("Pi transcript was truncated concurrently while reading"), { code: "EAGAIN" });
+      }
+    }
+  }
+
+  async function readSnapshotOnce(signal?: AbortSignal): Promise<PiTranscriptSnapshot | "short_read"> {
     signal?.throwIfAborted();
     if (closed) throw new Error("Pi transcript reader is closed");
     if (!path) return emptySnapshot("unknown");
@@ -402,7 +414,8 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
             if (closed) throw new Error("Pi transcript reader is closed");
             if (appended.status === "short_read") {
               readState = undefined;
-              return emptySnapshot("unknown", updatedAt);
+              observedStatKey = null;
+              return "short_read";
             }
             if (appended.status === "too_many_lines") {
               readState.invalid = true;
@@ -456,6 +469,11 @@ export function openPiTranscript(locator: PiTranscriptLocator, options: {
           const full = await readPiChunks(file, 0, size, Buffer.alloc(0), 0, Buffer.alloc(0), signal);
           signal?.throwIfAborted();
           if (closed) throw new Error("Pi transcript reader is closed");
+          if (full.status === "short_read") {
+            readState = undefined;
+            observedStatKey = null;
+            return "short_read";
+          }
           if (full.status === "header_incomplete") {
             readState = undefined;
             return emptySnapshot("idle", updatedAt);

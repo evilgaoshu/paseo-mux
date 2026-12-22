@@ -379,7 +379,8 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
           preReset
             ? {
                 ...eligibleOrigin,
-                freshSessionRef: preReset.ref,
+                ...(preReset.ref ? { freshSessionRef: preReset.ref } : {}),
+                ...(preReset.freshProcess ? { freshProcess: preReset.freshProcess } : {}),
                 ...(preReset.resolvedConfig ? { freshResolvedConfig: preReset.resolvedConfig } : {}),
                 ...(preReset.configureAttempted ? { freshConfigureAttempted: true } : {}),
               }

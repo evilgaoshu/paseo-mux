@@ -26,7 +26,7 @@ Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证。使用个�
 
 ### 可选会话 Hook
 
-可选会话 Hook 可提升同目录多 Agent 场景下的面板与会话绑定准确度，启用 Claude Code 生命周期与同步审批 Hook，并在未配置自定义 `statusLine` 时添加 Claude `statusLine` 配额辅助脚本（已有自定义 `statusLine` 时会保持原样不动）。Mux 绝不会自动安装或修改 Hook。在 **Mux** 界面点击 **Hooks**，或前往 **Settings → Plugins → Mux → Session hooks**，点击 **Install hooks**，确认所有将创建或修改的完整文件列表后，再点击 **Confirm install**。支持安装 Hook 的目标包括 Claude Code（`>= 1.0.62`）、Codex、Antigravity（`agy >= 1.5.22`）和 Pi。所有 Hook 脚本均为内置打包或本地生成，不会从网络下载任何内容。
+可选会话 Hook 可提升同目录多 Agent 场景下的面板与会话绑定准确度，启用 Claude Code 生命周期与同步审批 Hook，并添加 Claude `statusLine` 配额辅助脚本（已有自定义命令型 `statusLine` 时会串联在它前面，原命令照常运行，输入输出不变，移除时恢复原样）。Mux 绝不会自动安装或修改 Hook。在 **Mux** 界面点击 **Hooks**，或前往 **Settings → Plugins → Mux → Session hooks**，点击 **Install hooks**，确认所有将创建或修改的完整文件列表后，再点击 **Confirm install**。支持安装 Hook 的目标包括 Claude Code（`>= 1.0.62`）、Codex、Antigravity（`agy >= 1.5.22`）和 Pi。所有 Hook 脚本均为内置打包或本地生成，不会从网络下载任何内容。
 
 ### 可选 Pi Input Companion
 
@@ -58,8 +58,8 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 - **写入与删除内容**：
   - 位于 `${XDG_STATE_HOME:-~/.local/state}/paseo-mux` 下的运行时状态（目录权限 `0700`，文件权限 `0600`）：粘贴的图片附件（24 小时 TTL 后自动清理）、手动刷新的 Antigravity 配额缓存（`agy-quota.json`）、Claude `statusLine` 配额缓存（`claude-quota.json`）、已完成未读状态（`finished-unseen.json`）、面板到会话映射（`{tmux,hc,rex}-sessions/`）、Claude 生命周期 Hook 事件（`{tmux,hc,rex}-events/`，30 分钟 TTL 自动清理，并在权限请求解决后立即删除相关载荷），以及权限为 `0600` 的本地 Unix Hook 决策 Socket（`hook/s`，当主路径超过 100 字节时回退至 `/tmp/pmx-hk-<uid>-<hash8>/s`）。
   - 在你显式点击 **Disable usage polling** 时：将现有合法的 `$PASEO_HOME/config.json` 备份为 `config.json.paseo-mux-backup-<timestamp>`，并原子性地仅将 `daemon.usage.enabled` 设为 `false`（若文件不存在则创建权限为 `0600` 的最小配置文件；若文件内容不是合法 JSON 或不是普通文件，则拒绝操作且不写入）。
-  - 仅在用户显式操作后写入：位于 `~/.claude`（未配置自定义 `statusLine` 时包含 `statusLine` 辅助脚本）、`~/.codex`、`~/.gemini/config` 和 `~/.pi/agent/extensions` 下的可选会话 Hook 脚本与 Hook 配置项（需经过列出文件的两步确认），以及位于 `~/.pi/agent/extensions/paseo-mux-pi-input.ts` 的可选 Pi Input Companion（需显式点击安装或更新，替换非托管文件时需两步确认；Pi 运行期间会在 `$XDG_RUNTIME_DIR` 或临时目录下打开一个权限为 `0600` 的本地 Unix Socket）。
-  - **移除与卸载**：点击 **Remove hooks** 并 **Confirm remove** 会移除受托管的 Hook 脚本、受托管的 Hook 与 `statusLine` 配置项、Hook 状态目录和 `claude-quota.json`，同时保留自定义 Hook、自定义 `statusLine` 设置、Pi Input Companion、附件、`agy-quota.json`、`finished-unseen.json` 和 `$PASEO_HOME/config.json`。从 Paseo 卸载该插件时，会自动移除上述受托管 Hook 与配置、经标记校验的 Pi Input Companion 以及 `${XDG_STATE_HOME:-~/.local/state}/paseo-mux` 下的插件状态文件（含回退 Hook Socket 目录），同时保持 `$PASEO_HOME/config.json`、配置备份、自定义 Hook 和非托管文件原封不动。
+  - 仅在用户显式操作后写入：位于 `~/.claude`（包含 `statusLine` 辅助脚本，会串联在自定义命令型 `statusLine` 前面）、`~/.codex`、`~/.gemini/config` 和 `~/.pi/agent/extensions` 下的可选会话 Hook 脚本与 Hook 配置项（需经过列出文件的两步确认），以及位于 `~/.pi/agent/extensions/paseo-mux-pi-input.ts` 的可选 Pi Input Companion（需显式点击安装或更新，替换非托管文件时需两步确认；Pi 运行期间会在 `$XDG_RUNTIME_DIR` 或临时目录下打开一个权限为 `0600` 的本地 Unix Socket）。
+  - **移除与卸载**：点击 **Remove hooks** 并 **Confirm remove** 会移除受托管的 Hook 脚本、受托管的 Hook 与 `statusLine` 配置项、Hook 状态目录和 `claude-quota.json`，同时保留自定义 Hook，恢复自定义 `statusLine` 设置，并保留 Pi Input Companion、附件、`agy-quota.json`、`finished-unseen.json` 和 `$PASEO_HOME/config.json`。从 Paseo 卸载该插件时，会自动移除上述受托管 Hook 与配置、经标记校验的 Pi Input Companion 以及 `${XDG_STATE_HOME:-~/.local/state}/paseo-mux` 下的插件状态文件（含回退 Hook Socket 目录），同时保持 `$PASEO_HOME/config.json`、配置备份、自定义 Hook 和非托管文件原封不动。
 - **执行的命令**：本地 `tmux` 命令、仅连接模式的 `rex` 命令（`--autostart=false`、`REX_AUTOSTART=0`）、本地 CLI 版本检查（`paseo`、`herdr-core`、`rex`、`tmux` 以及已启用的 Agent CLI）、macOS 上的 `/bin/ps` 和 `/usr/sbin/lsof`、通过 `herdr-core` 本地 Unix Socket 发送的请求，以及你在面板内触发的 Agent 启动或重启命令。当 Paseo 请求 Antigravity 模型目录时会按需运行 `agy models`；仅当你显式执行 `/refresh-quota`、在命令中心点击 **Refresh Antigravity quota** 或按下 `Mod+Shift+U` 时才会运行 `agy -p /usage --output-format json`（绝不在后台自动轮询）。安装可选 Hook 后，Claude Code、Codex 和 Antigravity 会执行已安装的 POSIX `/bin/sh` 和 `python3` Hook 脚本，Pi 则会加载其已安装的 TypeScript Hook 扩展。
 - **日志与诊断**：Mux 不单独写入日志文件。单行结构化 `[paseo-mux:<subsystem>]` 条目会输出至 Paseo Daemon 日志（设置 `PASEO_MUX_DEBUG=1` 可开启调试日志），并对提示词、命令、会话记录和敏感信息进行脱敏处理。**Copy diagnostics** 会导出一份基于白名单的脱敏 JSON 摘要，并将主目录路径缩写为 `~`。
 
@@ -70,7 +70,7 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 - **Rex (Experimental)**：仅支持 Chat，在 Paseo 内不提供交互式终端附着；采用仅连接模式，绝不自动启动。
 - **Codex 守护模式**：在 `tmux` 中手动启动且连接到共享后台守护进程的 Codex 会话（或携带跳过审批标志启动的会话）无法上报会话 ID，从而导致 Chat 中隐藏回复；请通过 **+ New** 启动（会自动附加 `--no-daemon`），或手动使用 `codex --no-daemon` 启动。
 - **远程面板**：附着到远程 `herdr-core` 面板的交互式对话，要求该远程主机已安装包含 `paseo-mux` 插件的 Paseo，并通过精确主机名或 **Remote host aliases** 完成匹配。无法从本地 Daemon 启动、重启远程面板或向其发送本地附件。**Rex (Experimental)** 仅列出本地面板。
-- **未安装 Companion 时的 Pi**：回退到降级后端投递模式，不具备精确草稿与弹窗防护、原生中止以及实时模型与思考控制。
+- **未安装 Companion 时的 Pi**：回退到降级后端投递模式，不具备精确草稿与弹窗防护、原生中止以及实时模型与思考控制。在 `tmux` 和 Rex 中若未安装 Companion 或可选会话 Hook，Pi 无法上报会话文件，对话会显示提示并隐藏历史与回复，直到安装 Companion、执行 `/reload`（或重启 Pi）并从 **Mux** 重新打开。带 `--no-session` 启动的 Pi 不会保存任何会话，请不带该参数重启。
 - **Generic (Mux · Experimental)**：仅支持附着模式的屏幕采样，不支持原生时间线、**+ New** 启动、附件、运行中 Steer 或审批卡片。
 - **附件**：仅支持本地面板，涵盖图片（PNG、JPEG、WEBP、GIF，单张上限 10 MiB，每次提示词最多 8 张）、上传文件以及结构化文本附件（单个上限 128 KiB）。
 - **子 Agent 时间线**：仅支持本地 **Claude Code (Mux)** 与 **Antigravity (Mux)** 面板；子会话严格只读（零终端写入），且设有每父会话最多 32 个子 Agent、每个子 Agent 最多 200 条时间线项或 2 MiB 的上限。

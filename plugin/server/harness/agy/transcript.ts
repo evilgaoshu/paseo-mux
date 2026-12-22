@@ -1,9 +1,9 @@
 import { cleanIso, cleanModel } from "../../activity.js";
 import { parseJsonlRecords } from "../jsonl-tail.js";
 import type { NativeTurnEnd, TranscriptSnapshot, TranscriptUsage } from "../types.js";
-import { agyContextWindowMaxTokens, splitAgyModelEffort } from "./models.js";
+import { agyContextWindowMaxTokens, agyEffectiveContextWindow, splitAgyModelEffort } from "./models.js";
 
-export { agyContextWindowMaxTokens };
+export { agyContextWindowMaxTokens, agyEffectiveContextWindow };
 
 export type AgyStatus = "DONE" | "RUNNING" | "ERROR" | "CANCELED" | "CANCELLED" | "INVALID" | string;
 
@@ -558,7 +558,15 @@ export function foldAgyObservation(state: AgyObservationState, entries: readonly
   }
 }
 
-export function agyObservationFromState(state: AgyObservationState): AgyObservation {
+export interface AgyObservationOptions {
+  /** Local host `AGY_CLI_AUTO_COMPACT_OVERRIDE` env value, when applicable (omitted for remote panes). */
+  readonly autoCompactOverride?: string;
+}
+
+export function agyObservationFromState(
+  state: AgyObservationState,
+  options?: AgyObservationOptions,
+): AgyObservation {
   const hasPending = state.pendingTools.size > 0;
   const turnState: TranscriptSnapshot["turnState"] = hasPending ? "working" : state.turnState;
   const lastTurnEnd: NativeTurnEnd | undefined = hasPending ? undefined : state.lastTurnEnd;
@@ -567,7 +575,11 @@ export function agyObservationFromState(state: AgyObservationState): AgyObservat
   const normalized = splitAgyModelEffort(state.model);
   const model = normalized.model;
   const thinkingLevel = normalized.thinkingLevel;
-  const maxTokens = agyContextWindowMaxTokens(model ?? state.model);
+  const maxTokens = agyEffectiveContextWindow({
+    model: model ?? state.model,
+    usedTokens: state.latestContextUsed,
+    autoCompactOverride: options?.autoCompactOverride,
+  });
   const usage: AgyUsageTotals = { ...state.usage };
   const transcriptUsage: TranscriptUsage | undefined = state.sawUsage
     ? {
@@ -582,8 +594,11 @@ export function agyObservationFromState(state: AgyObservationState): AgyObservat
   return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };
 }
 
-export function observeAgyEntries(entries: readonly AgyEntry[]): AgyObservation {
+export function observeAgyEntries(
+  entries: readonly AgyEntry[],
+  options?: AgyObservationOptions,
+): AgyObservation {
   const state = createAgyObservationState();
   foldAgyObservation(state, entries);
-  return agyObservationFromState(state);
+  return agyObservationFromState(state, options);
 }

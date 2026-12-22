@@ -823,6 +823,43 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     ]);
   });
 
+  it.each([
+    { delivery: "auto", text: "Fix the flaky test", bracketed: true },
+    { delivery: "auto", text: "/status", bracketed: false },
+    { delivery: "steer", text: "Also check edge cases", bracketed: true },
+    { delivery: "steer", text: "/status", bracketed: undefined },
+  ] as const)("Codex gets text as a real paste but /commands typed ($delivery: $text)", async ({ delivery, text, bracketed }) => {
+    // Codex takes fast typing for a paste and swallows an Enter that follows within ~120 ms.
+    let wrote = false;
+    const writes: Array<Record<string, unknown> | undefined> = [];
+    const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex", ref: null }), text, {
+      delivery,
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method, params) => {
+        const status = delivery === "steer" ? "working" : "idle";
+        const occupant = occupantReply(method, { agent: { agent: "codex", agent_status: status } });
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          const screen = wrote ? CODEX_EMPTY_SCREEN.replace("› ", `› ${text}`) : CODEX_EMPTY_SCREEN;
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+        }
+        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        writes.push(params);
+        wrote = true;
+        if (method === "agent.prompt") {
+          return { type: "agent_prompted", agent: makeAgent({ pane_id: "tmux:%1", terminal_id: "tmux:%1", agent: "codex", agent_status: "working", agent_session: null }) };
+        }
+        return { type: "ok" };
+      }),
+    });
+    expect(result).toEqual({ type: "accepted" });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ text });
+    expect(writes[0]?.bracketed).toBe(bracketed);
+  });
+
   it("uses bracketed paste for multi-line prompts on tmux", async () => {
     const promptText = "Line one\nLine two";
     const postScreen = claudeScreenWith("❯ Line one\n  Line two");
@@ -1229,6 +1266,83 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       expect(result).toEqual({ type: "written_not_submitted", message: expectedMsg });
     },
   );
+
+  describe("when something else on the screen repaints before Enter (Claude's startup logo animation)", () => {
+    /** Real screen hash check; the logo line changes on every read until `frames` reads have passed. */
+    async function submitDuringRepaint(opts: {
+      frames: number;
+      box?: (read: number) => string;
+      status?: () => string;
+    }): Promise<{ result: PromptDelivery; texts: number; enters: number; attempts: number }> {
+      let reads = 0;
+      let texts = 0;
+      let enters = 0;
+      let attempts = 0;
+      const screen = () => {
+        reads += 1;
+        if (texts === 0) return CLAUDE_EMPTY_SCREEN;
+        const box = opts.box?.(reads) ?? "❯ hello";
+        return claudeScreenWith(box).replace("Claude Code", `${"▐▛█".repeat(1 + Math.min(reads, opts.frames))} Claude Code`);
+      };
+      const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+        signal: new AbortController().signal,
+        capabilities: tmuxCaps,
+        promptSettleMs: 0,
+        request: mockBackendRequest(async (method, params) => {
+          const occupant = occupantReply(method);
+          if (method === "agent.get" && attempts > 0 && opts.status) {
+            const reply = structuredClone(occupant) as { agent: { agent_status: string } };
+            reply.agent.agent_status = opts.status();
+            return reply;
+          }
+          if (occupant !== undefined) return occupant;
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen() } };
+          if (method === "pane.send_text") {
+            texts += 1;
+            return { type: "ok" };
+          }
+          if (method === "pane.guarded_send_keys") {
+            attempts += 1;
+            if (hashGuardedScreen(screen()) !== (params as { expected_screen_hash: string }).expected_screen_hash) {
+              return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "changed" };
+            }
+            enters += 1;
+            return { type: "ok", mode: "best-effort" };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+      return { result, texts, enters, attempts };
+    }
+
+    it("verifies the input box again and presses Enter once, without writing the text again", async () => {
+      const { result, texts, enters, attempts } = await submitDuringRepaint({ frames: 6 });
+      expect(result).toEqual({ type: "accepted" });
+      expect(attempts).toBeGreaterThan(1);
+      expect({ texts, enters }).toEqual({ texts: 1, enters: 1 });
+    });
+
+    it("gives up without Enter when the screen never settles", async () => {
+      const { result, texts, enters } = await submitDuringRepaint({ frames: Number.POSITIVE_INFINITY });
+      expect(result.type).toBe("written_not_submitted");
+      expect({ texts, enters }).toEqual({ texts: 1, enters: 0 });
+    });
+
+    it("gives up without Enter when the input box no longer holds exactly the text", async () => {
+      const { result, enters, attempts } = await submitDuringRepaint({
+        frames: 4,
+        box: (read) => (read <= 3 ? "❯ hello" : "❯ hello and more"),
+      });
+      expect(result).toMatchObject({ type: "written_not_submitted", message: expect.stringContaining("did not match") });
+      expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
+    });
+
+    it.each(["working", "blocked"])("gives up without Enter when the agent has become %s", async (status) => {
+      const { result, enters, attempts } = await submitDuringRepaint({ frames: 4, status: () => status });
+      expect(result.type).toBe("written_not_submitted");
+      expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
+    });
+  });
 
   it("returns uncertain when pane.guarded_send_keys throws a transport error", async () => {
     let readCount = 0;

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "slash-config-expanded-120x70",
+  "description": "Claude /config panel at 120x70 with all settings expanded and `esc to go back` search-focus footer (safe mode, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.352 (Claude Code)",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 70
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--bare"
+  ],
+  "capturedAt": "2026-12-20T12:28:14.906Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "1d61096e893b6c0c1f2d29d5c5fab15a2ea671efb5d0fa58094af2a334212aa3"
+}

@@ -10,7 +10,15 @@ import {
 } from "./busy-verdict.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 import { unreadableTranscriptNotice } from "./harness/transcript-unreadable.js";
-import { diffTimeline, latestNewUserItem, trailingUnansweredUserItem, type TimelineEntry } from "./timeline.js";
+import {
+  diffTimeline,
+  isStrictPrefixTruncation,
+  latestNewUserItem,
+  TRUNCATION_CONFIRM_DELAYS_MS,
+  trailingUnansweredUserItem,
+  waitAbortable,
+  type TimelineEntry,
+} from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { settleTranscriptIdleTurn } from "./session-effects.js";
 import { ForkWatcher } from "./forks.js";
@@ -755,6 +763,21 @@ export class LiveSession {
     this.lastTranscriptReadFailed = false;
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
     const previous = state.snapshot;
+    if (previous && snapshot !== previous && !snapshot.extendsPrevious(previous) && isStrictPrefixTruncation(previous, snapshot)) {
+      for (const delayMs of TRUNCATION_CONFIRM_DELAYS_MS) {
+        await waitAbortable(delayMs, session.signal);
+        if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
+        try {
+          snapshot = await reader.snapshot();
+        } catch (error) {
+          this.lastTranscriptReadFailed = true;
+          throw error;
+        }
+        this.lastTranscriptReadFailed = false;
+        if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
+        if (snapshot === previous || snapshot.extendsPrevious(previous) || !isStrictPrefixTruncation(previous, snapshot)) break;
+      }
+    }
     if (previous && snapshot === previous) {
       if (state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0) this.correlateQueuedPrompts(snapshot);
       if (state.pending) this.reconcilePending(snapshot, previous);
@@ -808,12 +831,17 @@ export class LiveSession {
     const correlatedEarlierIds = state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0
       ? this.correlateQueuedPrompts(snapshot)
       : null;
+    const newSystemTurnStart =
+      Boolean(snapshot.lastSystemTurnStartId) &&
+      (previous !== null
+        ? snapshot.lastSystemTurnStartId !== previous.lastSystemTurnStartId
+        : snapshot.turnState === "working");
     if (state.pending) {
       this.reconcilePending(snapshot, previous);
     } else if (
       !this.statusEvidence &&
       !state.tracker.activeTurn &&
-      newUsers.some((item) => !correlatedEarlierIds?.has(item.id))
+      (newUsers.some((item) => !correlatedEarlierIds?.has(item.id)) || newSystemTurnStart)
     ) {
       state.turnBaselineEndId = previous?.lastTurnEndId ?? null;
       state.tracker.observeStatus("working");

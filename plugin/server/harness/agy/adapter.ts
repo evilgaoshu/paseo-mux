@@ -42,6 +42,7 @@ import {
   observeAgyEntries,
   parseAgyEntries,
   type AgyEntry,
+  type AgyObservationOptions,
   type AgyObservationState,
   type AgyParseOptions,
 } from "./transcript.js";
@@ -49,6 +50,8 @@ import {
 export interface AgyTranscriptLocator extends TranscriptLocator {
   readonly agyRef?: AgentSessionRef;
   readonly agyHost?: AgyPathContext;
+  /** True when the bound pane is on a remote host (local host env overrides must not apply). */
+  readonly remote?: boolean;
 }
 
 const AGY_BINARY_NAMES = new Set(["agy", "antigravity", "antigravity-cli"]);
@@ -98,15 +101,17 @@ function appendAgyChainIds(
   }
 }
 
+export type AgySnapshotOptions = AgyParseOptions & AgyObservationOptions;
+
 export function parseAgySnapshot(
   lines: readonly string[],
   namespace: string,
   updatedAt?: string,
-  options?: AgyParseOptions,
+  options?: AgySnapshotOptions,
 ): ParsedJsonlSnapshot {
   const entries = parseAgyEntries(lines, 0, options);
   const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
-  const observed = observeAgyEntries(entries);
+  const observed = observeAgyEntries(entries, options);
   const chainIds: string[] = [];
   appendAgyChainIds(chainIds, new Map(), entries);
   return {
@@ -126,7 +131,7 @@ export function parseAgySnapshot(
 
 export function createAgyIncrementalParser(
   namespace: string,
-  options?: AgyParseOptions,
+  options?: AgySnapshotOptions,
 ): IncrementalJsonlParser<AgyIncrementalState> {
   return {
     createState: () => ({
@@ -144,7 +149,7 @@ export function createAgyIncrementalParser(
     },
     chainGeneration: () => 0,
     toSnapshot(state, { updatedAt }) {
-      const observed = agyObservationFromState(state.observation);
+      const observed = agyObservationFromState(state.observation, options);
       const chainIds = [...state.chainIds];
       const subagentSpawns = serializeAgySubagentSpawns(state.timeline.subagentSpawns);
       return {
@@ -173,11 +178,14 @@ export function openAgyTranscript(
   const namespace = `agy:${locator.nativeSessionKey}`;
   const ref: AgentSessionRef = locator.agyRef ?? { kind: "path", value: locator.path };
   const host = locator.agyHost;
+  // A remote pane runs on another host's environment; only the server default applies there.
+  const autoCompactOverride =
+    locator.remote === true ? undefined : (host?.env ?? process.env).AGY_CLI_AUTO_COMPACT_OVERRIDE;
 
   return openJsonlTranscript({
     resolvePath: (signal) => resolveAgyTranscriptPath(ref, host, { requireExists: true, signal }),
     pollMs: options.pollMs,
-    incremental: createAgyIncrementalParser(namespace),
+    incremental: createAgyIncrementalParser(namespace, { autoCompactOverride }),
   });
 }
 
@@ -201,7 +209,7 @@ function openAgySubagentTranscript(
 type AgyAdapter = HarnessAdapter & {
   resolveTranscript(
     ref: AgentSessionRef | null,
-    ctx?: AgyPathContext & { cwd?: string },
+    ctx?: AgyPathContext & { cwd?: string; remote?: boolean },
   ): Promise<AgyTranscriptLocator | null>;
 };
 
@@ -219,6 +227,11 @@ export const agyAdapter: AgyAdapter = {
   muxIntegration: "antigravity-cli",
   binding: "native-ref",
   sessionRefTiming: "lazy",
+  unresolvedSessionNotice: {
+    title: "Antigravity history and replies are hidden in this chat",
+    description:
+      "Paseo can't find this Antigravity conversation, so prior history and replies will not appear here (messages still run in agy in the terminal). Mux reads the conversation ID from the open presence lock under AGY_DATA_DIR (default ~/.gemini/antigravity-cli) on the Paseo host, which does not work for remote panes, when agy runs with a different AGY_DATA_DIR than the Paseo daemon, or when /usr/sbin/lsof fails on macOS. Restart agy with `agy --conversation <id>` (a folder name under brain/ in agy's data directory on the pane's host), or, on a local pane, start the Paseo daemon with the same AGY_DATA_DIR or install the session hooks (Hooks on the Mux screen; agy 1.5.22 or newer) and restart agy, then reopen this chat from the Mux screen.",
+  },
   turnEvidence: "transcript",
   launch: {
     kind: "agy",
@@ -241,7 +254,7 @@ export const agyAdapter: AgyAdapter = {
   },
   async resolveTranscript(
     ref: AgentSessionRef | null,
-    ctx?: AgyPathContext & { cwd?: string },
+    ctx?: AgyPathContext & { cwd?: string; remote?: boolean },
   ): Promise<AgyTranscriptLocator | null> {
     if (!ref) return null;
     const hostCtx: AgyPathContext | undefined =
@@ -258,6 +271,7 @@ export const agyAdapter: AgyAdapter = {
         nativeSessionKey: normalized,
         agyRef: { kind: "path", value: normalized },
         ...(hostCtx ? { agyHost: hostCtx } : {}),
+        ...(ctx?.remote ? { remote: true } : {}),
       };
     }
     const candidates = agyTranscriptCandidates(ref.value, hostCtx);
@@ -268,6 +282,7 @@ export const agyAdapter: AgyAdapter = {
       nativeSessionKey: candidates.id,
       agyRef: { kind: "id", value: candidates.id },
       ...(hostCtx ? { agyHost: hostCtx } : {}),
+      ...(ctx?.remote ? { remote: true } : {}),
     };
   },
   openTranscript: (locator: TranscriptLocator): TranscriptReader => openAgyTranscript(locator as AgyTranscriptLocator),
@@ -294,6 +309,7 @@ export const agyAdapter: AgyAdapter = {
   quotaRefreshCooldownMs: 60_000,
   legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Run /refresh-quota",
+  quotaRefreshHint: "Run /refresh-quota",
   ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy", allowNonOnceOptionTargets: true }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",

@@ -415,6 +415,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
                     onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
                     style={({ pressed, hovered, focused }: WebPressableState) => [
                       styles.sortOption,
+                      styles.newSheetRow,
                       index === 0 && { borderTopWidth: 0 },
                       selected && styles.sortOptionSelected,
                       hovered && !starting && (selected ? styles.hovered : styles.surfaceHovered),
@@ -453,6 +454,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
                 onPress={() => setWhere({ kind: "folder" })}
                 style={({ pressed, hovered, focused }: WebPressableState) => [
                   styles.sortOption,
+                  styles.newSheetRow,
                   visibleWorkspaces.length === 0 && { borderTopWidth: 0 },
                   where.kind === "folder" && styles.sortOptionSelected,
                   hovered && !starting && (where.kind === "folder" ? styles.hovered : styles.surfaceHovered),

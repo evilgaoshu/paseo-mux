@@ -20,6 +20,7 @@ import {
 } from "../server/backend/protocol.js";
 import { clearRexSessionHook, readRexSessionHook, writeRexSessionHook } from "../server/rex/hooks.js";
 import { createRexClient } from "../server/rex/client.js";
+import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
 import {
   isRexId,
   parseRexPaneId,
@@ -562,10 +563,10 @@ describe("RexClient (mocked execRex runner)", () => {
       workspaceId: "rex:session:s-9",
       cwd: "/repo",
     });
-    // Launched in-place via `rex send` + `rex send-key enter`, never spawning a second `rex run` block!
+    // Launched in-place via single raw `rex send` (\x05\x15<cmd>\r), never `rex send-key enter` or a second `rex run`!
     expect(sent.some((c) => c.args[1] === "run")).toBe(false);
-    expect(sent.some((c) => c.args[1] === "send" && c.stdin === "agy")).toBe(true);
-    expect(sent.some((c) => c.args[1] === "send-key" && c.args.includes("enter"))).toBe(true);
+    expect(sent.some((c) => c.args[1] === "send" && c.stdin === "\x05\x15agy\r")).toBe(true);
+    expect(sent.some((c) => c.args[1] === "send-key")).toBe(false);
   });
 
   it("auto-discovers rex binary from explicit setting, PATH, macOS Rex.app bundle, and ~/.local/bin", async () => {
@@ -890,14 +891,14 @@ describe("RexClient live validation reads", () => {
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
     expect(sentCalls).toEqual([]);
 
-    // 4. Idle login shell (`-zsh`) -> allowed and sends command + enter
+    // 4. Idle login shell (`-zsh`) -> allowed and sends raw \x05\x15<cmd>\r via `rex send` (never `send-key enter`)
     processPayload = { child: { pid: 5000 }, foreground: { pid: 5000, name: "-zsh", argv0: "-zsh", cwd: "/repo" } };
     const started = AgentStartedResultSchema.parse(
       await client.request("agent.start", { pane_id: "rex:block:b-1", kind: "claude", name: "c4" }),
     );
     expect(started.agent.pane_id).toBe("rex:block:b-1");
     expect(sentCalls.some((c) => c[0] === "send")).toBe(true);
-    expect(sentCalls.some((c) => c[0] === "send-key" && c.includes("enter"))).toBe(true);
+    expect(sentCalls.some((c) => c[0] === "send-key")).toBe(false);
   });
 
   it("tracks per-block monotonic state_change_seq and completion_seq without regressing across agentPrompt, pid changes, or block reconstruction", async () => {
@@ -2796,7 +2797,8 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     let visibleScreen = emptyBox;
     let liveFgPid = 4100;
     let inputMode: unknown = { echo: false, canonical: false, signals: false };
-    let mutateAfterPaste = false;
+    let mutateAfterPaste: "once" | "always" | null = null;
+    let mutations = 0;
     const ops: string[] = [];
 
     const client = createRexClient({
@@ -2858,8 +2860,9 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
             const out = { stdout: JSON.stringify({ content: withScrollback, eof: true }), stderr: "" };
             if (mutateAfterPaste && visibleScreen.includes("❯ fix bug")) {
               // Simulate screen changing between post-paste read and guardedSendKeys re-read.
-              visibleScreen = `${visibleScreen}\n[unexpected popup]`;
-              mutateAfterPaste = false;
+              mutations += 1;
+              visibleScreen = `${visibleScreen.split("\n[repaint")[0]}\n[repaint ${mutations}]`;
+              if (mutateAfterPaste === "once") mutateAfterPaste = null;
             }
             return out;
           }
@@ -2931,13 +2934,21 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     expect(pidMismatch).toMatchObject({ type: "rejected" });
     expect(ops).toEqual([]);
 
-    // 3. Screen drifts after paste before guarded Enter -> `written_not_submitted`, Enter NOT sent.
+    // 3. Screen keeps changing after paste -> `written_not_submitted`, text sent once, Enter NOT sent.
     liveFgPid = 4100;
     visibleScreen = emptyBox;
-    mutateAfterPaste = true;
+    mutateAfterPaste = "always";
     const drifted = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
     expect(drifted).toMatchObject({ type: "written_not_submitted" });
     expect(ops).toEqual(["send:fix bug"]);
+
+    // 3b. Screen changes once while the input box keeps the text -> verified again, text sent once, one Enter.
+    ops.length = 0;
+    visibleScreen = emptyBox;
+    mutateAfterPaste = "once";
+    const repainted = await claudeAdapter.submitPrompt(makeTarget(4100), "fix bug", makeCtx());
+    expect(repainted).toEqual({ type: "accepted" });
+    expect(ops).toEqual(["send:fix bug", "key:enter"]);
 
     // 4. Password prompt (`echo: false, canonical: true`) -> refused cleanly (`rejected`), zero writes.
     ops.length = 0;
@@ -3222,7 +3233,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         args: ["--model", "gpt-5.4"],
       });
       const inPlaceSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
-      expect(inPlaceSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+      expect(inPlaceSend?.stdin).toBe("\x05\x15codex --no-daemon --model gpt-5.4\r");
 
       // 2. In-place relaunch/reset where args already include --no-daemon -> no duplicate
       sent.length = 0;
@@ -3233,7 +3244,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         args: ["--no-daemon", "--model", "gpt-5.4"],
       });
       const dedupSend = sent.find((c) => c.args.includes("send") && c.stdin !== undefined);
-      expect(dedupSend?.stdin).toBe("codex --no-daemon --model gpt-5.4");
+      expect(dedupSend?.stdin).toBe("\x05\x15codex --no-daemon --model gpt-5.4\r");
 
       // 3. Direct `rex run` with already-present --no-daemon -> no duplicate
       sent.length = 0;
@@ -3387,6 +3398,238 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       client.dispose();
     }
   });
+
+  it("implements pane.reset_terminal by typing the leave-modes printf into the verified idle shell (never Rex `reset`, which deletes scrollback), with live plain-shell/expected_pid/inputMode guards, and sends raw \\x05\\x15<cmd>\\r in startAgent (#498, #501)", async () => {
+    const cliCalls: Array<{ args: string[]; stdin?: string }> = [];
+    let procPayload: unknown = {
+      child: { pid: 6000, name: "sh" },
+      foreground: { pid: 6000, name: "sh", argv0: "/bin/sh", cwd: "/repo" },
+    };
+    let procArgv: string[] | null = ["/bin/sh"];
+    let inputModePayload: unknown = { echo: true, canonical: true, signals: true };
+    let modesPayload: unknown = { screen: "primary", bracketed_paste: false };
+    let modesQueue: unknown[] = [];
+    let sendBehavior: "ok" | "not_found" = "ok";
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "reset-term-hooks"),
+      env: {},
+      readProcArgv: async () => procArgv,
+      execRex: async (args, opts) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        cliCalls.push({ args: [...rest], stdin: opts?.stdin });
+        if (rest[0] === "ls") {
+          return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "work" }] }), stderr: "" };
+        }
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              active_window_id: "window:w-1",
+              windows: [{ window_id: "window:w-1", label: "main", focused_block_id: "block:b-1" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "sh", placement: "placed" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "process") return { stdout: JSON.stringify(procPayload), stderr: "" };
+          if (method === "input_mode") return { stdout: JSON.stringify(inputModePayload), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify(modesQueue.length > 0 ? modesQueue.shift() : modesPayload), stderr: "" };
+          if (method === "program_status") return { stdout: JSON.stringify({ state: "idle" }), stderr: "" };
+          if (method === "pwd") return { stdout: JSON.stringify("/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "sh" }), stderr: "" };
+        }
+        if (rest[0] === "send" && sendBehavior === "not_found") {
+          throw Object.assign(new Error("block not found"), { code: 3, stderr: "block not found" });
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    // Rex's own `reset` wipes the scrollback: it must never be called. The reset is one raw `rex send` into the shell.
+    const rexResetCalls = () => cliCalls.filter((c) => c.args[0] === "block" && c.args[1] === "call" && c.args.includes("reset"));
+    const resetCalls = () => cliCalls.filter((c) => c.args[0] === "send");
+    const RESET_STDIN = `\x05\x15${REX_LEAVE_DIRTY_MODES_COMMAND}\r`;
+
+    try {
+      // 1. Happy path: plain shell + matching expected_pid + writable inputMode -> ONE raw `rex send` with the printf.
+      expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
+      expect(resetCalls()).toHaveLength(1);
+      expect(resetCalls()[0]).toEqual({ args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: RESET_STDIN });
+      expect(RESET_STDIN).toContain("printf '\\033[?1049l");
+      expect(RESET_STDIN).not.toMatch(/clear|reset|\\033c|\\033\[[23]J/);
+      expect(cliCalls.some((c) => c.args.includes("send-key"))).toBe(false);
+
+      // 2. Still on the alternate screen right after the write -> waits (bounded) until the emulator reports primary.
+      modesQueue = [{ screen: "alternate", bracketed_paste: true }, { screen: "alternate", bracketed_paste: true }, { screen: "primary", bracketed_paste: false }];
+      expect(await client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).toEqual({ type: "ok" });
+      expect(resetCalls()).toHaveLength(2);
+      expect(modesQueue).toEqual([]);
+
+      // 3. Disappeared block during the write -> maps to pane_not_found.
+      sendBehavior = "not_found";
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).rejects.toMatchObject({
+        code: "pane_not_found",
+      });
+      sendBehavior = "ok";
+
+      // 4. Fail-closed guards (zero writes):
+      const beforeGuards = resetCalls().length;
+      // 4a. expected_pid mismatch -> process_changed
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 9999 })).rejects.toMatchObject({
+        code: "process_changed",
+      });
+      // 4b. Non-shell foreground (`vim`) -> agent_pane_busy
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6001, name: "vim", argv0: "vim", cwd: "/repo" } };
+      procArgv = ["vim", "a.ts"];
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6001 })).rejects.toMatchObject({
+        code: "agent_pane_busy",
+      });
+      // 4c. Shell wrapper (`sh -c ...`) enriched via readProcArgv -> agent_pane_busy
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6002, name: "sh", argv0: "sh", cwd: "/repo" } };
+      procArgv = ["/bin/sh", "-c", "sleep 60"];
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6002 })).rejects.toMatchObject({
+        code: "agent_pane_busy",
+      });
+      // 4d. Missing/unknown foreground -> unavailable
+      procPayload = {};
+      procArgv = null;
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1" })).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      // 4e. Hidden password prompt (`canonical: true, echo: false`) -> agent_not_ready
+      procPayload = { child: { pid: 6000, name: "sh" }, foreground: { pid: 6000, name: "sh", argv0: "/bin/sh", cwd: "/repo" } };
+      procArgv = ["/bin/sh"];
+      inputModePayload = { echo: false, canonical: true, signals: true };
+      await expect(client.request("pane.reset_terminal", { pane_id: "rex:block:b-1", expected_pid: 6000 })).rejects.toMatchObject({
+        code: "agent_not_ready",
+      });
+      expect(resetCalls()).toHaveLength(beforeGuards);
+      expect(rexResetCalls()).toEqual([]);
+
+      // 5. startAgent with expected_pid mismatch -> process_changed (zero `rex send`); match -> raw \x05\x15<quoted cmd>\r with zero `send-key`.
+      inputModePayload = { echo: true, canonical: true, signals: true };
+      modesPayload = { screen: "primary", bracketed_paste: true };
+      cliCalls.length = 0;
+      await expect(
+        client.request("agent.start", { pane_id: "rex:block:b-1", kind: "codex", expected_pid: 9999 }),
+      ).rejects.toMatchObject({ code: "process_changed" });
+      expect(cliCalls.some((c) => c.args[0] === "send" || c.args[0] === "send-key")).toBe(false);
+
+      await client.request("agent.start", {
+        pane_id: "rex:block:b-1",
+        kind: "codex",
+        args: ["resume", "sess with space"],
+        expected_pid: 6000,
+      });
+      expect(cliCalls.filter((c) => c.args[0] === "send")).toEqual([
+        { args: ["send", "-s", "session:s-1", "-b", "block:b-1"], stdin: "\x05\x15codex --no-daemon resume 'sess with space'\r" },
+      ]);
+      expect(cliCalls.some((c) => c.args[0] === "send-key")).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("classifies Rex OSC 7501 blocked/auth as working while agy shows its Signing in... spinner, failing closed on login menus or read errors", async () => {
+    const signingInScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣷  Signing in...",
+    ].join("\n");
+    const loginMenuScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " Select login method:",
+      " > 1. Continue with Google",
+      "   2. Use enterprise SSO",
+      "   ↑/↓ Navigate · enter Select",
+    ].join("\n");
+    let screenMode: "signing_in" | "login_menu" | "error" = "signing_in";
+    let formatCalls = 0;
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "auth-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["agy", "--model", "gemini-4-neon"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "agy" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "agy" }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 9000, name: "bash" },
+                foreground: { pid: 9001, name: "agy", argv0: "agy", argv: ["agy", "--model", "gemini-4-neon"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ app: "antigravity", state: "blocked", kind: "auth", msg: "Sign in required" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "format") {
+            formatCalls++;
+            if (screenMode === "error") throw new Error("format failed");
+            return {
+              stdout: JSON.stringify({
+                content: screenMode === "signing_in" ? signingInScreen : loginMenuScreen,
+                eof: true,
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    try {
+      const signingIn = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(signingIn.agents[0]?.agent_status).toBe("working");
+      expect(signingIn.agents[0]?.interactive_ready).toBe(false);
+      expect(formatCalls).toBe(1);
+
+      screenMode = "login_menu";
+      const loginPrompt = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(loginPrompt.agents[0]?.agent_status).toBe("blocked");
+
+      screenMode = "error";
+      const failed = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(failed.agents[0]?.agent_status).toBe("blocked");
+    } finally {
+      client.dispose();
+    }
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {
@@ -3417,6 +3660,99 @@ describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures re
         PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: firstPane.pane_id }));
       }
       expect(handle.unmatchedCalls).toEqual([]);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe("Rex sign-in blocked reports (OSC 7501 blocked/auth)", () => {
+  const SPINNER = " ⣷  Signing in...";
+  const BANNER = " Welcome to the Antigravity CLI. You are currently not signed in.";
+  const MENU = [" Select login method:", " > 1. Google OAuth", "   2. Use a Google Cloud project"].join("\n");
+
+  function signInRex() {
+    const state = {
+      format: { content: `${BANNER}\n${SPINNER}` } as Record<string, unknown>,
+      tail: null as Record<string, unknown> | null,
+      failing: null as string | null,
+    };
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "sign-in-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["agy"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        const json = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: "" });
+        if (rest[0] === "version") return json({ rex_version: "1.0.1" });
+        if (rest[0] === "ls") return json({ sessions: [{ session_id: "session:s-1", label: "Work" }] });
+        if (rest[0] === "window") return json({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] });
+        if (rest[1] === "ls") {
+          const block = { block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal" };
+          return json({ blocks: [{ ...block, label: "agy" }] });
+        }
+        if (rest[1] !== "call") return json({});
+        const method = rest[rest.indexOf("-b") + 2]!;
+        if (method === state.failing) throw new Error(`${method} failed`);
+        if (method === "pwd") return json("file://host/repo");
+        if (method === "title") return json({ title: "agy" });
+        if (method === "process") {
+          const foreground = { pid: 9001, name: "agy", argv0: "agy", argv: ["agy"], cwd: "/repo" };
+          return json({ child: { pid: 9000, name: "bash" }, foreground });
+        }
+        if (method === "program_status") return json({ records: [{ app: "antigravity", state: "blocked", kind: "auth" }] });
+        if (method === "format") return json({ eof: true, ...state.format });
+        if (method === "blob_read") return json(state.tail);
+        return json({});
+      },
+    });
+    const agent = async () => AgentListResultSchema.parse(await client.request("agent.list")).agents[0]!;
+    return { state, client, agent };
+  }
+
+  it("marks the block unconfirmed until a spinner or an input menu is seen", async () => {
+    const { state, client, agent } = signInRex();
+    try {
+      state.format = { content: BANNER };
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      state.failing = "format";
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      state.failing = null;
+      state.format = { content: `${BANNER}\n${MENU}` };
+      expect((await agent()).blocked_unconfirmed).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it.each(["program_status", "process"])("keeps the screen result while a failed %s call preserves the block", async (method) => {
+    const { state, client, agent } = signInRex();
+    try {
+      expect((await agent()).agent_status).toBe("working");
+      state.failing = method;
+      expect((await agent()).agent_status).toBe("working");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("reads the end of output larger than one format reply, never its head", async () => {
+    const { state, client, agent } = signInRex();
+    const head = `${BANNER}\n${SPINNER}`;
+    const tail = `\n${MENU}`;
+    const total = Buffer.byteLength(head + tail, "utf8");
+    try {
+      state.format = { content: head, id: 7, total, eof: false };
+      state.tail = { id: 7, data: tail, total, eof: true };
+      const prompt = await agent();
+      expect(prompt.agent_status).toBe("blocked");
+      expect(prompt.blocked_unconfirmed).toBeUndefined();
+      // A short tail read leaves only a partial window: never taken as the end of the screen.
+      state.tail = { id: 7, data: "", total, eof: false };
+      expect(await agent()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
     } finally {
       client.dispose();
     }

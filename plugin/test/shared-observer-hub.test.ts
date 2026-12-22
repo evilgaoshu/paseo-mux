@@ -316,6 +316,7 @@ describe("SharedObserverHub (#18-5)", () => {
   });
 
   it("TmuxClient shares 1 polling loop across N sessions, filters per pane, and stops polling when last session closes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const SEP = TMUX_FIELD_SEP;
     let listPanesCalls = 0;
     const pane1Cmd = "claude";
@@ -371,37 +372,58 @@ describe("SharedObserverHub (#18-5)", () => {
     expect((await iter2.next()).value).toEqual({ event: "observer.connected", data: undefined });
     expect((await iter3.next()).value).toEqual({ event: "observer.connected", data: undefined });
 
-    // Verify only ONE poll loop is running (1x cadence over ~100ms, not 3x).
+    // Wait for the single poll loop to finish its async snapshot I/O and arm its next `sleep` timer.
+    const waitForPollArmed = async () => {
+      const deadline = Date.now() + 3_000;
+      while (vi.getTimerCount() === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(vi.getTimerCount()).toBe(1);
+    };
+
+    // Verify only ONE poll loop is running (1 timer armed, 1x cadence over 3 ticks, not 3x).
+    await waitForPollArmed();
     const callsBefore = listPanesCalls;
-    await new Promise((r) => setTimeout(r, 110));
-    const delta = listPanesCalls - callsBefore;
-    expect(delta).toBeGreaterThanOrEqual(2);
-    expect(delta).toBeLessThanOrEqual(5);
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(30);
+      await waitForPollArmed();
+    }
+    expect(listPanesCalls - callsBefore).toBe(3);
 
     // Mutate pane %2 title -> only sub2 receives pane.updated for %2.
     pane2Title = "Claude updated 2";
-    expect((await iter2.next()).value).toMatchObject({
+    const ev2Promise = iter2.next();
+    await vi.advanceTimersByTimeAsync(30);
+    expect((await ev2Promise).value).toMatchObject({
       event: "pane.updated",
       data: { pane: { pane_id: "tmux:%2", title: "Claude updated 2" } },
     });
 
     // Mutate pane %1 title -> sub1 receives pane.updated for %1 (never saw %2).
+    await waitForPollArmed();
     pane1Title = "Claude updated 1";
-    expect((await iter1.next()).value).toMatchObject({
+    const ev1Promise = iter1.next();
+    await vi.advanceTimersByTimeAsync(30);
+    expect((await ev1Promise).value).toMatchObject({
       event: "pane.updated",
       data: { pane: { pane_id: "tmux:%1", title: "Claude updated 1" } },
     });
 
     // Closing sub1 & sub2 keeps the poll loop alive for sub3.
+    await waitForPollArmed();
     sub1.close();
     sub2.close();
     const callsWithOneLeft = listPanesCalls;
-    await vi.waitFor(() => expect(listPanesCalls).toBeGreaterThan(callsWithOneLeft));
+    await vi.advanceTimersByTimeAsync(30);
+    await waitForPollArmed();
+    expect(listPanesCalls).toBe(callsWithOneLeft + 1);
 
     // Closing sub3 (last subscriber) immediately stops the polling loop.
     sub3.close();
+    expect(vi.getTimerCount()).toBe(0);
     const callsAfterLastClose = listPanesCalls;
-    await new Promise((r) => setTimeout(r, 100));
+    await vi.advanceTimersByTimeAsync(120);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(listPanesCalls).toBe(callsAfterLastClose);
 
     // Reopening a new subscriber cleanly starts a fresh poll loop.

@@ -38,11 +38,19 @@ function rig(options: {
   oldProc?: ReturnType<typeof proc>;
   preKillProc?: ReturnType<typeof proc>;
   afterExitProc?: ReturnType<typeof proc>;
+  /** Foregrounds served first after the agent exits (a prompt hook running `git status`), then the shell. */
+  afterExitSeq?: Array<ReturnType<typeof proc>>;
   startErrors?: Error[];
   restartedRef?: typeof SESSION | null;
   ready?: boolean;
+  /** How many `agent.list` replies after the start still report `launch_pending`. */
+  pendingLists?: number;
   kind?: string;
   identity?: Partial<{ remote: boolean; host: string | null; pid: number | null; instanceId: string | null }>;
+  resetTerminal?: boolean;
+  resetTerminalError?: Error;
+  /** Pre-write rejections served first by `pane.reset_terminal`, then it succeeds. */
+  resetPreErrors?: Error[];
   readProcessInstanceId?: RestartDeps["readProcessInstanceId"];
   inspectLocalProcess?: RestartDeps["inspectLocalProcess"];
 } = {}) {
@@ -52,6 +60,7 @@ function rig(options: {
   const inspectLocalCalls: number[] = [];
   let phase: "old" | "shell" | "new" = "old";
   let oldAgentListCount = 0;
+  let newAgentListCount = 0;
   let oldProcInfoCount = 0;
   const startErrors = [...(options.startErrors ?? [])];
   let clock = 0;
@@ -66,6 +75,18 @@ function rig(options: {
     return interactiveShell(pid);
   };
   const deps: RestartDeps = {
+    ...(options.resetTerminal !== undefined
+      ? {
+          capabilities: () => ({
+            closePane: true,
+            processIdentity: { local: true, remote: false },
+            guardedWrite: "best-effort",
+            terminalAttach: false,
+            ansiScreenRead: true,
+            resetTerminal: options.resetTerminal,
+          }),
+        }
+      : {}),
     now: () => clock,
     sleep: async (ms: number) => { clock += ms; },
     signal: (pid: number) => { signals.push(pid); if (options.exits !== false) phase = "shell"; },
@@ -74,13 +95,15 @@ function rig(options: {
     request: mockBackendRequest(async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "agent.list") {
+        if (phase === "new") newAgentListCount += 1;
         let status = "idle";
         if (phase === "old") {
           oldAgentListCount += 1;
           status = oldAgentListCount > 1 && options.preKillStatus ? options.preKillStatus : (options.status ?? "idle");
         }
         return { type: "agent_list", agents: phase === "shell" ? [] : [agentInfo({ agent: options.kind ?? "pi", name: options.name ?? null,
-          ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true } : {}),
+          ...(phase === "new" ? { agent_session: options.restartedRef === undefined ? SESSION : options.restartedRef, interactive_ready: options.ready ?? true,
+            launch_pending: newAgentListCount <= (options.pendingLists ?? 0) } : {}),
           agent_status: status })] };
       }
       if (method === "pane.process_info") {
@@ -89,7 +112,8 @@ function rig(options: {
           if (oldProcInfoCount > 1 && options.preKillProc) return options.preKillProc;
           return options.oldProc ?? proc(10, "node", "pi");
         }
-        return phase === "shell" ? (options.afterExitProc ?? proc(5, "zsh")) : proc(20, "node", "pi");
+        if (phase === "shell") return options.afterExitSeq?.shift() ?? options.afterExitProc ?? proc(5, "zsh");
+        return proc(20, "node", "pi");
       }
       if (method === "pane.process_identity") {
         return {
@@ -105,12 +129,24 @@ function rig(options: {
       if (method === "pane.send_keys") {
         return { type: "ok" };
       }
+      if (method === "pane.reset_terminal") {
+        const pre = options.resetPreErrors?.shift();
+        if (pre) throw pre;
+        if (options.resetTerminalError) throw options.resetTerminalError;
+        return { type: "ok" };
+      }
       if (method === "agent.start") {
         if (typeof params?.name !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(params.name)) {
           throw new BackendError("invalid_params", "agent.start requires a valid name");
         }
         const error = startErrors.shift();
-        if (error && !(error instanceof BackendError)) phase = "new";
+        if (
+          error &&
+          (!(error instanceof BackendError) ||
+            ["timeout", "hc_timeout", "hc_closed", "hc_unavailable", "rex_timeout"].includes(error.code))
+        ) {
+          phase = "new";
+        }
         if (error) throw error;
         phase = "new";
         return { type: "agent_started", agent: agentInfo({ launch_pending: true }) };
@@ -143,6 +179,13 @@ it("reconciles an uncertain start with the companion even when the backend readi
   const { deps, calls } = rig({ startErrors: [new Error("socket timed out")], ready: false });
   await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
   expect(calls.filter(c => c.method === "agent.start")).toHaveLength(1);
+});
+
+it("waits until the backend stops reporting the restarted agent as launching", async () => {
+  const { deps, calls } = rig({ pendingLists: 3 });
+  await expect(restartAgent(deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const started = calls.findIndex((call) => call.method === "agent.start");
+  expect(calls.slice(started).filter((call) => call.method === "agent.list")).toHaveLength(4);
 });
 
 it("does not report success for a different native session or an unavailable input companion", async () => {
@@ -239,44 +282,106 @@ it("allows null restarted agent_session for sessionRefTiming='lazy' adapters whi
   await expect(restartAgent(immediateNull.deps, immediateAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
 });
 
-it("clears leftover shell line input with ctrl+e + ctrl+u (never ctrl+c) before agent.start, and skips clearing if a non-shell process is foreground (#154)", async () => {
-  const shellRig = rig();
-  await expect(restartAgent(shellRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
-  const preKillProbeIdx = shellRig.calls.findIndex(
+it("never sends key-encoded ctrl+e/ctrl+u/ctrl+c via pane.send_keys after SIGTERM, calls pane.reset_terminal only when capabilities.resetTerminal is true, passes shell expected_pid, and fails closed on reset_terminal rejection (#498, #501)", async () => {
+  // 1. Backend without resetTerminal capability: keeps pre-kill writable probe, sends zero keys after SIGTERM, skips pane.reset_terminal, passes expected_pid to agent.start.
+  const noResetRig = rig({ resetTerminal: false });
+  await expect(restartAgent(noResetRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const preKillProbeIdx = noResetRig.calls.findIndex(
     (c) => c.method === "pane.send_keys" && Array.isArray(c.params?.keys) && c.params.keys.length === 0,
   );
-  const clearIdx = shellRig.calls.findIndex(
-    (c) => c.method === "pane.send_keys" && Array.isArray(c.params?.keys) && c.params.keys.length > 0,
-  );
-  const startIdx = shellRig.calls.findIndex((c) => c.method === "agent.start");
+  const startIdx = noResetRig.calls.findIndex((c) => c.method === "agent.start");
   expect(preKillProbeIdx).toBeGreaterThan(-1);
-  expect(shellRig.calls[preKillProbeIdx]?.params).toEqual({
+  expect(noResetRig.calls[preKillProbeIdx]?.params).toEqual({
     pane_id: "w1:p1",
     keys: [],
     check_writable: true,
     expected_pid: 10,
   });
-  expect(clearIdx).toBeGreaterThan(preKillProbeIdx);
-  expect(startIdx).toBeGreaterThan(clearIdx);
-  expect(shellRig.calls[clearIdx]?.params).toEqual({
-    pane_id: "w1:p1",
-    keys: ["ctrl+e", "ctrl+u"],
-    check_writable: true,
-    expected_pid: 5,
-  });
-  expect(shellRig.calls.filter((c) => c.method === "pane.send_keys").flatMap((c) => (c.params?.keys as string[]) ?? [])).not.toContain("ctrl+c");
+  expect(startIdx).toBeGreaterThan(preKillProbeIdx);
+  expect(noResetRig.calls[startIdx]?.params).toMatchObject({ pane_id: "w1:p1", expected_pid: 5 });
+  expect(noResetRig.calls.filter((c) => c.method === "pane.send_keys").flatMap((c) => (c.params?.keys as string[]) ?? [])).toEqual([]);
+  expect(noResetRig.calls.some((c) => c.method === "pane.reset_terminal")).toBe(false);
 
-  // If another non-shell process (e.g. vim) took over instead of a shell, never send ctrl+e/ctrl+u into it.
+  // 2. Backend with resetTerminal capability: calls pane.reset_terminal with verified shell expected_pid BEFORE agent.start.
+  const resetRig = rig({ resetTerminal: true });
+  await expect(restartAgent(resetRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  const resetIdx = resetRig.calls.findIndex((c) => c.method === "pane.reset_terminal");
+  const resetStartIdx = resetRig.calls.findIndex((c) => c.method === "agent.start");
+  expect(resetIdx).toBeGreaterThan(-1);
+  expect(resetStartIdx).toBeGreaterThan(resetIdx);
+  expect(resetRig.calls[resetIdx]?.params).toEqual({ pane_id: "w1:p1", expected_pid: 5 });
+  expect(resetRig.calls.filter((c) => c.method === "pane.send_keys").flatMap((c) => (c.params?.keys as string[]) ?? [])).toEqual([]);
+
+  // 3. If pane.reset_terminal fails (e.g. process_changed / pane busy), fail closed BEFORE calling agent.start and report manual command.
+  const resetFailRig = rig({
+    resetTerminal: true,
+    resetTerminalError: new BackendError("process_changed", "The foreground process in the terminal changed"),
+  });
+  const resetErr = await restartAgent(resetFailRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(resetErr).toBeInstanceOf(RestartError);
+  expect(String(resetErr)).toContain("Pi stopped, but resetting the terminal failed:");
+  expect(String(resetErr)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
+  expect(resetFailRig.calls.some((c) => c.method === "agent.start")).toBe(false);
+
+  // 4. If another non-shell process (e.g. vim) took over instead of a shell, skip pane.reset_terminal and send zero keys.
   const busyRig = rig({
+    resetTerminal: true,
     afterExitProc: proc(77, "vim"),
     startErrors: Array.from({ length: 25 }, () => new BackendError("agent_pane_busy", "pane is busy")),
   });
   await expect(restartAgent(busyRig.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(RestartError);
+  expect(busyRig.calls.some((c) => c.method === "pane.reset_terminal")).toBe(false);
   expect(
     busyRig.calls
       .filter((c) => c.method === "pane.send_keys")
       .flatMap((c) => (c.params?.keys as string[]) ?? []),
   ).toEqual([]);
+});
+
+it("treats non-definite post-write BackendErrors (hc_timeout, hc_closed, hc_unavailable, rex_timeout) as uncertain and observes without retrying agent.start (#498)", async () => {
+  for (const code of ["hc_timeout", "hc_closed", "hc_unavailable", "rex_timeout"]) {
+    const r = rig({ startErrors: [new BackendError(code, `simulated ${code}`)], ready: false });
+    await expect(restartAgent(r.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }), code).resolves.toEqual({ pid: 20 });
+    expect(r.calls.filter((c) => c.method === "agent.start"), code).toHaveLength(1);
+  }
+});
+
+it("keeps polling after SIGTERM until the foreground is an idle shell, so the terminal reset and expected_pid always run (a prompt hook running git status), and fails closed if it never is (#513)", async () => {
+  const hook = rig({ resetTerminal: true, afterExitSeq: [proc(88, "git"), proc(89, "git")] });
+  await expect(restartAgent(hook.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  expect(hook.calls.find((c) => c.method === "pane.reset_terminal")?.params).toEqual({ pane_id: "w1:p1", expected_pid: 5 });
+  expect(hook.calls.find((c) => c.method === "agent.start")?.params).toMatchObject({ expected_pid: 5 });
+
+  const never = rig({ resetTerminal: true, afterExitProc: proc(88, "git") });
+  const err = await restartAgent(never.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toContain("did not return to an idle shell prompt");
+  expect(String(err)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
+  expect(never.calls.some((c) => c.method === "agent.start" || c.method === "pane.reset_terminal")).toBe(false);
+});
+
+it("retries a pre-write process_changed / agent_pane_busy from pane.reset_terminal and agent.start for a bounded window (a prompt hook running an external command briefly owns the foreground), re-sending nothing once written (#513)", async () => {
+  const changed = () => new BackendError("process_changed", "The foreground process in the terminal changed");
+  const transient = rig({
+    resetTerminal: true,
+    resetPreErrors: [changed(), changed()],
+    startErrors: [changed(), new BackendError("agent_pane_busy", "busy"), changed()],
+  });
+  await expect(restartAgent(transient.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  expect(transient.calls.filter((c) => c.method === "pane.reset_terminal")).toHaveLength(3);
+  const starts = transient.calls.filter((c) => c.method === "agent.start");
+  expect(starts).toHaveLength(4);
+  for (const call of starts) expect(call.params).toMatchObject({ expected_pid: 5 });
+
+  // A foreground that never returns to the shell still fails once the window ends, with the manual command.
+  const stuck = rig({ startErrors: Array.from({ length: 200 }, changed) });
+  const err = await restartAgent(stuck.deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" }).catch((e: unknown) => e);
+  expect(err).toBeInstanceOf(RestartError);
+  expect(String(err)).toContain("starting it again failed");
+  expect(String(err)).toContain("Run `pi --session /s/a.jsonl` in the pane.");
+  const stuckStarts = stuck.calls.filter((c) => c.method === "agent.start").length;
+  expect(stuckStarts).toBeGreaterThan(3);
+  expect(stuckStarts).toBeLessThan(40);
 });
 
 it("freezes an active session claiming a restarted pane so an immediate rebind never races the 2s poll (#192)", () => {

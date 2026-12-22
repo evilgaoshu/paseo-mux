@@ -57,7 +57,7 @@ All failed `session.prompt_result` events carry `PromptErrorCode` (`plugin/serve
      - `event=occupant_check_failed` (`warn`): `paneId`, `adapter`, `phase` (`agent_get` / `process_info`), `backendErrorCode` or `reason` (`schema_invalid` / `launch_pending` / `not_occupant` / `agent_blocked` / `foreground_unknown` / `pid_mismatch`)
      - `event=pre_send_guard_rejected` (`warn`): `paneId`, `adapter`, `phase`, `preParsedKind` (`draft` / `bash_mode` / `completion_menu`), optional `hasAttachments`
      - `event=pre_send_lexical_rejected` (`warn`): `paneId`, `adapter`, `phase`, `lexicalHazardKind` (`control_char` / `leading_bang` / `trailing_mention`), optional `hasAttachments`
-     - `event=send_text_failed` (`warn`), `event=post_paste_verify_failed` (`warn`, `verifyReason`), `event=guarded_enter_rejected` (`warn`, `guardedCode`), `event=guarded_enter_failed` (`warn`), `event=agent_prompt_failed` (`warn`, `backendErrorCode`)
+     - `event=send_text_failed` (`warn`), `event=post_paste_verify_failed` (`warn`, `verifyReason`), `event=guarded_enter_rejected` (`warn`, `guardedCode`), `event=guarded_enter_retried` (`info`, `attempts`; the screen changed before Enter, which was then sent after the input box was verified again), `event=guarded_enter_failed` (`warn`), `event=agent_prompt_failed` (`warn`, `backendErrorCode`)
    - **Image paste & interrupt (`plugin/server/prompt-image-paste.ts`, `plugin/server/prompt-interrupt.ts`):**
      - `event=image_paste_fallback` (`info`), `event=image_paste_aborted` / `image_paste_rejected` / `image_paste_error` / `image_paste_partial_failed` / `image_paste_pre_enter_read_failed` / `image_paste_pre_enter_validate_failed` / `image_paste_pre_enter_refused` / `image_paste_guarded_enter_rejected` / `image_paste_guarded_enter_failed` (`warn`)
      - `event=native_interrupt_downgraded` (`info`, `backendErrorCode=unknown_method`), `event=interrupt_still_working` / `native_interrupt_reply_invalid` / `interrupt_adapter_outcome` / `interrupt_failed` (`warn`), `event=interrupt_watch_reconcile_failed` (`debug`, enable via `PASEO_MUX_DEBUG=prompt`)
@@ -83,6 +83,8 @@ Prompt failed
 │  │  └─ Transient disconnect (`state.connected === false`); check `diagnostics.backends.*` (`plugin/server/prompt.ts`, `plugin/server/live-session.ts`)
 │  ├─ Message says "Agent is already working" / "Waiting for approval..." / "The active conversation has an unfinished or unknown turn..." / steer gate message
 │  │  └─ Admission or steer state check rejected before write (`plugin/server/prompt.ts`)
+│  ├─ Message says "Terminal input shows \"...\", which may be an unsent draft or ... grey suggestion"
+│  │  └─ `herdr-core` one-line refusal whose style could not be read; `[paseo-mux:prompt]` `event=draft_style_observed` logs the verdict (`plugin/server/harness/prompt-guard-observe.ts`, `plugin/server/herdr-core/paint.ts`)
 │  ├─ Message says "Terminal input already has a draft..." / "...shell/bash mode..." / "...open completion menu..." / "Prompt ends with \"@...\"" / "Prompt starts with \"!\"" / "Prompt contains a control character"
 │  │  └─ Pre-send TUI box check or lexical guard (`plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`, `plugin/server/harness/pi/adapter.ts`)
 │  ├─ Message says "Local image and file attachments cannot be sent to a remote terminal pane"
@@ -151,6 +153,7 @@ Prompt failed
    - `level=warn event=session_disconnected` (rate-limited per terminal + reason) — fields: `paneId`, `terminalId`, `adapter`, `reasonCode` (`extractErrorCode(err)`, `observer_disconnected`, `events_lost`, `pane_moved`)
    - `level=info event=session_reconnected` — fields: `paneId`, `terminalId`, `adapter`
    - `level=warn event=foreground_unknown` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`
+   - `level=warn event=session_ref_unreadable` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`; a source of the native session could not be read, so the chat disconnects and tries again instead of freezing
    - `level=warn event=pid_session_ref_error` / `event=predict_unresolvable_error` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`, `pid`, `backendErrorCode`
    - `level=info event=input_degraded` — fields: `paneId`, `terminalId`, `adapter`, `pid`
 2. Check `mux.diagnostics`:
@@ -206,7 +209,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
    └─ `companion_unavailable`, `companion_incompatible` (SHA-256 mismatch — check `diagnostics.companions.pi.state`), `session_mismatch` (`ref_mismatch`), `process_replaced` (`identity_mismatch`), `remote_unsupported`, `non_interactive` (`plugin/server/harness/pi/input.ts`, `plugin/server/harness/pi/adapter.ts`)
 ```
 
-> **Bug signal:** If a chat froze during a backend timeout, `foreground_unknown`, `/proc`/`ps` error, or temporary companion socket timeout, that violates the freeze safety invariant in `AGENTS.md` — check whether a transient error was mistakenly wrapped in `InputValidationFreezeError` or treated as a definitive mismatch in `validateAgent` (`plugin/server/session.ts`).
+> **Bug signal:** If a chat froze during a backend timeout, `foreground_unknown`, `session_ref_unreadable`, `/proc`/`ps` error, or temporary companion socket timeout, that violates the freeze safety invariant in `AGENTS.md` — check whether a transient error was mistakenly wrapped in `InputValidationFreezeError` or treated as a definitive mismatch in `validateAgent` (`plugin/server/session.ts`).
 
 ### How to reproduce
 
@@ -319,7 +322,7 @@ Expected `Via hook` card fell back to terminal/screen, or hook decision did not 
 │     └─ Check `[paseo-mux:hook-decision] event=server_start_failed` and socket path (`PASEO_MUX_HOOK_SOCKET`, else `<stateBase>/hook/s`, else `/tmp/pmx-hk-<uid>-<hash8>/s` when > 100 UTF-8 bytes; must be non-symlink `0700` dir + `0600` socket owned by daemon UID, `plugin/server/hook-socket-path.mjs`, `plugin/server/hook-decision-server.ts`).
 │
 ├─ Decision row stays `Awaiting confirmation`, becomes `Unconfirmed`, or shows `Not applied`
-│  ├─ `pending` (`Allow/Deny sent to … via hook`) → waiting up to `DEFAULT_HOOK_CONFIRM_WINDOW_MS = 15_000` ms for lifecycle evidence (`PostToolUse`/`PostToolUseFailure` for Allow; leaving `blocked` without matching `PostToolUse` or indistinguishable `PostToolUseFailure` while lifecycle dir is readable for Deny, correlated by `toolInputHash` when present).
+│  ├─ `pending` (`Allow/Deny sent to … via hook`) → waiting up to `DEFAULT_HOOK_CONFIRM_WINDOW_MS = 15_000` ms for lifecycle evidence (`PostToolUse`/`PostToolUseFailure` for Allow; leaving `blocked` without matching `PostToolUse` or indistinguishable `PostToolUseFailure` while lifecycle dir is readable for Deny, correlated by `toolInputHash` when present). If the controller stops watching first (chat closed, frozen, or reopened after a reload), `ApprovalController` settles the row itself to `unconfirmed`: on freeze at once, on reopen when the row is older than `PENDING_CONFIRMATION_MAX_MS = 30_000` ms (`plugin/server/approvals.ts`, `plugin/server/approvals-pending.ts`).
 │  ├─ `unconfirmed` (`Sent via hook; … did not confirm. Check the terminal`) → 15 s elapsed without confirmation, `{tmux,hc,rex}-events/` unreadable, or an indistinguishable post-write `PostToolUseFailure` arrived after Deny (`plugin/server/harness/claude/hook-confirmation.ts`).
 │  └─ `contradicted` (`The terminal answered first; Paseo's choice was not applied`) → matching lifecycle event predated write start or matching `PostToolUse` ran after Deny.
 │
@@ -453,9 +456,10 @@ Overview pane list is wrong
 
 ```
 Chat opened, but prior history is empty or new replies do not appear in timeline
-├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat")
-│  └─ Codex started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` or `Rex` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
-│     In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
+├─ Chat shows notice `id: "unresolved-session-ref"` ("Codex replies are hidden in this chat" or "Pi history and replies are hidden in this chat")
+│  ├─ Codex: started with `daemon_auto_start` enabled in `config.toml` on a backend without `capabilities.liveSessionRef` (e.g. `tmux` or `Rex` without `--no-daemon`), OR launched with `--yolo` / `--dangerously-bypass-approvals-and-sandbox` / `-a never`.
+│  │  In daemon mode the foreground Codex PID does not hold the rollout/lock FDs, so `/proc/<pid>/fd` and `lsof` cannot find it (`plugin/server/harness/codex/session-prediction.ts`, `plugin/server/harness/codex/paths.ts`, `plugin/server/session.ts`).
+│  └─ Pi: running without an active Pi input companion, optional Pi session hook (`paseo-mux-tmux-session.ts`), or live OSC 7577 ref (local `tmux`/`Rex`, remote panes, or `--no-session`, which Mux cannot see because a running Pi retitles itself `pi` and so hides its argv; every notice names it). Pi closes its `.jsonl` FD after each write and writes no PID/lock file, so Mux never guesses by cwd/mtime (`plugin/server/harness/pi/session-prediction.ts`, `plugin/server/harness/pi/adapter.ts`). Install/update the companion, run `/reload` in Pi (or restart it), and reopen the chat from Mux (reloading the companion freezes the old degraded chat with `input_identity_changed`).
 │
 ├─ Bound chat stayed empty for ~5 s, then suddenly loaded
 │  └─ `bind()` holds `pendingHistory` until the client sends `mux.chat.ready({ terminalId })` (`plugin/server/session.ts`, `plugin/server/rpc-reconnect.ts`; logs `[paseo-mux:transcript] level=info event=bind_history_ready terminalId=... flushed=...`) or `BIND_HISTORY_FALLBACK_MS = 5000` ms fires (logs `[paseo-mux:transcript] level=warn event=bind_history_fallback_flushed paneId=... terminalId=... adapter=... delayMs=...` and increments `observability.transcript.bindFallbackFlushes`; always hits the 5 s fallback for cross-host binds; `plugin/client/ui/remote-open.ts`).

@@ -10,6 +10,8 @@
  *    status mode without freezing.
  * 2. 0-turn Pi WITH companion: discovers `sessionFile` at Turn 0 before any `.jsonl` file exists on disk,
  *    submits Turn 1 over the private companion Unix socket, and attaches full JSONL history on all 3 backends.
+ * 2b. Stop during a slow companion turn (#521): the turn ends as stopped (the fake records the aborted row real Pi
+ *    writes) and the next message is accepted and completes.
  * 3. `+ New` Pi (`createAgent({ provider: "mux-pi" })`): launches a 0-turn Pi without freezing and completes Turn 1.
  * 4. Two 0-turn Pi panes in the SAME cwd: both bind cleanly and never cross-bind or cross-deliver prompts.
  * 5. Plugin reload (`reloadPlugin`): bindings recover cleanly and subsequent messages complete without
@@ -49,6 +51,7 @@ import {
   assertDaemonLogClean,
   assertPluginLogsClean,
   auditDaemonLogFiles,
+  createScopedAgentWriteRefusalAllowlistEntry,
   type DaemonLogGateOptions,
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
@@ -57,18 +60,6 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
-
-const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
-  allowlist: [
-    {
-      id: "intentional_frozen_chat_write",
-      pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only)).*$/,
-      reason:
-        "Tests 6 and 6b intentionally send a message to a frozen bound Pi chat and assert refusal.",
-    },
-  ],
-};
 
 const execFileAsync = promisify(execFile);
 
@@ -353,6 +344,22 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
     let compTerminalId = "";
     let compAgentId = "";
     let compPid = 0;
+    const intentionalWriteWindows: Array<{
+      agentId: string;
+      startMs: number;
+      endMs: number;
+      allowSuspended?: boolean;
+    }> = [];
+    const daemonLogGateOptions: DaemonLogGateOptions = {
+      allowlist: [
+        createScopedAgentWriteRefusalAllowlistEntry({
+          id: "intentional_frozen_chat_write",
+          getWindows: () => intentionalWriteWindows,
+          reason:
+            "Tests 6 and 6b intentionally send a message to a replaced/frozen bound Pi chat and assert not_written refusal (Test 6 may land in the brief disconnected-before-freeze window).",
+        }),
+      ],
+    };
 
     beforeAll(async () => {
       // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core, companion) under 104 bytes.
@@ -626,7 +633,7 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
             paseoHome: ctx.paseoHome,
             daemonOutPath: ctx.daemonLog,
           },
-          DAEMON_LOG_GATE_OPTIONS,
+          daemonLogGateOptions,
         );
         if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
       }
@@ -816,6 +823,99 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(compAgentId));
       expect(texts.filter((t) => t.type === "user_message" && t.text === "zero-turn-with-comp-1")).toHaveLength(1);
     }, 60_000);
+
+    it("2b. Stop during a slow companion turn ends it as stopped and the next message is accepted and completes (#521)", async () => {
+      // Pi records an aborted turn as an assistant message with stopReason "aborted"; the fake does the same. Paseo gives a
+      // Stop 2 s to end the turn, so the plugin must end it from that row in time, never answering the next message
+      // with `Agent is already working`.
+      const rounds = Math.max(1, Number(process.env.PASEO_MUX_STOP_ROUNDS ?? "1") || 1);
+      for (let round = 1; round <= rounds; round++) {
+        const slow = `SLOW:20000 stop-me-${round}`;
+        const next = `after-stop-${round}`;
+        await ctx.client.sendMessage(compAgentId, slow, { messageId: `pi-stop-${round}-a` });
+        await waitFor("slow turn started", async () =>
+          (await readEvents(ctx.eventLogPath)).some((e) => e.pid === compPid && e.event === "turn_started" && e.text === slow) ? true : undefined,
+        );
+        await waitFor("chat running", async () => (extractAgentStatus(await ctx.client.fetchAgent(compAgentId)) === "running" ? true : undefined));
+
+        await ctx.client.cancelAgent(compAgentId);
+        await waitFor("fake-pi aborted", async () => {
+          const events = await readEvents(ctx.eventLogPath);
+          return events.filter((e) => e.pid === compPid && e.event === "companion_abort").length >= round ? true : undefined;
+        });
+        await waitFor("chat idle after Stop", async () => (extractAgentStatus(await ctx.client.fetchAgent(compAgentId)) === "idle" ? true : undefined));
+
+        await ctx.client.sendMessage(compAgentId, next, { messageId: `pi-stop-${round}-b` });
+        await waitFor("reply after Stop", async () => {
+          const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(compAgentId));
+          if (!texts.some((t) => t.text.includes(`pi-echo: ${next}`))) return undefined;
+          return extractAgentStatus(await ctx.client.fetchAgent(compAgentId)) === "idle" ? true : undefined;
+        });
+        const events = await readEvents(ctx.eventLogPath);
+        expect(events.filter((e) => e.pid === compPid && e.event === "turn_started" && e.text === next)).toHaveLength(1);
+        expect(events.some((e) => e.pid === compPid && e.event === "turn_completed" && e.text === slow)).toBe(false);
+      }
+    }, 30_000 + 40_000 * Math.max(1, Number(process.env.PASEO_MUX_STOP_ROUNDS ?? "1") || 1));
+
+    it("2c. accepts immediate plain follow-up messages across 10 fast-reply rounds without false agent_busy (#533)", async () => {
+      // Real Pi renders two plain horizontal rules around an empty editor + cwd + token/context status line
+      // (never `? for shortcuts`). Sending the next plain message immediately after a <1 s reply returns Paseo
+      // to idle (while the pane just redrew its idle screen since the last poll) must recognise Pi's idle screen
+      // and never refuse with `agent_busy`.
+      const rounds = 10;
+      const rawTmuxPane = driver.backend === "tmux" ? compTerminalId.slice("tmux:".length) : null;
+      for (let round = 1; round <= rounds; round++) {
+        if (round > 1) {
+          const redrawsBefore = (await readEvents(ctx.eventLogPath)).filter(
+            (e) => e.pid === compPid && e.event === "idle_redrawn",
+          ).length;
+          process.kill(compPid, "SIGUSR1");
+          const redraw = await waitFor(
+            `idle redraw before round ${round}`,
+            async () => {
+              const list = (await readEvents(ctx.eventLogPath)).filter(
+                (e) => e.pid === compPid && e.event === "idle_redrawn",
+              );
+              return list.length > redrawsBefore ? list[list.length - 1] : undefined;
+            },
+            5_000,
+            20,
+          );
+          const expectedTokens = (redraw as FakePiEvent & { totalInputTokens?: number }).totalInputTokens;
+          if (rawTmuxPane && typeof expectedTokens === "number") {
+            await waitFor(
+              `tmux pane painted idle redraw before round ${round}`,
+              async () => {
+                const { stdout } = await ctx.tmux(["capture-pane", "-p", "-t", rawTmuxPane]);
+                return stdout.includes(`↑${expectedTokens} `) ? true : undefined;
+              },
+              5_000,
+              20,
+            );
+          }
+        }
+        const text = `SLOW:80 fast-reply-${round}`;
+        await ctx.client.sendMessage(compAgentId, text, { messageId: `pi-fast-reply-${round}` });
+        await waitFor(
+          `fast-reply round ${round} settled idle with reply`,
+          async () => {
+            const [tl, snap] = await Promise.all([
+              ctx.client.fetchAgentTimeline(compAgentId),
+              ctx.client.fetchAgent(compAgentId),
+            ]);
+            const hasReply = extractTimelineTexts(tl).some((t) => t.text.includes(`pi-echo: ${text}`));
+            return hasReply && extractAgentStatus(snap) === "idle" ? true : undefined;
+          },
+          20_000,
+          50,
+        );
+      }
+      const events = await readEvents(ctx.eventLogPath);
+      for (let round = 1; round <= rounds; round++) {
+        const text = `SLOW:80 fast-reply-${round}`;
+        expect(events.filter((e) => e.pid === compPid && e.event === "turn_completed" && e.text === text)).toHaveLength(1);
+      }
+    }, 90_000);
 
     it("3. launches '+ New' Pi via createAgent(mux-pi) at Turn 0 without freezing and completes Turn 1", async () => {
       const eventsBefore = (await readEvents(ctx.eventLogPath)).length;
@@ -1089,11 +1189,20 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       });
 
       const forbiddenText = "must-never-reach-pi-replacement";
+      const writeWindow = {
+        agentId: compAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: true,
+      };
+      intentionalWriteWindows.push(writeWindow);
       let sendError: unknown = null;
       try {
         await ctx.client.sendMessage(compAgentId, forbiddenText, { messageId: "pi-frozen-write" });
       } catch (error) {
         sendError = error;
+      } finally {
+        writeWindow.endMs = Date.now();
       }
 
       await waitFor("freeze readonly state or write rejection", async () => {
@@ -1104,11 +1213,12 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
           /replaced|changed|unavailable|read-only/i.test(`${n.title ?? ""} ${n.description ?? ""}`),
         );
         const lastError = (snap as { agent?: { lastError?: string } } | null)?.agent?.lastError ?? "";
-        const hasReadonlyError = /read-only|replaced|changed|unavailable/i.test(lastError);
+        const hasReadonlyError = /read-only|replaced|changed|unavailable|suspended/i.test(lastError);
         return outcome === "readonly" || hasFreezeNotice || hasReadonlyError || sendError !== null
           ? true
           : undefined;
       });
+      writeWindow.endMs = Date.now();
 
       await waitFor("mux metadata outcome=readonly", async () => {
         const snap = await ctx.client.fetchAgent(compAgentId);
@@ -1204,20 +1314,30 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
       });
       expect(finalRow.duplicateChatIds).toEqual([]);
 
+      const oldWriteWindow = {
+        agentId: noCompAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: false,
+      };
+      intentionalWriteWindows.push(oldWriteWindow);
       let oldErr: unknown = null;
       try {
         await ctx.client.sendMessage(noCompAgentId, "must-remain-readonly", { messageId: "pi-old-still-frozen" });
       } catch (error) {
         oldErr = error;
+      } finally {
+        oldWriteWindow.endMs = Date.now();
       }
       expect(oldErr).not.toBeNull();
       const oldSnap = await ctx.client.fetchAgent(noCompAgentId);
+      oldWriteWindow.endMs = Date.now();
       expect(extractMuxMetadata(oldSnap)?.outcome).toBe("readonly");
     }, 90_000);
 
     it("7. logged ZERO uncaught errors, slow-request stalls, or agent.provider_history.diverged events", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
-      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, DAEMON_LOG_GATE_OPTIONS);
+      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, daemonLogGateOptions);
     }, 30_000);
   });
 }

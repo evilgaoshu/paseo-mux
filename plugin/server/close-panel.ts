@@ -387,6 +387,7 @@ export async function closeTerminalOverlayForSession(
       return { result: "refused", reason: "Another operation is already in progress in this chat." };
     }
     if (state.terminalOverlay === "closed") {
+      await session.flushAgentMetadata();
       return { result: "not_open", reason: "No panel is currently open in the terminal." };
     }
     if (session.approvals.currentPendingDecision() !== null) {
@@ -425,6 +426,7 @@ export async function closeTerminalOverlayForSession(
       }
       const currentOverlay: TerminalOverlayState = session.state.terminalOverlay;
       if (currentOverlay === "closed") {
+        await session.flushAgentMetadata();
         return { result: "not_open", reason: "No panel is currently open in the terminal." };
       }
       if (agent.agent_status === "blocked" || session.approvals.currentPendingDecision() !== null) {
@@ -465,14 +467,17 @@ export async function closeTerminalOverlayForSession(
       }
       if (outcome.observed === "closed") {
         applyTerminalOverlayState(session, "closed");
+        await session.flushAgentMetadata();
         return { result: "closed" };
       }
       if (outcome.observed === "open") {
         applyTerminalOverlayState(session, "open");
+        await session.flushAgentMetadata();
         return { result: "still_open", reason: CLOSE_PANEL_STILL_OPEN_REASON };
       }
       // Unreadable screen (or adapter without overlay inspection): stay "unknown", never "closed".
       applyTerminalOverlayState(session, "unknown");
+      await session.flushAgentMetadata();
       return { result: "unknown", reason: CLOSE_PANEL_UNKNOWN_SCREEN_REASON };
     } finally {
       state.admitting = false;

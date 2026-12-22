@@ -152,6 +152,7 @@ class FakeHcServer {
 const cleanups: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   for (const fn of cleanups.splice(0).reverse()) {
     await fn();
   }
@@ -556,8 +557,25 @@ describe("herdr-core dedicated events.subscribe({ docs: ['mux-app'] }) subscript
   });
 
   it("falls back to TTL doc.get on disconnect, resyncs on reconnect, and tears down cleanly on dispose()", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fake = await FakeHcServer.create();
     cleanups.push(() => fake.close());
+
+    // Real UDS socket I/O crosses OS buffers while `setTimeout` is faked, so poll with real `Date.now` + `setImmediate`.
+    const waitForIo = async (check: () => Promise<void> | void, timeoutMs = 3_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      let lastErr: unknown;
+      while (Date.now() < deadline) {
+        try {
+          await check();
+          return;
+        } catch (err) {
+          lastErr = err;
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      }
+      throw lastErr ?? new Error("waitForIo timed out");
+    };
 
     let docVersion = 1;
     let spaceName = "V1";
@@ -593,49 +611,79 @@ describe("herdr-core dedicated events.subscribe({ docs: ['mux-app'] }) subscript
     expect(fake.docSubs).toHaveLength(1);
     expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(1);
 
-    // Drop the dedicated doc subscription socket -> must invalidate immediately and fall back to TTL doc.get while reconnecting.
+    // 1. Outage TTL fallback: drop the dedicated doc subscription socket -> must invalidate immediately and serve
+    //    via TTL `doc.get` while reconnecting (fake timers keep the 40ms reconnect backoff from firing early).
     docVersion = 2;
     spaceName = "V2-during-outage";
     const firstSocket = fake.docSubs[0]?.socket;
     expect(firstSocket).toBeDefined();
     firstSocket?.destroy();
 
-    await vi.waitFor(async () => {
+    await waitForIo(async () => {
       const ws = await client.listWorkspaces();
       expect(ws.workspaces[0]?.label).toBe("V2-during-outage");
     });
+    expect(fake.docSubs).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
 
-    // Wait for automatic reconnect to establish a 2nd dedicated doc subscription.
-    await vi.waitFor(() => expect(fake.docSubs.length).toBeGreaterThanOrEqual(2));
+    // Within TTL during outage -> cached without another `doc.get`; past TTL -> refreshes via `doc.get`.
+    spaceName = "V2b-ttl-expired";
+    expect((await client.listWorkspaces()).workspaces[0]?.label).toBe("V2-during-outage");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
+    nowMs += 1500;
+    expect((await client.listWorkspaces()).workspaces[0]?.label).toBe("V2b-ttl-expired");
+    expect(fake.docSubs).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(3);
 
-    // Change doc right around reconnect -> reconnect invalidated pre-reconnect cache so next call picks up V3, then stays cached.
+    // 2. Reconnect resync: advance past backoff so socket #2 connects; reconnect itself invalidates the
+    //    pre-reconnect cache (without racing a concurrent `pushDoc`), so the next call picks up V3 and stays cached.
     docVersion = 3;
     spaceName = "V3-after-reconnect";
-    fake.pushDoc("event", { seq: 5, type: "doc", data: { name: "mux-app", version: 3 } });
-    await vi.waitFor(async () => {
+    await vi.advanceTimersByTimeAsync(40);
+    await waitForIo(() => expect(fake.docSubs).toHaveLength(2));
+    await waitForIo(async () => {
       const ws = await client.listWorkspaces();
       expect(ws.workspaces[0]?.label).toBe("V3-after-reconnect");
     });
 
-    const docGetsSteady = fake.calls.filter((c) => c.method === "doc.get").length;
+    const docGetsAfterReconnect = fake.calls.filter((c) => c.method === "doc.get").length;
+    expect(docGetsAfterReconnect).toBe(4);
     for (let i = 0; i < 5; i++) {
       nowMs += 2000;
       await client.listWorkspaces();
     }
-    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(docGetsSteady);
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(docGetsAfterReconnect);
 
-    // Dispose must close the active doc subscription socket and never reconnect again.
+    // 3. Post-reconnect live doc event: with `spacesCache` populated, `pushDoc` invalidates and refreshes once, then stays cached.
+    docVersion = 4;
+    spaceName = "V4-live";
+    fake.pushDoc("event", { seq: 5, type: "doc", data: { name: "mux-app", version: 4 } });
+    await waitForIo(async () => {
+      const ws = await client.listWorkspaces();
+      expect(ws.workspaces[0]?.label).toBe("V4-live");
+    });
+    const docGetsAfterLiveEvent = fake.calls.filter((c) => c.method === "doc.get").length;
+    expect(docGetsAfterLiveEvent).toBe(docGetsAfterReconnect + 1);
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      await client.listWorkspaces();
+    }
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(docGetsAfterLiveEvent);
+
+    // 4. Dispose must close the active doc subscription socket and never reconnect again.
     const latestSocket = fake.docSubs.at(-1)?.socket;
     expect(latestSocket).toBeDefined();
     const closedPromise = new Promise<void>((resolve) => latestSocket?.once("close", () => resolve()));
     const subCountBeforeDispose = fake.docSubs.length;
     client.dispose();
     await closedPromise;
-    await new Promise((r) => setTimeout(r, 100));
+    await vi.advanceTimersByTimeAsync(500);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(fake.docSubs).toHaveLength(subCountBeforeDispose);
   });
 
   it("stops retrying and falls back cleanly to TTL doc.get when server rejects events.subscribe({ docs })", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const fake = await FakeHcServer.create();
     cleanups.push(() => fake.close());
 
@@ -679,7 +727,8 @@ describe("herdr-core dedicated events.subscribe({ docs: ['mux-app'] }) subscript
     spaceName = "Legacy-2";
     nowMs += 1500;
     expect((await client.listWorkspaces()).workspaces[0]?.label).toBe("Legacy-2");
-    await new Promise((r) => setTimeout(r, 60));
+    await vi.advanceTimersByTimeAsync(200);
+    await new Promise((resolve) => setImmediate(resolve));
     expect(fake.calls.filter((c) => c.method === "events.subscribe")).toHaveLength(1);
     expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
   });

@@ -131,6 +131,7 @@ const codexPromptSupport = createTuiPromptSupport({
   label: "Codex",
   nativeKind: "codex",
   detectPanelMarker: hasCodexPanelMarker,
+  pasteText: true,
 });
 
 export const codexAdapter: CodexAdapter = {
@@ -167,6 +168,7 @@ export const codexAdapter: CodexAdapter = {
   listCommands: listCodexCommands,
   classifySlashInput: classifyCodexSlashInput,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),
+  quotaEmptyHint: "Run a turn (ChatGPT plan)",
   sessionRoots: (ctx) => codexSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveCodexSessionFile(ref, ctx),
   foldTranscriptLines: foldCodexTranscriptLines,

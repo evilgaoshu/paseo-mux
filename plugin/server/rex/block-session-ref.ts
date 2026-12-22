@@ -14,6 +14,7 @@ export function resolveBlockSessionRef(
   block: RawRexBlock,
   agentKind: string,
   proc: PaneProcessInfo,
+  onUnreadable?: () => void,
 ): Promise<AgentSessionInfo | null> {
   return resolveLayeredSessionRef({
     paneId: toRexPaneId(block.id),
@@ -25,5 +26,6 @@ export function resolveBlockSessionRef(
     proc,
     pidContext: { home: config.hookOpts.home, env: config.hookOpts.env },
     probes: config.getProbes(),
+    onUnreadable,
   });
 }

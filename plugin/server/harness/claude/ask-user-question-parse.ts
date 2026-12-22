@@ -13,7 +13,8 @@ const SUBMIT_ROW_RE = /^\s*(?:(❯)\s*)?Submit\s*$/;
 const MORE_OPTIONS_RE = /^\s*\+\d+\s+more\s+options?\s*$/i;
 const SYNTHETIC_OPTION_RE = /^(?:type something else|type something\.?|other|chat about this)$/i;
 const APPROVAL_AMEND_RE = /\btab\s+to\s+amend\b/i;
-const TRUST_DIALOG_RE = /(?:is this a project you created or one you trust\?|do you trust the files in this folder\?)/i;
+const TRUST_DIALOG_RE =
+  /(?:is this a project you created or one you trust\?|do you trust the files in this folder\?|\btrust this folder\?)/i;
 const COMPOSER_PROMPT_RE = /^\s*❯(?:\s|$)/;
 const EDITOR_EDIT_FOOTER_RE = /\bctrl[+-]g\s+to\s+edit\s+in\s+[^\s·│\n](?:[^·│\n]*[^\s·│\n])?(?=\s*(?:·|$))/i;
 const SWITCH_TABS_FOOTER_RE = /←\/→\s+to\s+switch/i;

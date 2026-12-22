@@ -2,9 +2,12 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
+import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
+import { sameRef } from "./binding.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
+import type { EagerFreshProcess } from "./origin-pre-reset.js";
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -20,10 +23,50 @@ export interface ResetOrigin {
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
    */
   readonly freshSessionRef?: { readonly kind: string; readonly value: string };
+  /**
+   * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that had no
+   * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running and its pane's
+   * activity is unchanged.
+   */
+  readonly freshProcess?: EagerFreshProcess;
   /** Authoritative post-reset model/thinking observed or confirmed when eager pre-reset created `freshSessionRef`. */
   readonly freshResolvedConfig?: ResetResolvedConfig;
   /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
   readonly freshConfigureAttempted?: boolean;
+}
+
+/**
+ * True when the live occupant in the origin pane is still what an eager `/clear` pre-reset left, so the first message
+ * can bind it directly without a second reset: the recorded session ref, or (for a lazy-ref adapter that had none at
+ * turn 0) the exact verified process whose pane activity has not changed since, whether or not its ref arrived meanwhile.
+ * A missing ref alone proves nothing: some panes never report one.
+ */
+export function matchesEagerFreshOrigin(params: {
+  adapter: Pick<HarnessAdapter, "binding" | "sessionRefTiming">;
+  origin: Pick<ResetOrigin, "freshSessionRef" | "freshProcess">;
+  liveRef: AgentSessionRef | null;
+  sessionUnreadable?: boolean;
+  pid: number;
+  liveInstanceId: string | null;
+  liveActivity: string | null;
+}): boolean {
+  const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId, liveActivity } = params;
+  if (origin.freshSessionRef && liveRef && sameRef(liveRef, origin.freshSessionRef)) {
+    return true;
+  }
+  const freshProc = origin.freshProcess;
+  return Boolean(
+    freshProc &&
+      !(liveRef && sameRef(liveRef, freshProc.previousRef)) &&
+      !sessionUnreadable &&
+      adapter.binding === "native-ref" &&
+      adapter.sessionRefTiming === "lazy" &&
+      pid === freshProc.pid &&
+      liveInstanceId !== null &&
+      liveInstanceId === freshProc.instanceId &&
+      liveActivity !== null &&
+      liveActivity === freshProc.activity,
+  );
 }
 
 /** Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported. */
@@ -47,6 +90,7 @@ export function normalizeResetInputs(
     ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
     ...(origin.mode ? { mode: origin.mode } : {}),
     ...(origin.freshSessionRef ? { freshSessionRef: origin.freshSessionRef } : {}),
+    ...(origin.freshProcess ? { freshProcess: origin.freshProcess } : {}),
     ...(origin.freshResolvedConfig ? { freshResolvedConfig: origin.freshResolvedConfig } : {}),
     ...(origin.freshConfigureAttempted ? { freshConfigureAttempted: origin.freshConfigureAttempted } : {}),
   };
@@ -179,6 +223,42 @@ export interface ResetConfigPlanOptions {
    * is treated as a carried-over placeholder rather than an explicit reset to CLI default.
    */
   readonly nativeDefaultSelectable?: boolean;
+  /**
+   * Optional catalog models so an auto-populated catalog default thinking option (e.g. Paseo 0.22+
+   * resolving `defaultThinkingOptionId` for the carried-over model) is not mistaken for a user-initiated
+   * thinking change when the origin session reported no explicit thinking level and `leaderArgv` has none.
+   *
+   * Trade-off: Paseo's `session.open` config does not distinguish an auto-populated catalog default from a
+   * manual click of that same default value. If a pane's local environment overrode the CLI's default
+   * thinking away from the daemon's catalog default without passing a CLI flag, selecting that catalog
+   * default explicitly will stay in-place; any non-default choice, explicit `origin.thinkingOption`, or
+   * explicit thinking flag in `leaderArgv` still triggers a restart.
+   */
+  readonly catalogModels?: readonly HarnessModel[] | null;
+  /** Launch agent kind (from `adapter.launch.kind`), used with `stripSessionArgsFromArgv` to inspect `leaderArgv`. */
+  readonly agentKind?: string;
+}
+
+function matchesCatalogDefaultThinking(
+  catalogModels: readonly HarnessModel[] | null | undefined,
+  effectiveModel: string,
+  requestedThinking: string,
+): boolean {
+  if (!catalogModels?.length || !effectiveModel || !requestedThinking) return false;
+  const entry = catalogModels.find((candidate) => candidate.id === effectiveModel);
+  const defaultThinking = entry?.defaultThinkingLevel?.trim().toLowerCase();
+  return Boolean(defaultThinking && defaultThinking === requestedThinking.toLowerCase());
+}
+
+function leaderArgvHasExplicitThinkingFlag(
+  agentKind: string | undefined,
+  leaderArgv: readonly string[] | null | undefined,
+): boolean {
+  // Fail closed when argv or agent kind is unavailable: unknown argv never proves no thinking flag was set.
+  if (!agentKind || !leaderArgv || leaderArgv.length === 0) return true;
+  const preserved = stripSessionArgsFromArgv(agentKind, leaderArgv, [], {});
+  const withoutThinking = stripSessionArgsFromArgv(agentKind, leaderArgv, [], { thinking: true });
+  return !sameStringArray(preserved, withoutThinking);
 }
 
 function planFields(
@@ -202,12 +282,23 @@ function planFields(
         : launchArgsFn({ ...config, model: value, thinkingOption: undefined, mode: undefined }),
     leaderArgv,
   );
-  const thinking = planField(
-    trimmedString(config.thinkingOption),
-    trimmedString(origin.thinkingOption),
+  const rawRequestedThinking = trimmedString(config.thinkingOption);
+  const rawOriginThinking = trimmedString(origin.thinkingOption);
+  let thinking = planField(
+    rawRequestedThinking,
+    rawOriginThinking,
     (value) => launchArgsFn({ ...config, model: undefined, thinkingOption: value, mode: undefined }),
     leaderArgv,
   );
+  if (!thinking.unchanged && !rawOriginThinking && model.unchanged && rawRequestedThinking) {
+    const effectiveModel = requestedModel || trimmedString(origin.model);
+    if (
+      matchesCatalogDefaultThinking(options?.catalogModels, effectiveModel, rawRequestedThinking) &&
+      !leaderArgvHasExplicitThinkingFlag(options?.agentKind, leaderArgv)
+    ) {
+      thinking = { unchanged: true, clear: false };
+    }
+  }
   const mode = planField(
     trimmedString(config.mode),
     trimmedString(origin.mode),
@@ -288,7 +379,7 @@ export function planInPaneResetConfig(
 /**
  * True when a changed draft config (`!plan.unchanged`) can stay in Stage 1 on a `tui-slash` adapter
  * instead of restarting the process. Requires guarded writes, a concrete non-`native-default` model
- * in the current catalog (when known), unchanged permission mode, and no non-default thinking request
+ * verified in the current catalog, unchanged permission mode, and no non-default thinking request
  * that a model-only slash command cannot satisfy.
  */
 export function canStage1TuiSlashConfigure(params: {
@@ -303,14 +394,13 @@ export function canStage1TuiSlashConfigure(params: {
   if (!paneCaps || paneCaps.guardedWrite === "none") return false;
   const targetModel = plan.syncChanges?.model;
   if (!targetModel || targetModel === NATIVE_DEFAULT_MODEL) return false;
-  const catalogEntry = catalogModels?.length
-    ? catalogModels.find((candidate) => candidate.id === targetModel)
-    : undefined;
-  if (catalogModels?.length && !catalogEntry) return false;
+  if (!catalogModels?.length) return false;
+  const catalogEntry = catalogModels.find((candidate) => candidate.id === targetModel);
+  if (!catalogEntry) return false;
   const requestedThinking = trimmedString(params.requestedThinking).toLowerCase();
   if (!caps.thinking && plan.fieldUnchanged.model && !plan.fieldUnchanged.thinking) return false;
   if (!caps.thinking && requestedThinking) {
-    const defaultThinking = catalogEntry?.defaultThinkingLevel?.trim().toLowerCase();
+    const defaultThinking = catalogEntry.defaultThinkingLevel?.trim().toLowerCase();
     if (!defaultThinking || defaultThinking !== requestedThinking) return false;
   }
   return true;

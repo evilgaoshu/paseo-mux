@@ -95,7 +95,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 1. *(Draft guard — `tmux` / `Rex`)* Open the live terminal of an idle Claude or Codex pane and type an unsent draft (e.g. `draft text`) **without** pressing Enter. From the bound Paseo chat, try sending `hello`.
 2. Clear the terminal input box.
 3. *(Lexical pre-check — all backends)* From the bound Paseo chat (Claude, Codex, or Antigravity), try sending `!pwd`, then try sending `check @foo`.
-4. *(Note for `herdr-core`)* Because `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), single-line drafts cannot be distinguished from placeholder hints; if testing draft refusal on `herdr-core`, test a **multi-line** draft, bash mode, or an open completion menu instead.
+4. *(Note for `herdr-core`)* Because `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), single-line drafts cannot be distinguished from placeholder hints for plain prompts; if testing draft refusal with a plain prompt on `herdr-core`, test a **multi-line** draft, bash mode, or an open completion menu instead. A slash command checks the style with one watch-only look: with Claude Code showing its grey suggestion after a reply, `/clear` goes through; with the same words typed by hand, it is refused.
 
 **Expected results:**
 - [ ] Step 1 (`tmux` / `Rex`) refuses with zero bytes written to the terminal and shows `Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo.` The terminal still holds only `draft text`.

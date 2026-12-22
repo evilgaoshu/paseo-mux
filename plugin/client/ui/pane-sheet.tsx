@@ -22,6 +22,7 @@ import type { Navigation, Styles, Theme } from "./styles.js";
 
 const DETAIL_PRIORITY: Readonly<Record<string, number>> = {
   Running: 0,
+  "Background shells": 0.5,
   Model: 1,
   Input: 2,
   Folder: 3,

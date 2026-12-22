@@ -4,7 +4,7 @@ import { dirname, join, sep } from "node:path";
 import { confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
 import { StatWatch, watchDirectoryChanges } from "../../stat-watch.js";
 import type { DiscoveredSubagent, SubagentDiscoveryContext, SubagentSupport, SubagentTurnState, SubagentWatchContext } from "../subagent-types.js";
-import type { HarnessHostContext, TranscriptLocator, TranscriptReader } from "../types.js";
+import type { HarnessHostContext, TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import { claudeSessionRoots } from "./paths.js";
 import { bounded } from "./tool-detail.js";
 import { record, string } from "./transcript.js";
@@ -12,7 +12,8 @@ import { record, string } from "./transcript.js";
 export const CLAUDE_SUBAGENT_JSONL_RE = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
 export const CLAUDE_SUBAGENT_META_RE = /^agent-([A-Za-z0-9_-]{1,128})\.meta\.json$/;
 export const MAX_CLAUDE_SUBAGENT_META_BYTES = 64 * 1024;
-export const MAX_CLAUDE_SUBAGENT_DIR_ENTRIES = 512;
+/** Agents inspected per discovery, for each of: linked by the parent transcript (newest first), and not linked yet. */
+export const MAX_CLAUDE_SUBAGENT_CANDIDATES = 256;
 export const MAX_CLAUDE_SUBAGENT_FILE_BYTES = 32 * 1024 * 1024;
 const SAFE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
@@ -23,6 +24,12 @@ interface ClaudeSubagentMeta {
   readonly parentAgentId?: string;
   readonly requestShape?: string;
   readonly finished?: boolean;
+  readonly writtenAtMs: number;
+}
+
+/** When the child last produced a row (epoch ms), or NaN when its transcript carries no usable timestamp. */
+function lastRowAtMs(snapshot: TranscriptSnapshot): number {
+  return Date.parse(snapshot.timestamps[snapshot.items.at(-1)?.id ?? ""] ?? "");
 }
 
 /** Resolve and confine `<sessionDir>/subagents` without following symlinks or escaping Claude's session roots. */
@@ -78,6 +85,7 @@ async function readSafeClaudeMeta(metaPath: string, realDir: string, signal?: Ab
       parentAgentId: string(obj.parentAgentId)?.trim() || undefined,
       requestShape: string(obj.requestShape)?.trim() || undefined,
       finished: typeof obj.finished === "boolean" ? obj.finished : undefined,
+      writtenAtMs: info.mtimeMs,
     };
   } catch { return null; } finally { await handle.close().catch(() => undefined); }
 }
@@ -103,8 +111,7 @@ export function createClaudeSubagentSupport(
 
       const jsonlByAgent = new Map<string, string>();
       const metaByAgent = new Map<string, string>();
-      for (let i = 0; i < entries.length && i < MAX_CLAUDE_SUBAGENT_DIR_ENTRIES; i++) {
-        const entry = entries[i]!;
+      for (const entry of entries) {
         if (entry.isSymbolicLink() || !entry.isFile()) continue;
         const jMatch = CLAUDE_SUBAGENT_JSONL_RE.exec(entry.name);
         if (jMatch?.[1]) { jsonlByAgent.set(jMatch[1], join(realDir, entry.name)); continue; }
@@ -117,8 +124,14 @@ export function createClaudeSubagentSupport(
       const spawnByAgentId = new Map<string, (typeof spawns)[number]>();
       for (const s of spawns) if (s.linkedChildId && !spawnByAgentId.has(s.linkedChildId)) spawnByAgentId.set(s.linkedChildId, s);
 
+      // Directory order is arbitrary, so cap by spawn recency: a plain entry cap would drop recent agents at random.
+      const linked = [...spawnByAgentId.keys()].reverse().filter((id) => jsonlByAgent.has(id));
+      const unlinked = [...jsonlByAgent.keys()].filter((id) => !spawnByAgentId.has(id));
+      const candidates = [...linked.slice(0, MAX_CLAUDE_SUBAGENT_CANDIDATES), ...unlinked.slice(0, MAX_CLAUDE_SUBAGENT_CANDIDATES)];
+
       const matched = new Map<string, DiscoveredSubagent>();
-      for (const [agentId, rawJsonlPath] of jsonlByAgent) {
+      for (const agentId of candidates) {
+        const rawJsonlPath = jsonlByAgent.get(agentId)!;
         ctx.signal?.throwIfAborted();
         if (nested && agentId === ctx.parentAgentId) continue;
         const metaPath = metaByAgent.get(agentId);
@@ -139,11 +152,17 @@ export function createClaudeSubagentSupport(
         matched.set(spawn.toolCallId, {
           canonicalId: spawn.toolCallId, parentCanonicalId: ctx.parentCanonicalId, toolCallId: spawn.toolCallId,
           parentTimelineItemId: spawn.timelineItemId,
-          locator: { path: confinedJsonl, nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}` },
+          locator: {
+            path: confinedJsonl,
+            nativeSessionKey: `${ctx.parentLocator.nativeSessionKey}:sub:${agentId}`,
+            ...(pathCtx ? { pathContext: pathCtx } : {}),
+          } as TranscriptLocator,
           title: spawn.title ?? bounded(meta?.agentType, 256), description: spawn.description ?? bounded(meta?.description, 2048),
           cwd: ctx.cwd,
-          cancelledWithParentTurn: meta?.requestShape === "background" ? false : meta?.requestShape === "foreground" ? true : spawn.cancelledWithParentTurn,
-          statusHint: meta?.finished === true ? "completed" : null, childAgentId: agentId,
+          // `requestShape` records the request, not what happened: a foreground agent moved to the background stays "foreground".
+          cancelledWithParentTurn: meta?.requestShape === "background" ? false : spawn.cancelledWithParentTurn,
+          ...(meta?.finished === true ? { statusHint: "completed" as const, statusHintAtMs: meta.writtenAtMs } : { statusHint: null }),
+          childAgentId: agentId,
         });
       }
       return spawns.flatMap((s) => { const hit = matched.get(s.toolCallId); return hit ? [hit] : []; });
@@ -151,16 +170,32 @@ export function createClaudeSubagentSupport(
 
     childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
       if (childSnapshot.unreadable) return null;
-      if (parentSpawn?.parentOutcome === "failed" || parentSpawn?.parentOutcome === "canceled") return parentSpawn.parentOutcome;
+      // Claude records an outcome only after the run's last line, so a newer row means the agent was resumed since. The
+      // resume prompt itself is a hidden `isMeta` line and cannot mark the start. Without timestamps (NaN) evidence is kept.
+      const lastRowAt = lastRowAtMs(childSnapshot);
+      const isStale = (recordedAt: number) => recordedAt < lastRowAt;
+      const parentOutcome = isStale(Date.parse(parentSpawn?.parentOutcomeAt ?? "")) ? null : (parentSpawn?.parentOutcome ?? null);
+      const statusHint = isStale(discovered.statusHintAtMs ?? Number.NaN) ? null : (discovered.statusHint ?? null);
+      if (parentOutcome === "failed" || parentOutcome === "canceled") return parentOutcome;
       if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
       if (childSnapshot.lastTurnEnd === "error") return "failed";
-      if (childSnapshot.turnState === "working") return "running";
-      if (parentSpawn?.parentOutcome === "completed") return "completed";
       const hasPendingGrandchild = Boolean(childSnapshot.subagentSpawns?.some((s) => s.parentOutcome === null));
+      const lastItem = childSnapshot.items.at(-1);
+      // A subagent that finishes via `SubagentHandback` (tool_use + tool_result with no trailing `end_turn` line)
+      // leaves `turnState === "working"` with its final `assistant_message` at the tail. Honor explicit completion
+      // evidence (`parentOutcome` or `meta.finished`) while still treating resumed/in-progress turns (trailing user
+      // prompt or tool call) as `"running"`.
+      const completedViaHandback =
+        lastItem?.type === "assistant_message" &&
+        !hasPendingGrandchild &&
+        (statusHint === "completed" || parentOutcome === "completed");
+      if (completedViaHandback) return "completed";
+      if (childSnapshot.turnState === "working") return "running";
+      if (parentOutcome === "completed") return "completed";
       if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed" && !hasPendingGrandchild) {
         return "completed";
       }
-      if (discovered.statusHint === "completed" && !hasPendingGrandchild && childSnapshot.items.at(-1)?.type !== "user_message") {
+      if (statusHint === "completed" && !hasPendingGrandchild && lastItem?.type !== "user_message") {
         return "completed";
       }
       return "running";
@@ -203,6 +238,9 @@ export function createClaudeSubagentSupport(
           dirWatchStop = watchDirectoryChanges(realDir, () => {
             if (!stopped) ctx.onChange();
           });
+          // Appends do not touch the directory's mtime: report once for writes from before the watch was attached,
+          // and on every poll while `fs.watch` is unavailable.
+          ctx.onChange();
         }
         const st = await lstat(realDir).catch(() => null);
         if (!st || st.isSymbolicLink() || !st.isDirectory()) {

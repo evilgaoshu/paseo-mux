@@ -98,12 +98,18 @@ export function formatDraftQuote(text: string, maxChars = 80): string {
 }
 
 export function formatPreSendRejection(
-  _harnessLabel: string,
+  harnessLabel: string,
   parsed: Exclude<ParsedInputBox, { kind: "empty" | "unknown" }>,
+  /** The draft was read without styling and could not be checked: it may be a grey suggestion. */
+  unverified = false,
 ): string {
   const hasText = parsed.text.trim().length > 0;
   switch (parsed.kind) {
     case "draft":
+      if (unverified) {
+        // No key press dismisses a suggestion (measured on Claude Code): it returns whenever the box is empty.
+        return `Terminal input shows "${formatDraftQuote(parsed.text)}", which may be an unsent draft or ${harnessLabel}'s grey suggestion. Send or clear a draft in the terminal, then send again; if it is a suggestion, type your command or message in the terminal instead (typing replaces it).`;
+      }
       return `Terminal input already has a draft ("${formatDraftQuote(parsed.text)}"); clear or send it in the terminal before sending from Paseo.`;
     case "bash_mode":
       return hasText

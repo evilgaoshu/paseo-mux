@@ -25,9 +25,18 @@ export function needsClosePanel(overlay: TerminalOverlayStateWire | null | undef
   return overlay === "open" || overlay === "unknown";
 }
 
+/**
+ * Maximum duration (ms) to keep the pill optimistically hidden after `mux.chat.close-panel`
+ * returns `"closed"` / `"not_open"` while waiting for mirrored metadata to catch up.
+ * Bounds suppression so a missed `closed` render, coalesced `closed -> open` update, or
+ * failed metadata write can never permanently hide a reopened panel.
+ */
+export const CLOSE_PANEL_HIDE_GRACE_MS = 2_000;
+
 interface ClosePanelUiState {
   readonly agentId: string;
   readonly status: "idle" | "closing" | "closed";
+  readonly closedOverlay?: TerminalOverlayStateWire | null;
 }
 
 function showWarningToast(toast: ToastApi | null, message: string): void {
@@ -54,8 +63,10 @@ function MuxClosePanelPillActive({ agentId }: { agentId: string }) {
   const mountedRef = useRef(true);
   const activeAgentRef = useRef(agentId);
   const inFlightRef = useRef(false);
+  const overlayRef = useRef<TerminalOverlayStateWire | null>(overlay);
   const toastRef = useRef<ToastApi | null>(toast);
   activeAgentRef.current = agentId;
+  overlayRef.current = overlay;
   toastRef.current = toast;
 
   useEffect(() => {
@@ -73,12 +84,20 @@ function MuxClosePanelPillActive({ agentId }: { agentId: string }) {
   }, [agentId]);
 
   useEffect(() => {
-    if (!overlayActive) {
+    if (uiState.agentId !== agentId || uiState.status !== "closed") return;
+    if (!overlayActive || (uiState.closedOverlay !== undefined && overlay !== uiState.closedOverlay)) {
+      setUiState({ agentId, status: "idle" });
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!mountedRef.current || activeAgentRef.current !== agentId) return;
       setUiState((prev) =>
         prev.agentId === agentId && prev.status === "closed" ? { agentId, status: "idle" } : prev,
       );
-    }
-  }, [agentId, overlayActive]);
+      void refreshMuxAgentDetail(agentId, paseo);
+    }, CLOSE_PANEL_HIDE_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [agentId, overlay, overlayActive, paseo, uiState.agentId, uiState.status, uiState.closedOverlay]);
 
   const handlePress = useCallback(() => {
     if (inFlightRef.current) return;
@@ -118,10 +137,26 @@ function MuxClosePanelPillActive({ agentId }: { agentId: string }) {
 
         switch (parsedResult.data) {
           case "closed":
-          case "not_open":
-            setUiState({ agentId, status: "closed" });
-            refreshMuxAgentDetail(agentId, paseo);
+          case "not_open": {
+            const liveOverlay = overlayRef.current;
+            if (needsClosePanel(liveOverlay)) {
+              setUiState({ agentId, status: "closed", closedOverlay: liveOverlay });
+            } else {
+              setUiState({ agentId, status: "idle" });
+            }
+            void refreshMuxAgentDetail(agentId, paseo).then((refreshed) => {
+              if (!mountedRef.current || activeAgentRef.current !== agentId) return;
+              const refreshedOverlay = refreshed?.muxMeta?.terminalOverlay ?? null;
+              if (needsClosePanel(refreshedOverlay)) {
+                setUiState((prev) =>
+                  prev.agentId === agentId && prev.status === "closed"
+                    ? { agentId, status: "idle" }
+                    : prev,
+                );
+              }
+            });
             return;
+          }
           case "still_open": {
             setUiState({ agentId, status: "idle" });
             refreshMuxAgentDetail(agentId, paseo);

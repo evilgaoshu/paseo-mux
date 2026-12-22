@@ -142,6 +142,10 @@ export interface TranscriptUsage {
   totalCostUsd?: number;
   contextWindowUsedTokens?: number;
   contextWindowMaxTokens?: number;
+  /** `contextWindowMaxTokens` is only inferred from the model name; a window from the live model list is preferred. */
+  contextWindowMaxInferred?: boolean;
+  /** `contextWindowUsedTokens` is estimated: the conversation was compacted and the model has not replied since. */
+  contextWindowUsedEstimated?: boolean;
 }
 
 export interface QuotaWindow {
@@ -215,6 +219,8 @@ export interface TranscriptSnapshot {
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
+  /** Native entry id of the latest non-user turn trigger (e.g. background task wakeup) in the active branch. */
+  lastSystemTurnStartId?: string;
   /** P3.5: last user-selected model (`provider/id`) from the active chain; undefined when the chain records none. */
   model?: string;
   /** P3.5: last recorded thinking level (`null` = off/cleared); undefined when the chain records none (use the live config). */
@@ -505,6 +511,8 @@ export type PromptRejection = {
   message: string;
   /** Optional machine-readable reason when the refusal reflects live terminal overlay state. */
   reason?: PromptRejectionReason;
+  /** The refusal is about text that may only be a grey suggestion; keep any location appended to it short. */
+  unverifiedDraft?: true;
 };
 
 /**
@@ -695,7 +703,7 @@ export interface HarnessAdapter {
   foldTranscriptLines?: TranscriptLineFolder;
   /** Optional custom transcript summarizer for overview facts (bypasses `TranscriptSummaryCache` when provided). */
   summarizeTranscript?(ref: AgentSessionRef, ctx: HarnessHostContext & { cwd: string; deadlineMs: number; signal?: AbortSignal }): Promise<TranscriptRead | null>;
-  resolveTranscript(ref: AgentSessionRef | null, ctx: { cwd: string; pane?: PaneObservation }): Promise<TranscriptLocator | null>;
+  resolveTranscript(ref: AgentSessionRef | null, ctx: { cwd: string; pane?: PaneObservation; remote?: boolean }): Promise<TranscriptLocator | null>;
   nativeSessionKey(ref: AgentSessionRef): string;
   openTranscript(locator: TranscriptLocator): TranscriptReader;
   /** Process-local input endpoint; identity survives pane moves, not process replacement. */
@@ -820,6 +828,8 @@ export interface HarnessAdapter {
       request: BackendRequestFn;
       signal: AbortSignal;
       capabilities?: (paneId?: string) => BackendCapabilities;
+      /** Called with the visible screen this inspection read (or `null` when the read failed); lets the core reuse it. */
+      onScreen?: (screenText: string | null) => void;
     },
   ): Promise<TerminalOverlayState>;
   /**
@@ -829,6 +839,8 @@ export interface HarnessAdapter {
    * when verifying unknown slash commands.
    */
   detectTerminalPanelMarker?(screenText: string): boolean;
+  /** Optional: pure count of background shells in the composer footer; `null` = unknown, `0` only when the footer is recognised. */
+  parseBackgroundShellCount?(screenText: string): number | null;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */
@@ -837,8 +849,10 @@ export interface HarnessAdapter {
   refreshQuota?(ctx?: QuotaRefreshContext): Promise<QuotaSnapshot>;
   /** Optional: minimum server-side cooldown between manual quota refreshes, in ms (defaults to 60s). */
   readonly quotaRefreshCooldownMs?: number;
-  /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when `readQuota` returns null. */
+  /** Optional: short hint shown as `{ label: "Quota", value }` in `session.metrics` when no quota data is available. */
   readonly quotaEmptyHint?: string;
+  /** Optional: short hint shown as `{ label: "Refresh", value }` beneath active quota rows for manual-refresh harnesses. */
+  readonly quotaRefreshHint?: string;
   /** Optional: legacy single-harness quota refresh RPC name routed to this adapter for backwards compatibility. */
   readonly legacyQuotaRefreshRpc?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */

@@ -298,6 +298,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });
@@ -308,6 +309,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: true,
         liveSessionRef: false,
       });
       expect(hc.capabilities("hc:t1")).toEqual({
@@ -317,8 +319,10 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
@@ -482,8 +486,10 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: true,
         ansiScreenRead: false,
         nativeInterrupt: true,
+        resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(composite.capabilities("rex:block:b1")).toEqual({
         closePane: true,
@@ -492,6 +498,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: false,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: true,
         liveSessionRef: false,
       });
       expect(composite.capabilities("tmux:%1")).toEqual({
@@ -501,6 +508,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         terminalAttach: true,
         ansiScreenRead: true,
         nativeInterrupt: false,
+        resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
       });

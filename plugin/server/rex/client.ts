@@ -7,8 +7,10 @@ import {
   type ClosePaneOptions,
   type GuardedSendKeysOptions,
   type PaneBackend,
+  type ResetTerminalOptions,
   type SendKeysOptions,
   type SendTextOptions,
+  type StartAgentParams,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
@@ -125,6 +127,7 @@ export class RexClient implements PaneBackend {
       // `com.superlogical.terminal.format` (`vt`, fallback `rex capture --format=vt`) preserves ANSI/VT attributes.
       ansiScreenRead: true,
       nativeInterrupt: false,
+      resetTerminal: true,
       // Like tmux: session refs come from hook files, PID refs and argv, never from a live in-terminal resume record.
       liveSessionRef: false,
     };
@@ -340,6 +343,10 @@ export class RexClient implements PaneBackend {
     return this.agents.paneSendKeys(paneId, keys, options);
   }
 
+  resetTerminal(paneId: string, options: ResetTerminalOptions = {}): Promise<{ type: "ok" }> {
+    return this.agents.resetTerminal(paneId, options);
+  }
+
   async guardedSendKeys(
     paneId: string,
     expectedScreenHash: string,
@@ -396,15 +403,7 @@ export class RexClient implements PaneBackend {
   }
 
   startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     return this.agents.startAgent(params, options);

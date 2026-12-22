@@ -1,5 +1,11 @@
 import { sleep } from "../backend/async.js";
-import type { ClosePaneOptions, SendKeysOptions, SendTextOptions } from "../backend/pane-backend.js";
+import type {
+  ClosePaneOptions,
+  ResetTerminalOptions,
+  SendKeysOptions,
+  SendTextOptions,
+  StartAgentParams,
+} from "../backend/pane-backend.js";
 import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
 import type {
   AgentInfo,
@@ -18,29 +24,36 @@ import {
   stripAnsi,
 } from "../backend/shell-quote.js";
 import { isPlainShellForeground } from "../shell.js";
+import { captureRexViaFormat } from "./capture.js";
 import { clearRexSessionHook } from "./hooks.js";
 import { parseRexPaneId, parseRexTabId, parseRexWorkspaceId, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   CAPTURE_MAX_BUFFER_BYTES,
   DEFAULT_CAPTURE_MAX_LINES,
   DEFAULT_VISIBLE_MAX_LINES,
-  REX_FORMAT_MAX_BYTES,
 } from "./transport.js";
 import {
   asRecord,
   asString,
   mapRexKeyName,
   parseJsonSafe,
-  parseRexBlobReadPayload,
-  parseRexFormatPayload,
   rexPaneWriteBlockReason,
   sliceTailLines,
-  type RawRexBlock,
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
 import { isRexBlockNotFoundError } from "./block-call.js";
 import type { RexInspector } from "./session-resolve.js";
+
+/**
+ * Typed into an idle shell after an agent was stopped with SIGTERM: leave the alternate screen (`?1049l`), stop
+ * focus reporting (`?1004l`) and bracketed paste (`?2004l`), show the cursor, pop every Kitty keyboard level
+ * (`<99u`) and turn xterm `modifyOtherKeys` off (`>4;0m`). Plain `printf` (no `reset`/`clear`) keeps scrollback.
+ */
+export const REX_LEAVE_DIRTY_MODES_COMMAND =
+  "printf '\\033[?1049l\\033[?1004l\\033[?2004l\\033[?25h\\033[<99u\\033[>4;0m'";
+const REX_RESET_SETTLE_TIMEOUT_MS = 3_000;
+const REX_RESET_SETTLE_POLL_MS = 100;
 
 function rootPane(sessionId: string, windowId: string, blockId: string, cwd: string | undefined) {
   const paneId = toRexPaneId(blockId);
@@ -212,44 +225,6 @@ export class RexAgents {
     return { type: "ok" };
   }
 
-  /**
-   * Bounded read of a block's text: one `format` call, plus at most one `blob_read` of the last
-   * `REX_FORMAT_MAX_BYTES` when there is more. `null` (fall back to `rex capture`) when the server reports no total
-   * size or the tail read comes back short, so a partial window is never shown as the end of the screen.
-   */
-  private async captureViaFormat(
-    block: Pick<RawRexBlock, "sessionId" | "id">,
-    params: { format: "text" | "vt"; unwrap: boolean },
-    options: RequestOptions,
-  ): Promise<string | null> {
-    const call = async (method: string, args: Record<string, unknown>): Promise<unknown> => {
-      try {
-        const { stdout } = await this.transport.run(
-          ["block", "call", "-s", block.sessionId, "-b", block.id, method, JSON.stringify(args)],
-          { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
-        );
-        return parseJsonSafe(stdout);
-      } catch (error) {
-        if (isAbortedOrRetiredError(error)) throw error;
-        return null;
-      }
-    };
-    const formatArgs = { format: params.format, trim: true, max_bytes: REX_FORMAT_MAX_BYTES, ...(params.unwrap ? { unwrap: true } : {}) };
-    const reply = parseRexFormatPayload(await call("format", formatArgs));
-    if (!reply) return null;
-    // Per schema: `id` is set only when more output remains (`eof` may be absent on older servers).
-    if (reply.id === null || reply.eof === true) return reply.content;
-    if (reply.total === null) return null;
-    const headBytes = Buffer.byteLength(reply.content, "utf8");
-    const offset = Math.max(headBytes, reply.total - REX_FORMAT_MAX_BYTES);
-    const tail = parseRexBlobReadPayload(await call("blob_read", { id: reply.id, offset, max_bytes: reply.total - offset }));
-    if (!tail || offset + Buffer.byteLength(tail.data, "utf8") < tail.total) return null;
-    if (offset === headBytes) return reply.content + tail.data;
-    // Seeking into the tail can cut its first line mid-character or mid-escape sequence: drop that line.
-    const firstNl = tail.data.indexOf("\n");
-    return firstNl === -1 ? tail.data : tail.data.slice(firstNl + 1);
-  }
-
   async readPane(
     paneId: string,
     params: { source?: string; lines?: number; stripAnsi?: boolean } = {},
@@ -261,7 +236,7 @@ export class RexAgents {
     const unwrap = params.source === "recent-unwrapped";
 
     const [formatted, size] = await Promise.all([
-      this.captureViaFormat(block, { format, unwrap }, options),
+      captureRexViaFormat(this.transport, block, { format, unwrap }, options),
       isVisible ? this.inspector.inspectBlockSize(block, options) : Promise.resolve(null),
     ]);
 
@@ -314,6 +289,66 @@ export class RexAgents {
     });
     this.snapshots.invalidate();
     return { type: "ok" };
+  }
+
+  async resetTerminal(paneId: string, options: ResetTerminalOptions = {}): Promise<{ type: "ok" }> {
+    if (
+      options.expectedPid !== undefined &&
+      (!Number.isSafeInteger(options.expectedPid) || options.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
+    }
+    const block = await this.inspector.resolveBlockTarget(paneId, options, true);
+    const nsPaneId = toRexPaneId(block.id);
+    const [proc, inputMode] = await Promise.all([
+      this.inspector.inspectLiveForegroundProcess(block, options, { enrichArgv: true }),
+      this.inspector.inspectInputMode(block, options),
+    ]);
+    if (proc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
+    }
+    if (options.expectedPid !== undefined && proc.foreground_process_group_id !== options.expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    }
+    if (!isPlainShellForeground(proc)) {
+      throw new BackendError("agent_pane_busy", `Rex block ${nsPaneId} is not at an idle shell prompt`);
+    }
+    const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
+    if (blockReason) {
+      throw new BackendError("agent_not_ready", blockReason);
+    }
+    // Rex's own `reset` also deletes the scrollback, so never call it. Instead the verified idle shell prints
+    // the standard "leave alternate screen / pop Kitty keyboard / disable bracketed paste, focus reporting and
+    // modifyOtherKeys" sequences itself: history survives, and it works in sh, zsh and fish (`printf` is a builtin
+    // in all of them and `\033` is an octal escape in the single-quoted format). `rex send` writes raw bytes
+    // (`\x05\x15` clears a stale line, `\r` submits), so the dirty keyboard/paste modes cannot re-encode them.
+    try {
+      await this.transport.run(["send", "-s", block.sessionId, "-b", block.id], {
+        stdin: `\x05\x15${REX_LEAVE_DIRTY_MODES_COMMAND}\r`,
+        signal: options.signal,
+      });
+    } catch (error) {
+      if (isAbortedOrRetiredError(error)) throw error;
+      if (isRexBlockNotFoundError(error)) {
+        throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+      }
+      throw error;
+    }
+    this.snapshots.invalidate();
+    // The command is now in the shell's input and the outcome is no longer a pre-write fact: wait (bounded) until
+    // the emulator reports the primary screen again so `agent.start`'s alternate-screen guard sees the clean state.
+    const deadline = Date.now() + REX_RESET_SETTLE_TIMEOUT_MS;
+    for (;;) {
+      const modes = await this.inspector.inspectTerminalModes(block, options);
+      if (modes?.screen !== "alternate") return { type: "ok" };
+      if (Date.now() >= deadline) {
+        throw new BackendError(
+          "rex_error",
+          `Rex block ${nsPaneId} is still in alternate screen mode after the shell was asked to leave it`,
+        );
+      }
+      await sleep(REX_RESET_SETTLE_POLL_MS, options.signal);
+    }
   }
 
   async sendText(
@@ -452,17 +487,15 @@ export class RexAgents {
   }
 
   async startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
+    if (
+      params.expectedPid !== undefined &&
+      (!Number.isSafeInteger(params.expectedPid) || params.expectedPid <= 0)
+    ) {
+      throw new BackendError("invalid_params", `Invalid expected_pid: ${String(params.expectedPid)}`);
+    }
     const extraArgs = params.args ?? [];
     if (extraArgs.some((arg) => /[\x00-\x1f\x7f]/.test(arg) || DISALLOWED_CONTROL_CHAR_RE.test(arg))) {
       throw new BackendError("invalid_params", "Agent launch arguments must not contain control characters");
@@ -476,7 +509,7 @@ export class RexAgents {
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
-      const block = await this.inspector.resolveBlockTarget(params.paneId, options);
+      const block = await this.inspector.resolveBlockTarget(params.paneId, options, true);
       const [inspected, writeState] = await Promise.all([
         this.inspector.inspectBlock(block, options, { live: true }),
         this.inspector.inspectWriteState(block, options),
@@ -486,6 +519,11 @@ export class RexAgents {
       }
       const { pane, proc } = inspected;
       const paneId = toRexPaneId(block.id);
+      if (params.expectedPid !== undefined) {
+        if (proc.foreground_unknown || proc.foreground_process_group_id !== params.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        }
+      }
       if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
@@ -510,12 +548,12 @@ export class RexAgents {
           })
           .catch(() => undefined);
       }
+      // Prepend raw Ctrl+E Ctrl+U (\x05\x15) to clear any leftover shell buffer and submit with raw \r
+      // in one `rex send` (`com.superlogical.terminal.write`) call, avoiding Kitty CSI-u encoding of
+      // `ctrl+e`/`ctrl+u`/`enter` (flag 8) and multi-write split uncertainty.
       const commandLine = argv.map(posixQuote).join(" ");
       await this.transport.run(["send", "-s", block.sessionId, "-b", block.id], {
-        stdin: commandLine,
-        signal: options.signal,
-      });
-      await this.transport.run(["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
+        stdin: `\x05\x15${commandLine}\r`,
         signal: options.signal,
       });
       this.blocks.pendingLaunches.set(paneId, { name: agentName, kind: params.kind, startedAt: Date.now() });

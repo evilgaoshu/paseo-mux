@@ -198,4 +198,19 @@ describe("session.metrics quota throttle", () => {
     expect(seenHosts).toHaveLength(1);
     expect(seenHosts[0]).toEqual({ home: homedir(), env: process.env });
   });
+
+  it("marks a context size estimated after a compaction and drops the row when the size is unknown", async () => {
+    const h = harness(async () => null);
+    const publish = async (usage: TranscriptSnapshot["usage"]) => {
+      h.session.publishSnapshotTelemetry({ ...snap(0), usage });
+      await flush();
+      return value(h.metrics().at(-1)!, "Context");
+    };
+
+    expect(await publish({ contextWindowUsedTokens: 150_000, contextWindowMaxTokens: 200_000 })).toBe("150k / 200k (75%)");
+    expect(await publish({ contextWindowUsedTokens: 50_000, contextWindowUsedEstimated: true, contextWindowMaxTokens: 200_000 }))
+      .toBe("~50.0k / 200k (25%)");
+    expect(await publish({ contextWindowUsedTokens: 50_000, contextWindowUsedEstimated: true })).toMatch(/^~50\.0k/);
+    expect(await publish({ inputTokens: 1_000 })).toBeUndefined();
+  });
 });

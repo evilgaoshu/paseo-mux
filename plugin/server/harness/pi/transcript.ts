@@ -1,4 +1,5 @@
 import { isAbsolute, win32 } from "node:path";
+import { claudeContextWindowMax } from "../claude/model-window.js";
 import type { TranscriptUsage } from "../types.js";
 
 type Row = Record<string, unknown>;
@@ -156,7 +157,7 @@ export function piModelContextWindow(model: string | undefined): number | undefi
   if (!id) return undefined;
   if (id.includes("[1m]") || /(?:^|[-_])1m(?:$|[-_])/.test(id)) return 1_000_000;
   if (id.startsWith("gemini-")) return 1_000_000;
-  if (id.startsWith("claude-")) return 200_000;
+  if (id.startsWith("claude-")) return claudeContextWindowMax(id);
   if (id.startsWith("gpt-5")) return 400_000;
   if (/^(?:gpt-4|o1|o3|o4)/.test(id)) return 200_000;
   if (/^(?:deepseek|qwen|kimi)/.test(id)) return 128_000;
@@ -209,6 +210,8 @@ export function observePiBranch(branch: readonly PiEntry[]) {
         turnState = "idle";
       }
     }
+    // Like Pi itself: the last reply's usage is from before the compaction, so the size is unknown until the next one.
+    if (entry.type === "compaction") latestAssistantContextTokens = undefined;
     // Summary usage is distinct from assistant and explicit cache-warm records.
     const raw = record(message?.role === "assistant" || message?.role === "toolResult" ? message.usage :
       ["usage", "compaction", "branch_summary"].includes(entry.type) ? entry.usage : undefined);
@@ -250,7 +253,7 @@ export function observePiBranch(branch: readonly PiEntry[]) {
         outputTokens: usage.output,
         ...(hasCost ? { totalCostUsd: Math.round(totalCostUsd * 1e6) / 1e6 } : {}),
         ...(latestAssistantContextTokens !== undefined ? { contextWindowUsedTokens: latestAssistantContextTokens } : {}),
-        ...(contextWindowMaxTokens !== undefined ? { contextWindowMaxTokens } : {}),
+        ...(contextWindowMaxTokens !== undefined ? { contextWindowMaxTokens, contextWindowMaxInferred: true } : {}),
       }
     : undefined;
   return { model, thinkingLevel, usage, transcriptUsage, turnState, lastTurnEnd, lastTurnEndId };

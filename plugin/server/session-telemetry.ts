@@ -74,8 +74,9 @@ export class SessionTelemetry {
         usage.contextWindowMaxTokens = raw.contextWindowMaxTokens;
       }
     }
-    // Fall back to the cached/live model contextWindow only when the transcript already reports usage.
-    if (Object.keys(usage).length > 0 && usage.contextWindowMaxTokens === undefined && snapshot?.model) {
+    // Use the cached/live model contextWindow only when the transcript reports usage but no window, or just a guess.
+    const windowUnreported = usage.contextWindowMaxTokens === undefined || raw?.contextWindowMaxInferred === true;
+    if (Object.keys(usage).length > 0 && windowUnreported && snapshot?.model) {
       const cached = session.config.contextWindowForModel(snapshot.model);
       if (cached !== undefined) {
         usage.contextWindowMaxTokens = cached;
@@ -102,12 +103,13 @@ export class SessionTelemetry {
       if (displayModel) baseMetrics.push({ label: "Model", value: shortModelName(displayModel) });
       if (displayThinking !== undefined) baseMetrics.push({ label: "Thinking", value: displayThinking });
       if (usage.contextWindowUsedTokens !== undefined) {
+        const used = `${raw?.contextWindowUsedEstimated ? "~" : ""}${formatTokenCount(usage.contextWindowUsedTokens)}`;
         if (usage.contextWindowMaxTokens !== undefined && usage.contextWindowMaxTokens > 0) {
           const pct = Math.min(100, Math.round((usage.contextWindowUsedTokens / usage.contextWindowMaxTokens) * 100));
           const tone: ProviderMetric["tone"] = pct >= 90 ? "danger" : pct >= 75 ? "warning" : "default";
           baseMetrics.push({
             label: "Context",
-            value: `${formatTokenCount(usage.contextWindowUsedTokens)} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
+            value: `${used} / ${formatTokenCount(usage.contextWindowMaxTokens)} (${pct}%)`,
             tone,
           });
         } else {
@@ -115,7 +117,7 @@ export class SessionTelemetry {
           // Context Window popover without fabricating a max limit.
           baseMetrics.push({
             label: "Context",
-            value: `${formatTokenCount(usage.contextWindowUsedTokens)} tokens`,
+            value: `${used} tokens`,
           });
         }
       }
@@ -126,7 +128,7 @@ export class SessionTelemetry {
         this.passiveMetricsBase = null;
         // A fetched snapshot is the freshest quota there is; later snapshot-driven rows start from it.
         if (explicitQuota) this.passiveQuota = { quota: explicitQuota, readAt: session.now() };
-        this.emitMetrics(baseMetrics, inlineQuota);
+        this.emitMetrics(baseMetrics, [...inlineQuota, ...this.refreshHintRows()]);
       } else if (explicitQuota === null && this.quotaError) {
         this.passiveMetricsBase = null;
         this.emitMetrics(baseMetrics, this.fallbackQuotaRows());
@@ -149,11 +151,17 @@ export class SessionTelemetry {
     return this.session.adapter.quotaEmptyHint ? [{ label: "Quota", value: this.session.adapter.quotaEmptyHint }] : [];
   }
 
+  private refreshHintRows(): ProviderMetric[] {
+    return this.session.adapter.quotaRefreshHint
+      ? [{ label: "Refresh", value: this.session.adapter.quotaRefreshHint }]
+      : [];
+  }
+
   /** Rows for the last passive read, re-formatted now so expired windows drop out; none before the first read. */
   private passiveQuotaRows(): ProviderMetric[] {
     if (!this.passiveQuota) return [];
     const rows = formatQuotaMetrics(this.passiveQuota.quota);
-    return rows.length > 0 ? rows : this.fallbackQuotaRows();
+    return rows.length > 0 ? [...rows, ...this.refreshHintRows()] : this.fallbackQuotaRows();
   }
 
   private emitMetrics(baseMetrics: ProviderMetric[], quotaRows: ProviderMetric[]): void {

@@ -180,6 +180,7 @@ const NONE_CAPABILITIES: BackendCapabilities = {
   terminalAttach: false,
   ansiScreenRead: false,
   nativeInterrupt: false,
+  resetTerminal: false,
   liveSessionRef: false,
   requireRecognisedInputBox: false,
 };
@@ -198,6 +199,7 @@ function defaultCapabilitiesForSlot(slot: BackendSlot, paneId?: string): Backend
     terminalAttach: slot !== "rex",
     ansiScreenRead: slot !== "herdr-core",
     nativeInterrupt: slot === "herdr-core",
+    resetTerminal: slot === "rex",
     liveSessionRef: slot === "herdr-core" && (!paneId || remoteHostOf(paneId) === null),
     requireRecognisedInputBox: slot === "herdr-core",
   };
@@ -278,7 +280,9 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       guardedWrite,
       terminalAttach: all.some((c) => c.terminalAttach),
       ansiScreenRead: all.some((c) => c.ansiScreenRead),
+      styledObservation: all.some((c) => Boolean(c.styledObservation)),
       nativeInterrupt: all.some((c) => Boolean(c.nativeInterrupt)),
+      resetTerminal: all.some((c) => Boolean(c.resetTerminal)),
       liveSessionRef: all.some((c) => Boolean(c.liveSessionRef)),
       requireRecognisedInputBox: all.some((c) => Boolean(c.requireRecognisedInputBox)),
     };

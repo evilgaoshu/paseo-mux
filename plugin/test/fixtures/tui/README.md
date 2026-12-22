@@ -10,10 +10,11 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 
 | Agent | CLI Version | Scenario | Expected Status | Dialog Parser | Isolation |
 | --- | --- | --- | --- | --- | --- |
-| `claude` | `2.1.332 (Claude Code)` | `trust-prompt` | `blocked` | Workspace trust (`❯ No, exit`, `Yes, I trust this folder`) | Isolated `CLAUDE_CONFIG_DIR` + dummy key |
+| `claude` | `2.1.353` | `trust-prompt` | `blocked` | Workspace trust (`Trust this folder?`, `❯ No, exit`, `Yes, I trust this folder`) | Isolated `CLAUDE_CONFIG_DIR` + dummy key |
+| `claude` | `2.1.332` | `trust-prompt-v2.1.332` | `blocked` | Legacy workspace trust (`Is this a project you created or one you trust?`) | Same |
 | `claude` | `2.1.332 (Claude Code)` | `idle` | `idle` | — | Isolated `CLAUDE_CONFIG_DIR` + pre-trusted temp cwd |
-| `claude` | `2.1.332 (Claude Code)` | `approval-bash-cutoff` | `blocked` | Cut-off 81-line Bash approval (`│ echo line-050 …`, `↑ 55 more lines`, `Do you want to proceed?`, `❯ 1. Yes`, …, `4. No`) — top boundary scrolled off `120x40` screen; Allow refused (`truncated_dialog`) with zero keys, Deny (`Esc`) allowed | Isolated `CLAUDE_CONFIG_DIR` + local loopback fake Anthropic Messages API (`127.0.0.1:0`, zero tokens) + placeholder key; dismissed with `Esc` |
-| `claude` | `2.1.345 (Claude Code)` | `approval-bash-hook-wait` | `blocked` | Main-thread Bash approval (`Do you want to proceed?`, `❯ 1. Yes`, …, `4. No`) captured while a synchronous `PermissionRequest` hook (`timeout: 150`) is actively holding open (verified via live PID marker) — screen stays clean and actionable for TUI fallback | Isolated `CLAUDE_CONFIG_DIR` + synchronous waiting hook script (exits `0` with empty stdout) + local loopback fake Anthropic API (`127.0.0.1:0`, zero tokens); dismissed with `Esc` |
+| `claude` | `2.1.332` | `approval-bash-cutoff` | `blocked` | Cut-off 81-line Bash approval (`↑ 55 more lines`, top scrolled off `120x40`); Allow refused (`truncated_dialog`), Deny allowed | Loopback fake API (zero tokens); `Esc` |
+| `claude` | `2.1.345` | `approval-bash-hook-wait` | `blocked` | Main-thread Bash approval while sync `PermissionRequest` hook waits (clean screen for TUI fallback) | Sync waiting hook + loopback fake API (zero tokens); `Esc` |
 | `claude` | `2.1.345 (Claude Code)` | `question-single-select` | `blocked` | `AskUserQuestion` single-select (`Ask · Database`, 3 options w/ descriptions + `4. Type something else`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens); `Esc` |
 | `claude` | `2.1.345 (Claude Code)` | `question-wrapped` | `blocked` | `AskUserQuestion` w/ multi-line wrapped question (`│ `), wrapped option labels & descriptions | Same |
 | `claude` | `2.1.345 (Claude Code)` | `question-overflow` | `blocked` | `AskUserQuestion` overflowing `120x14` pane (`↓ 3. DuckDB` + `+2 more options`) | Same |
@@ -22,8 +23,11 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.345 (Claude Code)` | `question-other-cursor` | `blocked` | `AskUserQuestion` cursor on `❯ 4. Type something else` (`enter to submit · ctrl+g to edit in Vim`) | Same |
 | `claude` | `2.1.352` | `question-other-cursor-{nano,vscode}` | `blocked` | `AskUserQuestion` `EDITOR=nano`/`code --wait` (`edit in nano`/`VS Code`) | Same |
 | `claude` | `2.1.352` | `question-wrapped-cjk` | `blocked` | `AskUserQuestion` wrapped CJK question & options | Same |
+| `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
+| `claude` | `2.1.353` | `background-shell-*` | `idle` | Footer `· N shell(s)` (`run_in_background`) | Loopback fake API |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
+| `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
 | `pi` | `1.8.0` | `trust-prompt` | `blocked` | Workspace trust (`→ Trust`, `Trust parent folder`, `Trust (this session only)`, `Do not trust`, …) | Isolated `--agent-dir` + `.pi/settings.json` |
 | `pi` | `1.8.0` | `idle` | `idle` | — | Isolated `--agent-dir` + `--no-session` |
 | `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed; host config untouched) |
@@ -35,8 +39,8 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 
 | Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
 | --- | --- | --- | --- | --- |
-| `claude` | `2.1.332 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
-| `claude` | `2.1.332 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `claude` | `2.1.353 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `claude` | `2.1.353 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
 | `claude` | `2.1.345 (Claude Code)` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `claude` | `2.1.345 (Claude Code)` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `claude` | `2.1.345 (Claude Code)` | `question-single-nav-answer` | `initial` (`❯ 1. SQLite`) → `down` → `up` → `down` → `enter` (immediate submit, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens) |

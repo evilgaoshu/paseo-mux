@@ -3,6 +3,7 @@ import { lstat, readdir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { SessionRefUnreadableError } from "../../backend/agent-probes.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { ancestorConfinedToRoots, confinedRegularSessionPath, lexicallyInside } from "../../activity.js";
 import { createLogger, extractErrorCode } from "../../log.js";
@@ -212,14 +213,13 @@ async function listOpenFilesLinux(pid: number, procRoot: string): Promise<string
     entries = await readdir(fdDir);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") {
-      const errno = extractErrorCode(err);
-      sessionRefLog.debug(
-        "proc_fd_unreadable",
-        { adapter: "agy", pid, errno },
-        { key: `proc_fd:agy:${pid}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
-      );
-    }
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    const errno = extractErrorCode(err);
+    sessionRefLog.debug(
+      "proc_fd_unreadable",
+      { adapter: "agy", pid, errno },
+      { key: `proc_fd:agy:${pid}:${errno}`, ...LSOF_LOG_RATE_LIMIT },
+    );
     return null;
   }
   const targets: string[] = [];
@@ -414,7 +414,7 @@ export function clearAgyLsofCache(): void {
  * - macOS (`darwin`): queries `/usr/sbin/lsof -nP -Fn -p <pid>`
  *
  * Zero-hook, PID-exact fallback: works on turn 1 even for plain-text turns with zero tool
- * invocations (where `PreInvocation` hooks never fire). Silently returns `null` when
+ * invocations (where `PreInvocation` hooks never fire). Throws {@link SessionRefUnreadableError} when
  * open-file inspection is unsupported or unreadable.
  */
 export async function readAgyPidSessionId(
@@ -446,7 +446,7 @@ export async function readAgyPidSessionId(
       : platform === "darwin"
         ? await (ctx.lsofCache ?? sharedAgyLsofCache).get(pid, { fresh: ctx.fresh, prefixes })
         : await listOpenFilesLinux(pid, "/proc");
-  if (!targets) return null;
+  if (!targets) throw new SessionRefUnreadableError("open files");
 
   const found = new Map<string, string>();
   for (const target of targets) {

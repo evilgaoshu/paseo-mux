@@ -121,6 +121,10 @@ export {
  * }} HookActionResult
  */
 
+/** Shown in the install plan when a user's own Claude statusLine will be chained behind the quota reader. */
+export const CHAINED_STATUSLINE_DETAIL =
+  "Custom statusLine in settings.json keeps running; Mux reads quota from the same input first.";
+
 /**
  * @param {string} filePath
  * @param {string} [marker]
@@ -184,7 +188,7 @@ function inspectTarget(target, home) {
   let hasManagedConfigHook = false;
   let hasManagedStatusLineConfig = false;
   let foreignStatusLineConfig = false;
-  let statusLineConfigUpsert = /** @type {"skipped-symlink" | "preserved-custom" | "unchanged" | "updated" | "error"} */ ("unchanged");
+  let statusLineConfigUpsert = /** @type {"skipped-symlink" | "preserved-custom" | "unchanged" | "updated" | "chained" | "error"} */ ("unchanged");
 
   if (target.configFile && !configSymlink) {
     try {
@@ -239,7 +243,10 @@ function inspectTarget(target, home) {
         } else if (slText !== target.statusLineScript) {
           installFiles.push({ path: slFile, displayPath: abbr(slFile), action: "update", target: target.agentId });
         }
-        if (statusLineConfigUpsert === "updated") {
+        if (statusLineConfigUpsert === "chained") {
+          details.push(CHAINED_STATUSLINE_DETAIL);
+        }
+        if (statusLineConfigUpsert === "updated" || statusLineConfigUpsert === "chained") {
           configWillChange = true;
         }
       }
@@ -288,6 +295,7 @@ function inspectTarget(target, home) {
       configError === null &&
       (foreignStatusLineConfig ||
         slForeignFile ||
+        statusLineConfigUpsert === "chained" ||
         (slIsOurs && slText === target.statusLineScript && statusLineConfigUpsert === "unchanged")));
 
   /** @type {HookInstallState} */
@@ -514,8 +522,11 @@ export function installHooks(options = {}) {
             filesChanged.push(abbr(target.statusLineFile));
           }
           const slRes = upsertClaudeStatusLineConfig(target.configFile, target.statusLineFile, dryRun);
-          if (slRes === "updated" && !filesChanged.includes(abbr(target.configFile))) {
+          if ((slRes === "updated" || slRes === "chained") && !filesChanged.includes(abbr(target.configFile))) {
             filesChanged.push(abbr(target.configFile));
+          }
+          if (slRes === "chained") {
+            notices.push(`${target.label}: your custom statusLine in ${abbr(target.configFile)} keeps running after the quota reader.`);
           }
           log(
             `${dryRun ? "[dry-run] would install" : "installed"} ${target.id} statusLine: ${target.statusLineFile} (${path.basename(target.configFile)}: ${slRes})`,

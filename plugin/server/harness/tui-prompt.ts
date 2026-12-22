@@ -11,6 +11,7 @@ import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
+import { resolveUnstyledDraft } from "./prompt-guard-observe.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { verifyPastedInput } from "./prompt-guard-verify.js";
 import {
@@ -25,6 +26,12 @@ import type { HarnessAdapter, InputTarget, PromptDelivery, TerminalOverlayState 
 
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
+/**
+ * How long to keep trying Enter while something else on the screen repaints. Claude Code's startup logo animation lasts
+ * about a second.
+ */
+const ENTER_RETRY_WINDOW_MS = 2_000;
+const ENTER_RETRY_DELAY_MS = 100;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
 const UNRECOGNISED_SCREEN_MESSAGE = "A panel or dialog is open in the terminal; close it there, then send again.";
 
@@ -36,6 +43,13 @@ export interface TuiPromptOptions {
   readonly nativeKind: string;
   /** Settle delay between pasting text and re-reading the visible screen before Enter on split-verify backends (default 120ms). */
   readonly defaultSettleMs?: number;
+  /**
+   * Send text other than `/commands` as one bracketed paste. For TUIs that take fast typing for a paste and then swallow
+   * the Enter that follows; `/commands` stay typed so the completion menu opens as usual.
+   */
+  readonly pasteText?: boolean;
+  /** The TUI draws its cursor as an inverse cell, also over the first character of its grey suggestion. */
+  readonly drawnCursor?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
 }
@@ -101,6 +115,7 @@ async function verifyOccupantBeforeWrite(
   options: Pick<TuiPromptOptions, "harness" | "label" | "nativeKind">,
   signal: AbortSignal,
   checkProcess: boolean,
+  refuseWorking = false,
 ): Promise<OccupantCheckFailure | null> {
   let rawAgent: unknown;
   try {
@@ -154,6 +169,15 @@ async function verifyOccupantBeforeWrite(
       reason: "agent_blocked",
     });
     return { code: "unavailable", message: `${options.label} is waiting for approval in the terminal` };
+  }
+  if (refuseWorking && agent.agent_status === "working") {
+    log.warn("occupant_check_failed", {
+      paneId: target.paneId,
+      adapter: options.harness,
+      phase: "agent_get",
+      reason: "agent_busy",
+    });
+    return { code: "unavailable", message: `${options.label} is already working` };
   }
   if (!checkProcess) return null;
 
@@ -222,7 +246,9 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     on dynamic placeholders; multi-line drafts, bash mode, and open menus are still rejected). For slash
  *     inputs (`/...`) on backends without `ansiScreenRead`, unrecognised single-line text that is not a
  *     known static placeholder is treated as a draft and refused with zero writes so slash commands are
- *     never pasted onto a terminal draft. On backends declaring `requireRecognisedInputBox`, bare `unknown`
+ *     never pasted onto a terminal draft. Before refusing such a one-line draft, a backend declaring
+ *     `styledObservation` is asked for one styled look, which lets a proven grey suggestion through
+ *     (`prompt-guard-observe.ts`). On backends declaring `requireRecognisedInputBox`, bare `unknown`
  *     (no input-box chrome or failed screen read) also refuses with `rejected` instead of typing into an
  *     open TUI panel or dialog.
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
@@ -242,8 +268,10 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     menu only when the uniquely highlighted row matches that exact command or its alias, refusing
  *     Enter on prefix autocomplete substitution) with no other completion menu and no bash/shell mode
  *     active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste screen hash and
- *     foreground PID (marking the prompt submitted on `ok`). When box chrome is recognised on an
- *     unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
+ *     foreground PID (marking the prompt submitted on `ok`). If that is refused because the screen changed
+ *     (no key was written) and the agent is still waiting for input, the re-read, verification and guarded
+ *     Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`; the text is never written again.
+ *     When box chrome is recognised on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
  *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
  *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
  *     `steer` (which runs while the screen is actively streaming) and prompts with an unrecognised box run
@@ -255,6 +283,7 @@ export function createTuiPromptSupport(
   options: TuiPromptOptions,
 ): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
+  const pastesText = (text: string): boolean => options.pasteText === true && !isSlashInput(text);
 
   return {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
@@ -265,6 +294,7 @@ export function createTuiPromptSupport(
         phase: "overlay_check",
         adapter: options.harness,
       });
+      ctx.onScreen?.(screen);
       if (screen === null || ctx.signal.aborted) return "unknown";
       if (options.detectPanelMarker?.(screen)) return "open";
       const parsed = parseInputBox(options.harness, screen);
@@ -312,8 +342,13 @@ export function createTuiPromptSupport(
       }
       const parseOptions =
         caps?.ansiScreenRead === false && isSlashInput(text) ? { allowUnstyledSingleLineDraft: true } : undefined;
-      const parsed: ParsedInputBox =
-        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" };
+      const { parsed, unverified } = await resolveUnstyledDraft(
+        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" },
+        { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
+      );
+      if (ctx.signal.aborted) {
+        return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+      }
       if (caps?.requireRecognisedInputBox === true && parsed.kind === "unknown" && !parsed.boxRecognised) {
         log.warn("pre_send_guard_rejected", {
           paneId: target.paneId,
@@ -340,7 +375,8 @@ export function createTuiPromptSupport(
         });
         return {
           type: "rejected",
-          message: formatPreSendRejection(options.label, parsed),
+          message: formatPreSendRejection(options.label, parsed, unverified),
+          ...(unverified ? { unverifiedDraft: true } : {}),
         };
       }
       // Run lexical pre-check (both trailing `@word` and leading `!`) on all backends BEFORE pasting
@@ -484,8 +520,13 @@ export function createTuiPromptSupport(
           (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true) && slashInput
             ? { allowUnstyledSingleLineDraft: true }
             : undefined;
-        const preParsed: ParsedInputBox =
-          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" };
+        const { parsed: preParsed, unverified } = await resolveUnstyledDraft(
+          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" },
+          { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
+        );
+        if (ctx.signal.aborted) {
+          return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+        }
         const requireRecognisedBox =
           caps?.requireRecognisedInputBox === true || ctx.requireRecognisedInputBox === true;
         if (requireRecognisedBox && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
@@ -516,7 +557,8 @@ export function createTuiPromptSupport(
           });
           return {
             type: "rejected",
-            message: formatPreSendRejection(options.label, preParsed),
+            message: formatPreSendRejection(options.label, preParsed, unverified),
+            ...(unverified ? { unverifiedDraft: true } : {}),
           };
         }
 
@@ -589,7 +631,7 @@ export function createTuiPromptSupport(
             {
               pane_id: target.paneId,
               text,
-              bracketed: /[\r\n\t]/.test(text),
+              bracketed: pastesText(text) || /[\r\n\t]/.test(text),
               ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
             },
             { signal: ctx.signal },
@@ -632,100 +674,116 @@ export function createTuiPromptSupport(
           };
         }
 
-        const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
-          phase: "post_paste",
-          adapter: options.harness,
-        });
-        if (ctx.signal.aborted) {
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
-          };
-        }
-        if (postScreen === null) {
-          log.warn("post_paste_verify_failed", {
-            paneId: target.paneId,
+        const retryUntil = Date.now() + ENTER_RETRY_WINDOW_MS;
+        for (let attempt = 1; ; attempt++) {
+          const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
+            phase: "post_paste",
             adapter: options.harness,
-            verifyReason: "unrecognised",
-            hasAttachments,
           });
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
-          };
-        }
+          if (ctx.signal.aborted) {
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
+            };
+          }
+          if (postScreen === null) {
+            log.warn("post_paste_verify_failed", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              verifyReason: "unrecognised",
+              hasAttachments,
+            });
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted("unrecognised", undefined, pastedSubject),
+            };
+          }
 
-        const check = verifyPastedInput(options.harness, postScreen, text, {
-          allowLeadingAttachments: hasAttachments,
-          ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-        });
-        if (!check.ok) {
-          log.warn("post_paste_verify_failed", {
-            paneId: target.paneId,
-            adapter: options.harness,
-            verifyReason: check.reason,
-            hasAttachments,
+          const check = verifyPastedInput(options.harness, postScreen, text, {
+            allowLeadingAttachments: hasAttachments,
+            ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
           });
-          return {
-            type: "written_not_submitted",
-            message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
-          };
-        }
+          if (!check.ok) {
+            log.warn("post_paste_verify_failed", {
+              paneId: target.paneId,
+              adapter: options.harness,
+              verifyReason: check.reason,
+              hasAttachments,
+            });
+            return {
+              type: "written_not_submitted",
+              message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
+            };
+          }
 
-        const expectedScreenHash = hashGuardedScreen(postScreen);
-        try {
-          const rawWrite = await ctx.request(
-            "pane.guarded_send_keys",
-            {
-              pane_id: target.paneId,
-              keys: ["enter"],
-              expected_screen_hash: expectedScreenHash,
-              ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
-              screen: { source: "visible", strip_ansi: true },
-              ...(ctx.markPromptSubmitted !== false ? { mark_prompt_submitted: true } : {}),
-            },
-            { signal: ctx.signal },
-          );
-          const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
-          if (!parsedWrite.success) {
+          const expectedScreenHash = hashGuardedScreen(postScreen);
+          try {
+            const rawWrite = await ctx.request(
+              "pane.guarded_send_keys",
+              {
+                pane_id: target.paneId,
+                keys: ["enter"],
+                expected_screen_hash: expectedScreenHash,
+                ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
+                screen: { source: "visible", strip_ansi: true },
+                ...(ctx.markPromptSubmitted !== false ? { mark_prompt_submitted: true } : {}),
+              },
+              { signal: ctx.signal },
+            );
+            const parsedWrite = GuardedSendKeysResultSchema.safeParse(rawWrite);
+            if (!parsedWrite.success) {
+              log.warn("guarded_enter_failed", {
+                paneId: target.paneId,
+                adapter: options.harness,
+                reason: "schema_invalid",
+                hasAttachments,
+                outcome: "uncertain",
+              });
+              return {
+                type: "uncertain",
+                message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
+              };
+            }
+            // Refused before Enter was written, and only because something on the screen changed: if the agent is still
+            // waiting for input, verify the input box again on a fresh screen. The text is never written a second time.
+            if (
+              parsedWrite.data.type === "rejected" &&
+              parsedWrite.data.code === "screen_changed" &&
+              Date.now() < retryUntil
+            ) {
+              await sleep(ENTER_RETRY_DELAY_MS, ctx.signal);
+              if (!(await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal, true, true))) continue;
+            }
+            if (parsedWrite.data.type === "rejected") {
+              log.warn("guarded_enter_rejected", {
+                paneId: target.paneId,
+                adapter: options.harness,
+                guardedCode: parsedWrite.data.code,
+                hasAttachments,
+                outcome: "written_not_submitted",
+              });
+              return {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
+              };
+            }
+            if (attempt > 1) {
+              log.info("guarded_enter_retried", { paneId: target.paneId, adapter: options.harness, attempts: attempt });
+            }
+            return { type: "accepted" };
+          } catch (error) {
             log.warn("guarded_enter_failed", {
               paneId: target.paneId,
               adapter: options.harness,
-              reason: "schema_invalid",
+              backendErrorCode: extractErrorCode(error),
               hasAttachments,
               outcome: "uncertain",
             });
             return {
               type: "uncertain",
-              message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: unexpected pane.guarded_send_keys reply`,
+              message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
             };
           }
-          if (parsedWrite.data.type === "rejected") {
-            log.warn("guarded_enter_rejected", {
-              paneId: target.paneId,
-              adapter: options.harness,
-              guardedCode: parsedWrite.data.code,
-              hasAttachments,
-              outcome: "written_not_submitted",
-            });
-            return {
-              type: "written_not_submitted",
-              message: formatWrittenNotSubmitted(parsedWrite.data.code, parsedWrite.data.message, pastedSubject),
-            };
-          }
-          return { type: "accepted" };
-        } catch (error) {
-          log.warn("guarded_enter_failed", {
-            paneId: target.paneId,
-            adapter: options.harness,
-            backendErrorCode: extractErrorCode(error),
-            hasAttachments,
-            outcome: "uncertain",
-          });
-          return {
-            type: "uncertain",
-            message: `${pastedUncertainPrefix} pasted but submitting Enter could not be confirmed: ${error instanceof Error ? error.message : String(error)}`,
-          };
         }
       }
 
@@ -751,6 +809,7 @@ export function createTuiPromptSupport(
                 target: target.paneId,
                 text,
                 ...(isSteer ? { allowWorking: true } : {}),
+                ...(pastesText(text) ? { bracketed: true } : {}),
                 ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               },
               { signal: ctx.signal },

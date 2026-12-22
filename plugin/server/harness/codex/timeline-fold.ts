@@ -1,7 +1,14 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
-import { codexPlanSignature, extractCodexPlanItems, isCodexUpdatePlanTool } from "./plan.js";
+import {
+  buildCodexPlanToolItem,
+  codexPlanSignature,
+  extractCodexCompletedPlanItem,
+  extractCodexPlanItems,
+  extractCodexProposedPlanFromText,
+  isCodexUpdatePlanTool,
+} from "./plan.js";
 import {
   applyCodexWebSearchCall,
   mapCodexExtensionWebSearchItem,
@@ -28,7 +35,7 @@ export interface MappedCodexTimeline {
   hasPendingToolCalls: boolean;
 }
 
-type EmittedMirrorKind = "user" | "assistant" | "reasoning" | "plan";
+type EmittedMirrorKind = "user" | "assistant" | "reasoning" | "plan" | "proposed_plan";
 
 interface EmittedMirrorEvent {
   slot: number;
@@ -76,8 +83,10 @@ export interface CodexTimelineState {
   responseAssistantByTurn: Map<number, Set<string>>;
   responseReasoningByTurn: Map<number, Set<string>>;
   responsePlanByTurn: Map<number, Set<string>>;
+  responseProposedPlanByTurn: Map<number, Set<string>>;
   emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
   emittedTurnErrors: Set<string>;
+  emittedEventProposedPlans: Set<string>;
 }
 
 export function createCodexTimelineState(namespace: string): CodexTimelineState {
@@ -92,8 +101,10 @@ export function createCodexTimelineState(namespace: string): CodexTimelineState 
     responseAssistantByTurn: new Map(),
     responseReasoningByTurn: new Map(),
     responsePlanByTurn: new Map(),
+    responseProposedPlanByTurn: new Map(),
     emittedMirrorsByTurn: new Map(),
     emittedTurnErrors: new Set(),
+    emittedEventProposedPlans: new Set(),
   };
 }
 
@@ -120,7 +131,8 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
 
   const suppressMirrors = (kind: EmittedMirrorKind, turn: number, text: string) => {
     const trimmed = text.trim();
-    for (const candidateTurn of [turn, turn - 1]) {
+    const candidateTurns = kind === "proposed_plan" ? [turn] : [turn, turn - 1];
+    for (const candidateTurn of candidateTurns) {
       const list = state.emittedMirrorsByTurn.get(candidateTurn);
       if (!list?.length) continue;
       let writeIdx = 0;
@@ -159,11 +171,13 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
       const expiredTurn = state.turnIdx - 1;
       state.turnIdx++;
       state.emittedTurnErrors.clear();
+      state.emittedEventProposedPlans.clear();
       if (expiredTurn >= 0) {
         state.responseUserByTurn.delete(expiredTurn);
         state.responseAssistantByTurn.delete(expiredTurn);
         state.responseReasoningByTurn.delete(expiredTurn);
         state.responsePlanByTurn.delete(expiredTurn);
+        state.responseProposedPlanByTurn.delete(expiredTurn);
         state.emittedMirrorsByTurn.delete(expiredTurn);
       }
     }
@@ -200,11 +214,29 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
             const id = makeId("user", nativeId);
             emit({ type: "user_message", id, messageId: nativeId ?? id, text });
           } else if (payload.role === "assistant") {
-            const text = extractMessageText(payload.content);
-            if (!text) break;
-            addSeen(state.responseAssistantByTurn, turnIdx, text);
-            suppressMirrors("assistant", turnIdx, text);
-            emit({ type: "assistant_message", id: makeId("assistant", nativeId), text });
+            const rawText = extractMessageText(payload.content, Number.MAX_SAFE_INTEGER);
+            if (!rawText) break;
+            const boundedRaw = bounded(rawText, 32_768);
+            if (boundedRaw) {
+              addSeen(state.responseAssistantByTurn, turnIdx, boundedRaw);
+              suppressMirrors("assistant", turnIdx, boundedRaw);
+            }
+            const proposed = extractCodexProposedPlanFromText(rawText);
+            if (proposed) {
+              addSeen(state.responseProposedPlanByTurn, turnIdx, proposed.planText);
+              suppressMirrors("proposed_plan", turnIdx, proposed.planText);
+              if (proposed.proseText) {
+                const prose = bounded(proposed.proseText, 32_768);
+                if (prose) {
+                  addSeen(state.responseAssistantByTurn, turnIdx, prose);
+                  suppressMirrors("assistant", turnIdx, prose);
+                  emit({ type: "assistant_message", id: makeId("assistant", nativeId), text: prose });
+                }
+              }
+              emit(buildCodexPlanToolItem(makeId("plan", nativeId), proposed.planText));
+            } else if (boundedRaw) {
+              emit({ type: "assistant_message", id: makeId("assistant", nativeId), text: boundedRaw });
+            }
           }
           break;
         }
@@ -382,9 +414,32 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           break;
         }
         case "agent_message": {
-          const text = bounded(payload.message ?? payload.text, 32_768);
+          const rawText = nonEmptyString(payload.message) ?? nonEmptyString(payload.text);
+          if (!rawText) break;
+          const text = bounded(rawText, 32_768);
           if (!text) break;
           if (hasNearbyResponse(state.responseAssistantByTurn, turnIdx, text)) break;
+          const proposed = extractCodexProposedPlanFromText(rawText);
+          if (proposed) {
+            if (proposed.proseText) {
+              const prose = bounded(proposed.proseText, 32_768);
+              if (prose && !hasNearbyResponse(state.responseAssistantByTurn, turnIdx, prose)) {
+                const id = makeId("assistant-event");
+                const slot = emit({ type: "assistant_message", id, text: prose });
+                recordEmittedMirror("assistant", turnIdx, slot, id, prose);
+              }
+            }
+            if (
+              !state.responseProposedPlanByTurn.get(turnIdx)?.has(proposed.planText) &&
+              !state.emittedEventProposedPlans.has(proposed.planText)
+            ) {
+              state.emittedEventProposedPlans.add(proposed.planText);
+              const planId = makeId("plan-event");
+              const slot = emit(buildCodexPlanToolItem(planId, proposed.planText));
+              recordEmittedMirror("proposed_plan", turnIdx, slot, planId, proposed.planText);
+            }
+            break;
+          }
           const id = makeId("assistant-event");
           const slot = emit({ type: "assistant_message", id, text });
           recordEmittedMirror("assistant", turnIdx, slot, id, text);
@@ -437,6 +492,19 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           break;
         }
         case "item_completed": {
+          const completedPlan = extractCodexCompletedPlanItem(payload);
+          if (completedPlan) {
+            if (
+              !state.responseProposedPlanByTurn.get(turnIdx)?.has(completedPlan.text) &&
+              !state.emittedEventProposedPlans.has(completedPlan.text)
+            ) {
+              state.emittedEventProposedPlans.add(completedPlan.text);
+              const id = makeId("plan-event", completedPlan.itemId);
+              const slot = emit(buildCodexPlanToolItem(id, completedPlan.text));
+              recordEmittedMirror("proposed_plan", turnIdx, slot, id, completedPlan.text);
+            }
+            break;
+          }
           const webItem = mapCodexExtensionWebSearchItem(payload, ordinal, makeId);
           if (webItem) emit(webItem);
           break;

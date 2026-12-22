@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { main as runInstallTmuxHooks } from "../scripts/install-tmux-hooks.mjs";
 import { main as runInstallPiCompanion } from "../scripts/install-pi-companion.mjs";
 import { main as runUninstallHooks } from "../scripts/uninstall-hooks.mjs";
+import { buildChainedStatusLineCommand } from "../server/statusline-chain.mjs";
 
 let dir: string;
 beforeEach(async () => {
@@ -194,12 +195,16 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     expect(await readFile(join(outsideDir, "keep.txt"), "utf8")).toBe("precious");
   });
 
-  it("never clobbers an existing custom user Claude statusLine on install or uninstall, and refuses symlinked claude-quota.json", async () => {
+  it("chains a custom user Claude statusLine (same stdin, output and exit code), restores it on uninstall, and refuses symlinked claude-quota.json", async () => {
     const fakeHome = join(dir, "home-custom-statusline");
     const claudeDir = join(fakeHome, ".claude");
     await mkdir(claudeDir, { recursive: true });
 
-    const customStatusLine = { type: "command", command: "/usr/local/bin/my-custom-statusline.sh" };
+    // The user's own statusLine: a path with a space and a single quote, reading all of stdin.
+    const customScript = join(fakeHome, "it's my statusline.sh");
+    await writeFile(customScript, '#!/bin/sh\nprintf "custom %s bytes" "$(wc -c | tr -d " ")"\nexit 3\n', { mode: 0o755 });
+    const customCommand = `/bin/sh '${customScript.replaceAll("'", "'\\''")}'`;
+    const customStatusLine = { type: "command", command: customCommand, padding: 1 };
     const preClaude = {
       model: "claude-opus-4-6",
       statusLine: customStatusLine,
@@ -208,12 +213,30 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     await writeFile(settingsPath, JSON.stringify(preClaude, null, 2) + "\n", { mode: 0o600 });
     await chmod(settingsPath, 0o600);
 
-    // Install must preserve custom user statusLine and NOT write our statusLine script
+    // Install chains the custom command behind our script and keeps the other statusLine keys.
     expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
+    const slPath = join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh");
+    expect(existsSync(slPath)).toBe(true);
     const afterInstall = JSON.parse(await readFile(settingsPath, "utf8"));
-    expect(afterInstall.statusLine).toEqual(customStatusLine);
-    expect(existsSync(join(claudeDir, "hooks", "paseo-mux-claude-statusline.sh"))).toBe(false);
+    expect(afterInstall.statusLine).toEqual({ ...customStatusLine, command: buildChainedStatusLineCommand(slPath, customCommand) });
     expect((await stat(settingsPath)).mode & 0o777).toBe(0o600);
+
+    // Running the configured command the way Claude does gives the custom output and exit code, and records quota.
+    const input = `${JSON.stringify({ rate_limits: { five_hour: { used_percentage: 12, resets_at: 4102444800 } } })}\n\n`;
+    const env = { ...process.env, HOME: fakeHome, XDG_STATE_HOME: join(fakeHome, ".local", "state") };
+    const run = (command: string) => spawnSync("/bin/sh", ["-c", command], { env, input, encoding: "utf8" });
+    const direct = run(customCommand);
+    const chained = run(afterInstall.statusLine.command);
+    expect(direct.stdout).toBe(`custom ${Buffer.byteLength(input)} bytes`);
+    expect(chained.stdout).toBe(direct.stdout);
+    expect(chained.status).toBe(3);
+    const quota = JSON.parse(await readFile(join(fakeHome, ".local", "state", "paseo-mux", "claude-quota.json"), "utf8"));
+    expect(quota.fiveHour).toEqual({ usedPercent: 12, resetsAt: 4102444800 * 1000 });
+
+    // Reinstall is idempotent: no double chaining.
+    expect(runInstallTmuxHooks(["--optional"], {}, fakeHome)).toBe(0);
+    expect(JSON.parse(await readFile(settingsPath, "utf8")).statusLine).toEqual(afterInstall.statusLine);
+    await rm(join(fakeHome, ".local"), { recursive: true, force: true });
 
     // Symlinked claude-quota.json must be skipped on uninstall
     const outsideFile = join(dir, "outside-quota.json");
@@ -222,7 +245,7 @@ describe("install-tmux-hooks & unified uninstall-hooks round-trip cleanup", () =
     await mkdir(stateBase, { recursive: true });
     await symlink(outsideFile, join(stateBase, "claude-quota.json"));
 
-    // Uninstall must preserve custom user statusLine and leave outside symlink target untouched
+    // Uninstall restores the exact custom statusLine and leaves the outside symlink target untouched
     expect(runUninstallHooks(["--optional"], {}, fakeHome)).toBe(0);
     expect(JSON.parse(await readFile(settingsPath, "utf8"))).toEqual(preClaude);
     expect((await stat(settingsPath)).mode & 0o777).toBe(0o600);

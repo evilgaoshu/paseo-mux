@@ -93,7 +93,7 @@ export interface SessionDeps {
   interruptConfirmMs?: number;
   /** Tests: override poll cadence while watching a non-nativeInterrupt Stop (default 500ms). */
   interruptPollMs?: number;
-  /** Tests: clock for the passive quota read throttle (default `Date.now`). */
+  /** Tests: clock for the passive quota read throttle and the pending-confirmation bound (default `Date.now`). */
   now?: () => number;
   /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
   host?: HarnessHostContext;
@@ -207,6 +207,13 @@ export interface SessionState {
   discoveredCommands: readonly HarnessCommand[];
   /** Non-blocking interactive terminal panel/overlay state (separate from TurnTracker). */
   terminalOverlay: TerminalOverlayState;
+  /**
+   * Background shells the adapter last read from the live footer. `null` = unknown (never read, read failed, footer not
+   * recognised, or the adapter cannot tell); never coerced to 0. Display-only: nothing gates on it.
+   * Neutral and count-only on purpose: it maps onto Paseo's native background work items (kind "shell") once the
+   * provider protocol can report them; a per-item list can join it later without renaming.
+   */
+  backgroundShellCount: number | null;
   /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
   switchingSession?: boolean;
   /** True while a TUI slash runtime configure command is executing and polling for confirmation (defers reconcile). */
@@ -253,7 +260,12 @@ export function buildMuxAgentMetadata(
   binding: Pick<Binding, "harness" | "terminalId" | "sessionRef">,
   pane: Pick<AgentInfo, "pane_id" | "workspace_id"> | null,
   outcome: MuxAgentMetadata["outcome"],
-  options?: { canConfigureModel?: boolean; canConfigureThinking?: boolean; terminalOverlay?: TerminalOverlayState },
+  options?: {
+    canConfigureModel?: boolean;
+    canConfigureThinking?: boolean;
+    terminalOverlay?: TerminalOverlayState;
+    backgroundShellCount?: number | null;
+  },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
   if (!backend) return null;
@@ -271,6 +283,7 @@ export function buildMuxAgentMetadata(
       ? { canConfigureThinking: options.canConfigureThinking }
       : {}),
     ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
+    ...(options?.backgroundShellCount !== undefined ? { backgroundShellCount: options.backgroundShellCount } : {}),
   };
 }
 

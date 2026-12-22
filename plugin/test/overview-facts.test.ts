@@ -1,4 +1,5 @@
 import { registerSocketRpcs, type SocketRpcDeps } from "./support/socket-backend.js";
+import { SocketBackendClient } from "./support/socket-backend-client.js";
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -191,14 +192,107 @@ describe("overview facts", () => {
 
   it("a late overview call after stop does not restart the loop", async () => {
     seed([pane("p1")], [agent("p1")]);
-    const { overview, stop } = setup({ statePollMs: 10 });
+    let stopped = false;
+    let agentListAfterStop = 0;
+    const baseClient = new SocketBackendClient(fake.socketPath);
+    const { overview, stop } = setup({
+      statePollMs: 10,
+      request: mockBackendRequest((method, params, options) => {
+        // Count client-side issuance after stop() rather than FakeBackend server receipt so a packet already
+        // queued in the kernel UDS buffer by a pre-stop tick cannot race the post-stop baseline.
+        if (stopped && method === "agent.list") agentListAfterStop += 1;
+        return baseClient.request(method, params, options);
+      }),
+    });
     await overview();
     stop();
-    const before = fake.requestsFor("agent.list").length;
+    stopped = true;
     await overview();
     await new Promise((resolve) => setTimeout(resolve, 80));
-    // The overview's own agent.list is the only new one: no timer is sampling.
-    expect(fake.requestsFor("agent.list").length - before).toBeLessThanOrEqual(1);
+    // The overview's own agent.list is the only one initiated after stop(): no timer is sampling.
+    expect(agentListAfterStop).toBe(1);
+  });
+
+  it("stop aborts an in-flight state-poll sample cleanly without logging a failure", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      seed([pane("p1")], [agent("p1")]);
+      const inFlightSignals: AbortSignal[] = [];
+      let agentListCalls = 0;
+      let paneListCalls = 0;
+      let bothInFlightResolve: (() => void) | null = null;
+      const bothInFlight = new Promise<void>((resolve) => {
+        bothInFlightResolve = resolve;
+      });
+      const markInFlight = () => {
+        if (agentListCalls >= 3 && paneListCalls >= 3) bothInFlightResolve?.();
+      };
+      const baseClient = new SocketBackendClient(fake.socketPath);
+      const { overview, stop } = setup({
+        statePollMs: 5_000,
+        request: mockBackendRequest((method, params, options) => {
+          if (method === "agent.list") {
+            agentListCalls += 1;
+            // Calls 1 & 2 come from initial ensure() + overview(); call 3 is the scheduled sampleStates() tick.
+            if (agentListCalls === 3) {
+              if (options?.signal) inFlightSignals.push(options.signal);
+              markInFlight();
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener(
+                  "abort",
+                  () => reject(Object.assign(new Error("aborted"), { code: "aborted" })),
+                  { once: true },
+                );
+              });
+            }
+          }
+          if (method === "pane.list") {
+            paneListCalls += 1;
+            if (paneListCalls === 3) {
+              if (options?.signal) inFlightSignals.push(options.signal);
+              markInFlight();
+              return new Promise((_resolve, reject) => {
+                options?.signal?.addEventListener(
+                  "abort",
+                  () => reject(Object.assign(new Error("aborted"), { code: "aborted" })),
+                  { once: true },
+                );
+              });
+            }
+          }
+          return baseClient.request(method, params, options);
+        }),
+      });
+
+      await overview();
+      expect(agentListCalls).toBe(2);
+      expect(paneListCalls).toBe(2);
+
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      try {
+        vi.advanceTimersByTime(5_000);
+        await bothInFlight;
+        expect(inFlightSignals).toHaveLength(2);
+        expect(inFlightSignals.every((signal) => !signal.aborted)).toBe(true);
+
+        stop();
+        // Stopping synchronously aborts both in-flight backend list requests.
+        expect(inFlightSignals.every((signal) => signal.aborted)).toBe(true);
+
+        // Flush microtasks & confirm no further ticks run and no shutdown state_poll_failed warning is logged.
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(agentListCalls).toBe(3);
+        expect(paneListCalls).toBe(3);
+        const logged = [...errorSpy.mock.calls, ...logSpy.mock.calls].flat().map(String).join("\n");
+        expect(logged).not.toContain("state_poll_failed");
+      } finally {
+        errorSpy.mockRestore();
+        logSpy.mockRestore();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never reads a session path outside the harness's own session directory", async () => {

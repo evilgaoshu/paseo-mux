@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
-import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema } from "./backend/protocol.js";
+import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
+import { observeBackgroundShells } from "./background-shells.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type {
   InputTarget,
@@ -249,6 +250,7 @@ export async function inspectOverlayOnce(
         request: session.deps.request,
         signal: session.signal,
         ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
+        onScreen: (screenText) => observeBackgroundShells(session, screenText),
       },
     );
   } catch {
@@ -301,10 +303,43 @@ export async function reconcileTerminalOverlay(
     }
     return;
   }
-  const shouldCheck =
-    state.terminalOverlay !== "closed" ||
+  const requireRecognisedBox =
     session.deps.capabilities?.(agent.pane_id)?.requireRecognisedInputBox === true;
-  if (!shouldCheck) return;
+  if (state.terminalOverlay === "closed" && !requireRecognisedBox) {
+    // Backends without `requireRecognisedInputBox` (e.g. tmux, Rex) cannot treat arbitrary
+    // unrecognised screens as open panels, so run a marker-only passive check when idle and
+    // transition `"closed" -> "open"` only on an explicit panel marker (never `"unknown"`).
+    const detectMarker = session.adapter.detectTerminalPanelMarker;
+    if (
+      typeof detectMarker !== "function" ||
+      state.tracker.isActive ||
+      state.tracker.isUncertain ||
+      state.admitting ||
+      state.configuring ||
+      state.switchingSession
+    ) {
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = await session.deps.request(
+        "pane.read",
+        { pane_id: agent.pane_id, source: "visible", strip_ansi: true },
+        { signal: session.signal },
+      );
+    } catch {
+      if (session.current(generation)) observeBackgroundShells(session, null);
+      return;
+    }
+    if (!session.current(generation) || state.outcome !== "active" || state.terminalOverlay !== "closed") return;
+    const parsed = PaneReadResultSchema.safeParse(raw);
+    observeBackgroundShells(session, parsed.success ? parsed.data.read.text : null);
+    if (!parsed.success) return;
+    if (detectMarker(parsed.data.read.text)) {
+      applyTerminalOverlayState(session, "open");
+    }
+    return;
+  }
   const observed = await inspectOverlayOnce(session, agent);
   if (observed === null || !session.current(generation) || state.outcome !== "active") return;
   if (observed === "open") {

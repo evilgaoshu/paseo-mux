@@ -11,6 +11,7 @@ import type {
   PaneProcessIdentityResult,
   PaneProcessInfoResult,
   PaneReadResult,
+  PaneStyledScreenResult,
   PingResult,
   TabCreatedResult,
   TabListResult,
@@ -45,6 +46,11 @@ export interface BackendParams {
   "pane.process_identity": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
   /**
+   * One styled look at the visible screen (SGR kept) on a backend whose `pane.read` is plain text, without typing,
+   * resizing or changing the terminal. `screen` is `null` whenever a complete, understood screen was not obtained.
+   */
+  "pane.observe_styled": { pane_id: string };
+  /**
    * Send keystrokes to a pane. Default (`check_writable` omitted/false and `expected_pid` omitted)
    * preserves raw keystroke delivery (e.g. sending `q`/`Esc` to exit copy-mode or `Ctrl+C` at a prompt).
    * Pass `check_writable: true` for automated writes so backends refuse copy-mode, dead/finished panes,
@@ -56,6 +62,16 @@ export interface BackendParams {
     pane_id: string;
     keys: readonly string[];
     check_writable?: boolean;
+    expected_pid?: number;
+  };
+  /**
+   * Reset dirty terminal emulator modes (e.g. alternate screen, Kitty keyboard protocol,
+   * bracketed paste) on an idle shell pane after an occupant exited without cleanup.
+   * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground
+   * process group is this PID and is a plain interactive shell.
+   */
+  "pane.reset_terminal": {
+    pane_id: string;
     expected_pid?: number;
   };
   /**
@@ -104,14 +120,17 @@ export interface BackendParams {
     tab_id?: string;
     cwd?: string;
     args?: readonly string[];
+    /** Optional expected foreground shell PID to re-verify live before writing into an existing pane. */
+    expected_pid?: number;
     /** Accepted for wire compatibility; current backends report readiness through status, not this timeout. */
     timeout_ms?: number;
   };
   /**
    * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
    * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.
+   * `bracketed`: deliver the text as one bracketed paste on backends that would otherwise type it (tmux).
    */
-  "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number };
+  "agent.prompt": { target: string; text: string; allowWorking?: boolean; expected_pid?: number; bracketed?: boolean };
 }
 
 export type BackendMethod = keyof BackendParams;
@@ -133,7 +152,9 @@ export interface BackendResults {
   "pane.process_info": PaneProcessInfoResult;
   "pane.process_identity": PaneProcessIdentityResult;
   "pane.read": PaneReadResult;
+  "pane.observe_styled": PaneStyledScreenResult;
   "pane.send_keys": OkResult;
+  "pane.reset_terminal": OkResult;
   "pane.interrupt": PaneInterruptResult;
   "pane.guarded_send_keys": GuardedSendKeysResult;
   "pane.send_text": OkResult;
@@ -169,6 +190,11 @@ export interface SendKeysOptions extends RequestOptions {
   expectedPid?: number;
 }
 
+export interface ResetTerminalOptions extends RequestOptions {
+  /** Optional expected foreground process group PID to re-verify live immediately before resetting. */
+  expectedPid?: number;
+}
+
 export interface InterruptPaneOptions extends RequestOptions {
   /** Optional expected foreground process group PID to re-verify immediately before interrupting. */
   expectedPid?: number;
@@ -200,6 +226,8 @@ export interface StartAgentParams {
   tabId?: string;
   cwd?: string;
   args?: readonly string[];
+  /** Optional expected foreground shell PID to re-verify live before writing into an existing pane. */
+  expectedPid?: number;
 }
 
 export interface ProcessIdentityCapability {
@@ -231,11 +259,22 @@ export interface BackendCapabilities {
    */
   readonly ansiScreenRead: boolean;
   /**
+   * Backend without `ansiScreenRead` can still answer `pane.observe_styled`. Only used to prove that an apparent
+   * one-line draft is a dim suggestion; it never stands in for `pane.read` or enables the split-paste path.
+   */
+  readonly styledObservation?: boolean;
+  /**
    * Backend implements native structured interrupt (`pane.interrupt`, e.g. `herdr-core`
    * `terminal.interrupt`), which picks the stop key based on OSC 7501 status reporting and
    * returns an observed outcome instead of blind raw keystrokes.
    */
   readonly nativeInterrupt?: boolean;
+  /**
+   * Backend needs `pane.reset_terminal` after a SIGTERM stop returns a pane to an idle shell (Rex: the verified shell
+   * prints the leave-alternate-screen / pop-Kitty / paste / modifyOtherKeys-off sequences so `agent.start`'s
+   * alternate-screen guard passes). It must keep the scrollback: never use a backend's own terminal reset.
+   */
+  readonly resetTerminal?: boolean;
   /**
    * Backend can report a live session reference for this pane (e.g. via OSC 7577 resume records)
    * without relying on local open-FD inspection. `false` means the pane deterministically lacks a
@@ -277,7 +316,11 @@ export interface PaneBackend {
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
+  /** Optional: backends whose `pane.read` keeps styling reject `pane.observe_styled` as unknown. */
+  observeStyledScreen?(paneId: string, options?: RequestOptions): Promise<PaneStyledScreenResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: SendKeysOptions): Promise<OkResult>;
+  /** Optional: backends without a terminal-mode reset primitive reject `pane.reset_terminal` as unknown. */
+  resetTerminal?(paneId: string, options?: ResetTerminalOptions): Promise<OkResult>;
   /** Optional: backends without a native interrupt primitive reject `pane.interrupt` as unknown. */
   interruptPane?(paneId: string, options?: InterruptPaneOptions): Promise<PaneInterruptResult>;
   guardedSendKeys(
@@ -373,6 +416,9 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           },
           options,
         );
+      case "pane.observe_styled":
+        if (!backend.observeStyledScreen) break;
+        return backend.observeStyledScreen(String(raw.pane_id ?? ""), options);
       case "pane.send_keys": {
         const checkWritable = raw.check_writable === true ? true : undefined;
         const expectedPid =
@@ -389,6 +435,26 @@ export function dispatchBackendRequest<M extends BackendMethod>(
                 ...(expectedPid !== undefined ? { expectedPid } : {}),
               }
             : options,
+        );
+      }
+      case "pane.reset_terminal": {
+        if (!backend.resetTerminal) break;
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
+        return backend.resetTerminal(
+          String(raw.pane_id ?? ""),
+          expectedPid !== undefined ? { ...options, expectedPid } : options,
         );
       }
       case "pane.interrupt": {
@@ -467,7 +533,20 @@ export function dispatchBackendRequest<M extends BackendMethod>(
         return backend.agentGet(String(raw.target ?? ""), options);
       case "agent.rename":
         return backend.renameAgent(String(raw.target ?? ""), str(raw.name) ?? null, options);
-      case "agent.start":
+      case "agent.start": {
+        let expectedPid: number | undefined;
+        if (raw.expected_pid !== undefined) {
+          if (
+            typeof raw.expected_pid !== "number" ||
+            !Number.isSafeInteger(raw.expected_pid) ||
+            raw.expected_pid <= 0
+          ) {
+            return Promise.reject(
+              new BackendError("invalid_params", `Invalid expected_pid: ${String(raw.expected_pid)}`),
+            );
+          }
+          expectedPid = raw.expected_pid;
+        }
         return backend.startAgent(
           {
             name: str(raw.name),
@@ -477,15 +556,18 @@ export function dispatchBackendRequest<M extends BackendMethod>(
             tabId: str(raw.tab_id),
             cwd: str(raw.cwd),
             args: Array.isArray(raw.args) ? raw.args.map(String) : [],
+            ...(expectedPid !== undefined ? { expectedPid } : {}),
           },
           options,
         );
+      }
       case "agent.prompt":
         return backend.agentPrompt(
           {
             target: String(raw.target ?? ""),
             text: String(raw.text ?? ""),
             ...(raw.allowWorking === true ? { allowWorking: true } : {}),
+            ...(raw.bracketed === true ? { bracketed: true } : {}),
             ...(typeof raw.expected_pid === "number" && Number.isFinite(raw.expected_pid)
               ? { expectedPid: raw.expected_pid }
               : {}),

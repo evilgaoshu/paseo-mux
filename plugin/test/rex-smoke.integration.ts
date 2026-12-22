@@ -20,9 +20,14 @@ import {
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
+import { isPlainShellForeground } from "../server/shell.js";
 import { createRexClient, type RexClient } from "../server/rex/client.js";
-import { parseRexVersionJson } from "../server/rex/parse.js";
+import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
+import { parseRexModesPayload, parseRexVersionJson } from "../server/rex/parse.js";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
 import { parseRexPaneId, parseRexWorkspaceId, toRexPaneId } from "../server/rex/ids.js";
 
@@ -575,4 +580,288 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       await client.closeWorkspace(workspaceId).catch(() => undefined);
     }
   }, 30_000);
+
+  it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh on Rex (clearing alternate screen + Kitty + bracketed paste) with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
+    const fakeCodex = await createDirtyModeFakeCodex(workDir);
+    const sessionUuid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const codexClient = createRexClient({
+      rexBin: REX_BIN,
+      home: join(rexRoot, "h"),
+      env: rexEnv,
+      hookStateDir: join(rexRoot, "s", "paseo-mux", "rex-sessions-dirty"),
+      localCacheTtlMs: 0,
+      observerPollMs: 50,
+      probes: createAgentProbeTable([
+        {
+          kind: "codex",
+          appHints: ["codex"],
+          isProcess: (proc) => codexAdapter.isOccupant(proc),
+        },
+      ]),
+    });
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await codexClient.createWorkspace({ cwd: workDir, label: "dirty-sh-rex" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const paneId = createdWs.root_pane.pane_id;
+    const sessionId = parseRexWorkspaceId(workspaceId)!;
+    const blockId = parseRexPaneId(paneId)!;
+
+    const waitForCodexPid = async (excludePid = 0, expectSession?: string): Promise<number> => {
+      const deadline = Date.now() + 12_000;
+      let lastAgent: unknown = null;
+      let lastProc: unknown = null;
+      while (Date.now() < deadline) {
+        const listed = await codexClient.agentList({}, paneId, true);
+        const agent = listed.agents.find((a) => a.pane_id === paneId);
+        const proc = await codexClient
+          .paneProcessInfo(paneId)
+          .then((r) => PaneProcessInfoResultSchema.parse(r).process_info)
+          .catch(() => null);
+        lastAgent = agent ?? null;
+        lastProc = proc;
+        const pid = proc?.foreground_process_group_id ?? 0;
+        if (
+          agent?.agent === "codex" &&
+          agent.agent_status === "idle" &&
+          pid > 0 &&
+          pid !== excludePid &&
+          proc &&
+          codexAdapter.isOccupant(proc) &&
+          (!expectSession || agent.agent_session?.value === expectSession)
+        ) {
+          return pid;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const screen = await readText(paneId).catch(() => "");
+      throw new Error(`Timed out waiting for fake codex on ${paneId}: agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; screen=${JSON.stringify(screen)}`);
+    };
+
+    try {
+      // Wait for initial shell prompt to be live, then exec into /bin/sh so even macOS `/usr/bin/login`
+      // panes deterministically run POSIX `/bin/sh` (bash 3.2) without user rc hooks.
+      const initShell = await waitFor(
+        () => codexClient.paneProcessInfo(paneId).then((r) => PaneProcessInfoResultSchema.parse(r).process_info).catch(() => null),
+        (proc) => Boolean(proc && !proc.foreground_unknown && isPlainShellForeground(proc)),
+        8_000,
+      );
+      expect(initShell).not.toBeNull();
+
+      await codexClient.sendText(paneId, `export PATH='${fakeCodex.binDir}':"$PATH"; exec /bin/sh`, {}, false);
+      await codexClient.paneSendKeys(paneId, ["Enter"]);
+      const shProc = await waitFor(
+        () => codexClient.paneProcessInfo(paneId).then((r) => PaneProcessInfoResultSchema.parse(r).process_info).catch(() => null),
+        (proc) =>
+          Boolean(
+            proc &&
+              !proc.foreground_unknown &&
+              isPlainShellForeground(proc) &&
+              proc.foreground_processes.some((p) => /(?:^|\/)sh$/.test(p.name) || /(?:^|\/)sh$/.test(p.argv?.[0] ?? "")),
+          ),
+        8_000,
+      );
+      expect(shProc).not.toBeNull();
+
+      // Fill the scrollback (well past one screen) so a terminal reset that wipes history is caught.
+      const SCROLL_LINES = 150;
+      await codexClient.sendText(
+        paneId,
+        `i=1; while [ $i -le ${SCROLL_LINES} ]; do echo SCROLL_MARK_$i; i=$((i+1)); done`,
+        {},
+        false,
+      );
+      await codexClient.paneSendKeys(paneId, ["Enter"]);
+      await waitFor(
+        () => codexClient.readPane(paneId, { source: "recent", lines: 2000, stripAnsi: true }).then((r) => PaneReadResultSchema.parse(r).read.text),
+        (text) => text.includes(`SCROLL_MARK_${SCROLL_LINES}`),
+        8_000,
+      );
+      const expectScrollbackIntact = async (when: string): Promise<void> => {
+        const text = PaneReadResultSchema.parse(
+          await codexClient.readPane(paneId, { source: "recent", lines: 2000, stripAnsi: true }),
+        ).read.text;
+        const lines = new Set(text.split("\n").map((l) => l.trim()));
+        const missing: number[] = [];
+        for (let n = 1; n <= SCROLL_LINES; n += 1) if (!lines.has(`SCROLL_MARK_${n}`)) missing.push(n);
+        expect(missing, `scrollback lines lost ${when}`).toEqual([]);
+      };
+      const waitForShell = () =>
+        waitFor(
+          () => codexClient.paneProcessInfo(paneId).then((r) => PaneProcessInfoResultSchema.parse(r).process_info).catch(() => null),
+          (proc) => Boolean(proc && !proc.foreground_unknown && isPlainShellForeground(proc)),
+          6_000,
+        );
+      // While an agent holds the alternate screen only that screen is readable, so to measure what a Restart or
+      // /clear did to the scrollback: stop the agent, leave the alternate screen from the test (not the code under
+      // test) and read the history back.
+      const stopAgentAndExpectScrollback = async (pid: number, when: string): Promise<void> => {
+        process.kill(pid, "SIGTERM");
+        await waitForShell();
+        // Raw bytes (`rex send`), because `send-key enter` is Kitty-encoded while the dead agent's modes are on.
+        const sent = spawnSync(REX_BIN, ["--autostart=false", "send", "-s", sessionId, "-b", blockId], {
+          env: rexEnv,
+          input: `\x05\x15${REX_LEAVE_DIRTY_MODES_COMMAND}\r`,
+          timeout: 10_000,
+        });
+        expect(sent.status, String(sent.stderr)).toBe(0);
+        await waitFor(
+          () => rexJson(["block", "call", "-s", sessionId, "-b", blockId, "modes"]).then(parseRexModesPayload),
+          (modes) => modes?.screen === "primary",
+          6_000,
+        );
+        await expectScrollbackIntact(when);
+      };
+      const relaunchCodex = async (excludePid: number): Promise<number> => {
+        await codexClient.sendText(paneId, `codex --no-daemon resume ${sessionUuid}`, {}, false);
+        await codexClient.paneSendKeys(paneId, ["Enter"]);
+        const pid = await waitForCodexPid(excludePid, sessionUuid);
+        trackedPids.add(pid);
+        return pid;
+      };
+
+      await expectScrollbackIntact("baseline before any agent");
+
+      await codexClient.sendText(paneId, `codex --no-daemon resume ${sessionUuid}`, {}, false);
+      await codexClient.paneSendKeys(paneId, ["Enter"]);
+      const pid1 = await waitForCodexPid(0, sessionUuid);
+      trackedPids.add(pid1);
+
+      // Confirm Rex reports alternate screen + bracketed_paste before SIGTERM.
+      const dirtyModes = parseRexModesPayload(await rexJson(["block", "call", "-s", sessionId, "-b", blockId, "modes"]));
+      expect(dirtyModes).toMatchObject({ screen: "alternate", bracketedPaste: true });
+
+      // Control: launching and stopping a dirty-mode agent by hand keeps the history (proves the probe works).
+      await stopAgentAndExpectScrollback(pid1, "after a manual launch and SIGTERM (control)");
+      const pid1b = await relaunchCodex(pid1);
+
+      // 1. Restart via `restartAgent`: SIGTERM leaves screen="alternate" + Kitty flags=15 + bracketed_paste;
+      //    `pane.reset_terminal` clears modes and single raw `rex send` (\x05\x15<cmd>\r) relaunches cleanly.
+      const restarted = await restartAgent(
+        { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
+        codexAdapter,
+        { terminalId: paneId, paneId },
+      );
+      expect(restarted.pid).not.toBe(pid1b);
+      trackedPids.add(restarted.pid);
+      await stopAgentAndExpectScrollback(restarted.pid, "after Restart");
+      const pid2 = await relaunchCodex(restarted.pid);
+
+      // 2. Stage 2 `/clear` reset via `resetAgentInPane` (argv-pinned session skips Stage 1).
+      const stage2Adapter = { ...codexAdapter, checkPromptInput: async () => null, checkResetInput: async () => null };
+      const resetRes = await resetAgentInPane(
+        { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
+        stage2Adapter,
+        { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
+        { terminalId: paneId, paneId },
+        new AbortController().signal,
+      );
+      expect(resetRes).not.toBeNull();
+      const pid3 = await waitForCodexPid(pid2);
+      trackedPids.add(pid3);
+      await stopAgentAndExpectScrollback(pid3, "after /clear");
+      const pid3b = await relaunchCodex(pid3);
+
+      // 3. After SIGTERM leaves screen="alternate" + Kitty flags=15, verify startAgent refuses BEFORE resetTerminal,
+      //    then succeeds after resetTerminal even with stale shell buffer and quoted/spaced args!
+      process.kill(pid3b, "SIGTERM");
+      const shellProc = await waitForShell();
+      const shellPid = shellProc?.foreground_process_group_id ?? 0;
+      expect(shellPid).toBeGreaterThan(0);
+
+      // Alternate screen guard still blocks raw startAgent before resetTerminal.
+      await expect(
+        codexClient.startAgent({ paneId, kind: "codex", name: "blocked-alt", expectedPid: shellPid }),
+      ).rejects.toMatchObject({ code: "agent_pane_busy" });
+
+      // Reset terminal modes, inject stale buffer junk into /bin/sh, then startAgent with quoted/spaced args.
+      expect(await codexClient.resetTerminal(paneId, { expectedPid: shellPid })).toEqual({ type: "ok" });
+      // The screen is primary on return; the shell finishes printing the rest of the sequence right after.
+      await waitFor(
+        () => rexJson(["block", "call", "-s", sessionId, "-b", blockId, "modes"]).then(parseRexModesPayload),
+        (modes) => modes?.screen === "primary" && modes.bracketedPaste === false,
+        4_000,
+      );
+      await expectScrollbackIntact("after reset_terminal");
+      await codexClient.sendText(paneId, "STALE_JUNK_REX_LINE", { expectedPid: shellPid }, false);
+      await codexClient.startAgent({
+        paneId,
+        kind: "codex",
+        name: "codex-quoted-rex",
+        args: ["-c", "approval_policy=on-request", "resume", "sess with space"],
+        expectedPid: shellPid,
+      });
+      const pid4 = await waitForCodexPid(pid3b);
+      trackedPids.add(pid4);
+
+      const launches = await fakeCodex.readLaunches();
+      expect(launches.length).toBeGreaterThanOrEqual(4);
+      expect(launches.at(-1)).toEqual({
+        pid: pid4,
+        argv: ["--no-daemon", "-c", "approval_policy=on-request", "resume", "sess with space"],
+      });
+      const screen = await readText(paneId);
+      expect(screen).not.toContain("command not found");
+      expect(screen).not.toContain("01;5u");
+      expect(screen).not.toContain("STALE_JUNK_REX_LINE");
+    } finally {
+      codexClient.dispose();
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+    }
+  }, 45_000);
+
+  it("pane.reset_terminal on the primary screen with a saved cursor above leaves every visible and scrollback line intact and the prompt after them", async () => {
+    const created = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: workDir, label: "reset-primary" }));
+    const paneId = created.root_pane.pane_id;
+    const getProc = () => client.paneProcessInfo(paneId).then((r) => PaneProcessInfoResultSchema.parse(r).process_info).catch(() => null);
+    const isShell = (proc: Awaited<ReturnType<typeof getProc>>) => Boolean(proc && !proc.foreground_unknown && isPlainShellForeground(proc));
+    try {
+      await waitFor(getProc, isShell, 8_000);
+      await runInPane(paneId, "exec /bin/sh");
+      await waitFor(getProc, (proc) => isShell(proc) && proc!.foreground_processes.some((p) => /(?:^|\/)sh$/.test(p.name)), 8_000);
+      const run = async (command: string, needle: string): Promise<void> => {
+        await runInPane(paneId, command);
+        await waitFor(() => readText(paneId), (text) => text.split("\n").some((l) => l.trim() === needle), 8_000);
+      };
+      // History beyond one screen, then visible lines, with a cursor save slot filled ABOVE the final cursor row by
+      // a previous alternate-screen program that exited cleanly (so the pane is on the primary screen).
+      await run("i=1; while [ $i -le 60 ]; do echo SCROLL_MARK_$i; i=$((i+1)); done", "SCROLL_MARK_60");
+      await run("echo TOP_1; echo TOP_2", "TOP_2");
+      await run("printf '\\033[?1049h'; echo ALT_SCREEN_TEXT; printf '\\033[?1049l'; echo ALT_DONE", "ALT_DONE");
+      await run("i=1; while [ $i -le 6 ]; do echo VIS_MARK_$i; i=$((i+1)); done", "VIS_MARK_6");
+      const modes = parseRexModesPayload(await rexJson(["block", "call", "-s", parseRexWorkspaceId(created.workspace.workspace_id)!, "-b", parseRexPaneId(paneId)!, "modes"]));
+      expect(modes?.screen).toBe("primary");
+
+      const shellPid = (await getProc())?.foreground_process_group_id ?? 0;
+      expect(shellPid).toBeGreaterThan(0);
+      expect(await client.resetTerminal(paneId, { expectedPid: shellPid })).toEqual({ type: "ok" });
+      await waitFor(() => readText(paneId), (text) => text.includes("printf '\\033[?1049l"), 8_000);
+      await new Promise((r) => setTimeout(r, 500));
+
+      const text = PaneReadResultSchema.parse(await client.readPane(paneId, { source: "recent", lines: 2000, stripAnsi: true })).read.text;
+      const lines = text.split("\n").map((l) => l.trim());
+      const expected = [
+        ...Array.from({ length: 60 }, (_, i) => `SCROLL_MARK_${i + 1}`),
+        "TOP_1",
+        "TOP_2",
+        "ALT_DONE",
+        ...Array.from({ length: 6 }, (_, i) => `VIS_MARK_${i + 1}`),
+      ];
+      let from = 0;
+      const missing: string[] = [];
+      for (const line of expected) {
+        const at = lines.indexOf(line, from);
+        if (at === -1) missing.push(line);
+        else from = at + 1;
+      }
+      expect(missing, `lines lost or reordered by the reset:\n${text}`).toEqual([]);
+      // The printed reset command and the new prompt come after the last marker, not on top of earlier lines.
+      const echo = lines.findIndex((l, i) => i >= from && l.includes("printf '\\033[?1049l"));
+      expect(echo, text).toBeGreaterThan(-1);
+      expect(lines.slice(echo + 1).some((l) => /[#$]$/.test(l))).toBe(true);
+    } finally {
+      await client.closeWorkspace(created.workspace.workspace_id).catch(() => undefined);
+    }
+  }, 60_000);
 });

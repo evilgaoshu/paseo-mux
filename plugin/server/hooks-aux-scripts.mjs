@@ -80,16 +80,23 @@ export default function register(pi) {
  * `rate_limits.{five_hour,seven_day}` from Claude Code's native stdin payload (zero network
  * calls, zero OAuth reads) and atomically caches it at `0600` under
  * `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/claude-quota.json`.
+ *
+ * With `--chain <command>` (a user's own statusLine, see `statusline-chain.mjs`) it then runs that
+ * command through `/bin/sh -c` with the same stdin; its output and exit code are the statusLine's.
  */
 export function buildClaudeStatusLineScript() {
   return `#!/bin/sh
 # ${CLAUDE_STATUSLINE_MARKER}
 # Managed by paseo-mux. Safe to remove with: node scripts/install-tmux-hooks.mjs --uninstall
-set -eu
+# Usage: paseo-mux-claude-statusline.sh [--chain <your statusLine command>]
+set -u
 
-command -v python3 >/dev/null 2>&1 || exit 0
+# Keep stdin byte for byte: the sentinel stops command substitution from dropping trailing newlines.
+payload=$(cat; printf x)
+payload=\${payload%x}
 
-python3 -c '
+if command -v python3 >/dev/null 2>&1; then
+printf '%s' "$payload" | python3 -c '
 import datetime, json, os, sys, tempfile
 
 try:
@@ -173,8 +180,13 @@ except Exception:
         os.unlink(tmp)
     except OSError:
         pass
-' 2>/dev/null || true
+' >/dev/null 2>&1 || true
+fi
 
+if [ "\${1-}" = "--chain" ] && [ -n "\${2-}" ]; then
+  printf '%s' "$payload" | /bin/sh -c "$2"
+  exit $?
+fi
 exit 0
 `;
 }

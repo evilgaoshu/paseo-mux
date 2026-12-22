@@ -15,6 +15,9 @@
  * 6. Freeze guard: after foreground process is replaced (new PID/session in the same pane), agent enters freeze
  *    (read-only) state and refuses writes with zero bytes reaching the replacement process (#22 / #78).
  * 7. Plugin reload (`reloadPlugin`): binding recovers and subsequent messages complete cleanly.
+ * 8. Stop during a running turn: exactly one interrupt key, the turn ends without a reply, and the chat stays usable.
+ * 9. Terminal backend restart. All three backends bring the same pane id back: herdr-core with the agent still running
+ *    (the chat continues), tmux and Rex with a new shell (the old chat is read-only and never writes to the new occupant).
  *
  * Strict isolation: never touches `~/.paseo`, user's daily tmux server, user's herdr-core socket, user's Rex server
  * (`REX_RUNTIME_DIR` points into the sandbox), or user agent config dirs. Copies `plugin/` without `node_modules/` into `/tmp/pmx-lc-*` before installing.
@@ -44,8 +47,10 @@ import {
   assertDaemonLogClean,
   assertPluginLogsClean,
   auditDaemonLogFiles,
+  createScopedAgentWriteRefusalAllowlistEntry,
   type DaemonLogGateOptions,
   formatLogViolations,
+  type LogAllowlistEntry,
 } from "./support/e2e-log-gate.js";
 import {
   writeIsolatedDaemonConfig,
@@ -53,23 +58,12 @@ import {
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
 
-const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
-  allowlist: [
-    {
-      id: "intentional_frozen_chat_write",
-      pattern:
-        /^(?=.*(?:Agent stream failed|Failed to send agent message))(?=.*(?:The bound native agent is unavailable; input was not sent|This conversation is read-only; import the current native session separately to continue)).*$/,
-      reason:
-        "Test 7 intentionally sends a message to a frozen bound chat after foreground process replacement and asserts refusal.",
-    },
-    {
-      id: "intentional_runtime_permission_mode_refusal",
-      pattern:
-        /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
-      reason:
-        "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
-    },
-  ],
+const RUNTIME_PERMISSION_MODE_REFUSAL_ALLOWLIST: LogAllowlistEntry = {
+  id: "intentional_runtime_permission_mode_refusal",
+  pattern:
+    /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
+  reason:
+    "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
 };
 
 const execFileAsync = promisify(execFile);
@@ -336,6 +330,38 @@ function extractAgentStatus(snapshot: unknown): string | undefined {
   return rec?.agent?.status ?? rec?.status;
 }
 
+/** Wait until fake-claude's reply to `text` is in the timeline and the chat is idle again. */
+async function waitForReply(ctx: SandboxContext, agentId: string, text: string): Promise<void> {
+  await waitFor(`reply to ${text}`, async () => {
+    const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(agentId));
+    if (!texts.some((t) => t.text.includes(`echo: ${text}`))) return undefined;
+    return extractAgentStatus(await ctx.client.fetchAgent(agentId)) === "idle" ? true : undefined;
+  });
+}
+
+/** Launch fake-claude in an existing pane and return its pid once the overview shows it idle. */
+async function launchIdleAgent(ctx: SandboxContext, driver: BackendDriver, terminalId: string): Promise<number> {
+  const knownPids = new Set((await readEvents(ctx.eventLogPath)).map((e) => e.pid));
+  await driver.launchFakeClaudeInPane(ctx, terminalId);
+  const init = await waitFor("fake-claude startup", async () =>
+    (await readEvents(ctx.eventLogPath)).find((e) => e.event === "session_init" && !knownPids.has(e.pid)),
+  );
+  await waitFor("idle claude agent in overview", async () => {
+    const row = findOverviewAgent(await ctx.call(muxOverviewRpc, {}), terminalId);
+    return row?.kind === "claude" && (row.status === "idle" || row.status === "done") ? row : undefined;
+  });
+  return init.pid;
+}
+
+async function bindChat(ctx: SandboxContext, terminalId: string): Promise<string> {
+  const created = await ctx.client.createAgent({
+    provider: "mux-claude",
+    cwd: ctx.workDir,
+    providerOptions: { [MUX_BIND_OPTION]: { terminalId, paneId: terminalId } },
+  });
+  return created.id;
+}
+
 function extractAgentNotices(snapshot: unknown): Array<{ id?: string; title?: string; description?: string }> {
   const rec = snapshot as {
     agent?: { runtimeInfo?: { extra?: unknown }; notices?: Array<{ id?: string; title?: string; description?: string }> };
@@ -352,6 +378,12 @@ interface BackendDriver {
   stopBackend?(ctx: SandboxContext): Promise<void>;
   launchFakeClaudeInPane(ctx: SandboxContext, terminalId: string): Promise<void>;
   countBackendPanes(ctx: SandboxContext): Promise<number>;
+  /** Whether programs in panes keep running while the backend server restarts. */
+  readonly agentsSurviveRestart: boolean;
+  /** Restart the backend server and return once pane `terminalId` exists again. */
+  restartBackend(ctx: SandboxContext, terminalId: string): Promise<void>;
+  /** Throws unless a bare `claude` typed into a new pane runs the sandbox fake (never a real host CLI). */
+  assertNewPanesResolveFakeClaude?(ctx: SandboxContext): Promise<void>;
 }
 
 interface SandboxContext {
@@ -388,6 +420,23 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
     let activePid = 0;
     let clearedAgentId = "";
     let newAgentId = "";
+    const intentionalWriteWindows: Array<{
+      agentId: string;
+      startMs: number;
+      endMs: number;
+      allowSuspended?: boolean;
+    }> = [];
+    const daemonLogGateOptions: DaemonLogGateOptions = {
+      allowlist: [
+        createScopedAgentWriteRefusalAllowlistEntry({
+          id: "intentional_frozen_chat_write",
+          getWindows: () => intentionalWriteWindows,
+          reason:
+            "Tests 7 and 7c intentionally send a message to a replaced/frozen bound chat (after foreground process replacement or a backend restart) and assert not_written refusal (may land in the brief disconnected-before-freeze window).",
+        }),
+        RUNTIME_PERMISSION_MODE_REFUSAL_ALLOWLIST,
+      ],
+    };
 
     beforeAll(async () => {
       // Short path under `/tmp` keeps macOS Unix socket paths (paseo, tmux, herdr-core holder) under 104 bytes.
@@ -672,7 +721,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
             paseoHome: ctx.paseoHome,
             daemonOutPath: ctx.daemonLog,
           },
-          DAEMON_LOG_GATE_OPTIONS,
+          daemonLogGateOptions,
         );
         if (logViolations.length > 0) problems.push(formatLogViolations(logViolations));
       }
@@ -885,6 +934,40 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         stopListening();
         await sub.release().catch(() => {});
       }
+    }, 60_000);
+
+    it("3b. Stop during a running turn sends one interrupt key, ends the turn without a reply and keeps the chat usable", async () => {
+      const gate = `stop-${driver.backend}`;
+      const heldText = `HOLD:${gate} stopped-turn`;
+      await ctx.client.sendMessage(agentId, heldText, { messageId: `lc-stop-${driver.backend}` });
+      await waitFor("held turn started", () => (existsSync(join(ctx.gateDir, `${gate}.started`)) ? true : undefined));
+      await waitFor("agent running status", async () =>
+        extractAgentStatus(await ctx.client.fetchAgent(agentId)) === "running" ? true : undefined,
+      );
+
+      await ctx.client.cancelAgent(agentId);
+
+      await waitFor("fake-claude interrupted", async () =>
+        (await readEvents(ctx.eventLogPath)).some((e) => e.event === "turn_interrupted") ? true : undefined,
+      );
+      await waitFor("agent idle after Stop", async () =>
+        extractAgentStatus(await ctx.client.fetchAgent(agentId)) === "idle" ? true : undefined,
+      );
+
+      // The next message is a normal turn in the same process.
+      await ctx.client.sendMessage(agentId, "after-stop-turn", { messageId: `lc-after-stop-${driver.backend}` });
+      await waitForReply(ctx, agentId, "after-stop-turn");
+
+      const events = await readEvents(ctx.eventLogPath);
+      const escs = events.filter((e) => e.event === "esc_received");
+      expect(escs).toHaveLength(1);
+      expect(escs[0]).toMatchObject({ pid: activePid, whileWorking: true });
+      for (const text of [heldText, "after-stop-turn"]) {
+        expect(events.filter((e) => e.event === "prompt_received" && e.text === text)).toHaveLength(1);
+      }
+      expect(events.some((e) => e.event === "turn_completed" && e.text === heldText)).toBe(false);
+      const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(agentId));
+      expect(texts.filter((t) => t.text.includes(`echo: ${heldText}`))).toEqual([]);
     }, 60_000);
 
     it("4. marks finishedUnseen after turn completes and clears it via mux.pane.seen (#80 / #130)", async () => {
@@ -1127,11 +1210,20 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
       // Attempting to send on the old bound chat MUST fail/refuse and NEVER write to the replacement process.
       const forbiddenText = "must-never-reach-replacement";
+      const writeWindow = {
+        agentId: newAgentId,
+        startMs: Date.now(),
+        endMs: Date.now(),
+        allowSuspended: true,
+      };
+      intentionalWriteWindows.push(writeWindow);
       let sendError: unknown = null;
       try {
         await ctx.client.sendMessage(newAgentId, forbiddenText, { messageId: "lc-frozen-write" });
       } catch (error) {
         sendError = error;
+      } finally {
+        writeWindow.endMs = Date.now();
       }
 
       // Verify sendMessage was refused and/or the mirrored mux metadata transitioned to `readonly` (frozen).
@@ -1143,11 +1235,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
           /replaced|changed|unavailable|read-only/i.test(`${n.title ?? ""} ${n.description ?? ""}`),
         );
         const lastError = (snap as { agent?: { lastError?: string } } | null)?.agent?.lastError ?? "";
-        const hasReadonlyError = /read-only|replaced|changed|unavailable/i.test(lastError);
+        const hasReadonlyError = /read-only|replaced|changed|unavailable|suspended/i.test(lastError);
         return outcome === "readonly" || hasFreezeNotice || hasReadonlyError || sendError !== null
           ? true
           : undefined;
       });
+      writeWindow.endMs = Date.now();
       // Confirm the bound chat actually entered frozen read-only state (not just a transient send failure).
       await waitFor("mux metadata outcome=readonly", async () => {
         const snap = await ctx.client.fetchAgent(newAgentId);
@@ -1173,8 +1266,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       ).rejects.toThrow();
       expect(await driver.countBackendPanes(ctx)).toBe(panesBefore);
 
-      // Rex is feature-frozen and macOS Rex blocks reset PATH via `/usr/bin/login`; verify real launch argv on tmux & herdr-core.
-      if (driver.backend === "rex") return;
+      await driver.assertNewPanesResolveFakeClaude?.(ctx);
 
       if (driver.backend === "tmux") {
         // Use a non-login `/bin/sh` with `binDir` first on PATH so macOS `/etc/profile` (`path_helper`)
@@ -1241,9 +1333,68 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       }
     }, 60_000);
 
+    it("7c. backend restart: the chat continues if its agent survived, otherwise it is read-only and never writes to the pane's new occupant", async () => {
+      const ws = await ctx.call(muxWorkspaceCreateRpc, {
+        cwd: ctx.workDir,
+        label: `rs-${driver.backend}`,
+        backend: driver.backend,
+      });
+      const paneId = ws.terminalId!;
+      const oldPid = await launchIdleAgent(ctx, driver, paneId);
+      const oldChat = await bindChat(ctx, paneId);
+      await ctx.client.sendMessage(oldChat, "before-restart", { messageId: "lc-before-restart" });
+      await waitForReply(ctx, oldChat, "before-restart");
+      const promptsTo = async (pid: number) =>
+        (await readEvents(ctx.eventLogPath)).filter((e) => e.pid === pid && e.event === "prompt_received").map((e) => e.text);
+
+      await driver.restartBackend(ctx, paneId);
+
+      if (driver.agentsSurviveRestart) {
+        // Until the chat has reconnected, input is refused with nothing written. Each retry needs a new message id: the
+        // Paseo daemon answers a reused one from its own receipts.
+        const retryWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+        intentionalWriteWindows.push(retryWindow);
+        for (let attempt = 1; ; attempt++) {
+          const error = await ctx.client
+            .sendMessage(oldChat, "after-restart", { messageId: `lc-after-restart-${attempt}` })
+            .then(() => null, (err: unknown) => err);
+          retryWindow.endMs = Date.now();
+          if (error === null) break;
+          if (attempt >= 20 || !String(error).includes("Input is suspended until the terminal backend")) throw error;
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+        await waitForReply(ctx, oldChat, "after-restart");
+        expect(await promptsTo(oldPid)).toEqual(["before-restart", "after-restart"]);
+        expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat))).not.toBe("readonly");
+        return;
+      }
+
+      await waitFor("fake-claude exit with its backend", () => (pidAlive(oldPid) ? undefined : true), 10_000);
+      const newPid = await launchIdleAgent(ctx, driver, paneId);
+
+      // Send at once: the old chat may not have noticed the replacement yet.
+      const frozenWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+      intentionalWriteWindows.push(frozenWindow);
+      const refused = await ctx.client
+        .sendMessage(oldChat, "must-never-reach-new-occupant", { messageId: "lc-restart-frozen" })
+        .then(() => false, () => true);
+      frozenWindow.endMs = Date.now();
+      expect(refused).toBe(true);
+      await waitFor("old chat is read-only", async () =>
+        extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat)) === "readonly" ? true : undefined,
+      );
+      frozenWindow.endMs = Date.now();
+
+      // A new chat on the same pane id works, and only its message reached the new process.
+      const newChat = await bindChat(ctx, paneId);
+      await ctx.client.sendMessage(newChat, "after-restart", { messageId: "lc-after-restart" });
+      await waitForReply(ctx, newChat, "after-restart");
+      expect(await promptsTo(newPid)).toEqual(["after-restart"]);
+    }, 120_000);
+
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
-      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, DAEMON_LOG_GATE_OPTIONS);
+      await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, daemonLogGateOptions);
     }, 30_000);
   });
 }
@@ -1252,6 +1403,22 @@ registerBackendLifecycleSuite({
   backend: "tmux",
   suiteName: "agent lifecycle E2E on isolated paseo daemon + real tmux (test:e2e:daemon)",
   runnable: tmuxRunnable,
+  agentsSurviveRestart: false,
+  async restartBackend(ctx, terminalId) {
+    await ctx.tmux(["kill-server"]);
+    // Pane ids start again at %0 on a new server: open windows until the old id is in use again.
+    const rawPane = terminalId.slice("tmux:".length);
+    await waitFor("new tmux server", async () => {
+      await ctx.tmux(["new-session", "-d", "-c", ctx.workDir]);
+      return true;
+    });
+    await waitFor(`tmux pane ${rawPane}`, async () => {
+      const { stdout } = await ctx.tmux(["list-panes", "-a", "-F", "#{pane_id}"]);
+      if (stdout.split("\n").includes(rawPane)) return true;
+      await ctx.tmux(["new-window", "-d", "-c", ctx.workDir]);
+      return undefined;
+    });
+  },
   async launchFakeClaudeInPane(ctx, terminalId) {
     const rawPane = terminalId.slice("tmux:".length);
     await ctx.tmux(["send-keys", "-l", "-t", rawPane, "--", join(ctx.binDir, "claude")]);
@@ -1270,6 +1437,12 @@ registerBackendLifecycleSuite({
   backend: "herdr-core",
   suiteName: "agent lifecycle E2E on isolated paseo daemon + real herdr-core (test:e2e:daemon)",
   runnable: herdrRunnable,
+  agentsSurviveRestart: true,
+  async restartBackend(ctx) {
+    await ctx.recordHcServerPids();
+    await ctx.hc(["server", "restart", "--json"]);
+    await ctx.recordHcServerPids();
+  },
   async startBackend(ctx) {
     const { stdout } = await ctx.hc(["server", "start", "--json"]);
     const started = JSON.parse(stdout) as { pid?: number };
@@ -1331,10 +1504,46 @@ async function listRexBlocks(ctx: SandboxContext): Promise<RexListedBlock[]> {
   return out;
 }
 
+/** Start the sandbox Rex server. It restores the sessions saved by a previous run (Rex's default). */
+async function startRexServer(ctx: SandboxContext): Promise<void> {
+  const sandboxSocket = join(ctx.root, "r", "server.sock");
+  const rcDir = join(ctx.root, "h");
+  const serverEnv: NodeJS.ProcessEnv = {
+    ...ctx.env,
+    PATH: `${ctx.binDir}${delimiter}${ctx.env.PATH ?? ""}`,
+    ZDOTDIR: rcDir,
+    ENV: join(rcDir, ".shrc"),
+  };
+  const out = openSync(join(ctx.root, "rex-server.out"), "a");
+  const server = spawn(
+    REX_BIN,
+    ["server", "run", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
+    { env: serverEnv, cwd: ctx.workDir, stdio: ["ignore", out, out] },
+  );
+  closeSync(out);
+  if (server.pid) ctx.trackedRexPids.add(server.pid);
+  await waitFor("rex server", async () => {
+    const { stdout } = await ctx.rex(["server", "status", "--json"]);
+    const status = JSON.parse(stdout) as { endpoint?: string };
+    if (status.endpoint !== `unix://${sandboxSocket}`) {
+      throw new Error(`rex server listens on ${status.endpoint}, expected the sandbox socket`);
+    }
+    return true;
+  }, 15_000);
+}
+
 registerBackendLifecycleSuite({
   backend: "rex",
   suiteName: "agent lifecycle E2E on isolated paseo daemon + real Rex (test:e2e:daemon)",
   runnable: rexRunnable,
+  agentsSurviveRestart: false,
+  async restartBackend(ctx, terminalId) {
+    await ctx.rex(["server", "stop"]);
+    await waitFor("rex server exit", () => ([...ctx.trackedRexPids].some(pidAlive) ? undefined : true), 10_000);
+    await startRexServer(ctx);
+    const blockId = terminalId.slice("rex:".length);
+    await waitFor("restored Rex block", async () => (await listRexBlocks(ctx)).find((b) => b.blockId === blockId));
+  },
   async startBackend(ctx) {
     // Refuse to start unless the CLI resolves to the sandbox socket (never the user's `/run/user/<uid>/rex`).
     const sandboxSocket = join(ctx.root, "r", "server.sock");
@@ -1346,23 +1555,13 @@ registerBackendLifecycleSuite({
     if (probe.status === 0 || !`${probe.stderr}`.includes(sandboxSocket)) {
       throw new Error(`rex does not resolve to the sandbox socket ${sandboxSocket}: ${probe.stdout}${probe.stderr}`);
     }
-    // The server's env (PATH with the fake `claude`, FAKE_CLAUDE_*, HOME) is what every block shell inherits.
-    const out = openSync(join(ctx.root, "rex-server.out"), "a");
-    const server = spawn(
-      REX_BIN,
-      ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
-      { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
-    );
-    closeSync(out);
-    if (server.pid) ctx.trackedRexPids.add(server.pid);
-    await waitFor("rex server", async () => {
-      const { stdout } = await ctx.rex(["server", "status", "--json"]);
-      const status = JSON.parse(stdout) as { endpoint?: string };
-      if (status.endpoint !== `unix://${sandboxSocket}`) {
-        throw new Error(`rex server listens on ${status.endpoint}, expected the sandbox socket`);
-      }
-      return true;
-    }, 15_000);
+    // Every block shell inherits the server's env (FAKE_CLAUDE_*, HOME, PATH), so `+ New` finds the fake `claude` there
+    // while `binDir` stays off the daemon's own PATH. On macOS `/usr/bin/login` resets HOME and `path_helper` reorders
+    // PATH, so the rc file named by `ZDOTDIR` (zsh) or `ENV` (sh) puts `binDir` first again after the host profiles ran.
+    const rcDir = join(ctx.root, "h");
+    const rcLine = `export PATH=${JSON.stringify(ctx.binDir)}:"$PATH"\n`;
+    for (const rc of [".zshrc", ".shrc"]) await writeFile(join(rcDir, rc), rcLine, "utf8");
+    await startRexServer(ctx);
   },
   async stopBackend(ctx) {
     try {
@@ -1393,5 +1592,25 @@ registerBackendLifecycleSuite({
   },
   async countBackendPanes(ctx) {
     return (await listRexBlocks(ctx)).length;
+  },
+  async assertNewPanesResolveFakeClaude(ctx) {
+    const { stdout } = await ctx.rex(["new", "--cwd", ctx.workDir, "--json"]);
+    const sessionId = (JSON.parse(stdout) as { session_id?: string }).session_id;
+    if (!sessionId) throw new Error(`rex new --json returned no session_id: ${stdout}`);
+    try {
+      const block = await waitFor("Rex probe block", async () => (await listRexBlocks(ctx)).find((b) => b.sessionId === sessionId));
+      const target = ["-s", block.sessionId, "-b", block.blockId];
+      const outFile = join(ctx.root, "claude-path");
+      const probe = `{ command -v claude; echo done; } > ${JSON.stringify(outFile)}`;
+      await ctx.rex(["send", ...target, probe]);
+      await ctx.rex(["send-key", ...target, "enter"]);
+      const resolved = await waitFor("claude path in a new Rex block", async () => {
+        const lines = (await readFile(outFile, "utf8")).split("\n");
+        return lines.includes("done") ? lines[0] : undefined;
+      });
+      expect(resolved, "a new Rex block must run the sandbox fake claude, not a host CLI").toBe(join(ctx.binDir, "claude"));
+    } finally {
+      await ctx.rex(["kill", sessionId]);
+    }
   },
 });

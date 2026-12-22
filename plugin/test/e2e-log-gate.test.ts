@@ -12,13 +12,16 @@ import {
   auditDaemonLogText,
   auditPluginLogs,
   createBrowserLogCollector,
+  createScopedAgentWriteRefusalAllowlistEntry,
   extractSlowRequests,
   formatLogViolations,
+  parseLogTimestampMs,
   summarizeDaemonLogSlowRequests,
   summarizeSlowRequests,
   type ConsoleMessageLike,
   type LogAllowlistEntry,
   type PageLike,
+  type ScopedAgentWriteRefusalWindow,
 } from "./support/e2e-log-gate.js";
 
 function fakePage(): {
@@ -348,6 +351,145 @@ describe("e2e-log-gate (#192)", () => {
       ].join("\n");
 
       expect(auditDaemonLogText(log, "daemon.log", { allowlist })).toEqual([]);
+    });
+
+    it("scopes intentional replacement/frozen write refusals by exact agentId, timestamp window, code=not_written, and allowSuspended", () => {
+      const targetAgentId = "3240a1b1-80ce-49be-af86-0b9d3ab2e1fb";
+      const otherAgentId = "99999999-1111-2222-3333-444444444444";
+      const suspendedMsg =
+        "Input is suspended until the terminal backend and the bound native session are reconciled";
+      const readonlyMsg =
+        "This conversation is read-only; import the current native session separately to continue";
+      const unavailableMsg = "The bound native agent is unavailable; input was not sent";
+
+      const makeStreamFailed = (time: number | string, agentId: string | undefined, message: string, code = "not_written") =>
+        JSON.stringify({
+          level: 50,
+          time,
+          ...(agentId !== undefined ? { agentId } : {}),
+          err: { type: "Error", message, code },
+          msg: "Agent stream failed",
+        });
+      const makeSendFailed = (time: number | string, agentId: string | undefined, message: string) =>
+        JSON.stringify({
+          level: 50,
+          time,
+          ...(agentId !== undefined ? { agentId } : {}),
+          err: { type: "Error", message },
+          context: "Failed to send agent message",
+          msg: `Failed to send agent message for agent ${agentId ?? "unknown"}`,
+        });
+
+      const windows: ScopedAgentWriteRefusalWindow[] = [];
+      const scopedEntry = createScopedAgentWriteRefusalAllowlistEntry({
+        id: "intentional_frozen_chat_write",
+        reason: "Test 6 / 6b scoped write refusal",
+        getWindows: () => windows,
+      });
+
+      // Exact CI run 50570263154 log pair + subsequent session_frozen line.
+      const ciSuspendedPair = [
+        makeStreamFailed(1797733604900, targetAgentId, suspendedMsg, "not_written"),
+        makeSendFailed(1797733604901, targetAgentId, suspendedMsg),
+        JSON.stringify({
+          level: 30,
+          time: 1797733605282,
+          msg: "Plugin output",
+          pluginId: "paseo-mux",
+          stream: "stdout",
+          message: "[paseo-mux:session] level=warn event=session_frozen paneId=tmux:%1 terminalId=tmux:%1 adapter=pi reason=session_changed",
+        }),
+      ].join("\n");
+
+      // 1. Before any window is recorded (Tests 1-5), nothing is allowlisted — fails the gate.
+      expect(auditDaemonLogText(ciSuspendedPair, "daemon.log", { allowlist: [scopedEntry] })).toHaveLength(2);
+      expect(
+        auditDaemonLogText(
+          [makeStreamFailed(1797733601000, targetAgentId, readonlyMsg), makeSendFailed(1797733601001, targetAgentId, readonlyMsg)].join("\n"),
+          "daemon.log",
+          { allowlist: [scopedEntry] },
+        ),
+      ).toHaveLength(2);
+
+      // 2. Record Test 6 window (allowSuspended: true) and Test 6b window (allowSuspended: false).
+      windows.push(
+        { agentId: targetAgentId, startMs: 1797733604850, endMs: 1797733605300, allowSuspended: true },
+        { agentId: otherAgentId, startMs: 1797733610000, endMs: 1797733610200, allowSuspended: false },
+      );
+
+      // Inside Test 6 window: suspended, unavailable, and read-only all pass cleanly.
+      expect(auditDaemonLogText(ciSuspendedPair, "daemon.log", { allowlist: [scopedEntry] })).toEqual([]);
+      expect(
+        auditDaemonLogText(
+          [
+            makeStreamFailed(1797733604900, targetAgentId, unavailableMsg),
+            makeSendFailed(1797733604901, targetAgentId, unavailableMsg),
+            makeStreamFailed(new Date(1797733604950).toISOString(), targetAgentId, readonlyMsg),
+            makeSendFailed(new Date(1797733604951).toISOString(), targetAgentId, readonlyMsg),
+          ].join("\n"),
+          "daemon.log",
+          { allowlist: [scopedEntry] },
+        ),
+      ).toEqual([]);
+
+      // Inside Test 6b window (allowSuspended: false): read-only passes, but suspended STILL FAILS!
+      expect(
+        auditDaemonLogText(
+          [
+            makeStreamFailed(1797733610050, otherAgentId, readonlyMsg),
+            makeSendFailed(1797733610051, otherAgentId, readonlyMsg),
+          ].join("\n"),
+          "daemon.log",
+          { allowlist: [scopedEntry] },
+        ),
+      ).toEqual([]);
+      expect(
+        auditDaemonLogText(
+          [
+            makeStreamFailed(1797733610050, otherAgentId, suspendedMsg),
+            makeSendFailed(1797733610051, otherAgentId, suspendedMsg),
+          ].join("\n"),
+          "daemon.log",
+          { allowlist: [scopedEntry] },
+        ),
+      ).toHaveLength(2);
+
+      // 3. Unexpected occurrences STILL FAIL the gate:
+      const unexpectedCases = [
+        // Same agentId BEFORE Test 6 window (e.g. Test 2 or Test 5).
+        makeStreamFailed(1797733604849, targetAgentId, suspendedMsg),
+        makeSendFailed(1797733604849, targetAgentId, suspendedMsg),
+        // Same agentId AFTER Test 6 window.
+        makeStreamFailed(1797733605301, targetAgentId, suspendedMsg),
+        // Different agentId inside Test 6 window.
+        makeStreamFailed(1797733604900, otherAgentId, suspendedMsg),
+        makeSendFailed(1797733604901, otherAgentId, suspendedMsg),
+        // Non-`not_written` error code on Agent stream failed (must never mask uncertain/partial writes).
+        makeStreamFailed(1797733604900, targetAgentId, suspendedMsg, "delivery_uncertain"),
+        makeStreamFailed(1797733604900, targetAgentId, unavailableMsg, "written_not_submitted"),
+        // Unrelated error message inside Test 6 window.
+        makeStreamFailed(1797733604900, targetAgentId, "Unexpected internal boom"),
+        // Missing agentId or missing/invalid timestamp fails closed.
+        makeStreamFailed(1797733604900, undefined, suspendedMsg),
+        JSON.stringify({
+          level: 50,
+          agentId: targetAgentId,
+          err: { type: "Error", message: suspendedMsg, code: "not_written" },
+          msg: "Agent stream failed",
+        }),
+      ];
+
+      const unexpectedViolations = auditDaemonLogText(unexpectedCases.join("\n"), "daemon.log", {
+        allowlist: [scopedEntry],
+      });
+      expect(unexpectedViolations).toHaveLength(unexpectedCases.length);
+      expect(unexpectedViolations.map((v) => v.lineNumber)).toEqual(
+        unexpectedCases.map((_, idx) => idx + 1),
+      );
+      expect(parseLogTimestampMs(1797733604900)).toBe(1797733604900);
+      expect(parseLogTimestampMs("2026-12-20T03:15:06.319Z")).toBe(Date.parse("2026-12-20T03:15:06.319Z"));
+      expect(parseLogTimestampMs("not-a-timestamp")).toBeNull();
+      expect(parseLogTimestampMs(undefined)).toBeNull();
     });
   });
 

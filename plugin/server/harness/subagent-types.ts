@@ -12,6 +12,8 @@ export interface ParentSubagentSpawn {
   readonly cancelledWithParentTurn?: boolean;
   /** Explicit terminal outcome in the parent transcript, or null while running / async-launched. */
   readonly parentOutcome: SubagentTerminalStatus | null;
+  /** When `parentOutcome` was recorded (ISO timestamp), so a resumed child can tell it from an earlier turn's. */
+  readonly parentOutcomeAt?: string;
   readonly linkedChildId?: string;
 }
 
@@ -26,6 +28,8 @@ export interface DiscoveredSubagent {
   readonly cwd?: string;
   readonly cancelledWithParentTurn?: boolean;
   readonly statusHint?: SubagentTerminalStatus | null;
+  /** When `statusHint` was last written (epoch milliseconds). */
+  readonly statusHintAtMs?: number;
   readonly childAgentId?: string;
 }
 
@@ -50,7 +54,10 @@ export interface SubagentSupport {
   readonly supportsNesting?: boolean;
   discover(ctx: SubagentDiscoveryContext): Promise<readonly DiscoveredSubagent[]>;
   openSubagentTranscript(locator: TranscriptLocator, options?: { pollMs?: number }): TranscriptReader;
-  /** Derive child turn state from explicit evidence; unreadable or unknown MUST return null. */
+  /**
+   * Derive the state of the child's latest turn from explicit evidence; unreadable or unknown MUST return null.
+   * Evidence recorded before that turn belongs to an earlier one and must be ignored.
+   */
   childTurnState(params: {
     discovered: DiscoveredSubagent;
     childSnapshot: TranscriptSnapshot;

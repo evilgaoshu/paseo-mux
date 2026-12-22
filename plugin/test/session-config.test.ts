@@ -315,6 +315,15 @@ it("an uncertain outcome fails the request with code uncertain, then reconciles 
   expect(answers(events, "maybe2")).toHaveLength(1);
 });
 
+it("an outcome the agent itself refused is reported as refused, without claiming the change may have been applied", async () => {
+  const { session, events, live } = await setup();
+  live.configureOverride = { type: "uncertain", message: "Codex rejected the model switch: Model 'x' is unavailable.", refused: true };
+  await session.configure("refused", { model: "fake/plain" });
+  const [answer] = answers(events, "refused");
+  expect(answer).toMatchObject({ type: "request.failed", error: { code: "rejected_by_agent", message: "Codex rejected the model switch: Model 'x' is unavailable." } });
+  expect(JSON.stringify(answer)).not.toContain("may have been applied");
+});
+
 it("answers the request exactly once when the adapter throws or the session closes", async () => {
   const thrown = await setup();
   thrown.adapter.configure = async () => { throw new Error("socket exploded"); };

@@ -43,6 +43,13 @@ export const AgentInfoSchema = z.object({
   state_labels: z.record(z.string(), z.string()).default({}),
   tokens: z.record(z.string(), z.string()).default({}),
   agent_session: agentSessionInfoSchema.nullish(),
+  /** True when a source of `agent_session` could not be read, so a missing or different value proves nothing. */
+  agent_session_unreadable: z.boolean().optional(),
+  /**
+   * True when `agent_status` is `blocked` on the agent's own sign-in report and no input prompt was seen on screen, so
+   * one sample does not prove it is waiting for the user.
+   */
+  blocked_unconfirmed: z.boolean().optional(),
   workspace_id: z.string(),
   tab_id: z.string(),
   pane_id: z.string(),
@@ -226,6 +233,12 @@ export const PaneReadResultSchema = z.object({
   read: z.object({ pane_id: z.string(), text: z.string() }),
 });
 export type PaneReadResult = z.infer<typeof PaneReadResultSchema>;
+
+export const PaneStyledScreenResultSchema = z.object({
+  type: z.literal("pane_styled_screen"),
+  screen: z.string().nullable(),
+});
+export type PaneStyledScreenResult = z.infer<typeof PaneStyledScreenResultSchema>;
 
 export const GuardedWriteModeSchema = z.enum(["atomic", "best-effort"]);
 export type GuardedWriteMode = z.infer<typeof GuardedWriteModeSchema>;

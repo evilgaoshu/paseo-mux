@@ -1,13 +1,14 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
 import { extractCodexUserMessageText } from "./message-text.js";
+import { stripCodexProposedPlanForSummary } from "./plan.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 function extractCodexAssistantExcerpt(content: unknown): string | null {
-  if (typeof content === "string") return cleanSummaryText(content);
+  if (typeof content === "string") return cleanSummaryText(stripCodexProposedPlanForSummary(content));
   if (!Array.isArray(content)) return null;
   const parts: string[] = [];
   for (const block of content) {
@@ -17,11 +18,11 @@ function extractCodexAssistantExcerpt(content: unknown): string | null {
       typeof part.text === "string" &&
       (part.type === "output_text" || part.type === "input_text" || part.type === "text" || part.type === undefined)
     ) {
-      const cleaned = cleanSummaryText(part.text, Number.MAX_SAFE_INTEGER);
-      if (cleaned) parts.push(cleaned);
+      if (part.text) parts.push(part.text);
     }
   }
-  return parts.length > 0 ? cleanSummaryText(parts.join(" ")) : null;
+  if (parts.length === 0) return null;
+  return cleanSummaryText(stripCodexProposedPlanForSummary(parts.join("\n")));
 }
 
 function modelFromContext(payload: Record<string, unknown>): string | null {
@@ -95,7 +96,9 @@ export function foldCodexTranscriptLines(previous: TranscriptSummary, lines: Ite
         next.lastUserAt = laterIso(next.lastUserAt, at);
       } else if (eventType === "agent_message") {
         next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
-        const excerpt = cleanSummaryText(payload.message) ?? cleanSummaryText(payload.text);
+        const excerpt =
+          (typeof payload.message === "string" ? cleanSummaryText(stripCodexProposedPlanForSummary(payload.message)) : null) ??
+          (typeof payload.text === "string" ? cleanSummaryText(stripCodexProposedPlanForSummary(payload.text)) : null);
         if (excerpt) {
           next.lastAssistantExcerpt = excerpt;
           next.lastAssistantExcerptAt = at;

@@ -9,6 +9,8 @@ import {
   type SubscriptionEventEnvelope,
 } from "../backend/types.js";
 import { createLogger } from "../log.js";
+import { isAuthBlockedReport } from "../backend/screen-blocked.js";
+import { HcAuthRechecks } from "./auth-screen.js";
 import { hcMachineOfAddress, toHcPaneId, toHcWorkspaceId } from "./ids.js";
 import { type JsonRpcResponse, mapHcRpcError } from "./transport.js";
 import {
@@ -377,6 +379,12 @@ export class HerdrCoreObserver {
     let retryTimer: NodeJS.Timeout | undefined;
     let wakeRetry: (() => void) | undefined;
     let wakeQueue: (() => void) | null = null;
+    let deliverRecheck: ((addr: string) => void) | null = null;
+    const rechecks = new HcAuthRechecks((addr) => deliverRecheck?.(addr));
+    /** A terminal already reporting a sign-in block when listed: probe it once to learn whether it is downgraded. */
+    const checkListed = (t: HcTerminal) => {
+      if (isAuthBlockedReport(t.status) && t.state !== "finished") rechecks.arm(t.address, t.foreground?.pid ?? null, 0);
+    };
 
     const destroySocket = () => {
       if (activeSocket) {
@@ -390,6 +398,7 @@ export class HerdrCoreObserver {
       closed = true;
       signal?.removeEventListener("abort", close);
       destroySocket();
+      rechecks.dispose();
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = undefined;
@@ -426,14 +435,16 @@ export class HerdrCoreObserver {
 
       try {
         while (!closed) {
-          const queue: Array<{ line?: string; error?: Error }> = [];
+          type Item = { line?: string; error?: Error; recheck?: string };
+          const queue: Item[] = [];
           wakeQueue = null;
-          const pushItem = (item: { line?: string; error?: Error }) => {
+          const pushItem = (item: Item) => {
             queue.push(item);
             wakeQueue?.();
             wakeQueue = null;
           };
-          const nextItem = async (): Promise<{ line?: string; error?: Error } | null> => {
+          deliverRecheck = (recheck) => pushItem({ recheck });
+          const nextItem = async (): Promise<Item | null> => {
             while (queue.length === 0) {
               if (closed) return null;
               await new Promise<void>((resolve) => {
@@ -568,7 +579,9 @@ export class HerdrCoreObserver {
                 if (msg.error) throw mapHcRpcError(msg.error);
                 const snapTerms = (msg.result as { terminals?: HcTerminal[] } | undefined)?.terminals ?? [];
                 for (const t of snapTerms) {
-                  if (t?.address) knownTerminals.set(t.address, t);
+                  if (!t?.address) continue;
+                  knownTerminals.set(t.address, t);
+                  checkListed(t);
                 }
                 subscribed = true;
               }
@@ -584,7 +597,9 @@ export class HerdrCoreObserver {
               if (item.error) throw item.error;
               let msg: JsonRpcResponse;
               try {
-                msg = JSON.parse(item.line!) as JsonRpcResponse;
+                msg = item.recheck
+                  ? { method: "event", params: { type: "recheck", terminal: item.recheck } }
+                  : (JSON.parse(item.line!) as JsonRpcResponse);
               } catch {
                 continue;
               }
@@ -594,15 +609,18 @@ export class HerdrCoreObserver {
                 const snapTerms = (msg.params?.terminals as HcTerminal[] | undefined) ?? [];
                 knownTerminals.clear();
                 lastStatusByAddr.clear();
+                rechecks.clear();
                 for (const t of snapTerms) {
-                  if (t?.address) knownTerminals.set(t.address, t);
+                  if (!t?.address) continue;
+                  knownTerminals.set(t.address, t);
+                  checkListed(t);
                 }
                 yield { event: "observer.resync", data: undefined };
                 continue;
               }
               if (msg.method !== "event" || !msg.params) continue;
 
-              const translated = await self.translateNotification(msg.params, knownTerminals, lastStatusByAddr);
+              const translated = await self.translateNotification(msg.params, knownTerminals, lastStatusByAddr, rechecks);
               for (const ev of translated) {
                 if (closed) return;
                 yield ev;
@@ -610,6 +628,7 @@ export class HerdrCoreObserver {
             }
           } catch (error) {
             destroySocket();
+            rechecks.clear();
             if (closed) return;
             if (!disconnected) {
               disconnected = true;
@@ -634,6 +653,7 @@ export class HerdrCoreObserver {
     params: Record<string, unknown>,
     knownTerminals: Map<string, HcTerminal>,
     lastStatusByAddr: Map<string, AgentStatus>,
+    rechecks: HcAuthRechecks,
   ): Promise<SubscriptionEventEnvelope[]> {
     // Real herdr-core 0.1.x sends `{ seq, terminal: string, type, data: {...} }`; keep `kind`/`event` and
     // top-level field fallbacks for older/synthetic callers.
@@ -662,12 +682,16 @@ export class HerdrCoreObserver {
       (typeof params.address === "string" ? params.address : undefined);
 
     if (!addr) return [];
-    this.snapshots.invalidate();
+    // A re-probe is the plugin's own timer, not news from the daemon: it matters only if the result changed.
+    const recheck = kind === "recheck";
     const prev = knownTerminals.get(addr);
+    if (recheck && !prev) return [];
+    if (!recheck) this.snapshots.invalidate();
 
     if (kind === "finished" || kind === "removed" || kind === "lost") {
       knownTerminals.delete(addr);
       lastStatusByAddr.delete(addr);
+      rechecks.cancel(addr);
       this.addresses.prune(addr);
       const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
       const spaceId = prev?.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -735,6 +759,13 @@ export class HerdrCoreObserver {
     knownTerminals.set(addr, nextTerm);
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
+    // Keep probing while downgraded to `working` (or while that cannot be told); any other result stops the timer.
+    if (mapped.authScreen === "in_progress" || (mapped.authScreen === null && rechecks.has(addr))) {
+      rechecks.arm(addr, nextTerm.foreground?.pid ?? null);
+    } else {
+      rechecks.cancel(addr);
+    }
+    if (recheck && mapped.authScreen === null) return [];
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
     // Track last emitted effective status so hook-first transitions emit `pane.agent_status_changed` when a
     // `herdr-core` event arrives; hook-only transitions without a `herdr-core` socket event are picked up by polling.
@@ -777,6 +808,7 @@ export class HerdrCoreObserver {
       );
     }
 
+    if (recheck && prevStatus !== nextStatus) this.snapshots.invalidate();
     if (kind === "status" || kind === "turn" || prevStatus !== nextStatus) {
       events.push({
         event: "pane.agent_status_changed",

@@ -240,6 +240,61 @@ jobs:
           fi
           test "$SHARDS" = success
 
+  # The real Claude Code CLI against a local fake model API: no login, no tokens. The version is pinned so that an
+  # upstream release never turns an unrelated PR red; the canary and the release gate run the latest version.
+  # To move the pin, change CLAUDE_CODE_VERSION.
+  e2e-real-claude:
+    name: Real Claude Code + fake model e2e (ubuntu-latest)
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: plugin
+    env:
+      PASEO_MUX_E2E_REQUIRED: "1"
+      CLAUDE_CODE_VERSION: "2.1.353"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install tmux
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux && tmux -V
+      - name: Install herdr-core (Linux)
+        run: |
+          HC_VERSION="$(node ../scripts/read-compat.mjs herdrCore.version)"
+          HC_SHA256="$(node ../scripts/read-compat.mjs herdrCore.linuxX64Sha256)"
+          mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
+          curl -fsSL "https://releases.herdr.dev/core/${HC_VERSION}/herdr-core-linux-x86_64.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
+          echo "${HC_SHA256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
+          chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
+          echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
+      - name: Install Rex (Linux)
+        run: |
+          REX_COMMIT="$(node ../scripts/read-compat.mjs rex.commit)"
+          REX_SHA256="$(node ../scripts/read-compat.mjs rex.linuxAmd64Sha256)"
+          mkdir -p "${RUNNER_TEMP}/rex-bin"
+          curl -fsSL "https://blob.superlogical.com/download/rex/stable/${REX_COMMIT}/rex-linux-amd64.tar.gz" -o "${RUNNER_TEMP}/rex.tar.gz"
+          echo "${REX_SHA256}  ${RUNNER_TEMP}/rex.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/rex.tar.gz" -C "${RUNNER_TEMP}/rex-bin" rex
+          chmod +x "${RUNNER_TEMP}/rex-bin/rex"
+          echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
+      - name: Install Paseo CLI
+        run: |
+          PASEO_VERSION="$(node ../scripts/read-compat.mjs paseo.version)"
+          npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
+      - name: Install Claude Code
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && claude --version
+      - run: npm ci
+      - run: npm run test:e2e:fake-model
+
   e2e-frontend:
     name: Real Paseo frontend Playwright e2e (ubuntu-latest)
     needs: [changes]

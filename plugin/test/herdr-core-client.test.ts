@@ -18,6 +18,8 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { HcAuthRechecks } from "../server/herdr-core/auth-screen.js";
+import { HerdrCoreObserver } from "../server/herdr-core/observer.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -26,7 +28,10 @@ import { detectHcAgentKind } from "../server/herdr-core/parse.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { HC_SEND_TIMEOUT_MS, encodeHcFrame, HC_FRAME_KIND, resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
+import { classifyAuthScreen } from "../server/backend/screen-blocked.js";
+import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
+import { loadStaticTuiFixture } from "./support/tui-replay.js";
 
 interface RpcCall {
   id: number | string;
@@ -1182,7 +1187,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
   });
 
-  it("agent.start with pane_id launches in-place via terminal.send + pendingLaunches so launchAgent succeeds without creating a duplicate terminal", async () => {
+  it("agent.start with pane_id launches in-place via framed AUTOMATIC_INPUT (\\x05\\x15<cmd>\\r) + pendingLaunches without terminal.send or duplicate terminal", async () => {
     let pollCount = 0;
     const labelsByAddr: Record<string, Record<string, string>> = {
       t10: { "herdr.space": "repo", "herdr.tab": "main" },
@@ -1224,7 +1229,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         labelsByAddr[addr] = { ...(labelsByAddr[addr] ?? {}), ...(params.labels as Record<string, string>) };
         return { ok: true };
       })
-      .on("terminal.send", () => ({ turn: 0, started: true }));
+      .on("terminal.attach", () => ({ channel: 7, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
@@ -1247,13 +1252,16 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       paneId: "hc:t10",
       cwd: "/repo",
     });
-    // Exactly ONE terminal.run (for workspace.create) — agent.start launched in-place via terminal.send!
+    // Exactly ONE terminal.run (for workspace.create) — agent.start launched in-place via framed AUTOMATIC_INPUT, never terminal.send!
     expect(fake.calls.filter((c) => c.method === "terminal.run")).toHaveLength(1);
-    expect(fake.calls.find((c) => c.method === "terminal.send")?.params).toEqual({
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+    expect(fake.calls.find((c) => c.method === "terminal.attach")?.params).toMatchObject({
       terminal: "t10",
-      text: "claude",
-      force: false,
+      history: 0,
+      resumed: true,
     });
+    const autoFrames = fake.frames.filter((f) => f.channel === 7 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT);
+    expect(autoFrames.map((f) => f.payload.toString("utf8"))).toEqual(["\x05\x15claude\r"]);
     expect(fake.calls.find((c) => c.method === "terminal.label")?.params).toEqual({
       terminal: "t10",
       labels: { "paseo.name": "paseo-test01" },
@@ -1265,7 +1273,7 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
   });
 
-  it("agent.start with pane_id rejects non-shell foreground, spoofed argv0, and null foreground before labeling or sending", async () => {
+  it("agent.start with pane_id rejects non-shell foreground, spoofed argv0, null foreground, and mismatched expected_pid before labeling or sending", async () => {
     let fg: { pid: number; name: string; argv: string[]; cwd: string } | null = {
       pid: 801,
       name: "vim",
@@ -1285,35 +1293,47 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         foreground: fg,
       }))
       .on("terminal.label", () => ({ ok: true }))
-      .on("terminal.send", () => ({ turn: 0, started: true }));
+      .on("terminal.attach", () => ({ channel: 9, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
-    // 1. Non-shell foreground (`vim`) -> rejected with agent_pane_busy, zero terminal.label / terminal.send calls
+    // 1. Non-shell foreground (`vim`) -> rejected with agent_pane_busy, zero terminal.label / terminal.attach calls
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-1", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
     // 2. Spoofed argv0 (`exec -a zsh python3`) -> kernel name is `python3`, rejected
     fg = { pid: 802, name: "python3", argv: ["zsh", "-i"], cwd: "/repo" };
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-2", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
     // 3. Missing foreground (`null`) -> fail-closed, rejected
     fg = null;
     await expect(
       client.request("agent.start", { pane_id: "hc:t20", name: "paseo-3", kind: "claude" }),
     ).rejects.toMatchObject({ code: "agent_pane_busy" });
-    expect(fake.calls.filter((c) => c.method === "terminal.send" || c.method === "terminal.label")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
 
-    // 4. Idle shell (`zsh`) -> allowed
+    // 4. Idle shell (`zsh`) with wrong expected_pid -> rejected with process_changed, zero writes
     fg = { pid: 800, name: "/bin/zsh", argv: ["-zsh"], cwd: "/repo" };
-    const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude" });
+    await expect(
+      client.request("agent.start", { pane_id: "hc:t20", name: "paseo-bad-pid", kind: "claude", expected_pid: 999 }),
+    ).rejects.toMatchObject({ code: "process_changed" });
+    expect(fake.calls.filter((c) => c.method === "terminal.attach" || c.method === "terminal.label")).toHaveLength(0);
+
+    // 5. Idle shell (`zsh`) with matching expected_pid -> allowed, sends raw framed \x05\x15claude\r
+    const started = await client.request("agent.start", { pane_id: "hc:t20", name: "paseo-4", kind: "claude", expected_pid: 800 });
     expect(started).toMatchObject({ type: "agent_started", agent: { pane_id: "hc:t20", name: "paseo-4" } });
-    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+    expect(fake.calls.filter((c) => c.method === "terminal.attach")).toHaveLength(1);
+    expect(
+      fake.frames
+        .filter((f) => f.channel === 9 && f.kind === HC_FRAME_KIND.AUTOMATIC_INPUT)
+        .map((f) => f.payload.toString("utf8")),
+    ).toEqual(["\x05\x15claude\r"]);
   });
 
   it("caps framed stream rxBuf, rejects oversized frame length header before buffering, and caps RPC buffer (#23 A1)", async () => {
@@ -1804,22 +1824,12 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
         }),
       ).toEqual({ type: "accepted" });
 
-      // 2. startAgent (in-pane terminal.send) also uses HC_SEND_TIMEOUT_MS and succeeds after 35s (> 15s).
-      sendDelayMs = 35_000;
-      agentMode = "shell";
-      const startPromise = client.startAgent({ name: "delayed-claude", kind: "claude", paneId: "hc:t6" });
-      await waitForSendCount(2);
-      await vi.advanceTimersByTimeAsync(35_000);
-      const started = AgentStartedResultSchema.parse(await startPromise);
-      expect(started.agent.name).toBe("delayed-claude");
-      expect(started.agent.pane_id).toBe("hc:t6");
-
-      // 3. A stalled terminal.send still times out cleanly past HC_SEND_TIMEOUT_MS (classifying as uncertain).
+      // 2. A stalled terminal.send still times out cleanly past HC_SEND_TIMEOUT_MS (classifying as uncertain).
       sendDelayMs = null;
       agentMode = "claude";
       const stalledPromise = client.agentPrompt({ target: "hc:t6", text: "stalled forever" });
       const stalledErrPromise = stalledPromise.then(() => null, (err: unknown) => err);
-      await waitForSendCount(3);
+      await waitForSendCount(2);
       await vi.advanceTimersByTimeAsync(HC_SEND_TIMEOUT_MS - 1);
       // Still pending just before HC_SEND_TIMEOUT_MS.
       let settledEarly = false;
@@ -2065,7 +2075,7 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
         throw { kind: "not_found", message: "not found" };
       })
       .on("terminal.label", () => ({ ok: true }))
-      .on("terminal.send", () => ({ turn: 1, started: true }));
+      .on("terminal.attach", () => ({ channel: 11, automatic_input: true }));
 
     const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
 
@@ -2551,5 +2561,285 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
     } finally {
       client.dispose();
     }
+  });
+
+  it("classifies OSC 7501 blocked/auth as working while agy shows its Signing in... spinner, while keeping real login menus and read errors blocked", async () => {
+    const signingInScreen = [
+      "     ▄▀▀▄",
+      "    ▀▀▀▀▀▀",
+      "   ▀▀▀▀▀▀▀▀",
+      "  ▄▀▀    ▀▀▄",
+      " ▄▀▀      ▀▀▄",
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣷  Signing in...",
+    ].join("\n");
+    const loginMenuScreen = loadStaticTuiFixture("agy", "login-prompt").screen;
+    const trustPromptScreen = loadStaticTuiFixture("agy", "trust-prompt").screen;
+
+    // Shared helper + tmux classifier parity
+    expect(classifyAuthScreen("agy", signingInScreen)).toBe("in_progress");
+    expect(classifyAuthScreen("agy", loginMenuScreen)).toBe("prompt");
+    expect(classifyAuthScreen("agy", trustPromptScreen)).toBe("prompt");
+    expect(classifyAuthScreen("agy", "Sign in failed")).toBe("unconfirmed");
+    expect(classifyTmuxScreenStatus("agy", signingInScreen)).toEqual({ status: "working", rule: "braille_spinner" });
+    expect(classifyTmuxScreenStatus("agy", loginMenuScreen)).toEqual({ status: "blocked", rule: "selection_menu" });
+
+    let screenMode: "signing_in" | "login_menu" | "error" = "signing_in";
+    const readAddrs: string[] = [];
+
+    fake
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t30") {
+          return {
+            address: "t30",
+            pid: 500,
+            cwd: "/repo",
+            state: "live",
+            turn: 0,
+            reported: true,
+            title: "agy",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+            status: { app: "antigravity", kind: "auth", msg: "Sign in required", state: "blocked" },
+            foreground: { pid: 501, name: "agy", argv: ["agy", "--model", "gemini-4-neon"], cwd: "/repo" },
+          };
+        }
+        if (p.terminal === "t31") {
+          return {
+            address: "t31",
+            pid: 600,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "agy",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb2" },
+            status: { app: "antigravity", kind: "approval", msg: "Approval required", state: "blocked" },
+            foreground: { pid: 601, name: "agy", argv: ["agy"], cwd: "/repo" },
+          };
+        }
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.read", (p) => {
+        readAddrs.push(String(p.terminal));
+        if (screenMode === "error") throw { kind: "internal", message: "read failed" };
+        if (screenMode === "login_menu") return { text: loginMenuScreen, complete: true, how: "screen" };
+        return { text: `\u001b[90m${signingInScreen}\u001b[0m`, complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+    });
+
+    try {
+      // 1. Automatic sign-in verification spinner -> working (not blocked, not interactive_ready).
+      const signingIn = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(signingIn.agent.agent).toBe("agy");
+      expect(signingIn.agent.agent_status).toBe("working");
+      expect(signingIn.agent.interactive_ready).toBe(false);
+      expect(readAddrs).toEqual(["t30"]);
+
+      // 2. Real interactive login menu -> stays blocked.
+      screenMode = "login_menu";
+      const loginPrompt = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(loginPrompt.agent.agent_status).toBe("blocked");
+
+      // 3. Unreadable screen -> fail closed to blocked.
+      screenMode = "error";
+      const readFailed = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(readFailed.agent.agent_status).toBe("blocked");
+
+      // 4. Non-auth blocked (tool approval) -> stays blocked without extra terminal.read RPC.
+      const readsBefore = readAddrs.length;
+      const approval = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t31" }));
+      expect(approval.agent.agent_status).toBe("blocked");
+      expect(readAddrs.length).toBe(readsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
+  const SPINNER = " ⣷  Signing in...";
+  const BANNER = " Welcome to the Antigravity CLI. You are currently not signed in.";
+
+  function authTerm(over: Record<string, unknown> = {}) {
+    return {
+      address: "t40",
+      pid: 700,
+      cwd: "/repo",
+      state: "live",
+      turn: 0,
+      reported: true,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: { app: "antigravity", kind: "auth", msg: "Sign in required", state: "blocked" },
+      foreground: { pid: 701, name: "agy", argv: ["agy"], cwd: "/repo" },
+      ...over,
+    };
+  }
+
+  it("treats only a live spinner as a running sign-in", () => {
+    expect(classifyAuthScreen("agy", `${BANNER}\n${SPINNER}`)).toBe("in_progress");
+    expect(classifyAuthScreen("agy", loadStaticTuiFixture("agy", "login-prompt").screen)).toBe("prompt");
+    for (const screen of [
+      BANNER,
+      `${SPINNER}\n Press Esc to go back`,
+      ` Open https://accounts.example.test/auth to continue\n${SPINNER}`,
+      ` Enter the authorization code shown in your browser\n${SPINNER}`,
+      ` Sign in failed\n${SPINNER}`,
+      ` Retrying\n${SPINNER}`,
+    ]) {
+      expect(classifyAuthScreen("agy", screen), screen).toBe("unconfirmed");
+    }
+  });
+
+  it("marks a sign-in block unconfirmed unless an input menu is on screen", async () => {
+    let screen: string | null = BANNER;
+    fake
+      .on("terminal.get", () => authTerm())
+      .on("terminal.read", () => {
+        if (screen === null) throw { kind: "internal", message: "read failed" };
+        return { text: screen, complete: true, how: "screen" };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const get = async () => AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t40" })).agent;
+    try {
+      expect(await get()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      screen = null;
+      expect(await get()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      screen = loadStaticTuiFixture("agy", "login-prompt").screen;
+      const menu = await get();
+      expect(menu.agent_status).toBe("blocked");
+      expect(menu.blocked_unconfirmed).toBeUndefined();
+      screen = `${BANNER}\n${SPINNER}`;
+      const signingIn = await get();
+      expect(signingIn.agent_status).toBe("working");
+      expect(signingIn.blocked_unconfirmed).toBeUndefined();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  /** A subscription over one sign-in terminal, with a screen the test can change without any daemon event. */
+  async function subscribeToSignIn(initialScreen: string) {
+    const state = { screen: initialScreen as string | null, reads: 0 };
+    fake
+      .on("events.subscribe", () => ({ seq: 1, terminals: [authTerm()] }))
+      .on("terminal.read", () => {
+        state.reads++;
+        if (state.screen === null) throw { kind: "internal", message: "read failed" };
+        return { text: state.screen, complete: true, how: "screen" };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const sub = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "hc:t40" }, { type: "pane.updated" }]);
+    const iter = sub[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+    const statuses: unknown[] = [];
+    const pump = (async () => {
+      for (let next = await iter.next(); !next.done; next = await iter.next()) {
+        const event = next.value as SubscriptionEventEnvelope;
+        if (event.event === "pane.agent_status_changed") statuses.push((event.data as { agent_status: string }).agent_status);
+      }
+    })();
+    const close = async () => {
+      sub.close();
+      await pump;
+      client.dispose();
+    };
+    return { state, statuses, close };
+  }
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("re-probes a downgraded terminal and reports a login menu that brought no daemon event", async () => {
+    const { state, statuses, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    try {
+      await vi.waitFor(() => expect(statuses).toEqual(["working"]), { timeout: 3_000 });
+      // An unreadable screen proves nothing: nothing is emitted and it asks again.
+      const before = state.reads;
+      state.screen = null;
+      await vi.waitFor(() => expect(state.reads).toBeGreaterThan(before), { timeout: 3_000 });
+      await wait(100);
+      expect(statuses).toEqual(["working"]);
+      state.screen = loadStaticTuiFixture("agy", "login-prompt").screen;
+      await vi.waitFor(() => expect(statuses).toEqual(["working", "blocked"]), { timeout: 3_000 });
+      // No longer downgraded: the timer stops.
+      const settled = state.reads;
+      await wait(1_300);
+      expect(state.reads).toBe(settled);
+    } finally {
+      await close();
+    }
+  });
+
+  it("probes a listed login menu once and keeps no timer for it", async () => {
+    const { state, statuses, close } = await subscribeToSignIn(loadStaticTuiFixture("agy", "login-prompt").screen);
+    try {
+      await wait(1_300);
+      expect(state.reads).toBe(1);
+      expect(statuses).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    ["the status changes", { type: "status", data: { status: { app: "antigravity", state: "idle" } } }],
+    ["the agent exits to the shell", { type: "foreground", data: { pid: 700, name: "zsh", argv: ["-zsh"], cwd: "/repo" } }],
+    ["the terminal finishes", { type: "finished", data: {} }],
+  ])("stops re-probing when %s", async (_name, event) => {
+    // Every timer that fires reaches the translator as a `recheck`, whether or not it goes on to read the screen.
+    const observer = HerdrCoreObserver.prototype as unknown as { translateNotification(params: { type?: string }): Promise<unknown> };
+    const translate = vi.spyOn(observer, "translateNotification");
+    const rechecks = () => translate.mock.calls.filter(([params]) => params.type === "recheck").length;
+    const { state, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    try {
+      await vi.waitFor(() => expect(state.reads).toBeGreaterThan(0), { timeout: 3_000 });
+      fake.pushNotification("event", { terminal: "t40", ...event });
+      await wait(200);
+      const settled = rechecks();
+      await wait(1_300);
+      expect(rechecks()).toBe(settled);
+    } finally {
+      await close();
+      translate.mockRestore();
+    }
+  });
+
+  it("bounds the re-probe timers per process and arms none after the subscription closed", () => {
+    vi.useFakeTimers();
+    try {
+      let fired = 0;
+      const timers = new HcAuthRechecks(() => fired++);
+      const run = (pid: number, times: number) => {
+        for (let i = 0; i < times; i++) {
+          timers.arm("t40", pid);
+          timers.arm("t40", pid);
+          vi.advanceTimersByTime(1_000);
+        }
+      };
+      run(701, 100);
+      expect(fired).toBe(60);
+      run(702, 2);
+      expect(fired).toBe(62);
+      timers.arm("t40", 703);
+      timers.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      run(704, 2);
+      expect(fired).toBe(62);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms no timer once its subscription is closed", async () => {
+    const dispose = vi.spyOn(HcAuthRechecks.prototype, "dispose");
+    const { statuses, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    await vi.waitFor(() => expect(statuses).toEqual(["working"]), { timeout: 3_000 });
+    await close();
+    expect(dispose).toHaveBeenCalled();
+    dispose.mockRestore();
   });
 });

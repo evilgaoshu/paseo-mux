@@ -8,11 +8,18 @@ import {
   type HookStatusReadResult,
 } from "../backend/hook-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import {
+  classifyAuthScreen,
+  isAuthBlockedReport,
+  isScreenBlockedCandidateKind,
+  type AuthScreen,
+} from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
 import { blockCallJsonResult, blockCallPwdResult, blockCallTitleResult, enrichLocalProcess } from "./block-call.js";
 import { resolveBlockSessionRef } from "./block-session-ref.js";
+import { captureRexViaFormat } from "./capture.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { rexEventsStateDir } from "./hooks.js";
 import { toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
@@ -96,8 +103,12 @@ export function buildInspectedBlock(
   const paneId = toRexPaneId(block.id);
   const workspaceId = toRexWorkspaceId(block.sessionId);
   const tabId = toRexTabId(block.windowId);
-  const classified =
+  const rawClassified =
     agentKind !== null ? classifyRexProgramStatus(progStatus) : { status: "unknown" as const, rule: "no_agent" };
+  const classified =
+    state.authScreen === "in_progress" && rawClassified.status === "blocked"
+      ? { status: "working" as const, rule: "osc_auth_in_progress" }
+      : rawClassified;
   const fallbackStatus: AgentStatus = classified.status;
   let status: AgentStatus = fallbackStatus;
   let hookOverrode = false;
@@ -200,6 +211,10 @@ export function buildInspectedBlock(
         agent_status: status,
         screen_detection_skipped: Boolean(progStatus?.state),
         agent_session: agentSession,
+        ...(state.sessionUnreadable ? { agent_session_unreadable: true } : {}),
+        ...(status === "blocked" && isAuthBlockedReport(progStatus) && state.authScreen !== "prompt"
+          ? { blocked_unconfirmed: true }
+          : {}),
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
       }
@@ -224,6 +239,17 @@ export function buildInspectedBlock(
 
 /** Consecutive probe failures for which a block's previous state is still reused (marked stale). */
 export const MAX_STALE_PROBE_FAILURES = 3;
+
+/** Screen check for a sign-in `blocked` report; a failed or partial read proves nothing (`"unconfirmed"`). */
+async function probeRexAuthScreen(
+  transport: RexTransport,
+  block: RawRexBlock,
+  agentKind: string,
+  options: RequestOptions,
+): Promise<AuthScreen> {
+  const content = await captureRexViaFormat(transport, block, { format: "text", unwrap: false }, options);
+  return content === null ? "unconfirmed" : classifyAuthScreen(agentKind, stripAnsi(content));
+}
 
 /**
  * Inspect one block. A live inspection (validation and write checks) throws on a failed probe; an overview
@@ -298,7 +324,15 @@ export async function inspectRexBlock(
   }
 
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-  const agentSession = agentKind ? await resolveBlockSessionRef(config, block, agentKind, proc) : null;
+  const authScreen = stale
+    ? prevState?.authScreen
+    : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isAuthBlockedReport(progStatus)
+      ? await probeRexAuthScreen(transport, block, agentKind, options)
+      : undefined;
+  let sessionUnreadable = false;
+  const agentSession = agentKind
+    ? await resolveBlockSessionRef(config, block, agentKind, proc, () => { sessionUnreadable = true; })
+    : null;
   const nextState: RexBlockInspectState = {
     block,
     pwd,
@@ -307,6 +341,8 @@ export async function inspectRexBlock(
     proc,
     agentKind,
     agentSession,
+    authScreen,
+    sessionUnreadable,
     stale,
     consecutiveFailures: failures,
   };

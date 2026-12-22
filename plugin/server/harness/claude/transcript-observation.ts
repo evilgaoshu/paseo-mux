@@ -1,9 +1,11 @@
 import type { NativeTurnEnd } from "../types.js";
+import { claudeEffectiveContextWindow, type ClaudeWindowSettings } from "./context-window.js";
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
   hasToolResultBlocks,
+  isClaudeTaskNotificationEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -13,18 +15,8 @@ export interface ClaudeUsageSummary {
   outputTokens?: number;
   totalCostUsd?: number;
   contextWindowUsedTokens?: number;
+  contextWindowUsedEstimated?: boolean;
   contextWindowMaxTokens?: number;
-}
-
-/**
- * Context window max tokens for Claude Code models (`1M` for `[1m]`/`1m` variants, `200k` for standard Claude models).
- * Returns `undefined` for unknown/custom/proxy models rather than fabricating a 200k limit.
- */
-export function claudeContextWindowMax(model: string | undefined): number | undefined {
-  if (!model) return undefined;
-  if (/\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i.test(model)) return 1_000_000;
-  if (/claude|opus|sonnet|haiku/i.test(model)) return 200_000;
-  return undefined;
 }
 
 function lookupModelContextWindow(
@@ -48,14 +40,18 @@ export interface ClaudeObservation {
   readonly turnState: "idle" | "working" | "unknown";
   readonly lastTurnEnd?: NativeTurnEnd;
   readonly lastTurnEndId?: string;
+  readonly lastSystemTurnStartId?: string;
 }
 
 export interface ClaudeObservationState {
   recordedModel?: string;
+  /** Claude Code version that wrote the latest assistant entry. */
+  cliVersion?: string;
   thinkingLevel?: string | null;
   turnState: "idle" | "working" | "unknown";
   lastTurnEnd?: NativeTurnEnd;
   lastTurnEndId?: string;
+  lastSystemTurnStartId?: string;
   pendingToolIds: Set<string>;
   lastEntryWasRejectedToolResult: boolean;
   totalInput: number;
@@ -63,6 +59,10 @@ export interface ClaudeObservationState {
   totalCacheRead: number;
   sawAnyTokenUsage: boolean;
   latestContextUsed?: number;
+  /** `latestContextUsed` is an estimate made at a compaction, until the next reply reports real usage. */
+  contextUsedEstimated: boolean;
+  /** Context of the session's first request: mostly the system prompt and tool definitions. */
+  firstContextUsed?: number;
   countedMessageIds: Set<string>;
 }
 
@@ -75,8 +75,21 @@ export function createClaudeObservationState(): ClaudeObservationState {
     totalOutput: 0,
     totalCacheRead: 0,
     sawAnyTokenUsage: false,
+    contextUsedEstimated: false,
     countedMessageIds: new Set(),
   };
+}
+
+/**
+ * Context size right after a compaction. Claude Code records no usage until the next reply, and its `postTokens` counts
+ * only the kept messages, so the session's first request stands in for the system prompt and tools. Unknown if either is
+ * missing: the size from before the compaction no longer applies.
+ */
+function contextUsedAfterCompaction(state: ClaudeObservationState, entry: ClaudeEntry): number | undefined {
+  const meta = record(entry.raw.compactMetadata) ?? record(entry.raw.compact_metadata);
+  const postTokens = count(meta?.postTokens ?? meta?.post_tokens);
+  if (!postTokens || state.firstContextUsed === undefined || state.latestContextUsed === undefined) return undefined;
+  return Math.min(postTokens + state.firstContextUsed, state.latestContextUsed);
 }
 
 export function foldClaudeObservation(state: ClaudeObservationState, entries: readonly ClaudeEntry[]): void {
@@ -87,6 +100,12 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
+      } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
+        state.lastSystemTurnStartId = entry.id;
       }
       continue;
     }
@@ -127,6 +146,12 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
+      } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.turnState = "working";
+        state.lastTurnEnd = undefined;
+        state.lastTurnEndId = undefined;
+        state.lastEntryWasRejectedToolResult = false;
+        state.lastSystemTurnStartId = entry.id;
       }
       continue;
     }
@@ -136,6 +161,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       const message = record(entry.raw.message);
       const recordedModel = string(message?.model);
       if (recordedModel) state.recordedModel = recordedModel;
+      state.cliVersion = string(entry.raw.version) ?? state.cliVersion;
 
       const effort = string(entry.raw.effort);
       if (effort) state.thinkingLevel = effort === "off" ? null : effort;
@@ -158,7 +184,11 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         const turnCacheRead = count(rawUsage.cache_read_input_tokens) ?? 0;
         const turnCacheWrite = count(rawUsage.cache_creation_input_tokens) ?? 0;
         const turnContextUsed = turnInput + turnCacheRead + turnCacheWrite;
-        if (turnContextUsed > 0) state.latestContextUsed = turnContextUsed;
+        if (turnContextUsed > 0) {
+          state.latestContextUsed = turnContextUsed;
+          state.contextUsedEstimated = false;
+          state.firstContextUsed ??= turnContextUsed;
+        }
         if (!msgId || !state.countedMessageIds.has(msgId)) {
           if (msgId) state.countedMessageIds.add(msgId);
           state.sawAnyTokenUsage = true;
@@ -204,6 +234,9 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.turnState = "idle";
         state.lastTurnEnd = state.lastTurnEnd ?? "completed";
         state.lastTurnEndId = entry.id;
+      } else if (subtype === "compact_boundary") {
+        state.latestContextUsed = contextUsedAfterCompaction(state, entry);
+        state.contextUsedEstimated = state.latestContextUsed !== undefined;
       } else if (subtype === "api_error") {
         const isTransientRetry =
           entry.raw.isRetry === true ||
@@ -222,13 +255,25 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
   }
 }
 
+export interface ClaudeObservationOptions {
+  readonly fallbackModel?: string;
+  readonly totalCostUsd?: number;
+  readonly modelContextWindows?: ReadonlyMap<string, number>;
+  readonly windowSettings?: ClaudeWindowSettings;
+}
+
 export function claudeObservationFromState(
   state: ClaudeObservationState,
-  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
+  options: ClaudeObservationOptions = {},
 ): ClaudeObservation {
   const model = state.recordedModel ?? options.fallbackModel;
-  const contextWindowMaxTokens =
-    lookupModelContextWindow(model, options.modelContextWindows) ?? claudeContextWindowMax(model);
+  const contextWindowMaxTokens = claudeEffectiveContextWindow({
+    model,
+    cliVersion: state.cliVersion,
+    reportedWindow: lookupModelContextWindow(model, options.modelContextWindows),
+    usedTokens: state.latestContextUsed,
+    settings: options.windowSettings,
+  });
   const usage: ClaudeUsageSummary | undefined =
     state.sawAnyTokenUsage || options.totalCostUsd !== undefined
       ? {
@@ -241,6 +286,7 @@ export function claudeObservationFromState(
             : {}),
           ...(options.totalCostUsd !== undefined ? { totalCostUsd: options.totalCostUsd } : {}),
           ...(state.latestContextUsed !== undefined ? { contextWindowUsedTokens: state.latestContextUsed } : {}),
+          ...(state.contextUsedEstimated ? { contextWindowUsedEstimated: true } : {}),
           ...(state.latestContextUsed !== undefined && contextWindowMaxTokens !== undefined
             ? { contextWindowMaxTokens }
             : {}),
@@ -254,6 +300,7 @@ export function claudeObservationFromState(
     turnState: state.turnState,
     lastTurnEnd: state.lastTurnEnd,
     lastTurnEndId: state.lastTurnEndId,
+    ...(state.lastSystemTurnStartId ? { lastSystemTurnStartId: state.lastSystemTurnStartId } : {}),
   };
 }
 
@@ -262,7 +309,7 @@ export function claudeObservationFromState(
  */
 export function observeClaudeBranch(
   branch: readonly ClaudeEntry[],
-  options: { fallbackModel?: string; totalCostUsd?: number; modelContextWindows?: ReadonlyMap<string, number> } = {},
+  options: ClaudeObservationOptions = {},
 ): ClaudeObservation {
   const state = createClaudeObservationState();
   foldClaudeObservation(state, branch);
@@ -298,7 +345,7 @@ export function findTrailingUnansweredUser(
     const entry = branch[i];
     if (!entry.uuid) return null;
     if (entry.type === "attachment") {
-      if (extractUserPromptText(entry) !== undefined) return null;
+      if (extractUserPromptText(entry) !== undefined || isClaudeTaskNotificationEntry(entry)) return null;
       continue;
     }
     if (entry.type === "user") {
@@ -380,7 +427,8 @@ export function isUnansweredTailUserReplacement(
     if (node.uuid && tu.droppedUuids.has(node.uuid)) continue;
     const nodeParent = node.parentUuid ?? node.logicalParentUuid;
     if (!nodeParent || !descendants.has(nodeParent)) continue;
-    const allowedAttachment = node.type === "attachment" && extractUserPromptText(node) === undefined;
+    const allowedAttachment =
+      node.type === "attachment" && extractUserPromptText(node) === undefined && !isClaudeTaskNotificationEntry(node);
     const allowedMeta = node.type === "user" && node.raw.isMeta === true && !hasToolResultBlocks(node);
     if (!allowedAttachment && !allowedMeta) return false;
     if (node.uuid) descendants.add(node.uuid);

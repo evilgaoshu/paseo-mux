@@ -5,6 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { SessionRefUnreadableError } from "../../backend/agent-probes.js";
 import type { AgentSessionRef } from "../../backend/protocol.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "../process-identity.js";
 import { monotonicNow } from "../../backend/ps-table-cache.js";
@@ -129,7 +130,8 @@ export interface PiCompanionProbe {
  * Read-only PID-bound session discovery through the local Pi input companion.
  * Verifies process identity before and after the handshake so a reused PID or another Pi in the same cwd
  * can never cross-bind. Returns `{ kind: "path", value }` even before Turn 1 creates the JSONL file on disk,
- * or `null` whenever the companion is absent, outdated, non-TUI, running without a persistent file, or unreadable.
+ * or `null` whenever the companion is absent, outdated, non-TUI, or running without a persistent file. Throws
+ * {@link SessionRefUnreadableError} when the companion is there but did not answer.
  */
 export async function discoverPiSessionRef(
   pid: number,
@@ -149,7 +151,7 @@ export async function discoverPiSessionRef(
       { pid, reason: "process_identity_error", errno },
       { key: `pi_miss:${pid}:process_identity_error:${errno}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    throw new SessionRefUnreadableError("companion");
   }
   const handshakeStartedAt = (deps.now ?? monotonicNow)();
   const outcome = await call(pid, "inspect", { models: false }, signal, deps);
@@ -162,6 +164,7 @@ export async function discoverPiSessionRef(
         { key: `pi_miss:${pid}:socket_unavailable:${outcome.kind}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
       );
     }
+    if (isTransientCallFailure(outcome.kind)) throw new SessionRefUnreadableError("companion");
     return null;
   }
   const { reply } = outcome;
@@ -204,7 +207,7 @@ export async function discoverPiSessionRef(
       { pid, reason: "process_identity_error", errno },
       { key: `pi_miss:${pid}:process_identity_error:${errno}`, ...PI_SESSION_REF_LOG_RATE_LIMIT },
     );
-    return null;
+    throw new SessionRefUnreadableError("companion");
   }
   return { kind: "path", value: sessionFile };
 }
@@ -222,11 +225,7 @@ export async function probePiCompanion(
   if (!Number.isSafeInteger(pid) || pid <= 0) return { reachable: false, current: false };
   const outcome = await call(pid, "inspect", { ...(ref ? { ref } : {}), models: false }, signal, deps);
   if (outcome.type !== "reply") {
-    const transientFailure =
-      outcome.kind === "timeout" ||
-      outcome.kind === "io_error" ||
-      outcome.kind === "aborted" ||
-      outcome.kind === "malformed_reply";
+    const transientFailure = isTransientCallFailure(outcome.kind);
     return {
       reachable: false,
       current: false,
@@ -256,6 +255,11 @@ type CallFailureKind =
   | "aborted"
   | "protocol_mismatch"
   | "malformed_reply";
+
+/** The companion is there but this call got no usable answer; another try may succeed. */
+function isTransientCallFailure(kind: CallFailureKind): boolean {
+  return kind === "timeout" || kind === "io_error" || kind === "aborted" || kind === "malformed_reply";
+}
 
 interface RoundTrip {
   wrote: boolean;
@@ -603,11 +607,11 @@ export async function configurePi(pid: number, ref: AgentSessionRef, instanceId:
   }
   if (outcome.reply.type === "configured") {
     try { return { type: "configured", config: parseConfig(outcome.reply) }; }
-    catch { return { type: "uncertain", message: "Pi configuration reply was malformed; the change may have been applied." }; }
+    catch { return { type: "uncertain", message: "Pi configuration reply was malformed." }; }
   }
   const refused = refusal(outcome.reply);
   if (refused) return { type: "rejected", ...refused };
-  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply; the change is uncertain.") };
+  return { type: "uncertain", message: uncertainText(outcome.reply, "Pi input companion returned an unrecognized reply.") };
 }
 
 /** Stop through Pi's own `abort()`, bound to the verified process, generation and session. No terminal key is sent. */

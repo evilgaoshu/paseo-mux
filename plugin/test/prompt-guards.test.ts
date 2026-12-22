@@ -401,6 +401,164 @@ describe("parseInputBox (claude)", () => {
     });
   });
 
+  it("does not misclassify prior slash-command history above the box as completion_menu across commands and sibling CLIs (#503)", () => {
+    const focusNotice =
+      "                  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking";
+
+    // General Claude slash commands in history WITH `⎿` output + bridging status line:
+    // plain text, image+file attachments, pure file attachment, and subsequent `/cmd args` or leading paths all pass.
+    for (const cmd of ["/model", "/clear", "/compact", "/status", "/plan", "/ns:my-cmd"]) {
+      const aboveWithOutput = [`❯ ${cmd}`, "  ⎿ \u00a0Completed command", focusNotice];
+
+      const plainScreen = claudeRuled(["❯\u00a0fix the failing parser test"], ["  ⏵⏵ auto mode on"], aboveWithOutput);
+      expect(verifyPastedInput("claude", plainScreen, "fix the failing parser test"), `${cmd} plain`).toEqual({ ok: true });
+
+      const attachScreen = claudeRuled(
+        ["❯\u00a0[Image #1] [Attached file: /tmp/pmx-workspace/qa-notes.txt]"],
+        ["  ⏵⏵ auto mode on"],
+        aboveWithOutput,
+      );
+      expect(
+        verifyPastedInput("claude", attachScreen, "[Attached file: /tmp/pmx-workspace/qa-notes.txt]", {
+          allowLeadingAttachments: true,
+        }),
+        `${cmd} image+file`,
+      ).toEqual({ ok: true });
+
+      const slashArgsScreen = claudeRuled(["❯\u00a0/model sonnet"], ["  ⏵⏵ auto mode on"], aboveWithOutput);
+      expect(verifyPastedInput("claude", slashArgsScreen, "/model sonnet"), `${cmd} then /model sonnet`).toEqual({
+        ok: true,
+      });
+
+      const leadingPathScreen = claudeRuled(
+        ["❯\u00a0/tmp/paseo-img-1.png summarize this"],
+        ["  ⏵⏵ auto mode on"],
+        aboveWithOutput,
+      );
+      expect(
+        verifyPastedInput("claude", leadingPathScreen, "summarize this", {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: ["/tmp/paseo-img-1.png"],
+        }),
+        `${cmd} then leading path`,
+      ).toEqual({ ok: true });
+
+      // Non-ANSI dynamic placeholder (`herdr-core` pre-send): must stay `unknown` (`boxRecognised: true`), never `completion_menu`.
+      const nonAnsiPlaceholder = claudeRuled(["❯\u00a0run the unit tests"], ["  ⏵⏵ auto mode on"], aboveWithOutput);
+      expect(parseInputBox("claude", nonAnsiPlaceholder), `${cmd} non-ANSI placeholder`).toEqual({
+        kind: "unknown",
+        boxRecognised: true,
+      });
+    }
+
+    // History slash commands WITHOUT `⎿` output (either bridged by status notice or touching top rule directly):
+    // plain text and attachments (`!hasSlashTrigger`) must still submit cleanly.
+    for (const cmd of ["/model", "/clear", "/compact", "/status", "/custom-cmd"]) {
+      const bridgedBare = claudeRuled(["❯\u00a0hello world"], ["  ⏸ manual mode on"], [`❯ ${cmd}`, focusNotice]);
+      expect(verifyPastedInput("claude", bridgedBare, "hello world"), `${cmd} bare bridged`).toEqual({ ok: true });
+
+      const directBare = claudeRuled(
+        ["❯\u00a0[Image #1] [Attached file: /tmp/pmx-workspace/qa-notes.txt]"],
+        ["  ⏸ manual mode on"],
+        [`❯ ${cmd}`],
+      );
+      expect(
+        verifyPastedInput("claude", directBare, "[Attached file: /tmp/pmx-workspace/qa-notes.txt]", {
+          allowLeadingAttachments: true,
+        }),
+        `${cmd} bare direct`,
+      ).toEqual({ ok: true });
+    }
+
+    // Sibling Codex: `› /status` one blank line above an unbordered composer (which skips 1 blank line)
+    // and `› /model` followed by `•` output above a ruled composer.
+    const codexFooter = ["", "  GPT-6.2-Sol default · /tmp/pmx-workspace"];
+    const codexUnborderedHistory = ["› /status", "", "› fix the failing parser test", ...codexFooter].join("\n");
+    expect(verifyPastedInput("codex", codexUnborderedHistory, "fix the failing parser test")).toEqual({ ok: true });
+
+    const codexWithBulletOutput = [
+      "› /model",
+      "• Model changed to gpt-6-luna medium for this session only",
+      RULE,
+      "› /model gpt-6",
+      RULE,
+      "  GPT-6-Luna medium · /tmp/pmx-workspace",
+    ].join("\n");
+    expect(verifyPastedInput("codex", codexWithBulletOutput, "/model gpt-6")).toEqual({ ok: true });
+
+    // Sibling Antigravity (`agy`): `> /model` + `⎿` output bridged by a status line, and bare `> /clear`.
+    const agyBridged = claudeRuled(
+      ["> /model gemini-4-neon-high"],
+      ["  auto · Gemini 4 Neon · high"],
+      ["> /model", "  ⎿  Model set to Gemini 4 Neon (High)", "  auto · Gemini 4 Neon · high"],
+    );
+    expect(verifyPastedInput("agy", agyBridged, "/model gemini-4-neon-high")).toEqual({ ok: true });
+
+    const agyBare = claudeRuled(["> fix the bug"], ["  auto · Gemini 4 Neon · high"], ["> /clear"]);
+    expect(verifyPastedInput("agy", agyBare, "fix the bug")).toEqual({ ok: true });
+
+    // FAIL-CLOSED COUNTEREXAMPLES: real completion menus MUST stay `completion_menu`!
+    // 1. Real single-row cursor-highlighted slash menu above `/keyb` and `/mo`.
+    const singleRowClaude = claudeRuled(
+      ["❯\u00a0/keyb"],
+      ["  ⏸ manual mode on"],
+      ["  ❯ /keybindings                Open your keyboard shortcuts file"],
+    );
+    expect(parseInputBox("claude", singleRowClaude)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/keybindings"],
+      text: "/keyb",
+    });
+    expect(verifyPastedInput("claude", singleRowClaude, "/keyb")).toEqual({ ok: false, reason: "completion_menu" });
+
+    // 2. Bare column-0 custom slash candidate (no `⎿`/`•` output) when box starts with `/`: fail closed!
+    const bareCodexCustomMenu = ["› /my-custom-cmd", "", "› /my-c", ...codexFooter].join("\n");
+    expect(verifyPastedInput("codex", bareCodexCustomMenu, "/my-c")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // 3. Real single-row slash menu stacked directly below `❯ /model` + `⎿` history:
+    //    history row must not suppress detection OR pollute `highlightedSlashCommands`.
+    const historyPlusRealMenu = claudeRuled(
+      ["❯\u00a0/clea"],
+      ["  ⏸ manual mode on"],
+      ["❯ /model", "  ⎿  Set model to Opus 5.5", "  ❯ /clear                      Clear conversation history"],
+    );
+    expect(parseInputBox("claude", historyPlusRealMenu)).toEqual({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/clear"],
+      text: "/clea",
+    });
+    expect(verifyPastedInput("claude", historyPlusRealMenu, "/clea")).toEqual({
+      ok: false,
+      reason: "completion_menu",
+    });
+
+    // 4. Boxed single-row popup and hinted single-row popup above non-slash text stay `completion_menu`.
+    const boxedSingleSlash = [boxed(["> /compact    Compact conversation"]), boxed(["> hello"], ["  auto · Gemini"])].join(
+      "\n",
+    );
+    expect(parseInputBox("agy", boxedSingleSlash)).toMatchObject({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/compact"],
+    });
+
+    const hintedSingleSlash = claudeRuled(
+      ["❯\u00a0hello"],
+      ["  ⏸ manual mode on"],
+      ["  ❯ /compact   Compact conversation", "  ↑/↓ to select"],
+    );
+    expect(parseInputBox("claude", hintedSingleSlash)).toMatchObject({
+      kind: "completion_menu",
+      menuKind: "slash",
+      highlightedSlashCommands: ["/compact"],
+    });
+  });
+
   it("treats black / near-black truecolor text as a real draft, not a muted placeholder", () => {
     expect(parseInputBox("claude", claudeAnsiRuled(["\x1b[39m❯ \x1b[38;2;0;0;0mfix the login bug\x1b[39m"]))).toEqual({
       kind: "draft",

@@ -1,7 +1,9 @@
-import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
+import { createHash } from "node:crypto";
+import type { BackendRequestFn } from "./backend/pane-backend.js";
+import { PaneReadResultSchema, type AgentInfo, type AgentSessionRef } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { PaseoSessionApi } from "./host.js";
-import type { ResetResolvedConfig } from "./launch.js";
+import type { FreshProcessIdentity, ResetResolvedConfig } from "./launch.js";
 
 /**
  * Eager `/clear` / `/new`: Paseo archives the chat and opens a client-only draft that carries `muxOrigin`; the plugin
@@ -22,13 +24,74 @@ const ARCHIVE_WAIT_MS = 5_000;
 const ARCHIVE_POLL_MS = 250;
 /** A Stage 2 restart can return before the backend reports the new session; wait this long for it. */
 const FRESH_REF_WAIT_MS = 10_000;
+/** Pane history covered by the activity fingerprint of a restarted agent that reports no session ref yet. */
+const ACTIVITY_LINES = 200;
+/** A launch may still be painting when it turns ready: sample until two reads in a row match. */
+const SETTLE_POLL_MS = 500;
+const SETTLE_SAMPLES = 10;
 /** Upper bound for the whole background reset (Stage 2 restarts wait up to 30 s for the agent to start). */
 export const PRE_RESET_TIMEOUT_MS = 45_000;
 
 export interface PreResetOutcome {
-  readonly ref: AgentSessionRef;
+  readonly ref: AgentSessionRef | null;
+  readonly freshProcess?: EagerFreshProcess;
   readonly resolvedConfig?: ResetResolvedConfig;
   readonly configureAttempted?: boolean;
+}
+
+/** The restarted process an eager reset left without a session ref, and what its pane showed then. */
+export interface EagerFreshProcess extends FreshProcessIdentity {
+  readonly activity: string;
+  /** The conversation the reset left behind; a late report of it is never taken for the new one. */
+  readonly previousRef: AgentSessionRef | null;
+}
+
+/**
+ * Fingerprint of a pane's status counters and recent output. The counters alone can miss a whole turn (tmux and Rex
+ * derive them from polls), but a conversation held in the terminal does not leave the output as it was. `null` when it
+ * cannot be read (unknown, never "unchanged").
+ */
+export async function readPaneActivity(
+  request: BackendRequestFn,
+  agent: AgentInfo,
+  signal: AbortSignal,
+): Promise<string | null> {
+  try {
+    const params = { pane_id: agent.pane_id, source: "recent" as const, lines: ACTIVITY_LINES, strip_ansi: true };
+    const { read } = PaneReadResultSchema.parse(await request("pane.read", params, { signal }));
+    const output = read.text.split("\n").map((line) => line.trimEnd()).join("\n").trim();
+    if (!output) return null;
+    const digest = createHash("sha256").update(output).digest("hex");
+    return JSON.stringify([agent.state_change_seq, agent.completion_seq ?? null, digest]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Baseline of a restarted pane once it holds still, with the session ref it reports by then. `null` when it never does
+ * or cannot be read.
+ */
+export async function settleFreshPane(
+  deps: {
+    listAgents: (signal?: AbortSignal, terminalId?: string) => Promise<AgentInfo[]>;
+    request: BackendRequestFn;
+  },
+  pane: { terminalId: string; paneId: string },
+  signal: AbortSignal,
+): Promise<{ ref: AgentSessionRef | null; activity: string } | null> {
+  let previous: string | null = null;
+  for (let sample = 0; sample < SETTLE_SAMPLES; sample++) {
+    if (sample > 0) await sleep(SETTLE_POLL_MS, signal);
+    if (signal.aborted) return null;
+    const agent = (await deps.listAgents(signal, pane.terminalId).catch(() => [])).find(
+      (candidate) => candidate.terminal_id === pane.terminalId && candidate.pane_id === pane.paneId,
+    );
+    const activity = agent ? await readPaneActivity(deps.request, agent, signal) : null;
+    if (agent && activity !== null && activity === previous) return { ref: sessionRefOf(agent), activity };
+    previous = activity;
+  }
+  return null;
 }
 
 export interface PreReset {

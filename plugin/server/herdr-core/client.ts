@@ -10,6 +10,7 @@ import {
   type PaneBackend,
   type SendKeysOptions,
   type SendTextOptions,
+  type StartAgentParams,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
@@ -36,6 +37,7 @@ import type {
   PaneProcessIdentityResult,
   PaneProcessInfoResult,
   PaneReadResult,
+  PaneStyledScreenResult,
   PingResult,
   TabCreatedResult,
   TabListResult,
@@ -61,7 +63,9 @@ import {
   type HcTabTarget,
   type HcWorkspaceTarget,
 } from "./ids.js";
-import { DEFAULT_REQUEST_TIMEOUT_MS } from "./transport.js";
+import { renderHcPaint } from "./paint.js";
+import type { HcTerminal } from "./parse.js";
+import { DEFAULT_REQUEST_TIMEOUT_MS, HC_OBSERVE_TIMEOUT_MS } from "./transport.js";
 import { HcAddressState, resolveHerdrCoreConfig, type HerdrCoreClientOptions, type HerdrCoreConfig } from "./core.js";
 import { HerdrCoreRpc } from "./rpc.js";
 import { HerdrCoreSnapshots } from "./snapshot.js";
@@ -150,7 +154,10 @@ export class HerdrCoreClient implements PaneBackend {
       terminalAttach: true,
       // `terminal.read` returns plain text without ANSI styling (#140), so herdr-core keeps its non-ANSI `agent.prompt` path.
       ansiScreenRead: false,
+      // `terminal.attach` with `observe: true` does carry styling: enough to check one suspected suggestion.
+      styledObservation: true,
       nativeInterrupt: true,
+      resetTerminal: false,
       // Local `herdr-core` persists OSC 7577 resume records to `terminals.json`; remote panes have no RPC resume channel.
       liveSessionRef: paneId ? !isRemoteHcAddress(paneId) : true,
       requireRecognisedInputBox: true,
@@ -340,6 +347,23 @@ export class HerdrCoreClient implements PaneBackend {
     return this.agents.readPane(paneId, params, options);
   }
 
+  /** Remote panes (`hc:box/t7`) are observed through the same local connection, addressed as `box/t7`. */
+  async observeStyledScreen(paneId: string, options: RequestOptions = {}): Promise<PaneStyledScreenResult> {
+    const unknown: PaneStyledScreenResult = { type: "pane_styled_screen", screen: null };
+    const addr = parseHcPaneId(paneId);
+    if (!addr) return unknown;
+    try {
+      const params = { terminal: addr };
+      const term = (await this.rpc.rpcCall("terminal.get", params, HC_OBSERVE_TIMEOUT_MS, options.signal)) as HcTerminal;
+      const { cols, rows } = term ?? {};
+      if (!cols || !rows) return unknown;
+      const paint = await this.rpc.observeFirstPaint(addr, { cols, rows }, HC_OBSERVE_TIMEOUT_MS, options.signal);
+      return paint === null ? unknown : { type: "pane_styled_screen", screen: renderHcPaint(paint) };
+    } catch {
+      return unknown;
+    }
+  }
+
   paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     return this.agents.paneSendKeys(paneId, keys, options);
   }
@@ -374,15 +398,7 @@ export class HerdrCoreClient implements PaneBackend {
   }
 
   startAgent(
-    params: {
-      name?: string;
-      kind: string;
-      paneId?: string;
-      workspaceId?: string;
-      tabId?: string;
-      cwd?: string;
-      args?: readonly string[];
-    },
+    params: StartAgentParams,
     options: RequestOptions = {},
   ): Promise<{ type: "agent_started"; agent: AgentInfo }> {
     return this.agents.startAgent(params, options);

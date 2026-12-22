@@ -1,10 +1,22 @@
-import { HORIZONTAL_RULE_RE } from "./approval-anchor.js";
+import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
 
 const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
 const TALL_MENU_NAV_FOOTER_RE = /↑\/↓\s+to\s+navigate\b.*\besc\s+to\s+cancel\b/i;
 const BYPASS_CONFIRM_HEADER_RE = /\brunning in bypass permissions mode\b/i;
 const BYPASS_CONFIRM_OPTION_OR_FOOTER_RE = /\b(?:no,\s*exit|yes,\s*i accept|enter to confirm)\b/i;
+const CLAUDE_TRUST_CURSOR_OPTION_RE = /^❯\s*(?:\d+[.)]\s*)?(?:no,\s*exit|yes,\s*i\s+trust\b)/i;
+/** Top rule for Claude's interactive panels (includes U+2594 `▔` used by Claude Code 2.1.352+ `/model`). */
+const CLAUDE_PICKER_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═▔]{4,}\s*$/;
+const CLAUDE_MODEL_HEADER_RE = /^select\s+model$/i;
+const CLAUDE_MODEL_EFFORT_ROW_RE = /\beffort\b.*←\/→\s+to\s+adjust/i;
+const CLAUDE_APPROVAL_ONLY_HINT_RE = /\b(?:tab\s+to\s+amend|enter\s+to\s+confirm)\b/i;
+const CODEX_MODEL_HEADER_RE = /^select\s+model(?:\s+and\s+effort)?$/i;
+const CODEX_EFFORT_HEADER_RE = /^(?:select\s+reasoning\s+level\s+for\s+\S.*|advanced\s+reasoning)$/i;
+const CODEX_MODEL_FOOTER_RE = /^enter\s+select\s*·\s*esc\s+back$/i;
+const CODEX_EFFORT_FOOTER_RE = /^enter\s+default\s*·\s*s\s+session\s*·\s*esc\s+back$/i;
+const CODEX_APPROVAL_ONLY_HINT_RE =
+  /\b(?:press\s+enter\s+to\s+confirm|enter\s+continue|yes,\s*proceed|no,\s*and\s+tell\s+codex)\b/i;
 
 const SCREEN_BLOCKED_KINDS = new Set(["agy", "claude", "codex", "pi"]);
 
@@ -14,6 +26,41 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
     .slice(-count);
+}
+
+function collapseLower(lines: readonly string[]): string {
+  return lines.join(" ").replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * Detect Claude Code 2.1.353+'s workspace-trust dialog ("Trust this folder?").
+ * Scopes to lines below the last horizontal rule in `bottom20Lines` so quoted trust dialogs
+ * above a live composer cannot false-positive, and requires the full conjunction of question,
+ * cursor-selected trust options, and confirmation footer (never bare `enter to confirm · esc to cancel`,
+ * which Claude's interactive pickers share). Whitespace-collapsing tolerates narrow-terminal line wrapping.
+ */
+function isClaudeWorkspaceTrustPrompt(bottom20Lines: readonly string[]): boolean {
+  let lastRuleIdx = -1;
+  for (let i = bottom20Lines.length - 1; i >= 0; i--) {
+    if (HORIZONTAL_RULE_RE.test(bottom20Lines[i]!)) {
+      lastRuleIdx = i;
+      break;
+    }
+  }
+  const region = lastRuleIdx >= 0 ? bottom20Lines.slice(lastRuleIdx + 1) : bottom20Lines;
+  if (region.length < 4) return false;
+  const cursorIdx = region.findIndex((line) => CLAUDE_TRUST_CURSOR_OPTION_RE.test(line));
+  if (cursorIdx < 1) return false;
+  const footerStart = Math.max(cursorIdx + 1, region.length - 3);
+  if (footerStart >= region.length) return false;
+  const footerText = collapseLower(region.slice(footerStart));
+  if (!footerText.includes("enter to confirm") || !footerText.includes("esc to cancel")) {
+    return false;
+  }
+  const beforeCursor = collapseLower(region.slice(0, cursorIdx));
+  if (!beforeCursor.includes("trust this folder?")) return false;
+  const regionText = `${beforeCursor} ${collapseLower(region.slice(cursorIdx))}`;
+  return regionText.includes("no, exit") && regionText.includes("yes, i trust this folder");
 }
 
 /**
@@ -26,6 +73,95 @@ export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean 
     bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
     bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line)).length >= 2
   );
+}
+
+function isClaudeModelPickerScreen(viewportLines: readonly string[]): boolean {
+  let lastRuleIdx = -1;
+  for (let i = viewportLines.length - 1; i >= 0; i--) {
+    if (CLAUDE_PICKER_RULE_RE.test(viewportLines[i]!)) {
+      lastRuleIdx = i;
+      break;
+    }
+  }
+  const region = lastRuleIdx >= 0 ? viewportLines.slice(lastRuleIdx + 1) : viewportLines;
+  if (region.length < 4) return false;
+  if (region.some((line) => APPROVAL_PROMPT_TITLE_RE.test(line) || CLAUDE_APPROVAL_ONLY_HINT_RE.test(line))) {
+    return false;
+  }
+  const lastLineLower = region.at(-1)!.toLowerCase();
+  if (!lastLineLower.includes("esc to cancel")) return false;
+  const footerText = collapseLower(region.slice(-2));
+  const hasModelFooter =
+    footerText.includes("enter to save") &&
+    footerText.includes("esc to cancel") &&
+    (footerText.includes("↑/↓ to navigate") || footerText.includes("s to use this session only"));
+  if (!hasModelFooter) return false;
+  const body = region.slice(0, -1);
+  if (!looksLikeSelectionMenu(body)) return false;
+  const hasModelHeader = body.some((line) => CLAUDE_MODEL_HEADER_RE.test(line));
+  const hasSessionEffortProof =
+    footerText.includes("s to use this session only") && body.some((line) => CLAUDE_MODEL_EFFORT_ROW_RE.test(line));
+  return hasModelHeader || hasSessionEffortProof;
+}
+
+function isCodexModelPickerScreen(viewportLines: readonly string[]): boolean {
+  let lastRuleIdx = -1;
+  for (let i = viewportLines.length - 1; i >= 0; i--) {
+    if (HORIZONTAL_RULE_RE.test(viewportLines[i]!)) {
+      lastRuleIdx = i;
+      break;
+    }
+  }
+  const region = lastRuleIdx >= 0 ? viewportLines.slice(lastRuleIdx + 1) : viewportLines;
+  if (region.length < 4) return false;
+  const lastLine = region.at(-1)!;
+  if (!lastLine.toLowerCase().includes("esc back")) return false;
+  const tail1 = lastLine;
+  const tail2 = collapseLower(region.slice(-2));
+  let footerKind: "model" | "effort" | null = null;
+  let footerLines = 1;
+  if (CODEX_MODEL_FOOTER_RE.test(tail1)) {
+    footerKind = "model";
+  } else if (CODEX_EFFORT_FOOTER_RE.test(tail1)) {
+    footerKind = "effort";
+  } else if (CODEX_MODEL_FOOTER_RE.test(tail2)) {
+    footerKind = "model";
+    footerLines = 2;
+  } else if (CODEX_EFFORT_FOOTER_RE.test(tail2)) {
+    footerKind = "effort";
+    footerLines = 2;
+  }
+  if (footerKind === null) return false;
+
+  const headerRe = footerKind === "model" ? CODEX_MODEL_HEADER_RE : CODEX_EFFORT_HEADER_RE;
+  let headerIdx = -1;
+  for (let i = region.length - footerLines - 1; i >= 0; i--) {
+    if (headerRe.test(region[i]!)) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx < 0) return false;
+  const pickerLines = region.slice(headerIdx);
+  if (pickerLines.some((line) => APPROVAL_PROMPT_TITLE_RE.test(line) || CODEX_APPROVAL_ONLY_HINT_RE.test(line))) {
+    return false;
+  }
+  const body = pickerLines.slice(1, pickerLines.length - footerLines);
+  return looksLikeSelectionMenu(body);
+}
+
+/**
+ * True when `plainScreen` positively proves that the active bottom UI is an interactive `/model`
+ * or reasoning-effort picker (never an approval, workspace-trust, or `AskUserQuestion` dialog).
+ * Shared by `detectScreenBlockedPrompt` (avoid false `"blocked"` cards) and `tmux/detect.ts`
+ * (avoid classifying Claude `/model`'s `esc to cancel` footer as `"working"`).
+ */
+export function isInteractiveModelPickerScreen(kind: string, plainScreen: string): boolean {
+  if (kind !== "claude" && kind !== "codex") return false;
+  const viewportLines = bottomNonEmptyLines(plainScreen, 36);
+  if (viewportLines.length < 4) return false;
+  if (kind === "claude") return isClaudeModelPickerScreen(viewportLines);
+  return isCodexModelPickerScreen(viewportLines);
 }
 
 /** True when `kind` has screen-based blocked-prompt patterns supported by {@link detectScreenBlockedPrompt}. */
@@ -64,6 +200,7 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
       // The trust question sits above a wrapped explanation and the option list, so look further up than bottom8.
       // Never match the bare "Enter to confirm · Esc to cancel" footer: Claude's own pickers share it.
       bottom12.includes("is this a project you created or one you trust?") ||
+      isClaudeWorkspaceTrustPrompt(bottom20Lines) ||
       bottom12.includes("warning: claude code running in bypass permissions mode") ||
       (bottom8.includes("allow once") && bottom8.includes("allow always")) ||
       (bottom8.includes("1. yes") && (bottom8.includes("2. yes") || bottom8.includes("2. no")) && bottom8.includes("esc to cancel"))
@@ -93,6 +230,12 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
     }
   }
 
+  // Interactive `/model` and reasoning-effort pickers are non-blocking terminal panels (handled by Close panel),
+  // not tool/permission approvals; only skip the generic numbered-menu fallback when positively proven.
+  if (isInteractiveModelPickerScreen(kind, plainScreen)) {
+    return null;
+  }
+
   if (looksLikeSelectionMenu(bottom12Lines)) {
     return "selection_menu";
   }
@@ -113,6 +256,34 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   }
 
   return null;
+}
+
+const AUTH_IN_PROGRESS_SPINNER_RE =
+  /^[\u2801-\u28FF◐◓◑◒✢✳✶✻✽]\s+(?:signing\s+in|logging\s+in|authenticating|verifying(?:\s+(?:account|login|session|credentials|sign[- ]?in))?|checking\s+(?:account|login|auth|credentials|session))(?:\.{0,3}|…)?\s*$/i;
+
+/** A sign-in that is not running on its own: a browser or code step to complete, or a failure. */
+const AUTH_NEEDS_USER_RE =
+  /https?:\/\/|\b(?:authorization|verification|one[- ]time|device)\s+code\b|\b(?:enter|paste)\b.*\bcode\b|\bfail(?:ed|ure)?\b|\berror\b|\bretry(?:ing)?\b|\btry\s+again\b|\bexpired\b/i;
+
+/**
+ * What a screen shows while OSC 7501 reports `state: "blocked", kind: "auth"`: `"in_progress"` for an automatic
+ * credential check (e.g. Antigravity's `⣷  Signing in...`), `"prompt"` for a positively recognised input menu
+ * (`Select login method:`), else `"unconfirmed"` (nothing painted yet, or something else).
+ */
+export type AuthScreen = "in_progress" | "prompt" | "unconfirmed";
+
+/** True for an OSC 7501 record saying the agent is blocked on signing in. */
+export function isAuthBlockedReport(report: { state?: string | null; kind?: string | null } | null | undefined): boolean {
+  return report?.state?.trim().toLowerCase() === "blocked" && report.kind?.trim().toLowerCase() === "auth";
+}
+
+export function classifyAuthScreen(kind: string, plainScreen: string): AuthScreen {
+  if (!plainScreen) return "unconfirmed";
+  if (detectScreenBlockedPrompt(kind, plainScreen) !== null) return "prompt";
+  const bottom8Lines = bottomNonEmptyLines(plainScreen, 8);
+  // Only a spinner that is still the last line is live: anything printed below it has superseded it.
+  if (!AUTH_IN_PROGRESS_SPINNER_RE.test(bottom8Lines.at(-1) ?? "")) return "unconfirmed";
+  return bottom8Lines.some((line) => AUTH_NEEDS_USER_RE.test(line)) ? "unconfirmed" : "in_progress";
 }
 
 /**

@@ -107,7 +107,7 @@ export class MuxHarnessSession {
       binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
-      discoveredCommands: [], terminalOverlay: "closed",
+      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -395,8 +395,9 @@ export class MuxHarnessSession {
       this.syncAgentMetadata();
     };
     // A pane-bound session that failed validation (frozen or transiently disconnected) has no validated pane to read yet.
+    const remote = (this.state.paneId !== null && remoteHostOf(this.state.paneId) !== null) || remoteHostOf(this.state.binding.terminalId) !== null;
     const locator = paneBound && !openValidation.validated ? null
-      : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, ...(paneBound ? { pane: this.observation } : {}) });
+      : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, remote, ...(paneBound ? { pane: this.observation } : {}) });
     if (!this.current(generation)) { this.deferred = null; return; }
     const persistedTitleRow = history === "replay" && this.state.binding.importTitle
       ? this.persistedImportTitleRow(this.state.binding.importTitle)
@@ -749,7 +750,10 @@ export class MuxHarnessSession {
     this.persist();
     this.syncAgentMetadata();
     if (newRef === null) return;
-    const locator = await this.adapter.resolveTranscript(newRef, { cwd: this.state.binding.cwd }).catch(() => null);
+    const locator = await this.adapter.resolveTranscript(newRef, {
+      cwd: this.state.binding.cwd,
+      remote: (this.state.paneId !== null && remoteHostOf(this.state.paneId) !== null) || remoteHostOf(this.state.binding.terminalId) !== null,
+    }).catch(() => null);
     if (!locator || !this.current(generation) || this.state.outcome !== "active") return;
     if (!sameRef(this.state.binding.sessionRef, newRef)) return;
     const reader = this.adapter.openTranscript(locator);
@@ -768,10 +772,15 @@ export class MuxHarnessSession {
     this.onSnapshot(null, snap);
   }
 
-  /** Mirror overlay changes into `agent.metadata.mux` and mark overview subscribers dirty. */
+  /** Mirror overlay (and background shell count) changes into `agent.metadata.mux` and mark overview subscribers dirty. */
   onTerminalOverlayChanged(): void {
     this.syncAgentMetadata();
     this.deps.onOverlayChange?.();
+  }
+
+  /** Best-effort wait for any in-flight `agent.metadata.mux` mirror write to settle (never throws or hangs). */
+  flushAgentMetadata(): Promise<void> {
+    return this.metadata.flush({ signal: this.signal });
   }
 
   /** Mirror the binding onto `agent.metadata.mux` (best-effort; see {@link MetadataMirror}). */
@@ -792,6 +801,10 @@ export class MuxHarnessSession {
       canConfigureModel: canConfigureModel(configureParams),
       canConfigureThinking: canConfigureThinking(configureParams),
       terminalOverlay: this.state.outcome === "active" ? this.state.terminalOverlay : "closed",
+      // Only adapters that can read the count report it; a frozen or readonly chat's count is unknown.
+      ...(this.adapter.parseBackgroundShellCount
+        ? { backgroundShellCount: this.state.outcome === "active" ? this.state.backgroundShellCount : null }
+        : {}),
     });
     if (payload) this.metadata.update(payload);
   }

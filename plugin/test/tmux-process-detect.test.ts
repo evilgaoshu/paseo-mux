@@ -193,4 +193,148 @@ describe("tmux process inspection & agent detection", () => {
     expect(t2.state.stateChangeSeq).toBe(2);
     expect(t2.state.completionSeq).toBe(2);
   });
+
+  it("detects Claude Code 2.1.353+ and legacy workspace trust prompts while rejecting false positives (#476)", () => {
+    const newTrustCursorNo = [
+      "────────────────────────────────────────────────────────────────────────",
+      " Trust this folder?",
+      "",
+      " /tmp/pmx-workspace",
+      "",
+      " Files here can run code without asking. Learn more",
+      "",
+      " ❯ No, exit",
+      "   Yes, I trust this folder",
+      "",
+      " enter to confirm · esc to cancel",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", newTrustCursorNo)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+
+    const newTrustCursorYes = newTrustCursorNo.replace(
+      " ❯ No, exit\n   Yes, I trust this folder",
+      "   No, exit\n ❯ Yes, I trust this folder",
+    );
+    expect(classifyTmuxScreenStatus("claude", newTrustCursorYes)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+
+    // Narrow-terminal wrapping (48-col and ultra-narrow wrapped question, path, explanation, option, and footer)
+    const narrowWrapped48 = [
+      "────────────────────────────────────────────────",
+      " Trust this folder?",
+      "",
+      " │ /private/var/folders/p2/long-dir-segment/sub",
+      " │ /another-very-long-workspace-directory-name",
+      "",
+      " Files here can run code without asking.",
+      " Learn more",
+      "",
+      " ❯ No, exit",
+      "   Yes, I trust this folder",
+      "",
+      " enter to confirm · esc to cancel",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", narrowWrapped48)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+
+    const ultraNarrowWrapped = [
+      "────────────────────────────",
+      " Trust this",
+      " folder?",
+      "",
+      " │ /tmp/pmx-workspace",
+      "",
+      " Files here can run code",
+      " without asking. Learn more",
+      "",
+      " ❯ No, exit",
+      "   Yes, I trust",
+      "   this folder",
+      "",
+      " enter to confirm ·",
+      " esc to cancel",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", ultraNarrowWrapped)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+
+    // Legacy 2.1.332 / 2.1.352 and older "Do you trust the files in this folder?" copy remain blocked
+    const oldTrust352 = [
+      "────────────────────────────────────────────────────────────────────────",
+      " Accessing workspace:",
+      "",
+      " /tmp/pmx-workspace",
+      "",
+      " Quick safety check: Is this a project you created or one you trust?",
+      " Files here can run code and change settings without asking. Security guide",
+      "",
+      " ❯ No, exit",
+      "   Yes, I trust this folder",
+      "",
+      " enter to confirm · esc to cancel",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", oldTrust352)).toEqual({
+      status: "blocked",
+      rule: "blocked_prompt",
+    });
+
+    // False positive 1: Bare `enter to confirm · esc to cancel` on a Claude selector/picker must NOT be blocked
+    const claudePicker = [
+      "────────────────────────────────────────────────────────────────────────",
+      " Select output style",
+      "",
+      " ❯ Default",
+      "   Explanatory",
+      "",
+      " enter to confirm · esc to cancel",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", claudePicker)).not.toBe("blocked");
+
+    // False positive 2: Assistant output quoting `Trust this folder?` (even a full trust dialog) above an idle composer
+    const quotedTrustInChat = [
+      "● Claude Code 2.1.353 changed the prompt to:",
+      "  Trust this folder?",
+      "  ❯ No, exit",
+      "    Yes, I trust this folder",
+      "  enter to confirm · esc to cancel",
+      "────────────────────────────────────────────────────────────────────────",
+      "❯ ",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ⏸ manual mode on · ? for shortcuts",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", quotedTrustInChat)).toBe("idle");
+
+    // False positive 3: User draft containing `Trust this folder?` in the composer
+    const draftWithTrustQuestion = [
+      "────────────────────────────────────────────────────────────────────────",
+      "❯ Fix the Trust this folder? detection bug",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ⏸ manual mode on · ? for shortcuts",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", draftWithTrustQuestion)).toBe("idle");
+
+    // False positive 4: Output mentioning `Trust this folder?` + `esc to cancel` without the trust options/confirm footer
+    const workingMentioningTrust = [
+      "● Checking why Trust this folder? appears during startup...",
+      "⠋ Working...",
+      "esc to cancel",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", workingMentioningTrust)).toBe("working");
+
+    // False positive 5: Question + options without the `enter to confirm · esc to cancel` footer
+    const quotedWithoutFooter = [
+      "Trust this folder?",
+      "❯ No, exit",
+      "  Yes, I trust this folder",
+      "? for shortcuts",
+    ].join("\n");
+    expect(detectTmuxScreenStatus("claude", quotedWithoutFooter)).toBe("idle");
+  });
 });

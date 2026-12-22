@@ -794,3 +794,43 @@ describe("launchAgent against the fake backend socket", () => {
     expect(error.message).toContain("boom: unknown flag");
   });
 });
+
+describe("sign-in blocked status the backend could not confirm", () => {
+  const approvals: HarnessAdapter = { ...adapter, snapshotApprovals: async () => "unsupported", resolveApproval: async () => ({}) as never };
+
+  /** `blocked` until `untilMs` after agent.start, then ready; `flag` marks the blocked samples unconfirmed. */
+  function signingIn(untilMs: number, flag: boolean) {
+    const sim = new Sim();
+    sim.on("agent.get", (_p, s) => {
+      const name = s.currentName();
+      const blocked = { agent: KIND, agent_status: "blocked", launch_pending: true, ...(flag ? { blocked_unconfirmed: true } : {}) };
+      return { type: "agent_info", agent: agent({ name, ...(s.t - s.startedAt! < untilMs ? blocked : READY) }) };
+    });
+    const elapsed = () => sim.t - sim.startedAt!;
+    return { sim, elapsed };
+  }
+
+  it.each([
+    ["adapter with approvals", true],
+    ["adapter without approvals", false],
+  ])("waits through a short one (%s)", async (_name, withApprovals) => {
+    const { sim, elapsed } = signingIn(1_000, true);
+    const result = await run(sim, undefined, CWD, {}, withApprovals ? approvals : adapter);
+    expect(result.sessionRef).toEqual({ kind: "id", value: "sess-1" });
+    expect(elapsed()).toBeGreaterThanOrEqual(1_000);
+  });
+
+  it("opens as blocked once it has persisted", async () => {
+    const { sim, elapsed } = signingIn(60_000, true);
+    const result = await run(sim, undefined, CWD, {}, approvals);
+    expect(result.sessionRef).toBeNull();
+    expect(elapsed()).toBeGreaterThanOrEqual(3_000);
+    expect(elapsed()).toBeLessThan(5_000);
+  });
+
+  it("opens a confirmed blocked prompt at once", async () => {
+    const { sim, elapsed } = signingIn(60_000, false);
+    await run(sim, undefined, CWD, {}, approvals);
+    expect(elapsed()).toBeLessThan(1_000);
+  });
+});
