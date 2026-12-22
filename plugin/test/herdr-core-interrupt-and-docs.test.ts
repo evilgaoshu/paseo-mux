@@ -5,10 +5,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { createCompositeBackend } from "../server/backend/composite.js";
+import { DisposeScope } from "../server/backend/dispose-scope.js";
 import { PaneInterruptResultSchema, type AgentInfo } from "../server/backend/protocol.js";
 import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
+import { HcAddressState, resolveHerdrCoreConfig } from "../server/herdr-core/core.js";
+import { HerdrCoreObserver } from "../server/herdr-core/observer.js";
+import { HerdrCoreRpc } from "../server/herdr-core/rpc.js";
+import { HerdrCoreSnapshots } from "../server/herdr-core/snapshot.js";
 import { createRexClient } from "../server/rex/client.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient } from "../server/tmux/client.js";
@@ -100,18 +105,32 @@ class FakeHcServer {
             );
             continue;
           }
+          const writeOk = (result: unknown) => {
+            if (!sock.destroyed) {
+              sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\n");
+            }
+          };
+          const writeErr = (err: unknown) => {
+            if (!sock.destroyed) {
+              const e = err as { kind?: string; message?: string };
+              sock.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  error: { code: -32000, message: e.message ?? "error", data: { kind: e.kind ?? "hc_error" } },
+                }) + "\n",
+              );
+            }
+          };
           try {
             const result = handler(req.params ?? {}, sock);
-            sock.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\n");
+            if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+              (result as PromiseLike<unknown>).then(writeOk, writeErr);
+            } else {
+              writeOk(result);
+            }
           } catch (err) {
-            const e = err as { kind?: string; message?: string };
-            sock.write(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id: req.id,
-                error: { code: -32000, message: e.message ?? "error", data: { kind: e.kind ?? "hc_error" } },
-              }) + "\n",
-            );
+            writeErr(err);
           }
         }
       });
@@ -731,5 +750,135 @@ describe("herdr-core dedicated events.subscribe({ docs: ['mux-app'] }) subscript
     await new Promise((resolve) => setImmediate(resolve));
     expect(fake.calls.filter((c) => c.method === "events.subscribe")).toHaveLength(1);
     expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
+  });
+
+  it("drops a stale doc.get reply when a mux-app doc event advances spacesGeneration mid-fetch (#529)", async () => {
+    const deferred = <T = void>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const spaceDoc = (version: number, name: string) => ({
+      version,
+      value: { spaces: [{ id: "sp1", name, tabs: [{ id: "tb1", name: `Tab-V${version}` }] }] },
+    });
+
+    const fake = await FakeHcServer.create();
+    cleanups.push(() => fake.close());
+
+    const terminals = [
+      { address: "t1", pid: 100, cwd: "/repo", state: "live", turn: 1, labels: { "herdr.space": "sp1", "herdr.tab": "tb1" } },
+    ];
+    const firstDocGetArrived = deferred<void>();
+    const releaseFirstDocGet = deferred<void>();
+    const thirdDocGetArrived = deferred<void>();
+    const releaseThirdDocGet = deferred<void>();
+    let docGetCount = 0;
+
+    fake
+      .on("terminal.list", () => ({ terminals }))
+      .on("events.subscribe", (params) => ({
+        seq: 1,
+        terminals: Array.isArray(params.docs) && params.docs.length > 0 ? [] : terminals,
+      }))
+      .on("doc.get", async () => {
+        docGetCount++;
+        if (docGetCount === 1) {
+          firstDocGetArrived.resolve();
+          await releaseFirstDocGet.promise;
+          return spaceDoc(1, "Stale-V1");
+        }
+        if (docGetCount === 2) return spaceDoc(2, "Fresh-V2");
+        if (docGetCount === 3) {
+          thirdDocGetArrived.resolve();
+          await releaseThirdDocGet.promise;
+          return spaceDoc(3, "Stale-V3");
+        }
+        return spaceDoc(4, "Fresh-V4");
+      });
+
+    let nowMs = 200_000;
+    const config = resolveHerdrCoreConfig({
+      socketPath: fake.socketPath,
+      now: () => nowMs,
+      resolveTty: async () => null,
+      reconnectBaseDelayMs: 20,
+      reconnectMaxDelayMs: 50,
+    });
+    const scope = new DisposeScope();
+    const addresses = new HcAddressState();
+    const rpc = new HerdrCoreRpc({ socketPath: config.socketPath, maxBufferBytes: config.maxBufferBytes, scope });
+    const snapshots = new HerdrCoreSnapshots({ config, rpc, addresses, scope });
+    const observer = new HerdrCoreObserver({ config, scope, snapshots, addresses });
+    snapshots.setEnsureDocSubscription(() => observer.ensureMuxAppDocSubscription());
+    cleanups.push(() => {
+      const err = new BackendError("aborted", "test disposed");
+      scope.dispose(err);
+      rpc.closeConnection(err);
+      observer.dispose();
+      snapshots.invalidateAll();
+      addresses.clear();
+    });
+
+    // Observe dedicated doc subscription activation and doc-event delivery via explicit deferred promises (no sleeps).
+    const docSubActive = deferred<void>();
+    const origSetActive = snapshots.setMuxAppDocSubscriptionActive.bind(snapshots);
+    vi.spyOn(snapshots, "setMuxAppDocSubscriptionActive").mockImplementation((active) => {
+      origSetActive(active);
+      if (active) docSubActive.resolve();
+    });
+    let nextDocEvent = deferred<number | null>();
+    const origDocChanged = snapshots.onMuxAppDocChanged.bind(snapshots);
+    vi.spyOn(snapshots, "onMuxAppDocChanged").mockImplementation((version) => {
+      origDocChanged(version);
+      nextDocEvent.resolve(version);
+    });
+
+    await observer.ensureMuxAppDocSubscription();
+    await docSubActive.promise;
+    expect(fake.docSubs).toHaveLength(1);
+
+    // 1. Hold doc.get #1, deliver a mux-app doc event (advancing spacesGeneration), then release doc.get #1.
+    //    The stale V1 reply must NOT be cached, so the next read issues doc.get #2 and returns V2.
+    const firstRead = snapshots.listWorkspaces();
+    await firstDocGetArrived.promise;
+
+    fake.pushDoc("event", { seq: 2, type: "doc", data: { name: "mux-app", version: 2 } });
+    expect(await nextDocEvent.promise).toBe(2);
+
+    releaseFirstDocGet.resolve();
+    expect((await firstRead).workspaces[0]?.label).toBe("Stale-V1");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(1);
+
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
+
+    // Confirm V2 IS cached when no invalidation raced its fetch.
+    nowMs += 5_000;
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(2);
+
+    // 2. Late out-of-order reply: hold doc.get #3, advance spacesGeneration via doc event, let doc.get #4
+    //    populate V4, then release stale doc.get #3 -> V3 must NOT overwrite the cached V4.
+    nextDocEvent = deferred<number | null>();
+    fake.pushDoc("event", { seq: 3, type: "doc", data: { name: "mux-app", version: 3 } });
+    expect(await nextDocEvent.promise).toBe(3);
+
+    const thirdRead = snapshots.listWorkspaces();
+    await thirdDocGetArrived.promise;
+
+    nextDocEvent = deferred<number | null>();
+    fake.pushDoc("event", { seq: 4, type: "doc", data: { name: "mux-app", version: 4 } });
+    expect(await nextDocEvent.promise).toBe(4);
+
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V4");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(4);
+
+    releaseThirdDocGet.resolve();
+    expect((await thirdRead).workspaces[0]?.label).toBe("Stale-V3");
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V4");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(4);
   });
 });
