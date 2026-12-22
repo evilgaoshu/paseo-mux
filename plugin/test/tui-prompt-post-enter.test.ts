@@ -863,6 +863,282 @@ describe("MuxHarnessSession integration: swallowed Enter emits prompt-uncertain 
       session.close();
     }
   });
+
+  it("defers acceptPending during post-Enter verification so fast transcript watch (Linux inotify) never races an immediate steer", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    const base = makeFakeAdapter(transcript);
+    const tui = createTuiPromptSupport({
+      harness: "claude",
+      label: "Claude Code",
+      nativeKind: base.nativeKinds[0]!,
+      drawnCursor: true,
+      detectPanelMarker: hasClaudePanelMarker,
+      postEnterCheck: { initialDelayMs: 0, pollIntervalMs: 5, windowMs: 25 },
+    });
+    const adapter: HarnessAdapter = {
+      ...base,
+      supportsSteer: true,
+      checkPromptInput: tui.checkPromptInput,
+      submitPrompt: tui.submitPrompt,
+    };
+
+    const paneId = "tmux:%10";
+    let agentStatus: AgentInfo["agent_status"] = "idle";
+    const makeLiveAgent = (): AgentInfo => ({
+      ...makeAgent("claude", paneId),
+      agent: base.nativeKinds[0]!,
+      agent_status: agentStatus,
+      agent_session: { source: `mux:${base.id}`, agent: base.nativeKinds[0]!, kind: "id", value: "fake-session-1" },
+    });
+
+    let pasted = false;
+    let entered = false;
+    let releasePostEnterRead!: () => void;
+    const postEnterReadStarted = new Promise<void>((resolve) => {
+      releasePostEnterRead = resolve;
+    });
+    let resumePostEnterRead!: () => void;
+    const postEnterGate = new Promise<void>((resolve) => {
+      resumePostEnterRead = resolve;
+    });
+    let steerPromptCount = 0;
+
+    const request = mockBackendRequest(async (method) => {
+      if (method === "agent.get") return { type: "agent_info", agent: makeLiveAgent() };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: paneId,
+            foreground_process_group_id: 77,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 77, name: "fake" }],
+          },
+        };
+      }
+      if (method === "pane.send_text") {
+        pasted = true;
+        return { type: "ok" };
+      }
+      if (method === "pane.guarded_send_keys") {
+        entered = true;
+        agentStatus = "working";
+        return { type: "ok", mode: "best-effort" };
+      }
+      if (method === "pane.read") {
+        if (entered) {
+          releasePostEnterRead();
+          await postEnterGate;
+          return { type: "pane_read", read: { pane_id: paneId, text: claudeScreen("❯ ") } };
+        }
+        return {
+          type: "pane_read",
+          read: { pane_id: paneId, text: pasted ? claudeScreen("❯ primary turn") : claudeScreen("❯ ") },
+        };
+      }
+      if (method === "agent.prompt") {
+        steerPromptCount += 1;
+        return { type: "agent_prompted", agent: makeLiveAgent() };
+      }
+      return { type: "ok" };
+    });
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-post-enter-inotify-race", bindingOf(makeLiveAgent(), adapter), {
+      adapter,
+      listAgents: async () => [makeLiveAgent()],
+      request,
+      capabilities: () => ANSI_GUARDED_CAPS,
+      promptSettleMs: 0,
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    const config: ProviderSessionConfig = {
+      cwd: "/work",
+      env: { PASEO_AGENT_ID: "agent-inotify-race" },
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+
+    try {
+      await session.open(config, "skip");
+
+      const primaryPromise = session.prompt({
+        clientMessageId: "msg-primary-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "primary turn" }] },
+      });
+
+      // Wait until Enter has been written and post-Enter verification is paused mid-flight (`state.admitting === true`).
+      await postEnterReadStarted;
+      expect(session.state.admitting).toBe(true);
+
+      // Simulate Linux inotify delivering the new transcript user row while post-Enter verification is still running.
+      transcript.set([
+        { id: "a0", kind: "assistant", text: "Ready" },
+        { id: "u1", kind: "user", text: "primary turn" },
+      ]);
+      await session.live.reconcile();
+
+      // Must correlate clientMessageId immediately without prematurely resolving prompt_result while `admitting === true`.
+      expect(Object.values(session.state.binding.submittedMessages)).toEqual(["msg-primary-1"]);
+      expect(events.some((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-primary-1")).toBe(false);
+      expect(session.state.tracker.isPending).toBe(true);
+
+      // Finish post-Enter verification -> primary prompt settles and releases `state.admitting`.
+      resumePostEnterRead();
+      await primaryPromise;
+
+      expect(session.state.admitting).toBe(false);
+      expect(session.state.tracker.isActive).toBe(true);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-primary-1"),
+      ).toMatchObject({ result: { type: "turn" } });
+
+      // Immediate steer right after primary prompt resolves must succeed (never fail with `already_admitting`).
+      await session.prompt({
+        clientMessageId: "msg-steer-1",
+        delivery: "steer",
+        input: { type: "message", content: [{ type: "text", text: "follow-up steer" }] },
+      });
+
+      expect(steerPromptCount).toBe(1);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-steer-1"),
+      ).toMatchObject({ result: { type: "steer" } });
+    } finally {
+      resumePostEnterRead();
+      session.close();
+    }
+  });
+
+  it("settles an uncertain delivery immediately on reconcile when transcript already linked clientMessageId during admitting", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    const base = makeFakeAdapter(transcript);
+    const tui = createTuiPromptSupport({
+      harness: "claude",
+      label: "Claude Code",
+      nativeKind: base.nativeKinds[0]!,
+      drawnCursor: true,
+      detectPanelMarker: hasClaudePanelMarker,
+      postEnterCheck: FAST_TIMING,
+    });
+    const adapter: HarnessAdapter = {
+      ...base,
+      checkPromptInput: tui.checkPromptInput,
+      submitPrompt: tui.submitPrompt,
+    };
+
+    const paneId = "tmux:%11";
+    const sessionAgent: AgentInfo = {
+      ...makeAgent("claude", paneId),
+      agent: base.nativeKinds[0]!,
+      agent_session: { source: `mux:${base.id}`, agent: base.nativeKinds[0]!, kind: "id", value: "fake-session-1" },
+    };
+
+    let pasted = false;
+    let entered = false;
+    let releaseFirstPostRead!: () => void;
+    const firstPostRead = new Promise<void>((resolve) => {
+      releaseFirstPostRead = resolve;
+    });
+    let resumeFirstPostRead!: () => void;
+    const firstPostGate = new Promise<void>((resolve) => {
+      resumeFirstPostRead = resolve;
+    });
+    let postReads = 0;
+
+    const request = mockBackendRequest(async (method) => {
+      if (method === "agent.get") return { type: "agent_info", agent: sessionAgent };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: paneId,
+            foreground_process_group_id: 77,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 77, name: "fake" }],
+          },
+        };
+      }
+      if (method === "pane.send_text") {
+        pasted = true;
+        return { type: "ok" };
+      }
+      if (method === "pane.guarded_send_keys") {
+        entered = true;
+        return { type: "ok", mode: "best-effort" };
+      }
+      if (method === "pane.read") {
+        if (entered) {
+          postReads += 1;
+          if (postReads === 1) {
+            releaseFirstPostRead();
+            await firstPostGate;
+          }
+          // Screen still shows text so post-Enter check concludes `uncertain`
+          return { type: "pane_read", read: { pane_id: paneId, text: claudeScreen("❯ late-render prompt") } };
+        }
+        return {
+          type: "pane_read",
+          read: { pane_id: paneId, text: pasted ? claudeScreen("❯ late-render prompt") : claudeScreen("❯ ") },
+        };
+      }
+      return { type: "ok" };
+    });
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-post-enter-uncertain-linked", bindingOf(sessionAgent, adapter), {
+      adapter,
+      listAgents: async () => [sessionAgent],
+      request,
+      capabilities: () => ANSI_GUARDED_CAPS,
+      promptSettleMs: 0,
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    const config: ProviderSessionConfig = {
+      cwd: "/work",
+      env: { PASEO_AGENT_ID: "agent-uncertain-linked" },
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+
+    try {
+      await session.open(config, "skip");
+
+      const promptPromise = session.prompt({
+        clientMessageId: "msg-late-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "late-render prompt" }] },
+      });
+
+      await firstPostRead;
+      transcript.set([
+        { id: "a0", kind: "assistant", text: "Ready" },
+        { id: "u1", kind: "user", text: "late-render prompt" },
+      ]);
+      await session.live.reconcile();
+      expect(Object.values(session.state.binding.submittedMessages)).toEqual(["msg-late-1"]);
+
+      resumeFirstPostRead();
+      await promptPromise;
+      await session.live.reconcile();
+
+      // Even though post-Enter check returned uncertain, the linked transcript row settles the turn to active!
+      expect(session.state.tracker.isUncertain).toBe(false);
+      expect(session.state.tracker.isActive).toBe(true);
+    } finally {
+      resumeFirstPostRead();
+      session.close();
+    }
+  });
 });
 
 describe("real shipped adapters wire post-Enter verification", () => {
