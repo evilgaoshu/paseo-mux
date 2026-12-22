@@ -620,7 +620,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ Non-Claude agent (`codex`, `agy`, `pi`): capture `tmux capture-pane -p -t <pane>` and test against per-agent bottom-line rules in `plugin/server/tmux/detect.ts`.
 │
 ├─ Backend is `herdr-core`
-│  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly.
+│  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly. `working` with the message `N shell(s) still running` maps to `idle` (also on Rex): the turn is over and only background commands run.
 │
 ├─ Backend is `Rex` *(Experimental)*
 │  └─ Status comes from OSC 7501 `program_status` (`mapRexProgramStatus`, `plugin/server/rex/parse.ts`). Note: `state === "error"` with a truthy `status.kind` ALSO maps to `"blocked"`.

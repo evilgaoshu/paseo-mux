@@ -1,18 +1,22 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
+import { STALE_WORKING_EXPIRE_MS } from "../server/busy-verdict.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { parseClaudeBackgroundShellCount } from "../server/harness/claude/background-shells.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
+import { classifyHcStatusState, type HcStatus, mapHcStatusState } from "../server/herdr-core/parse.js";
 import type { AgentMetadataPatch, PaseoSessionApi } from "../server/host.js";
+import { classifyRexProgramStatus, mapRexProgramStatus, parseProgramStatusPayload } from "../server/rex/parse-inspect.js";
 import { buildMuxAgentMetadata } from "../server/session-types.js";
 import { MuxHarnessSession } from "../server/session.js";
+import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { MUX_METADATA_KEY, muxAgentMetadataSchema, type MuxAgentMetadata } from "../shared/contracts.js";
 import { backgroundShellText, parseBackgroundShellCount, withBackgroundShells } from "../client/background-shells.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -34,6 +38,23 @@ describe("parseClaudeBackgroundShellCount on real Claude Code 2.1.353 screens", 
 
   it("reads the count when the footer is cut off with an ellipsis after the shell segment", () => {
     expect(parseClaudeBackgroundShellCount(fixture("background-shell-two-narrow"))).toBe(2);
+  });
+
+  it("reads the count below a custom status line of one or several rows", () => {
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-statusline"))).toBe(1);
+    expect(parseClaudeBackgroundShellCount(fixture("background-shell-statusline-rows"))).toBe(2);
+    // Status line text is never taken for the count, and without the mode line the count is unknown.
+    const lookalike = fixture("background-shell-statusline").replace("project main", "x · 7 shells");
+    expect(lookalike).toContain("x · 7 shells");
+    expect(parseClaudeBackgroundShellCount(lookalike)).toBe(1);
+    expect(parseClaudeBackgroundShellCount(lookalike.replace(/^.*manual mode on.*$/m, ""))).toBeNull();
+  });
+
+  it("tmux keeps a composer with a multi-row status line idle when only the status line redraws", () => {
+    for (const name of ["background-shell-statusline", "background-shell-statusline-rows"]) {
+      expect(classifyTmuxScreenStatus("claude", fixture(name), { changedSinceLastSample: true }), name)
+        .toEqual({ status: "idle", rule: "idle_prompt" });
+    }
   });
 
   it("reports 0 only for a recognised footer without a shell segment", () => {
@@ -89,6 +110,37 @@ describe("parseClaudeBackgroundShellCount on real Claude Code 2.1.353 screens", 
   });
 });
 
+describe("herdr-core and Rex `working` reports that only mean background shells", () => {
+  it.each([
+    ["herdr-core", classifyHcStatusState],
+    ["rex", classifyRexProgramStatus],
+  ])("%s: idle only for the exact message", (_name, classify) => {
+    for (const msg of ["1 shell still running", "2 shells still running", " 12 shells still running\n"]) {
+      expect(classify({ state: "working", msg }), msg).toEqual({ status: "idle", rule: "osc_working_shells_only" });
+    }
+    for (const msg of [
+      undefined, "", "Running sleep 300", "Running echo 1 shell still running", "1 shell still running tests",
+      "0 shells still running", "1 shells still running", "shell still running", "1 shell", "1 agent still running",
+      "1 shell still running\nThinking",
+    ]) {
+      expect(classify({ state: "working", msg }), String(msg)).toEqual({ status: "working", rule: "osc_working" });
+    }
+    expect(classify({ state: "blocked", msg: "1 shell still running" }).status).toBe("blocked");
+    expect(classify({ state: "done", msg: "1 shell still running" }).status).toBe("done");
+  });
+
+  it("rex: reads the agent's own record, not the one per background command", () => {
+    // `block call … program_status` of Rex 1.0.1 with Claude Code 2.1.353 (owner and timestamps left out).
+    const command = { id: "bumjge93t", state: "working", app: "claude-code", effective_app: "claude-code", title: "test command" };
+    const status = (own: object, other: object = command) => mapRexProgramStatus(parseProgramStatusPayload([other, own]));
+    expect(status({ state: "working", app: "claude-code", msg: "1 shell still running" })).toBe("idle");
+    // After the next turn Claude reports a plain `done` while the command goes on.
+    expect(status({ state: "done", app: "claude-code" })).toBe("done");
+    expect(status({ state: "working", app: "claude-code" })).toBe("working");
+    expect(status({ state: "done", app: "claude-code" }, { ...command, state: "blocked" })).toBe("blocked");
+  });
+});
+
 describe("client helpers", () => {
   it("appends the count to the Terminal label only when at least one shell runs", () => {
     expect(withBackgroundShells("Terminal", 1)).toBe("Terminal · 1 shell");
@@ -138,8 +190,16 @@ async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string
   const transcript = new FakeTranscript();
   transcript.set([{ id: "u0", kind: "user", text: "init" }, { id: "a0", kind: "assistant", text: "ready" }]);
   const fake = makeFakeAdapter(transcript);
+  let report: HcStatus = { state: "idle" };
+  let clockSkew = 0;
+  const events: ProviderEvent[] = [];
+  const submitted: string[] = [];
   const adapter: HarnessAdapter = {
     ...opts.adapter,
+    submitPrompt: async (_target, text) => {
+      submitted.push(text);
+      return { type: "accepted" };
+    },
     resolveTranscript: async () => ({ path: "/tmp/bg-shells.jsonl", nativeSessionKey: transcript.nativeSessionKey }),
     openTranscript: fake.openTranscript,
     inspectInput: async ({ pid }) => ({ pid, instanceId: `${pid}@start-1` }),
@@ -149,7 +209,7 @@ async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string
   const reads: unknown[] = [];
   const makeAgent = (): AgentInfo => ({
     terminal_id: "hc:t1", pane_id: "hc:t1", agent: opts.kind, name: `${opts.kind}-1`, cwd: "/work", foreground_cwd: "/work",
-    title: null, terminal_title: null, terminal_title_stripped: null, display_agent: opts.kind, agent_status: "idle",
+    title: null, terminal_title: null, terminal_title_stripped: null, display_agent: opts.kind, agent_status: mapHcStatusState(report),
     screen_detection_skipped: false, state_labels: {}, tokens: {},
     agent_session: { source: `herdr:${opts.kind}`, agent: opts.kind, kind: "id", value: "sess-bg-1" },
     workspace_id: "hc:ws:1", tab_id: "hc:tab:1", focused: true, launch_pending: false, interactive_ready: true,
@@ -205,7 +265,8 @@ async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string
         close: () => { closed = true; wake?.(); },
       };
     },
-    emit: () => {},
+    emit: (event) => events.push(event),
+    now: () => Date.now() + clockSkew,
     getPaseo: () => paseo,
     onOverlayChange,
     readProcessInstanceId: async (pid) => `${pid}@start-1`,
@@ -216,7 +277,9 @@ async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string
   await session.live.reconcile();
   await vi.waitFor(() => expect(writes.length).toBeGreaterThanOrEqual(1));
   return {
-    session, writes, reads, onOverlayChange,
+    session, writes, reads, onOverlayChange, transcript, events, submitted,
+    setReport: (next: HcStatus) => { report = next; },
+    skipTime: (ms: number) => { clockSkew += ms; },
     setScreen: (next: string | Error) => { screen = next; },
     lastWrite: () => writes.at(-1),
   };
@@ -271,6 +334,38 @@ describe.each([
     r.setScreen(fixture("approval-bash"));
     await r.session.live.reconcile();
     expect(r.session.state.backgroundShellCount).toBeNull();
+  });
+});
+
+describe("a turn that leaves a background shell running", () => {
+  it("ends once, starts no new turn, mirrors the count, and the next message goes through", async () => {
+    const r = await rig({
+      adapter: claudeAdapter, kind: "claude", screen: fixture("idle"), capabilities: { requireRecognisedInputBox: true },
+    });
+    const turns = () => r.events.flatMap((e) => (e.type === "session.turn" ? [e.state] : []));
+
+    r.setReport({ state: "working", msg: "Running sleep 900" });
+    r.transcript.append({ id: "u1", kind: "user", text: "start it" });
+    await r.session.live.reconcile();
+    expect(turns()).toEqual(["started"]);
+
+    r.transcript.append({ id: "a1", kind: "assistant", text: "started", end: "completed" });
+    r.setReport({ state: "working", msg: "1 shell still running" });
+    r.setScreen(fixture("background-shell-statusline"));
+    await r.session.live.reconcile();
+    expect(turns()).toEqual(["started", "completed"]);
+
+    // Past the time for which a leftover `working` after a turn is ignored.
+    for (let i = 0; i < 3; i++) {
+      r.skipTime(STALE_WORKING_EXPIRE_MS + 1);
+      await r.session.live.reconcile();
+    }
+    expect(turns()).toEqual(["started", "completed"]);
+    expect(r.session.state.tracker.activeTurn).toBeNull();
+    await vi.waitFor(() => expect(r.lastWrite()?.backgroundShellCount).toBe(1));
+
+    await r.session.prompt({ clientMessageId: "m-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "next" }] } });
+    expect(r.submitted).toEqual(["next"]);
   });
 });
 

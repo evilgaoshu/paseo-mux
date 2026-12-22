@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { isShellsOnlyWorkingMsg } from "../backend/osc-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { asNumber, asRecord, asString, parseRexFileUrl } from "./parse.js";
@@ -19,6 +20,7 @@ export interface RexStatusClassification {
   rule:
     | "osc_blocked"
     | "osc_working"
+    | "osc_working_shells_only"
     | "osc_done"
     | "osc_idle"
     | "osc_error_with_kind_blocked"
@@ -32,7 +34,11 @@ export function classifyRexProgramStatus(status: RexProgramStatus | null | undef
   const state = status?.state?.trim().toLowerCase();
   if (!state) return { status: "unknown", rule: "osc_absent" };
   if (state === "blocked") return { status: "blocked", rule: "osc_blocked" };
-  if (state === "working") return { status: "working", rule: "osc_working" };
+  if (state === "working") {
+    return isShellsOnlyWorkingMsg(status?.msg)
+      ? { status: "idle", rule: "osc_working_shells_only" }
+      : { status: "working", rule: "osc_working" };
+  }
   if (state === "done") return { status: "done", rule: "osc_done" };
   if (state === "idle") return { status: "idle", rule: "osc_idle" };
   if (state === "error") {
@@ -51,10 +57,14 @@ export function mapRexProgramStatus(status: RexProgramStatus | null | undefined)
 export function parseProgramStatusPayload(raw: unknown): RexProgramStatus | null {
   if (!raw) return null;
   if (Array.isArray(raw)) {
+    const records = raw.map(asRecord).filter((r): r is Record<string, unknown> => r !== null && Boolean(asString(r.state)));
+    // Records with an `id` are the agent's background commands: they stay `working` after its own report says `done`.
+    const own = records.filter((r) => !asString(r.id));
+    const candidates = own.length > 0 ? own : records;
     const chosen =
-      raw.map(asRecord).find((r) => r && asString(r.state) === "blocked") ??
-      raw.map(asRecord).find((r) => r && asString(r.state) === "working") ??
-      raw.map(asRecord).find((r) => r && asString(r.state));
+      records.find((r) => asString(r.state) === "blocked") ??
+      candidates.find((r) => asString(r.state) === "working") ??
+      candidates[0];
     return chosen ? extractProgramStatusRecord(chosen) : null;
   }
   const obj = asRecord(raw);

@@ -22,6 +22,7 @@ import { HcAuthRechecks } from "../server/herdr-core/auth-screen.js";
 import { HerdrCoreObserver } from "../server/herdr-core/observer.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
+import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { detectHcAgentKind } from "../server/herdr-core/parse.js";
@@ -485,6 +486,45 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       terminal: "t6",
       keys: ["esc", "ctrl+c"],
     });
+  });
+
+  it("treats an agent whose only running work is background shells as idle: prompts go through and it finishes once", async () => {
+    let turn = 5;
+    let t6Status: { app: string; state: string; msg?: string } = { app: "claude-code", state: "working", msg: "Running sleep 300" };
+    const t6Term = () => ({
+      address: "t6", pid: 200, cwd: "/repo", state: "live", turn, reported: true, title: "claude",
+      labels: {}, status: t6Status, foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+    });
+    fake
+      .on("terminal.list", () => ({ terminals: [t6Term()], hidden_finished: 0, machines: [] }))
+      .on("terminal.get", () => t6Term())
+      .on("terminal.send", () => ({ turn, started: true }));
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const store = new FinishedUnseenStore();
+    const observe = async () => {
+      const { agent } = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t6" }));
+      const finished = store.observePane({
+        terminalId: "hc:t6", sessionRef: null, status: agent.agent_status, plain: false,
+        stateChangeSeq: agent.state_change_seq, completionSeq: agent.completion_seq ?? null,
+      });
+      return [agent.agent_status, finished];
+    };
+    const prompt = () => client.request("agent.prompt", { target: "hc:t6", text: "Next", expected_pid: 201 });
+
+    expect(await observe()).toEqual(["working", false]);
+    await expect(prompt()).rejects.toMatchObject({ code: "agent_not_ready" });
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+
+    t6Status = { app: "claude-code", state: "working", msg: "1 shell still running" };
+    expect(await observe()).toEqual(["idle", true]);
+    await prompt();
+    expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(1);
+
+    // herdr-core adds the turn only now, when the shell exits: that is not another finished turn.
+    store.clearTerminal("hc:t6");
+    t6Status = { app: "claude-code", state: "idle" };
+    turn = 6;
+    expect(await observe()).toEqual(["idle", false]);
   });
 
   it("streams live JSON-RPC 2.0 events.subscribe notifications into MuxEvent envelopes and tears down cleanly", async () => {

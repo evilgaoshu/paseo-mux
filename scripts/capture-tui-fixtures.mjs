@@ -1827,7 +1827,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
          * @param {string} trigger
          * @param {number} shells
          * @param {RegExp} waitPattern
-         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string }} [cfg]
+         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string; statusLine?: string }} [cfg]
          * @returns {ScenarioSpec}
          */
         const claudeBackgroundShellScenario = (scenario, description, trigger, shells, waitPattern, cfg = {}) => ({
@@ -1858,7 +1858,14 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             );
             await fsp.writeFile(
               path.join(configDir, "settings.json"),
-              JSON.stringify({ permissions: { allow: ["Bash(sleep:*)"] } }, null, 2),
+              JSON.stringify(
+                {
+                  permissions: { allow: ["Bash(sleep:*)"] },
+                  ...(cfg.statusLine ? { statusLine: { type: "command", command: cfg.statusLine } } : {}),
+                },
+                null,
+                2,
+              ),
             );
             const srv = await startFakeAnthropicMessagesServer({
               [trigger]: Array.from({ length: shells }, (_, i) => ({
@@ -1936,6 +1943,22 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             1,
             /· 1 shell\b/,
             { command: "sleep 3", afterShells: /(?:manual mode on|plan mode on|accept edits on) · (?!\d+ shells?\b)/ },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-statusline",
+            "One background shell with a one-row custom `statusLine`: the status line sits between the composer and the `· 1 shell` mode line (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg",
+            1,
+            /model │ ctx 10%[\s\S]*· 1 shell\b/,
+            { statusLine: "printf 'model │ ctx 10%% │ 5h 20%% │ project main'" },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-statusline-rows",
+            "Two background shells with a three-row custom `statusLine` above the mode line (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "bg2",
+            2,
+            /third row[\s\S]*· 2 shells\b/,
+            { statusLine: "printf 'model │ ctx 10%%\\n5h 20%% · 7d 30%%\\nthird row'" },
           ),
         );
 

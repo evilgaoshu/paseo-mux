@@ -23,7 +23,12 @@ async function seedClaudeConfig(home: string): Promise<void> {
     join(home, ".claude", ".claude.json"),
     JSON.stringify({ hasCompletedOnboarding: true, customApiKeyResponses: { approved: [API_KEY.slice(-20)], rejected: [] } }),
   );
-  await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ model: "sonnet" }));
+  // A two-row status line, as many users have: Claude Code draws it between its input box and the mode line.
+  const statusLine = { type: "command", command: "printf 'model | ctx 10%% | 5h 20%%\\nproject main'" };
+  await writeFile(
+    join(home, ".claude", "settings.json"),
+    JSON.stringify({ model: "sonnet", statusLine, permissions: { allow: ["Bash(sleep:*)"] } }),
+  );
 }
 
 describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with a fake model on %s", (backend) => {
@@ -188,6 +193,23 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await send("after the gap");
       await waitForReply("reply: after the gap");
       expect(api.userTexts().filter((text) => text === "after the gap")).toHaveLength(1);
+    }, 90_000);
+
+    // herdr-core and Rex pass on Claude's own report, which stays `working` until the last background shell exits.
+    it("a background shell is counted, and does not keep the chat running", async () => {
+      await send("bg: sleep 300");
+      await waitFor("the shell count", async () => ((await overviewRow())?.backgroundShellCount === 1 ? true : undefined));
+      await waitForIdle();
+      // Longer than the 5 s for which a leftover `working` after a turn is ignored.
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 1_000));
+        expect([(await snapshot())?.status, (await overviewRow())?.status]).toEqual(["idle", expect.stringMatching(/^(idle|done)$/)]);
+      }
+
+      await send("with a shell running");
+      await waitForReply("reply: with a shell running");
+      expect(api.userTexts().filter((text) => text === "with a shell running")).toHaveLength(1);
+      expect((await overviewRow())?.backgroundShellCount).toBe(1);
     }, 90_000);
   });
 });

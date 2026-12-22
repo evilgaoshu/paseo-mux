@@ -165,15 +165,18 @@ const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
 const COMPOSER_IDLE_FOOTER_RE =
   /(?:\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions)\b|!\s*for shell mode|paste again to expand)/i;
 
+/** Rows below the composer: a custom multi-row `statusLine`, then the mode line. */
+const MAX_COMPOSER_FOOTER_LINES = 6;
+
 /**
- * Extract the 1..3 non-empty footer lines directly below the bottom composer horizontal rule
+ * Extract the 1..6 non-empty footer lines directly below the bottom composer horizontal rule
  * when prompt/rule composer chrome sits immediately above it.
  */
 function findComposerFooterLines(bottomLines: readonly string[]): readonly string[] | null {
   for (let i = bottomLines.length - 1; i >= 0; i--) {
     if (!COMPOSER_RULE_RE.test(bottomLines[i]!)) continue;
     const footerLines = bottomLines.slice(i + 1);
-    if (footerLines.length < 1 || footerLines.length > 3) return null;
+    if (footerLines.length < 1 || footerLines.length > MAX_COMPOSER_FOOTER_LINES) return null;
     const above = bottomLines.slice(Math.max(0, i - 8), i);
     if (!above.some((line) => /^[❯!]\s*/.test(line) || COMPOSER_RULE_RE.test(line))) return null;
     return footerLines;
