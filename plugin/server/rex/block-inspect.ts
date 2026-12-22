@@ -8,8 +8,9 @@ import {
   type HookStatusReadResult,
 } from "../backend/hook-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import { isScreenBlockedCandidateKind, isTransientAuthInProgressScreen } from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
-import type { RequestOptions } from "../backend/types.js";
+import { isAbortedOrRetiredError, type RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
 import { blockCallJsonResult, blockCallPwdResult, blockCallTitleResult, enrichLocalProcess } from "./block-call.js";
 import { resolveBlockSessionRef } from "./block-session-ref.js";
@@ -18,10 +19,13 @@ import { rexEventsStateDir } from "./hooks.js";
 import { toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   asRecord,
+  parseJsonSafe,
+  parseRexFormatPayload,
   rexBlockLabelName,
   type RawRexBlock,
   type RexBlockInspectState,
 } from "./parse.js";
+import { CAPTURE_MAX_BUFFER_BYTES, REX_FORMAT_MAX_BYTES } from "./transport.js";
 import {
   classifyRexProgramStatus,
   extractProgramStatusRecordsMap,
@@ -90,14 +94,19 @@ export function buildInspectedBlock(
   state: RexBlockInspectState,
   startWriteEpoch?: number,
   hookResult?: HookStatusReadResult,
+  options?: { authInProgress?: boolean },
 ): InspectedRexBlock {
   const { config, blocks } = deps;
   const { block, pwd, titleRaw, progStatus, proc, agentKind, agentSession } = state;
   const paneId = toRexPaneId(block.id);
   const workspaceId = toRexWorkspaceId(block.sessionId);
   const tabId = toRexTabId(block.windowId);
-  const classified =
+  const rawClassified =
     agentKind !== null ? classifyRexProgramStatus(progStatus) : { status: "unknown" as const, rule: "no_agent" };
+  const classified =
+    options?.authInProgress && rawClassified.status === "blocked"
+      ? { status: "working" as const, rule: "osc_auth_in_progress" }
+      : rawClassified;
   const fallbackStatus: AgentStatus = classified.status;
   let status: AgentStatus = fallbackStatus;
   let hookOverrode = false;
@@ -226,6 +235,35 @@ export function buildInspectedBlock(
 /** Consecutive probe failures for which a block's previous state is still reused (marked stale). */
 export const MAX_STALE_PROBE_FAILURES = 3;
 
+async function probeRexTransientAuthInProgress(
+  transport: RexTransport,
+  block: RawRexBlock,
+  agentKind: string,
+  options: RequestOptions,
+): Promise<boolean> {
+  try {
+    const { stdout } = await transport.run(
+      [
+        "block",
+        "call",
+        "-s",
+        block.sessionId,
+        "-b",
+        block.id,
+        "format",
+        JSON.stringify({ format: "text", trim: true, max_bytes: REX_FORMAT_MAX_BYTES }),
+      ],
+      { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
+    );
+    const payload = parseRexFormatPayload(parseJsonSafe(stdout));
+    if (!payload?.content) return false;
+    return isTransientAuthInProgressScreen(agentKind, stripAnsi(payload.content));
+  } catch (error) {
+    if (isAbortedOrRetiredError(error)) throw error;
+    return false;
+  }
+}
+
 /**
  * Inspect one block. A live inspection (validation and write checks) throws on a failed probe; an overview
  * inspection reuses the block's previous state, marked stale, for up to {@link MAX_STALE_PROBE_FAILURES} failures,
@@ -299,6 +337,15 @@ export async function inspectRexBlock(
   }
 
   const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+  const authInProgress =
+    agentKind !== null &&
+    !stale &&
+    !proc.foreground_unknown &&
+    isScreenBlockedCandidateKind(agentKind) &&
+    progStatus?.state?.trim().toLowerCase() === "blocked" &&
+    progStatus?.kind?.trim().toLowerCase() === "auth"
+      ? await probeRexTransientAuthInProgress(transport, block, agentKind, options)
+      : false;
   let sessionUnreadable = false;
   const agentSession = agentKind
     ? await resolveBlockSessionRef(config, block, agentKind, proc, () => { sessionUnreadable = true; })
@@ -316,5 +363,5 @@ export async function inspectRexBlock(
     consecutiveFailures: failures,
   };
   const hookResult = await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing);
-  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
+  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult, { authInProgress });
 }

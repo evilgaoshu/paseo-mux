@@ -3538,6 +3538,98 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       client.dispose();
     }
   });
+
+  it("classifies Rex OSC 7501 blocked/auth as working while agy shows its Signing in... spinner, failing closed on login menus or read errors", async () => {
+    const signingInScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣷  Signing in...",
+    ].join("\n");
+    const loginMenuScreen = [
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " Select login method:",
+      " > 1. Continue with Google",
+      "   2. Use enterprise SSO",
+      "   ↑/↓ Navigate · enter Select",
+    ].join("\n");
+    let screenMode: "signing_in" | "login_menu" | "error" = "signing_in";
+    let formatCalls = 0;
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "auth-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["agy", "--model", "gemini-4-neon"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "version") return { stdout: JSON.stringify({ rex_version: "1.0.1" }), stderr: "" };
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "agy" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "agy" }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 9000, name: "bash" },
+                foreground: { pid: 9001, name: "agy", argv0: "agy", argv: ["agy", "--model", "gemini-4-neon"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ app: "antigravity", state: "blocked", kind: "auth", msg: "Sign in required" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "format") {
+            formatCalls++;
+            if (screenMode === "error") throw new Error("format failed");
+            return {
+              stdout: JSON.stringify({
+                content: screenMode === "signing_in" ? signingInScreen : loginMenuScreen,
+                eof: true,
+              }),
+              stderr: "",
+            };
+          }
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    try {
+      const signingIn = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(signingIn.agents[0]?.agent_status).toBe("working");
+      expect(signingIn.agents[0]?.interactive_ready).toBe(false);
+      expect(formatCalls).toBe(1);
+
+      screenMode = "login_menu";
+      const loginPrompt = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(loginPrompt.agents[0]?.agent_status).toBe("blocked");
+
+      screenMode = "error";
+      const failed = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(failed.agents[0]?.agent_status).toBe("blocked");
+    } finally {
+      client.dispose();
+    }
+  });
 });
 
 describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures replay)", () => {

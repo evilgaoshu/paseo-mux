@@ -1,3 +1,4 @@
+import type { AgentSessionRef } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
 import type { PinnedSessionDeps, ProviderOpenContext, SessionOpenInput } from "./provider-open.js";
 import {
@@ -138,10 +139,31 @@ async function runPreReset(
     const previous = await liveSessionRef(deps.listAgents, eligible, signal);
     const launched = await resetInPane(input.config, eligible, signal);
     if (!launched) return null;
-    const freshRef =
-      launched.sessionRef && !sameRef(launched.sessionRef, previous)
-        ? launched.sessionRef
-        : await waitForFreshRef(deps.listAgents, launched, previous, signal);
+    let freshRef: AgentSessionRef | null =
+      launched.sessionRef && !sameRef(launched.sessionRef, previous) ? launched.sessionRef : null;
+    if (
+      !freshRef &&
+      launched.freshProcess &&
+      ctx.adapter.binding === "native-ref" &&
+      ctx.adapter.sessionRefTiming === "lazy"
+    ) {
+      // Lazy-ref adapters (e.g. agy, codex, claude without hooks) legitimately report no sessionRef at turn 0;
+      // check once without waiting 10 s in `waitForFreshRef` and fall back to the verified fresh process identity.
+      const immediate = await liveSessionRef(deps.listAgents, launched, signal);
+      if (immediate && !sameRef(immediate, previous)) {
+        freshRef = immediate;
+      } else {
+        return {
+          ref: null,
+          freshProcess: launched.freshProcess,
+          ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
+          ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+        };
+      }
+    }
+    if (!freshRef) {
+      freshRef = await waitForFreshRef(deps.listAgents, launched, previous, signal);
+    }
     if (!freshRef) return null;
     return {
       ref: freshRef,

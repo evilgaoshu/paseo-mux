@@ -3,9 +3,10 @@ import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
+import { sameRef } from "./binding.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
-import type { ResetResolvedConfig } from "./launch.js";
+import type { FreshProcessIdentity, ResetResolvedConfig } from "./launch.js";
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -21,10 +22,45 @@ export interface ResetOrigin {
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
    */
   readonly freshSessionRef?: { readonly kind: string; readonly value: string };
+  /**
+   * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that has no
+   * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running with `sessionRef === null`.
+   */
+  readonly freshProcess?: FreshProcessIdentity;
   /** Authoritative post-reset model/thinking observed or confirmed when eager pre-reset created `freshSessionRef`. */
   readonly freshResolvedConfig?: ResetResolvedConfig;
   /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
   readonly freshConfigureAttempted?: boolean;
+}
+
+/**
+ * True when the live occupant in the origin pane still matches the fresh session (or, for a lazy-ref
+ * adapter at turn 0 with no readable session ref yet, the exact verified fresh process identity) left by
+ * an eager `/clear` pre-reset, so the first message can bind it directly without a second reset.
+ */
+export function matchesEagerFreshOrigin(params: {
+  adapter: Pick<HarnessAdapter, "binding" | "sessionRefTiming">;
+  origin: Pick<ResetOrigin, "freshSessionRef" | "freshProcess">;
+  liveRef: AgentSessionRef | null;
+  sessionUnreadable?: boolean;
+  pid: number;
+  liveInstanceId: string | null;
+}): boolean {
+  const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId } = params;
+  if (origin.freshSessionRef && liveRef && sameRef(liveRef, origin.freshSessionRef)) {
+    return true;
+  }
+  const freshProc = origin.freshProcess;
+  return Boolean(
+    freshProc &&
+      liveRef === null &&
+      !sessionUnreadable &&
+      adapter.binding === "native-ref" &&
+      adapter.sessionRefTiming === "lazy" &&
+      pid === freshProc.pid &&
+      liveInstanceId !== null &&
+      liveInstanceId === freshProc.instanceId,
+  );
 }
 
 /** Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported. */
@@ -48,6 +84,7 @@ export function normalizeResetInputs(
     ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
     ...(origin.mode ? { mode: origin.mode } : {}),
     ...(origin.freshSessionRef ? { freshSessionRef: origin.freshSessionRef } : {}),
+    ...(origin.freshProcess ? { freshProcess: origin.freshProcess } : {}),
     ...(origin.freshResolvedConfig ? { freshResolvedConfig: origin.freshResolvedConfig } : {}),
     ...(origin.freshConfigureAttempted ? { freshConfigureAttempted: origin.freshConfigureAttempted } : {}),
   };

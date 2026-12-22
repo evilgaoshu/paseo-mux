@@ -1,7 +1,7 @@
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { PaseoSessionApi } from "./host.js";
-import type { ResetResolvedConfig } from "./launch.js";
+import type { FreshProcessIdentity, ResetResolvedConfig } from "./launch.js";
 
 /**
  * Eager `/clear` / `/new`: Paseo archives the chat and opens a client-only draft that carries `muxOrigin`; the plugin
@@ -26,7 +26,8 @@ const FRESH_REF_WAIT_MS = 10_000;
 export const PRE_RESET_TIMEOUT_MS = 45_000;
 
 export interface PreResetOutcome {
-  readonly ref: AgentSessionRef;
+  readonly ref: AgentSessionRef | null;
+  readonly freshProcess?: FreshProcessIdentity;
   readonly resolvedConfig?: ResetResolvedConfig;
   readonly configureAttempted?: boolean;
 }

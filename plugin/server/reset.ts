@@ -50,6 +50,7 @@ import {
 } from "./signal-guard.js";
 import { configureCapabilitiesOf } from "./config.js";
 import {
+  matchesEagerFreshOrigin,
   normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
@@ -350,30 +351,25 @@ export async function resetAgentInPane(
 
       const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
       const configCaps = configureCapabilitiesOf(adapter);
-      // An eager `/clear` already started this conversation: bind it as is, writing nothing to the terminal
-      // (only re-syncing over the local companion socket if a companion-configurable adapter drifted).
-      const fresh = origin.freshSessionRef;
-      if (fresh && oldRef && sameRef(oldRef, fresh) && resetConfigPlan.unchanged) {
-        const freshPaneCaps = deps.capabilities?.(target.paneId);
-        await syncCompanionOnFreshBind({
-          adapter,
-          caps: configCaps,
-          changes: resetConfigPlan.syncChanges,
-          pid,
-          ref: oldRef,
-          pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
-          ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}),
-          signal,
-        });
+      // An eager `/clear` already started this conversation (or fresh lazy-ref process): bind it as is, writing nothing.
+      const matchedFresh = matchesEagerFreshOrigin({
+        adapter, origin, liveRef: oldRef, sessionUnreadable: liveAgent.agent_session_unreadable, pid,
+        liveInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
+      });
+      if (matchedFresh && resetConfigPlan.unchanged) {
+        if (oldRef) {
+          const freshPaneCaps = deps.capabilities?.(target.paneId);
+          await syncCompanionOnFreshBind({
+            adapter, caps: configCaps, changes: resetConfigPlan.syncChanges, pid, ref: oldRef,
+            pane: { paneId: target.paneId, terminalId: target.terminalId, process: before },
+            ...(freshPaneCaps ? { paneCaps: freshPaneCaps } : {}), signal,
+          });
+        }
         if (signal.aborted) throw abortedError();
         const name = agentName ?? makeName();
         if (!agentName) await call("agent.rename", { target: target.paneId, name }).catch(() => undefined);
         return {
-          ...target,
-          agentName: name,
-          createdWorkspace: false,
-          cwd,
-          sessionRef: oldRef,
+          ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef,
           ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
           ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
         };
@@ -795,16 +791,15 @@ export async function resetAgentInPane(
     if (!after || after.pane_id !== target.paneId) return null;
     const nextPid = after.foreground_process_group_id;
     if (!nextPid || (previousPid !== null && nextPid === previousPid) || !adapter.isOccupant(after)) return null;
+    const nextInstanceId =
+      reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy"
+        ? await readInstanceId(nextPid, { fresh: true }).catch(() => null)
+        : null;
 
     return {
-      agentName: name,
-      terminalId: target.terminalId,
-      paneId: target.paneId,
-      tabId: target.tabId,
-      workspaceId: target.workspaceId,
-      createdWorkspace: false,
-      cwd,
-      sessionRef: reportedRef,
+      agentName: name, terminalId: target.terminalId, paneId: target.paneId,
+      tabId: target.tabId, workspaceId: target.workspaceId, createdWorkspace: false, cwd, sessionRef: reportedRef,
+      ...(nextInstanceId ? { freshProcess: { pid: nextPid, instanceId: nextInstanceId } } : {}),
     };
   };
 

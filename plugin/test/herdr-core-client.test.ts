@@ -26,7 +26,10 @@ import { detectHcAgentKind } from "../server/herdr-core/parse.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { HC_SEND_TIMEOUT_MS, encodeHcFrame, HC_FRAME_KIND, resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
+import { isTransientAuthInProgressScreen } from "../server/backend/screen-blocked.js";
+import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
+import { loadStaticTuiFixture } from "./support/tui-replay.js";
 
 interface RpcCall {
   id: number | string;
@@ -2552,6 +2555,104 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       expect(reported.agent.agent_status).toBe("idle");
       const remote = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:homelab/t25" }));
       expect(remote.agent.agent_status).toBe("unknown");
+      expect(readAddrs.length).toBe(readsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("classifies OSC 7501 blocked/auth as working while agy shows its Signing in... spinner, while keeping real login menus and read errors blocked", async () => {
+    const signingInScreen = [
+      "     ▄▀▀▄",
+      "    ▀▀▀▀▀▀",
+      "   ▀▀▀▀▀▀▀▀",
+      "  ▄▀▀    ▀▀▄",
+      " ▄▀▀      ▀▀▄",
+      " Welcome to the Antigravity CLI. You are currently not signed in.",
+      " ⣷  Signing in...",
+    ].join("\n");
+    const loginMenuScreen = loadStaticTuiFixture("agy", "login-prompt").screen;
+    const trustPromptScreen = loadStaticTuiFixture("agy", "trust-prompt").screen;
+
+    // Shared helper + tmux classifier parity
+    expect(isTransientAuthInProgressScreen("agy", signingInScreen)).toBe(true);
+    expect(isTransientAuthInProgressScreen("agy", loginMenuScreen)).toBe(false);
+    expect(isTransientAuthInProgressScreen("agy", trustPromptScreen)).toBe(false);
+    expect(isTransientAuthInProgressScreen("agy", "Sign in failed")).toBe(false);
+    expect(classifyTmuxScreenStatus("agy", signingInScreen)).toEqual({ status: "working", rule: "braille_spinner" });
+    expect(classifyTmuxScreenStatus("agy", loginMenuScreen)).toEqual({ status: "blocked", rule: "selection_menu" });
+
+    let screenMode: "signing_in" | "login_menu" | "error" = "signing_in";
+    const readAddrs: string[] = [];
+
+    fake
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t30") {
+          return {
+            address: "t30",
+            pid: 500,
+            cwd: "/repo",
+            state: "live",
+            turn: 0,
+            reported: true,
+            title: "agy",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+            status: { app: "antigravity", kind: "auth", msg: "Sign in required", state: "blocked" },
+            foreground: { pid: 501, name: "agy", argv: ["agy", "--model", "gemini-4-neon"], cwd: "/repo" },
+          };
+        }
+        if (p.terminal === "t31") {
+          return {
+            address: "t31",
+            pid: 600,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "agy",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb2" },
+            status: { app: "antigravity", kind: "approval", msg: "Approval required", state: "blocked" },
+            foreground: { pid: 601, name: "agy", argv: ["agy"], cwd: "/repo" },
+          };
+        }
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.read", (p) => {
+        readAddrs.push(String(p.terminal));
+        if (screenMode === "error") throw { kind: "internal", message: "read failed" };
+        if (screenMode === "login_menu") return { text: loginMenuScreen, complete: true, how: "screen" };
+        return { text: `\u001b[90m${signingInScreen}\u001b[0m`, complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+    });
+
+    try {
+      // 1. Automatic sign-in verification spinner -> working (not blocked, not interactive_ready).
+      const signingIn = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(signingIn.agent.agent).toBe("agy");
+      expect(signingIn.agent.agent_status).toBe("working");
+      expect(signingIn.agent.interactive_ready).toBe(false);
+      expect(readAddrs).toEqual(["t30"]);
+
+      // 2. Real interactive login menu -> stays blocked.
+      screenMode = "login_menu";
+      const loginPrompt = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(loginPrompt.agent.agent_status).toBe("blocked");
+
+      // 3. Unreadable screen -> fail closed to blocked.
+      screenMode = "error";
+      const readFailed = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t30" }));
+      expect(readFailed.agent.agent_status).toBe("blocked");
+
+      // 4. Non-auth blocked (tool approval) -> stays blocked without extra terminal.read RPC.
+      const readsBefore = readAddrs.length;
+      const approval = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t31" }));
+      expect(approval.agent.agent_status).toBe("blocked");
       expect(readAddrs.length).toBe(readsBefore);
     } finally {
       client.dispose();

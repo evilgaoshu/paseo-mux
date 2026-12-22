@@ -258,6 +258,23 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   return null;
 }
 
+const AUTH_IN_PROGRESS_SPINNER_RE =
+  /^[\u2801-\u28FF◐◓◑◒✢✳✶✻✽]\s+(?:signing\s+in|logging\s+in|authenticating|verifying(?:\s+(?:account|login|session|credentials|sign[- ]?in))?|checking\s+(?:account|login|auth|credentials|session))(?:\.{0,3}|…)?\s*$/i;
+
+/**
+ * True when a terminal screen whose OSC 7501 status reports `state: "blocked", kind: "auth"` is
+ * actually running an automatic credential check / sign-in spinner (e.g. Antigravity's
+ * `⣷  Signing in...`) rather than waiting at an interactive login menu (`Select login method:`).
+ * Strictly fail-closed: returns `false` whenever any interactive prompt/selection menu is detected
+ * or no active auth-verification spinner is visible.
+ */
+export function isTransientAuthInProgressScreen(kind: string, plainScreen: string): boolean {
+  if (!plainScreen) return false;
+  if (detectScreenBlockedPrompt(kind, plainScreen) !== null) return false;
+  const bottom8Lines = bottomNonEmptyLines(plainScreen, 8);
+  return bottom8Lines.some((line) => AUTH_IN_PROGRESS_SPINNER_RE.test(line));
+}
+
 /**
  * True when `plainScreen` displays a recognized startup confirmation that must stay terminal-only
  * (`allowScope: "none"`, remote Allow strictly refused) yet is complete and should surface its
