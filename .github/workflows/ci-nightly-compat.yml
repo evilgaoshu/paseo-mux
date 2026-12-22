@@ -22,7 +22,7 @@ jobs:
   compat:
     name: Compat (ubuntu-latest, Node ${{ matrix.node }}, @getpaseo/cli@latest)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     continue-on-error: true
     strategy:
       fail-fast: false
