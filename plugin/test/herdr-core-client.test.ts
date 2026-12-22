@@ -18,6 +18,8 @@ import {
   WorkspaceCreatedResultSchema,
   WorkspaceListResultSchema,
 } from "../server/backend/protocol.js";
+import { HcAuthRechecks } from "../server/herdr-core/auth-screen.js";
+import { HerdrCoreObserver } from "../server/herdr-core/observer.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { launchAgent } from "../server/launch.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
@@ -2719,5 +2721,125 @@ describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
     } finally {
       client.dispose();
     }
+  });
+
+  /** A subscription over one sign-in terminal, with a screen the test can change without any daemon event. */
+  async function subscribeToSignIn(initialScreen: string) {
+    const state = { screen: initialScreen as string | null, reads: 0 };
+    fake
+      .on("events.subscribe", () => ({ seq: 1, terminals: [authTerm()] }))
+      .on("terminal.read", () => {
+        state.reads++;
+        if (state.screen === null) throw { kind: "internal", message: "read failed" };
+        return { text: state.screen, complete: true, how: "screen" };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const sub = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "hc:t40" }, { type: "pane.updated" }]);
+    const iter = sub[Symbol.asyncIterator]();
+    expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+    const statuses: unknown[] = [];
+    const pump = (async () => {
+      for (let next = await iter.next(); !next.done; next = await iter.next()) {
+        const event = next.value as SubscriptionEventEnvelope;
+        if (event.event === "pane.agent_status_changed") statuses.push((event.data as { agent_status: string }).agent_status);
+      }
+    })();
+    const close = async () => {
+      sub.close();
+      await pump;
+      client.dispose();
+    };
+    return { state, statuses, close };
+  }
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it("re-probes a downgraded terminal and reports a login menu that brought no daemon event", async () => {
+    const { state, statuses, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    try {
+      await vi.waitFor(() => expect(statuses).toEqual(["working"]), { timeout: 3_000 });
+      // An unreadable screen proves nothing: nothing is emitted and it asks again.
+      const before = state.reads;
+      state.screen = null;
+      await vi.waitFor(() => expect(state.reads).toBeGreaterThan(before), { timeout: 3_000 });
+      await wait(100);
+      expect(statuses).toEqual(["working"]);
+      state.screen = loadStaticTuiFixture("agy", "login-prompt").screen;
+      await vi.waitFor(() => expect(statuses).toEqual(["working", "blocked"]), { timeout: 3_000 });
+      // No longer downgraded: the timer stops.
+      const settled = state.reads;
+      await wait(1_300);
+      expect(state.reads).toBe(settled);
+    } finally {
+      await close();
+    }
+  });
+
+  it("probes a listed login menu once and keeps no timer for it", async () => {
+    const { state, statuses, close } = await subscribeToSignIn(loadStaticTuiFixture("agy", "login-prompt").screen);
+    try {
+      await wait(1_300);
+      expect(state.reads).toBe(1);
+      expect(statuses).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    ["the status changes", { type: "status", data: { status: { app: "antigravity", state: "idle" } } }],
+    ["the agent exits to the shell", { type: "foreground", data: { pid: 700, name: "zsh", argv: ["-zsh"], cwd: "/repo" } }],
+    ["the terminal finishes", { type: "finished", data: {} }],
+  ])("stops re-probing when %s", async (_name, event) => {
+    // Every timer that fires reaches the translator as a `recheck`, whether or not it goes on to read the screen.
+    const observer = HerdrCoreObserver.prototype as unknown as { translateNotification(params: { type?: string }): Promise<unknown> };
+    const translate = vi.spyOn(observer, "translateNotification");
+    const rechecks = () => translate.mock.calls.filter(([params]) => params.type === "recheck").length;
+    const { state, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    try {
+      await vi.waitFor(() => expect(state.reads).toBeGreaterThan(0), { timeout: 3_000 });
+      fake.pushNotification("event", { terminal: "t40", ...event });
+      await wait(200);
+      const settled = rechecks();
+      await wait(1_300);
+      expect(rechecks()).toBe(settled);
+    } finally {
+      await close();
+      translate.mockRestore();
+    }
+  });
+
+  it("bounds the re-probe timers per process and arms none after the subscription closed", () => {
+    vi.useFakeTimers();
+    try {
+      let fired = 0;
+      const timers = new HcAuthRechecks(() => fired++);
+      const run = (pid: number, times: number) => {
+        for (let i = 0; i < times; i++) {
+          timers.arm("t40", pid);
+          timers.arm("t40", pid);
+          vi.advanceTimersByTime(1_000);
+        }
+      };
+      run(701, 100);
+      expect(fired).toBe(60);
+      run(702, 2);
+      expect(fired).toBe(62);
+      timers.arm("t40", 703);
+      timers.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      run(704, 2);
+      expect(fired).toBe(62);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms no timer once its subscription is closed", async () => {
+    const dispose = vi.spyOn(HcAuthRechecks.prototype, "dispose");
+    const { statuses, close } = await subscribeToSignIn(`${BANNER}\n${SPINNER}`);
+    await vi.waitFor(() => expect(statuses).toEqual(["working"]), { timeout: 3_000 });
+    await close();
+    expect(dispose).toHaveBeenCalled();
+    dispose.mockRestore();
   });
 });
