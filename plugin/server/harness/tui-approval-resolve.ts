@@ -7,6 +7,7 @@ import { createLogger, extractErrorCode } from "../log.js";
 import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
 import type { ProcessIdentityReadOptions } from "./process-identity.js";
+import type { CutoffReplacementCandidate } from "./tui-approval-cutoff-stability.js";
 import {
   computeAllowScope,
   findNavigableWorkspaceTrustTarget,
@@ -51,6 +52,8 @@ export interface ActiveHookDetail {
 export interface ActiveTuiApproval {
   /** Identity of the dialog the card describes (`null` while only an unrecognised frame was seen). */
   key: string | null;
+  /** Trimmed question line anchored when the card was issued (`null` when unrecognised). */
+  titleLine: string | null;
   /** Cursor-stripped hash of the parsed options when the card was issued (`null` when unparsed). */
   optionsKey: string | null;
   /** True when the dialog shown on this card was cut off on screen or truncated to fit the card. */
@@ -65,6 +68,8 @@ export interface SessionApprovalState {
   nextId: number;
   seq: number;
   active: ActiveTuiApproval | null;
+  /** Bounded stability state while deferring a same-shape `screen_cutoff` replacement. */
+  cutoffCandidate: CutoffReplacementCandidate | null;
   lastResolvedKey: string | null;
   lastResolvedFingerprint: string | null;
   unrecognizedPolls: number;
@@ -150,7 +155,10 @@ export async function resolveTuiApproval(
   };
   const isStillActive = () => state.active?.pending.id === id;
   const clearIfActive = () => {
-    if (state.active?.pending.id === id) state.active = null;
+    if (state.active?.pending.id === id) {
+      state.active = null;
+      state.cutoffCandidate = null;
+    }
   };
   const notPending = (): ResolveResult => {
     const superseded = state.active?.pending.supersedes === id;
