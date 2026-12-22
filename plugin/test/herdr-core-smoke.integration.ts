@@ -585,6 +585,62 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     }
   }, 25_000);
 
+  it("observes a dim suggestion without typing, resizing or changing the terminal (#140)", async () => {
+    const script = join(workDir, "suggestion-box.mjs");
+    await writeFile(
+      script,
+      [
+        'process.stdin.setRawMode(true);',
+        'const w = (s) => process.stdout.write(s);',
+        'const rule = "\\u2500".repeat(40);',
+        'const draw = (box) => w(["\\x1b[2J\\x1b[Hreply sample", "", rule, "\\u276f\\u00a0" + box, rule, "  ? for shortcuts"].join("\\r\\n"));',
+        'let bytes = 0;',
+        'process.stdin.on("data", (data) => {',
+        '  bytes += data.length;',
+        '  draw(data.toString() === "d" ? "run the sample tests" : "received " + bytes);',
+        '});',
+        'w("\\x1b[?1004h\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        'draw("\\x1b[7mr\\x1b[27;2mun the sample tests\\x1b[22m");',
+      ].join("\n"),
+      "utf8",
+    );
+    const created = await client.request("workspace.create", { cwd: workDir, label: "observe" });
+    const paneId = WorkspaceCreatedResultSchema.parse(created).root_pane.pane_id;
+    await client.request("pane.send_text", { pane_id: paneId, text: `./node-bin ${script}` });
+    await client.request("pane.send_keys", { pane_id: paneId, keys: ["enter"] });
+    const read = async () =>
+      PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: paneId, source: "visible" })).read.text;
+    await waitForOutput(read, "sample tests");
+
+    const get = async () => {
+      const { stdout } = await execFileAsync(HC_BIN, ["get", paneId.slice("hc:".length), "--json"], {
+        env: hcEnv,
+        timeout: 5000,
+      });
+      const { cols, rows, turn, status } = JSON.parse(stdout) as Record<string, unknown>;
+      return { cols, rows, turn, status };
+    };
+    const before = await get();
+    const target = { pid: 0, ref: null, instanceId: "observe", paneId, terminalId: paneId, agentKind: "claude" };
+    const ctx = {
+      request: client.request.bind(client),
+      signal: new AbortController().signal,
+      capabilities: (id?: string) => client.capabilities(id),
+    };
+    const observed = await client.request("pane.observe_styled", { pane_id: paneId });
+    expect(observed.screen).toContain("run the sample tests".slice(1));
+    expect(await claudeAdapter.checkPromptInput!(target, "/clear", ctx)).toBeNull();
+    // Nothing reached the program (a focus report or a key would redraw the box) and nothing about it changed.
+    expect(await read()).not.toContain("received");
+    expect(await get()).toEqual(before);
+
+    // The same words typed for real are still refused.
+    await client.request("pane.send_text", { pane_id: paneId, text: "d" });
+    await waitForOutput(read, "\u276f\u00a0run the sample tests");
+    expect((await claudeAdapter.checkPromptInput!(target, "/clear", ctx))?.message).toContain("already has a draft");
+    await client.request("pane.close", { pane_id: paneId });
+  }, 30_000);
+
   it("exercises real terminal.interrupt (OSC 7501 esc vs non-7501 ctrl+c) and dedicated mux-app doc subscription alongside terminal events (#193)", async () => {
     const rawRpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> =>
       new Promise((resolve, reject) => {

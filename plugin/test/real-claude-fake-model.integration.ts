@@ -10,7 +10,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { muxOverviewRpc } from "../shared/rpc.js";
-import { type FakeAnthropicApi, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
+import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
 import { hasBackend, hasBinary, type RealBackend, type RealCliSandbox, startRealCliSandbox, waitFor } from "./support/real-cli-sandbox.js";
 
 const API_KEY = "sk-ant-api03-fake-model-placeholder-00000000000000000000";
@@ -77,6 +77,8 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           ANTHROPIC_BASE_URL: api.baseUrl,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
+          // Only herdr-core has the plain-text screen read that the grey-suggestion check is for.
+          ...(backend === "herdr-core" ? { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" } : {}),
         }),
       });
       workDir = join(sandbox.root, "w");
@@ -149,5 +151,18 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         expect(api.userTexts().filter((t) => t === text)).toHaveLength(1);
       }
     }, 90_000);
+
+    // Claude Code's grey suggestion reads like a typed draft in herdr-core's plain text (#140).
+    it.runIf(backend === "herdr-core")("/clear goes through while Claude Code shows a grey suggestion", async () => {
+      const terminalId = (await overviewRow())!.terminalId!;
+      await waitFor("the grey suggestion", async () =>
+        (await sandbox.readScreen(terminalId)).includes(PROMPT_SUGGESTION) ? true : undefined,
+      );
+      await send("/clear");
+      await waitFor("the cleared screen", async () =>
+        (await sandbox.readScreen(terminalId)).includes("reply: after stop") ? undefined : true,
+      );
+      expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
+    }, 60_000);
   });
 });

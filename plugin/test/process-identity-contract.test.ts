@@ -95,6 +95,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(hc.capabilities("hc:box/t1")).toEqual({
         closePane: true,
@@ -106,6 +107,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(rex.capabilities()).toEqual({
         closePane: true,
@@ -164,6 +166,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(composite.capabilities("hc:box/t1")).toEqual({
         closePane: true,
@@ -175,6 +178,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(composite.capabilities("rex:host-a/block:b1")).toEqual({
         closePane: true,
@@ -209,6 +213,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: true,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
 
       // Disabled backend returns conservative none capabilities for its paneId
@@ -234,6 +239,7 @@ describe("Stage C3 (#16 + #25 H): BackendCapabilities & inspectProcessIdentity c
         resetTerminal: false,
         liveSessionRef: false,
         requireRecognisedInputBox: false,
+        styledObservation: false,
       });
     });
 

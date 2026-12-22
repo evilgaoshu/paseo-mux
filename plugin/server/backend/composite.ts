@@ -280,6 +280,7 @@ export function createCompositeBackend(options: CompositeBackendOptions): Compos
       guardedWrite,
       terminalAttach: all.some((c) => c.terminalAttach),
       ansiScreenRead: all.some((c) => c.ansiScreenRead),
+      styledObservation: all.some((c) => Boolean(c.styledObservation)),
       nativeInterrupt: all.some((c) => Boolean(c.nativeInterrupt)),
       resetTerminal: all.some((c) => Boolean(c.resetTerminal)),
       liveSessionRef: all.some((c) => Boolean(c.liveSessionRef)),

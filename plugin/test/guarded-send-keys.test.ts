@@ -322,6 +322,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
 
       expect(tmux.client.capabilities().guardedWrite).toBe("best-effort");
@@ -488,6 +489,7 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
         resetTerminal: false,
         liveSessionRef: true,
         requireRecognisedInputBox: true,
+        styledObservation: true,
       });
       expect(composite.capabilities("rex:block:b1")).toEqual({
         closePane: true,

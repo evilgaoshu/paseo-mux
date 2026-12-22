@@ -234,6 +234,12 @@ export const PaneReadResultSchema = z.object({
 });
 export type PaneReadResult = z.infer<typeof PaneReadResultSchema>;
 
+export const PaneStyledScreenResultSchema = z.object({
+  type: z.literal("pane_styled_screen"),
+  screen: z.string().nullable(),
+});
+export type PaneStyledScreenResult = z.infer<typeof PaneStyledScreenResultSchema>;
+
 export const GuardedWriteModeSchema = z.enum(["atomic", "best-effort"]);
 export type GuardedWriteMode = z.infer<typeof GuardedWriteModeSchema>;
 

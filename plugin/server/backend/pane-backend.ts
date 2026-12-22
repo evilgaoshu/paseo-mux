@@ -11,6 +11,7 @@ import type {
   PaneProcessIdentityResult,
   PaneProcessInfoResult,
   PaneReadResult,
+  PaneStyledScreenResult,
   PingResult,
   TabCreatedResult,
   TabListResult,
@@ -44,6 +45,11 @@ export interface BackendParams {
   /** `cached`: an overview/dedup probe that may use a backend's short-lived cache; otherwise inspect live. */
   "pane.process_identity": { pane_id: string; cached?: boolean };
   "pane.read": { pane_id: string; source?: string; lines?: number; strip_ansi?: boolean };
+  /**
+   * One styled look at the visible screen (SGR kept) on a backend whose `pane.read` is plain text, without typing,
+   * resizing or changing the terminal. `screen` is `null` whenever a complete, understood screen was not obtained.
+   */
+  "pane.observe_styled": { pane_id: string };
   /**
    * Send keystrokes to a pane. Default (`check_writable` omitted/false and `expected_pid` omitted)
    * preserves raw keystroke delivery (e.g. sending `q`/`Esc` to exit copy-mode or `Ctrl+C` at a prompt).
@@ -146,6 +152,7 @@ export interface BackendResults {
   "pane.process_info": PaneProcessInfoResult;
   "pane.process_identity": PaneProcessIdentityResult;
   "pane.read": PaneReadResult;
+  "pane.observe_styled": PaneStyledScreenResult;
   "pane.send_keys": OkResult;
   "pane.reset_terminal": OkResult;
   "pane.interrupt": PaneInterruptResult;
@@ -252,6 +259,11 @@ export interface BackendCapabilities {
    */
   readonly ansiScreenRead: boolean;
   /**
+   * Backend without `ansiScreenRead` can still answer `pane.observe_styled`. Only used to prove that an apparent
+   * one-line draft is a dim suggestion; it never stands in for `pane.read` or enables the split-paste path.
+   */
+  readonly styledObservation?: boolean;
+  /**
    * Backend implements native structured interrupt (`pane.interrupt`, e.g. `herdr-core`
    * `terminal.interrupt`), which picks the stop key based on OSC 7501 status reporting and
    * returns an observed outcome instead of blind raw keystrokes.
@@ -304,6 +316,8 @@ export interface PaneBackend {
   paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   inspectProcessIdentity(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessIdentityResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
+  /** Optional: backends whose `pane.read` keeps styling reject `pane.observe_styled` as unknown. */
+  observeStyledScreen?(paneId: string, options?: RequestOptions): Promise<PaneStyledScreenResult>;
   paneSendKeys(paneId: string, keys: readonly string[], options?: SendKeysOptions): Promise<OkResult>;
   /** Optional: backends without a terminal-mode reset primitive reject `pane.reset_terminal` as unknown. */
   resetTerminal?(paneId: string, options?: ResetTerminalOptions): Promise<OkResult>;
@@ -402,6 +416,9 @@ export function dispatchBackendRequest<M extends BackendMethod>(
           },
           options,
         );
+      case "pane.observe_styled":
+        if (!backend.observeStyledScreen) break;
+        return backend.observeStyledScreen(String(raw.pane_id ?? ""), options);
       case "pane.send_keys": {
         const checkWritable = raw.check_writable === true ? true : undefined;
         const expectedPid =

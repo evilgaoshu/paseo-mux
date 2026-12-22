@@ -30,6 +30,10 @@ export const DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS = 1200;
 export const DEFAULT_HC_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 /** Default maximum queued lines in a `herdr-core` event subscription before disconnecting to resync cleanly. */
 export const DEFAULT_HC_MAX_EVENT_QUEUE = 1024;
+/** Longest wait (ms) for the first paint of one styled observation; a local core answers in about a millisecond. */
+export const HC_OBSERVE_TIMEOUT_MS = 2000;
+/** `herdr-core` stops an unacknowledged stream here and no `CREDIT` is sent: a screen that needs more reads as unknown. */
+export const HC_OBSERVE_MAX_BYTES = 256 * 1024;
 export const DEFAULT_ATTACH_COLS = 200;
 export const DEFAULT_ATTACH_ROWS = 120;
 

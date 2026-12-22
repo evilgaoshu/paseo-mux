@@ -511,6 +511,8 @@ export type PromptRejection = {
   message: string;
   /** Optional machine-readable reason when the refusal reflects live terminal overlay state. */
   reason?: PromptRejectionReason;
+  /** The refusal is about text that may only be a grey suggestion; keep any location appended to it short. */
+  unverifiedDraft?: true;
 };
 
 /**
