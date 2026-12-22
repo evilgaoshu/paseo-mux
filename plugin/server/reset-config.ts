@@ -6,7 +6,8 @@ import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import { sameRef } from "./binding.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
-import type { FreshProcessIdentity, ResetResolvedConfig } from "./launch.js";
+import type { ResetResolvedConfig } from "./launch.js";
+import type { EagerFreshProcess } from "./origin-pre-reset.js";
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -23,10 +24,11 @@ export interface ResetOrigin {
    */
   readonly freshSessionRef?: { readonly kind: string; readonly value: string };
   /**
-   * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that has no
-   * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running with `sessionRef === null`.
+   * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that had no
+   * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running and its pane's
+   * activity is unchanged.
    */
-  readonly freshProcess?: FreshProcessIdentity;
+  readonly freshProcess?: EagerFreshProcess;
   /** Authoritative post-reset model/thinking observed or confirmed when eager pre-reset created `freshSessionRef`. */
   readonly freshResolvedConfig?: ResetResolvedConfig;
   /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
@@ -34,9 +36,10 @@ export interface ResetOrigin {
 }
 
 /**
- * True when the live occupant in the origin pane still matches the fresh session (or, for a lazy-ref
- * adapter at turn 0 with no readable session ref yet, the exact verified fresh process identity) left by
- * an eager `/clear` pre-reset, so the first message can bind it directly without a second reset.
+ * True when the live occupant in the origin pane is still what an eager `/clear` pre-reset left, so the first message
+ * can bind it directly without a second reset: the recorded session ref, or (for a lazy-ref adapter that had none at
+ * turn 0) the exact verified process whose pane activity has not changed since, whether or not its ref arrived meanwhile.
+ * A missing ref alone proves nothing: some panes never report one.
  */
 export function matchesEagerFreshOrigin(params: {
   adapter: Pick<HarnessAdapter, "binding" | "sessionRefTiming">;
@@ -45,21 +48,24 @@ export function matchesEagerFreshOrigin(params: {
   sessionUnreadable?: boolean;
   pid: number;
   liveInstanceId: string | null;
+  liveActivity: string | null;
 }): boolean {
-  const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId } = params;
+  const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId, liveActivity } = params;
   if (origin.freshSessionRef && liveRef && sameRef(liveRef, origin.freshSessionRef)) {
     return true;
   }
   const freshProc = origin.freshProcess;
   return Boolean(
     freshProc &&
-      liveRef === null &&
+      !(liveRef && sameRef(liveRef, freshProc.previousRef)) &&
       !sessionUnreadable &&
       adapter.binding === "native-ref" &&
       adapter.sessionRefTiming === "lazy" &&
       pid === freshProc.pid &&
       liveInstanceId !== null &&
-      liveInstanceId === freshProc.instanceId,
+      liveInstanceId === freshProc.instanceId &&
+      liveActivity !== null &&
+      liveActivity === freshProc.activity,
   );
 }
 

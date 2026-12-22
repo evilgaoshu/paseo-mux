@@ -40,6 +40,7 @@ export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
+import { readPaneActivity } from "./origin-pre-reset.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
   isDefinitePreWriteStartError,
@@ -355,6 +356,7 @@ export async function resetAgentInPane(
       const matchedFresh = matchesEagerFreshOrigin({
         adapter, origin, liveRef: oldRef, sessionUnreadable: liveAgent.agent_session_unreadable, pid,
         liveInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
+        liveActivity: origin.freshProcess ? await readPaneActivity(deps.request, liveAgent, signal) : null,
       });
       if (matchedFresh && resetConfigPlan.unchanged) {
         if (oldRef) {

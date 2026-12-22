@@ -11,6 +11,7 @@ import {
   archivedRecently,
   liveSessionRef,
   PRE_RESET_TIMEOUT_MS,
+  settleFreshPane,
   waitForFreshRef,
   type PreResetOutcome,
   type PreResetStore,
@@ -147,15 +148,16 @@ async function runPreReset(
       ctx.adapter.binding === "native-ref" &&
       ctx.adapter.sessionRefTiming === "lazy"
     ) {
-      // Lazy-ref adapters (e.g. agy, codex, claude without hooks) legitimately report no sessionRef at turn 0;
-      // check once without waiting 10 s in `waitForFreshRef` and fall back to the verified fresh process identity.
-      const immediate = await liveSessionRef(deps.listAgents, launched, signal);
-      if (immediate && !sameRef(immediate, previous)) {
-        freshRef = immediate;
-      } else {
+      // Lazy-ref adapters (e.g. agy, codex, claude without hooks) legitimately report no sessionRef at turn 0: record
+      // the verified process and what its pane shows instead of waiting for one. A ref that arrives later is accepted
+      // by the first message only while that baseline still holds (`matchesEagerFreshOrigin`).
+      const settled = await settleFreshPane(deps, launched, signal);
+      if (settled?.ref && !sameRef(settled.ref, previous)) {
+        freshRef = settled.ref;
+      } else if (settled) {
         return {
           ref: null,
-          freshProcess: launched.freshProcess,
+          freshProcess: { ...launched.freshProcess, activity: settled.activity, previousRef: previous },
           ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
           ...(launched.configureAttempted ? { configureAttempted: true } : {}),
         };
