@@ -10,7 +10,7 @@ import type {
   SubagentTurnState,
   SubagentWatchContext,
 } from "../subagent-types.js";
-import type { TranscriptLocator, TranscriptReader } from "../types.js";
+import type { TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../types.js";
 import {
   agyBrainRoot,
   agySessionRoots,
@@ -38,6 +38,12 @@ interface AgySubagentRecord {
   readonly state?: string;
   readonly typeName?: string;
   readonly role?: string;
+  readonly writtenAtMs: number;
+}
+
+/** When the child last produced a row (epoch ms), or NaN when its transcript carries no usable timestamp. */
+function lastRowAtMs(snapshot: TranscriptSnapshot): number {
+  return Date.parse(snapshot.timestamps[snapshot.items.at(-1)?.id ?? ""] ?? "");
 }
 
 async function resolveRealRoots(ctx: AgyPathContext | undefined): Promise<{ roots: string[]; realRoots: string[] }> {
@@ -57,7 +63,7 @@ async function readSafeAgyJson(
   filePath: string,
   realRoots: readonly string[],
   signal?: AbortSignal,
-): Promise<Record<string, unknown> | null> {
+): Promise<{ data: Record<string, unknown>; mtimeMs: number } | null> {
   signal?.throwIfAborted();
   const pre = await lstat(filePath).catch(() => null);
   if (!pre?.isFile() || pre.size > MAX_AGY_SUBAGENT_META_BYTES) return null;
@@ -71,7 +77,8 @@ async function readSafeAgyJson(
     if (!real || !isInsideAnyRealRoot(real, realRoots)) return null;
     const buf = Buffer.alloc(info.size);
     const { bytesRead } = await handle.read(buf, 0, info.size, 0);
-    return asRecord(JSON.parse(buf.subarray(0, bytesRead).toString("utf8"))) ?? null;
+    const data = asRecord(JSON.parse(buf.subarray(0, bytesRead).toString("utf8")));
+    return data ? { data, mtimeMs: info.mtimeMs } : null;
   } catch {
     return null;
   } finally {
@@ -87,13 +94,15 @@ async function readParentSubagentRecord(
   signal?: AbortSignal,
 ): Promise<AgySubagentRecord | null> {
   const filePath = join(brainRoot, parentId, ".system_generated", "subagents", `${childId}.json`);
-  const obj = await readSafeAgyJson(filePath, realRoots, signal);
-  if (!obj) return null;
+  const parsed = await readSafeAgyJson(filePath, realRoots, signal);
+  if (!parsed) return null;
+  const obj = parsed.data;
   const desc = asRecord(obj.subagentDescriptor);
   return {
     state: asNonEmptyString(obj.state)?.trim(),
     typeName: asNonEmptyString(desc?.typeName)?.trim(),
     role: asNonEmptyString(desc?.role)?.trim(),
+    writtenAtMs: parsed.mtimeMs,
   };
 }
 
@@ -124,7 +133,7 @@ async function verifyChildMessageStepIndex(
     if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json") || entry.name === "read.json") continue;
     checked++;
     const msg = await readSafeAgyJson(join(realMsgDir, entry.name), realRoots, signal);
-    const step = asRecord(asRecord(msg?.sourceMetadata)?.tool)?.stepIndex;
+    const step = asRecord(asRecord(msg?.data.sourceMetadata)?.tool)?.stepIndex;
     if (typeof step === "number" && Number.isSafeInteger(step)) {
       sawToolStepIndex = true;
       if (step === expectedStepIndex) return true;
@@ -186,7 +195,7 @@ export function createAgySubagentSupport(
         if (!stepOk) continue;
 
         const record = await readParentSubagentRecord(brainRoot, parentId, childId, realRoots, ctx.signal);
-        const killed = record?.state === "SUBAGENT_STATE_KILLED" || spawn.parentOutcome === "canceled";
+        const recordKilled = record?.state === "SUBAGENT_STATE_KILLED";
         const locator: AgySubagentLocator = {
           path: confined,
           nativeSessionKey: childId,
@@ -205,8 +214,10 @@ export function createAgySubagentSupport(
           title: spawn.title ?? record?.typeName,
           description: spawn.description ?? record?.role,
           cwd: ctx.cwd,
-          cancelledWithParentTurn: spawn.cancelledWithParentTurn,
-          statusHint: killed ? "canceled" : null,
+          cancelledWithParentTurn: spawn.cancelledWithParentTurn ?? false,
+          ...(recordKilled && record
+            ? { statusHint: "canceled" as const, statusHintAtMs: record.writtenAtMs }
+            : { statusHint: null }),
           childAgentId: childId,
         });
       }
@@ -215,8 +226,12 @@ export function createAgySubagentSupport(
 
     childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
       if (childSnapshot.unreadable) return null;
-      if (parentSpawn?.parentOutcome === "canceled" || discovered.statusHint === "canceled") return "canceled";
-      if (parentSpawn?.parentOutcome === "failed") return "failed";
+      const lastRowAt = lastRowAtMs(childSnapshot);
+      const isStale = (recordedAt: number) => recordedAt < lastRowAt;
+      const parentOutcome = isStale(Date.parse(parentSpawn?.parentOutcomeAt ?? "")) ? null : (parentSpawn?.parentOutcome ?? null);
+      const statusHint = isStale(discovered.statusHintAtMs ?? Number.NaN) ? null : (discovered.statusHint ?? null);
+      if (parentOutcome === "canceled" || statusHint === "canceled") return "canceled";
+      if (parentOutcome === "failed") return "failed";
       if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
       if (childSnapshot.lastTurnEnd === "error") return "failed";
       if (childSnapshot.turnState === "working") return "running";
@@ -282,6 +297,7 @@ export function createAgySubagentSupport(
           subDirStop = watchDirectoryChanges(realSubDir, () => {
             if (!stopped) ctx.onChange();
           });
+          ctx.onChange();
         }
         const key = `${dirStat.dev}:${dirStat.ino}:${dirStat.mtimeMs}:${dirStat.nlink}`;
         const becameAvailable = sawMissing;
@@ -335,7 +351,9 @@ export function createAgySubagentSupport(
         },
         poll: async () => {
           const res = await syncWatch();
-          if (res.changed && !stopped) ctx.onChange();
+          // Child transcripts live under sibling `brain/<childId>/...` dirs (outside `subagentsDir`),
+          // so notify on active poll ticks to catch resumed children and macOS FSEvents warmup writes.
+          if (!stopped) ctx.onChange();
           return res;
         },
       });

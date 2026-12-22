@@ -2,7 +2,7 @@ import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProviderEventSchema, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaneBackendClient } from "../server/backend/composite.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
@@ -15,6 +15,7 @@ import { mockBackendRequest } from "./fake-backend.js";
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (tempDirs.length > 0) {
     await rm(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -349,16 +350,16 @@ describe("Antigravity (agy) sub-agent timelines", () => {
             { name: "invoke_subagent", args: { TypeName: "research", Role: "SymlinkEscape" } },
             { name: "invoke_subagent", args: { TypeName: "research", Role: "ConflictStep" } },
             { name: "invoke_subagent", args: { TypeName: "research", Role: "TraversalId" } },
-            { name: "invoke_subagent", args: { TypeName: "research", Role: "GoodChild" } },
             { name: "invoke_subagent", args: { TypeName: "research", Role: "CappedChild" } },
+            { name: "invoke_subagent", args: { TypeName: "research", Role: "GoodChild" } },
           ],
         }),
         j({ type: "GENERIC", step_index: 2, status: "DONE", content: createdSubagentContent(parentId, `file://${outsideSecret}`) }),
         j({ type: "GENERIC", step_index: 3, status: "DONE", content: createdSubagentContent(symChild, `file://${outsideSecret}`) }),
         j({ type: "GENERIC", step_index: 4, status: "DONE", content: createdSubagentContent(conflictChild) }),
         j({ type: "GENERIC", step_index: 5, status: "DONE", content: createdSubagentContent("../../etc/passwd", `file://${outsideSecret}`) }),
-        j({ type: "GENERIC", step_index: 6, status: "DONE", content: createdSubagentContent(goodChild, `file://${outsideSecret}`) }),
-        j({ type: "GENERIC", step_index: 7, status: "DONE", content: createdSubagentContent(cappedChild) }),
+        j({ type: "GENERIC", step_index: 6, status: "DONE", content: createdSubagentContent(cappedChild) }),
+        j({ type: "GENERIC", step_index: 7, status: "DONE", content: createdSubagentContent(goodChild, `file://${outsideSecret}`) }),
       ].join("\n")}\n`,
     );
 
@@ -463,7 +464,7 @@ describe("Antigravity (agy) sub-agent timelines", () => {
       });
       await waitFor(() => evs.some((e) => e.type === "session.ready" && e.sessionId === "agy-prov-main"));
       const reopened = evs.filter((e) => e.type === "session.opened" && e.sessionId !== "agy-prov-main").map((e) => (e.type === "session.opened" ? e.sessionId : ""));
-      expect(reopened).toEqual([goodChild, cappedChild]);
+      expect(reopened).toEqual([cappedChild, goodChild]);
     } finally {
       await conn.close();
       if (prevEnv === undefined) delete process.env.AGY_DATA_DIR;
@@ -476,5 +477,94 @@ describe("Antigravity (agy) sub-agent timelines", () => {
       j({ type: "USER_INPUT", step_index: 1, status: "DONE", content: "<USER_REQUEST>Real user</USER_REQUEST>" }),
     ], "agy:main");
     expect(mainSnap.items.filter((i) => i.type === "user_message").map((i) => i.text)).toEqual(["Real user"]);
+  });
+
+  it("matches agy linkedChildId spawns in live runner: kill without metadata touch, idle watcher stop, and parent-driven resume", async () => {
+    const parentId = "91111111-1111-4111-8111-111111111111";
+    const childKill = "92222222-2222-4222-8222-222222222222";
+    const childResume = "93333333-3333-4333-8333-333333333333";
+    const env = await makeTempAgyEnv(parentId);
+    await mkdir(env.parentSubagents, { recursive: true });
+
+    await writeFile(
+      env.parentPath,
+      `${[
+        j({ type: "USER_INPUT", step_index: 0, status: "DONE", content: "<USER_REQUEST>Spawn two children</USER_REQUEST>" }),
+        j({
+          type: "PLANNER_RESPONSE", step_index: 1, status: "DONE",
+          tool_calls: [
+            { name: "invoke_subagent", args: { TypeName: "research", Role: "KillViaTranscriptOnly" } },
+            { name: "invoke_subagent", args: { TypeName: "research", Role: "ResumeViaParentOnly" } },
+          ],
+        }),
+        j({ type: "GENERIC", step_index: 2, status: "DONE", content: createdSubagentContent(childKill) }),
+        j({ type: "GENERIC", step_index: 3, status: "DONE", content: createdSubagentContent(childResume) }),
+        j({ type: "PLANNER_RESPONSE", step_index: 4, status: "DONE", content: "Both spawned." }),
+      ].join("\n")}\n`,
+    );
+
+    await writeAgyChildTranscript(env.brainRoot, childKill, [
+      j({ type: "SYSTEM_MESSAGE", step_index: 0, status: "DONE", created_at: "2026-12-19T12:00:01.000Z", content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=keep running\n</SYSTEM_MESSAGE>` }),
+    ]);
+    const resumePath = await writeAgyChildTranscript(env.brainRoot, childResume, [
+      j({ type: "SYSTEM_MESSAGE", step_index: 0, status: "DONE", created_at: "2026-12-19T12:00:01.000Z", content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=turn 1\n</SYSTEM_MESSAGE>` }),
+      j({ type: "PLANNER_RESPONSE", step_index: 1, status: "DONE", created_at: "2026-12-19T12:00:02.000Z", content: "TURN_1_DONE" }),
+    ]);
+
+    let watching = 0;
+    const support = agyAdapter.subagents!;
+    const origWatch = support.watchForNewSubagents!.bind(support);
+    vi.spyOn(support, "watchForNewSubagents").mockImplementation((ctx) => {
+      const stop = origWatch(ctx);
+      if (stop) watching++;
+      return stop ? () => { watching--; stop(); } : null;
+    });
+    const discoverSpy = vi.spyOn(support, "discover");
+
+    const { session, events, pushParentUpdate } = await openAgySession({ sessionId: parentId, cwd: env.cwd, dataDir: env.dataDir });
+    try {
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: childKill, state: "started" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: childResume, state: "completed" }));
+
+      // 1. `manage_subagents kill` in parent transcript WITHOUT touching `subagents/<id>.json` cancels childKill via `applySpawnUpdates`.
+      await appendFile(
+        env.parentPath,
+        `${[
+          j({ type: "PLANNER_RESPONSE", step_index: 5, status: "DONE", tool_calls: [{ name: "manage_subagents", args: { Action: "kill", ConversationId: childKill } }] }),
+          j({ type: "GENERIC", step_index: 6, status: "DONE", created_at: "2026-12-19T12:00:05.000Z", content: "Successfully killed 1 subagent(s)." }),
+          j({ type: "PLANNER_RESPONSE", step_index: 7, status: "DONE", content: "Stopped worker." }),
+        ].join("\n")}\n`,
+      );
+      await pushParentUpdate();
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === childKill && e.state === "canceled"));
+
+      // 2. Once all agy children are settled and parent is idle, watcher MUST stop and further idle parent updates MUST NOT re-trigger discovery.
+      await waitFor(() => watching === 0);
+      // Let any debounced discovery scheduled while childKill was still unsettled drain before asserting zero new calls.
+      await new Promise((r) => setTimeout(r, 80));
+      discoverSpy.mockClear();
+      await pushParentUpdate();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(watching).toBe(0);
+      expect(discoverSpy).not.toHaveBeenCalled();
+
+      // 3. Multi-turn resume on settled childResume WITHOUT touching `subagents/<id>.json`: parent snapshot alone triggers checkForResume!
+      await appendFile(
+        resumePath,
+        `${[
+          j({ type: "SYSTEM_MESSAGE", step_index: 2, status: "DONE", created_at: "2026-12-19T12:00:10.000Z", content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=turn 2\n</SYSTEM_MESSAGE>` }),
+          j({ type: "PLANNER_RESPONSE", step_index: 3, status: "DONE", created_at: "2026-12-19T12:00:11.000Z", content: "TURN_2_NO_META_TOUCH" }),
+        ].join("\n")}\n`,
+      );
+      await appendFile(
+        env.parentPath,
+        `${j({ type: "PLANNER_RESPONSE", step_index: 8, status: "DONE", content: "Parent noticed reply." })}\n`,
+      );
+      await pushParentUpdate();
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === childResume && e.turnId === `${childResume}:turn:2` && e.state === "completed"));
+      expect(events.some((e) => e.type === "timeline.item" && e.sessionId === childResume && e.item.type === "assistant_message" && e.item.text === "TURN_2_NO_META_TOUCH")).toBe(true);
+    } finally {
+      session.close();
+    }
   });
 });

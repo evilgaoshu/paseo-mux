@@ -367,6 +367,7 @@ interface MutableAgySubagentSpawn {
   readonly title?: string;
   readonly description?: string;
   parentOutcome: SubagentTerminalStatus | null;
+  parentOutcomeAt?: string;
 }
 
 /** Extract sanitized `conversationId` from an `invoke_subagent` `GENERIC` result (never trusts `logAbsoluteUri`). */
@@ -408,11 +409,15 @@ export function parseCreatedAgySubagentId(content: string | undefined): string |
 function applyManageSubagentsResult(
   spawns: Map<string, MutableAgySubagentSpawn>,
   args: Record<string, unknown>,
+  createdAt?: string,
 ): void {
   const rawAction = asNonEmptyString(args.Action ?? args.action)?.trim().toLowerCase();
   if (rawAction === "kill_all") {
     for (const spawn of spawns.values()) {
-      if (spawn.parentOutcome === null) spawn.parentOutcome = "canceled";
+      if (spawn.parentOutcome === null) {
+        spawn.parentOutcome = "canceled";
+        if (createdAt) spawn.parentOutcomeAt = createdAt;
+      }
     }
     return;
   }
@@ -433,7 +438,10 @@ function applyManageSubagentsResult(
     }
     for (const id of ids) {
       const hit = spawns.get(id);
-      if (hit) hit.parentOutcome = "canceled";
+      if (hit) {
+        hit.parentOutcome = "canceled";
+        if (createdAt) hit.parentOutcomeAt = createdAt;
+      }
     }
   }
 }
@@ -452,6 +460,7 @@ export function serializeAgySubagentSpawns(
     // Empirically verified: Escape in agy interrupts the parent WITHOUT stopping running sub-agents.
     cancelledWithParentTurn: false,
     parentOutcome: s.parentOutcome,
+    ...(s.parentOutcomeAt ? { parentOutcomeAt: s.parentOutcomeAt } : {}),
   }));
 }
 
@@ -701,7 +710,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
                 });
               }
             } else if (pending.call.name === "manage_subagents") {
-              applyManageSubagentsResult(state.subagentSpawns, pending.call.args);
+              applyManageSubagentsResult(state.subagentSpawns, pending.call.args, entry.createdAt);
             }
           }
         } else {
