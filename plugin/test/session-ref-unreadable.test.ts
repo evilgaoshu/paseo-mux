@@ -3,7 +3,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createAgentProbeTable, SessionRefUnreadableError } from "../server/backend/agent-probes.js";
 import { AgentListResultSchema, type AgentInfo } from "../server/backend/protocol.js";
 import { resolveLayeredSessionRef, type LayeredSessionRefOptions } from "../server/backend/session-ref.js";
@@ -18,6 +18,21 @@ import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
+/** Runs once, before the next retry delay of a session reader. */
+const retry = vi.hoisted(() => ({ before: null as null | (() => Promise<void>) }));
+vi.mock("../server/backend/async.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../server/backend/async.js")>();
+  return {
+    ...real,
+    sleep: async (ms: number, signal?: AbortSignal) => {
+      const before = retry.before;
+      retry.before = null;
+      await before?.();
+      return real.sleep(ms, signal);
+    },
+  };
+});
+
 /**
  * A session source that could not be read says nothing about which session runs, so it must not freeze a chat. Seen with
  * real Claude Code, which rewrites `sessions/<pid>.json` in place: a read that caught it half-written froze the chat.
@@ -28,6 +43,7 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "ref-unreadable-"));
 });
 afterEach(async () => {
+  retry.before = null;
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   await rm(dir, { recursive: true, force: true });
 });
@@ -153,9 +169,9 @@ describe("the agents' own session readers", () => {
     const ctx = { env: { CLAUDE_CONFIG_DIR: dir } };
     for (const partial of ["", '{"pid":77,"sess']) {
       await writeFile(file, partial);
-      const read = readClaudePidSessionId(77, ctx);
-      setTimeout(() => void writeFile(file, '{"pid":77,"sessionId":"sess-77"}'), 10);
-      expect(await read).toBe("sess-77");
+      // Completed between the reader's first failed attempt and its second.
+      retry.before = () => writeFile(file, '{"pid":77,"sessionId":"sess-77"}');
+      expect(await readClaudePidSessionId(77, ctx)).toBe("sess-77");
       await writeFile(file, partial);
       await expect(readClaudePidSessionId(77, ctx)).rejects.toBeInstanceOf(SessionRefUnreadableError);
     }
