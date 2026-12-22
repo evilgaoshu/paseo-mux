@@ -27,8 +27,21 @@ function defaultStillWorkingDescription(keyLabel: string): string {
 export class PromptInterruptController {
   private interruptWatchTimer: ReturnType<typeof setTimeout> | null = null;
   private interruptWatchSeq = 0;
+  /** Reference counts of in-flight `interrupt()` calls per active turn id. */
+  private readonly stoppingTurns = new Map<string, number>();
 
   constructor(private readonly session: MuxHarnessSession) {}
+
+  /** True while an `interrupt()` call is actively in flight for `turnId`. */
+  isStoppingTurn(turnId: string | null): boolean {
+    return turnId !== null && (this.stoppingTurns.get(turnId) ?? 0) > 0;
+  }
+
+  /** Stop any active confirmation watch and clear in-flight stop markers on session close. */
+  close(): void {
+    this.cancelWatch();
+    this.stoppingTurns.clear();
+  }
 
   /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
   cancelWatch(): void {
@@ -200,6 +213,22 @@ export class PromptInterruptController {
     const generation = state.generation;
     let phase: "validate_agent" | "adapter_interrupt" | "native_interrupt" | "process_info" | "send_keys" = "validate_agent";
     let paneId = state.paneId ?? undefined;
+    let armedTurnId: string | null = null;
+    const armStopping = () => {
+      if (armedTurnId !== null || !stoppable()) return;
+      const turnId = state.tracker.activeTurn;
+      if (turnId === null) return;
+      armedTurnId = turnId;
+      this.stoppingTurns.set(turnId, (this.stoppingTurns.get(turnId) ?? 0) + 1);
+    };
+    const clearStopping = () => {
+      if (armedTurnId === null) return;
+      const count = (this.stoppingTurns.get(armedTurnId) ?? 0) - 1;
+      if (count > 0) this.stoppingTurns.set(armedTurnId, count);
+      else this.stoppingTurns.delete(armedTurnId);
+      armedTurnId = null;
+    };
+    if (!overlayOpen()) armStopping();
     try {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected || (!stoppable() && !overlayOpen())) return;
@@ -246,6 +275,7 @@ export class PromptInterruptController {
         return;
       }
       if (!stoppable()) return;
+      armStopping();
       if (state.tracker.isUncertain && agent.agent_status !== "working" && agent.agent_status !== "blocked") {
         // Paseo never learned whether the prompt arrived, and the backend shows the pane idle: send no key (a bare ctrl+c
         // can exit some harnesses), never resubmit, and release the reservation so the next prompt is admitted.
@@ -444,6 +474,7 @@ export class PromptInterruptController {
         description: error instanceof Error ? error.message : String(error),
       } });
     } finally {
+      clearStopping();
       done();
     }
   }

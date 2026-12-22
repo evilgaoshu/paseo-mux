@@ -7,6 +7,7 @@ import { formatLexicalRejection } from "./harness/prompt-guards.js";
 import { unreadableTranscriptPromptError } from "./harness/transcript-unreadable.js";
 import {
   AgentPromptedResultSchema,
+  type AgentInfo,
   type AgentSessionRef,
 } from "./backend/protocol.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
@@ -26,7 +27,12 @@ import {
 } from "./prompt-idempotency.js";
 import { deliverBracketedImagePrompt } from "./prompt-image-paste.js";
 import { PromptInterruptController } from "./prompt-interrupt.js";
-import { evaluateBusyVerdict } from "./busy-verdict.js";
+import {
+  classifyAdmitBusyRefusal,
+  classifyPreReserveTurnBusy,
+  classifyVerdictBusyRefusal,
+} from "./prompt-busy.js";
+import { evaluateBusyVerdict, type BusyVerdict } from "./busy-verdict.js";
 import { answerEndedSteer, EndedTurnLedger } from "./ended-turn-ledger.js";
 import {
   applyTerminalOverlayFromRejection,
@@ -268,7 +274,33 @@ export class PromptController {
     this.inFlight = null;
     this.writtenNotSubmittedFormat = null;
     this.pendingResultMeta = null;
-    this.interrupts.cancelWatch();
+    this.interrupts.close();
+  }
+
+  /** True when a Stop has been requested or is currently in flight for the tracker's active turn. */
+  private isStopPendingForActiveTurn(): boolean {
+    const activeTurn = this.session.state.tracker.activeTurn;
+    return activeTurn !== null && (this.session.state.tracker.isInterrupted || this.interrupts.isStoppingTurn(activeTurn));
+  }
+
+  /** Apply side effects and emit the refusal for a non-idle live busy verdict during prompt admission. */
+  private refuseBusyVerdict(verdict: BusyVerdict, agent: AgentInfo, fail: FailFn): boolean {
+    const refusal = classifyVerdictBusyRefusal({
+      verdict,
+      stopPending: this.isStopPendingForActiveTurn(),
+      snapshot: this.session.state.snapshot,
+      adapterLabel: this.session.adapter.label,
+    });
+    if (!refusal) return false;
+    if (verdict.reason === "status_working") {
+      this.session.live.syncBusyFromValidation(agent);
+    } else if (verdict.reason === "status_blocked") {
+      this.session.approvals.observeStatus("blocked");
+    } else if (verdict.kind === "unknown" && verdict.disagreed) {
+      this.session.live.reportUnknownVerdict(verdict);
+    }
+    fail(refusal.message, "not_written", refusal.reason);
+    return true;
   }
 
   /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
@@ -359,8 +391,13 @@ export class PromptController {
         endedTurnId = state.tracker.isPending ? null : this.endedTurns.steerTarget(session.now());
         if (endedTurnId === null) return fail("No active turn is running to steer", "not_written", "steer_no_active_turn");
       }
-    } else if (state.admitting || state.tracker.activeTurn) {
-      return fail("Agent is already working", "not_written", "agent_busy");
+    } else {
+      const busy = classifyAdmitBusyRefusal({
+        admitting: state.admitting,
+        activeTurn: state.tracker.activeTurn,
+        stopPending: this.isStopPendingForActiveTurn(),
+      });
+      if (busy) return fail(busy.message, "not_written", busy.reason);
     }
     const imageParts: ImageAttachmentInput[] = [];
     const uploadedPaths: string[] = [];
@@ -542,32 +579,7 @@ export class PromptController {
           settledWorkingHead: state.settledWorkingHead,
           transcriptReadFailed: session.live.transcriptReadFailed,
         });
-        if (verdict.kind !== "idle") {
-          if (verdict.reason === "status_working") {
-            session.live.syncBusyFromValidation(agent);
-          } else if (verdict.reason === "status_blocked") {
-            session.approvals.observeStatus("blocked");
-          } else if (verdict.kind === "unknown" && verdict.disagreed) {
-            session.live.reportUnknownVerdict(verdict);
-          }
-          if (verdict.reason === "status_blocked") {
-            return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-          }
-          if (verdict.reason === "transcript_unreadable") {
-            return fail(
-              snapshot?.unreadable
-                ? unreadableTranscriptPromptError(snapshot.unreadable, session.adapter.label)
-                : "The native transcript could not be read; check the terminal before sending.",
-              "not_written",
-              snapshot?.unreadable === "oversized"
-                ? "transcript_oversized"
-                : snapshot?.unreadable === "unsafe"
-                  ? "transcript_unsafe"
-                  : "transcript_unreadable",
-            );
-          }
-          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
-        }
+        if (this.refuseBusyVerdict(verdict, agent, fail)) return;
       }
       const occupant = state.binding.occupant;
       const ref = state.binding.sessionRef;
@@ -626,32 +638,7 @@ export class PromptController {
             settledWorkingHead: state.settledWorkingHead,
             transcriptReadFailed: session.live.transcriptReadFailed,
           });
-          if (postVerdict.kind !== "idle") {
-            if (postVerdict.reason === "status_working") {
-              session.live.syncBusyFromValidation(postSaveAgent);
-            } else if (postVerdict.reason === "status_blocked") {
-              session.approvals.observeStatus("blocked");
-            } else if (postVerdict.kind === "unknown" && postVerdict.disagreed) {
-              session.live.reportUnknownVerdict(postVerdict);
-            }
-            if (postVerdict.reason === "status_blocked") {
-              return fail("Waiting for approval — tap Allow or Deny on the permission prompt above, then resend.", "not_written", "agent_blocked");
-            }
-            if (postVerdict.reason === "transcript_unreadable") {
-              return fail(
-                state.snapshot?.unreadable
-                  ? unreadableTranscriptPromptError(state.snapshot.unreadable, session.adapter.label)
-                  : "The native transcript could not be read; check the terminal before sending.",
-                "not_written",
-                state.snapshot?.unreadable === "oversized"
-                  ? "transcript_oversized"
-                  : state.snapshot?.unreadable === "unsafe"
-                    ? "transcript_unsafe"
-                    : "transcript_unreadable",
-              );
-            }
-            return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
-          }
+          if (this.refuseBusyVerdict(postVerdict, postSaveAgent, fail)) return;
         }
         activeAgent = postSaveAgent;
         processInfo = postSaveProcess;
@@ -712,9 +699,11 @@ export class PromptController {
           return fail("The active turn ended before steering could be delivered", "not_written", "steer_turn_ended");
         }
       } else {
-        if (state.tracker.activeTurn) {
-          return fail("The active conversation has an unfinished or unknown turn; finish it in the terminal", "not_written", "agent_busy");
-        }
+        const preReserveBusy = classifyPreReserveTurnBusy(
+          state.tracker.activeTurn,
+          this.isStopPendingForActiveTurn(),
+        );
+        if (preReserveBusy) return fail(preReserveBusy.message, "not_written", preReserveBusy.reason);
         state.pending = {
           clientMessageId: prompt.clientMessageId,
           text: fallbackText,
