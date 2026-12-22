@@ -277,10 +277,10 @@ export class PromptController {
     this.interrupts.close();
   }
 
-  /** True when a Stop has been requested or is currently in flight for the tracker's active turn. */
+  /** True while a Stop for the active turn is in flight or still settling; false once it is reported as not working. */
   private isStopPendingForActiveTurn(): boolean {
     const activeTurn = this.session.state.tracker.activeTurn;
-    return activeTurn !== null && (this.session.state.tracker.isInterrupted || this.interrupts.isStoppingTurn(activeTurn));
+    return activeTurn !== null && (this.session.state.tracker.isStopPending || this.interrupts.isStoppingTurn(activeTurn));
   }
 
   /** Apply side effects and emit the refusal for a non-idle live busy verdict during prompt admission. */

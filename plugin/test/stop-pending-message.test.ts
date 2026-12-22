@@ -197,6 +197,129 @@ async function setupFakePiSession(opts: {
   };
 }
 
+/** A session over the fake harness with one idle pane: fallback keystroke Stop, or native `pane.interrupt`. */
+async function setupFakeSession(opts: { nativeInterrupt?: () => Promise<unknown> } = {}) {
+  const transcript = new FakeTranscript();
+  transcript.set([
+    { id: "u0", kind: "user", text: "init" },
+    { id: "a0", kind: "assistant", text: "ready" },
+  ]);
+  let status: AgentStatus = "idle";
+  const agent = (): AgentInfo => ({
+    terminal_id: "tmux:%1",
+    pane_id: "tmux:%1",
+    agent: FAKE_HARNESS_ID,
+    name: "demo",
+    cwd: "/workspace/example",
+    foreground_cwd: "/workspace/example",
+    title: null,
+    terminal_title: null,
+    terminal_title_stripped: null,
+    display_agent: "fake",
+    agent_status: status,
+    screen_detection_skipped: false,
+    state_labels: {},
+    tokens: {},
+    agent_session: { source: `tmux:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "fake-session-1" },
+    workspace_id: "tmux:ws:1",
+    tab_id: "tmux:tab:1",
+    focused: true,
+    launch_pending: false,
+    interactive_ready: true,
+    state_change_seq: 1,
+    completion_seq: 0,
+    revision: 1,
+  });
+
+  const events: ProviderEvent[] = [];
+  const submitted: string[] = [];
+  const adapter: HarnessAdapter = {
+    ...makeFakeAdapter(transcript),
+    submitPrompt: async (_target, text) => {
+      submitted.push(text);
+      return { type: "accepted" };
+    },
+  };
+  const { nativeInterrupt } = opts;
+
+  const session = new MuxHarnessSession("stop-pending", bindingOf(agent(), adapter), {
+    adapter,
+    interruptConfirmMs: 100,
+    interruptPollMs: 20,
+    ...(nativeInterrupt
+      ? {
+          capabilities: () => ({
+            closePane: true,
+            processIdentity: { local: true, remote: false },
+            guardedWrite: "best-effort" as const,
+            terminalAttach: true,
+            ansiScreenRead: false,
+            nativeInterrupt: true,
+            liveSessionRef: true,
+            requireRecognisedInputBox: false,
+          }),
+        }
+      : {}),
+    listAgents: async () => [agent()],
+    request: mockBackendRequest(async (method) => {
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: "tmux:%1",
+            foreground_process_group_id: 100,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 100, name: "fake" }],
+          },
+        };
+      }
+      if (method === "pane.interrupt" && nativeInterrupt) return nativeInterrupt();
+      return { type: "ok" };
+    }),
+    subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+    emit: (event) => events.push(event),
+  });
+  sessions.push(session);
+  await session.open(sessionConfig, "skip");
+  await session.live.reconcile();
+
+  const setStatus = async (next: AgentStatus) => {
+    status = next;
+    await session.live.reconcile();
+  };
+  let probes = 0;
+  /** Send one message and return the text it was refused with. */
+  const refusal = async (): Promise<string | undefined> => {
+    const id = `probe-${++probes}`;
+    await session.prompt(promptOf(id, "Probe"));
+    const result = promptResultsOf(events, id)[0]?.result;
+    return result?.type === "failed" ? result.error.message : undefined;
+  };
+  const stopWarnings = () =>
+    events.filter((e) => e.type === "session.notice" && e.notice.title === "Interrupt has not ended the turn").length;
+  /** Start a turn from Paseo and let the backend report it as working. */
+  const startTurn = async (id: string, text: string) => {
+    await session.prompt(promptOf(id, text));
+    await setStatus("working");
+  };
+  return { session, transcript, events, submitted, setStatus, refusal, stopWarnings, startTurn };
+}
+
+/** A `pane.interrupt` whose replies the test releases one at a time. */
+function gatedInterrupt() {
+  const pending: Array<(reply: unknown) => void> = [];
+  return {
+    nativeInterrupt: () => new Promise<unknown>((resolve) => pending.push(resolve)),
+    async reply(outcome: "stopped" | "still_working"): Promise<void> {
+      await vi.waitFor(() => expect(pending).toHaveLength(1));
+      pending.shift()?.({ type: "pane_interrupted", outcome, key: "esc" });
+    },
+  };
+}
+
+const STOP_TEXT = "Stop is still finishing for the current turn; nothing was sent. Try again in a moment.";
+const BUSY_TEXT = "Agent is already working";
+
 describe("prompt refusal while Stop is still finishing (#528)", () => {
   it("explains that Stop is finishing (not generic busy) during Pi's early-abort window, keeps not_written retryable, and preserves early-abort timings", async () => {
     expect(DEFAULT_TURN_THRESHOLDS.earlyAbortMinAfterInterruptMs).toBe(1_000);
@@ -310,197 +433,105 @@ describe("prompt refusal while Stop is still finishing (#528)", () => {
   });
 
   it("keeps 'Agent is already working' unchanged when no Stop is pending, and reports Stop-in-progress on fallback keystroke Stop", async () => {
-    const transcript = new FakeTranscript();
-    transcript.set([
-      { id: "u0", kind: "user", text: "init" },
-      { id: "a0", kind: "assistant", text: "ready" },
-    ]);
-    let status: AgentStatus = "idle";
-    const agent = (): AgentInfo => ({
-      terminal_id: "tmux:%1",
-      pane_id: "tmux:%1",
-      agent: FAKE_HARNESS_ID,
-      name: "demo",
-      cwd: "/workspace/example",
-      foreground_cwd: "/workspace/example",
-      title: null,
-      terminal_title: null,
-      terminal_title_stripped: null,
-      display_agent: "fake",
-      agent_status: status,
-      screen_detection_skipped: false,
-      state_labels: {},
-      tokens: {},
-      agent_session: { source: `tmux:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "fake-s1" },
-      workspace_id: "tmux:ws:1",
-      tab_id: "tmux:tab:1",
-      focused: true,
-      launch_pending: false,
-      interactive_ready: true,
-      state_change_seq: 1,
-      completion_seq: 0,
-      revision: 1,
-    });
+    const rig = await setupFakeSession();
+    await rig.startTurn("m1", "First task");
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
 
-    const events: ProviderEvent[] = [];
-    const submitted: string[] = [];
-    const adapter: HarnessAdapter = {
-      ...makeFakeAdapter(transcript),
-      submitPrompt: async (_target, text) => {
-        submitted.push(text);
-        return { type: "accepted" };
-      },
-    };
-
-    const session = new MuxHarnessSession("tmux-stop-pending", bindingOf(agent(), adapter), {
-      adapter,
-      listAgents: async () => [agent()],
-      request: mockBackendRequest(async (method) => {
-        if (method === "pane.process_info") {
-          return {
-            type: "pane_process_info",
-            process_info: {
-              pane_id: "tmux:%1",
-              foreground_process_group_id: 100,
-              tty: "/dev/pts/1",
-              foreground_processes: [{ pid: 100, name: "fake" }],
-            },
-          };
-        }
-        return { type: "ok" };
-      }),
-      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-      emit: (event) => events.push(event),
-    });
-    sessions.push(session);
-    await session.open(sessionConfig, "skip");
-    await session.live.reconcile();
-
-    // Start a turn with NO Stop pending -> normal busy wording stays unchanged.
-    await session.prompt(promptOf("m1", "First task"));
-    status = "working";
-    await session.live.reconcile();
-
-    await session.prompt(promptOf("m2", "While normally working"));
-    expect(promptResultsOf(events, "m2")[0]?.result).toEqual({
-      type: "failed",
-      error: { message: "Agent is already working", code: "not_written" },
-    });
-
-    // Request Stop via fallback pane.send_keys -> Stop is now pending -> clear Stop-in-progress wording.
-    await session.interrupt("stop-tmux");
-    await session.prompt(promptOf("m3", "Right after Stop"));
-    expect(submitted).toEqual(["First task"]);
-    expect(promptResultsOf(events, "m3")[0]?.result).toEqual({
-      type: "failed",
-      error: { message: STOP_PENDING_BUSY_MESSAGE, code: "not_written" },
-    });
+    await rig.session.interrupt("stop-tmux");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    expect(rig.submitted).toEqual(["First task"]);
   });
 
   it("explains that Stop is finishing while herdr-core native pane.interrupt is in flight", async () => {
-    const transcript = new FakeTranscript();
-    transcript.set([
-      { id: "u0", kind: "user", text: "init" },
-      { id: "a0", kind: "assistant", text: "ready" },
-    ]);
-    let status: AgentStatus = "idle";
-    let releaseNativeInterrupt!: () => void;
-    const nativeInterruptGate = new Promise<void>((resolve) => {
-      releaseNativeInterrupt = resolve;
-    });
-
-    const agent = (): AgentInfo => ({
-      terminal_id: "hc:t-1",
-      pane_id: "hc:t-1",
-      agent: FAKE_HARNESS_ID,
-      name: "demo",
-      cwd: "/workspace/example",
-      foreground_cwd: "/workspace/example",
-      title: null,
-      terminal_title: null,
-      terminal_title_stripped: null,
-      display_agent: "fake",
-      agent_status: status,
-      screen_detection_skipped: false,
-      state_labels: {},
-      tokens: {},
-      agent_session: { source: `herdr:${FAKE_HARNESS_ID}`, agent: FAKE_HARNESS_ID, kind: "id", value: "fake-hc-1" },
-      workspace_id: "hc:ws:1",
-      tab_id: "hc:tab:1",
-      focused: true,
-      launch_pending: false,
-      interactive_ready: true,
-      state_change_seq: 1,
-      completion_seq: 0,
-      revision: 1,
-    });
-
-    const events: ProviderEvent[] = [];
-    const submitted: string[] = [];
-    const adapter: HarnessAdapter = {
-      ...makeFakeAdapter(transcript),
-      submitPrompt: async (_target, text) => {
-        submitted.push(text);
-        return { type: "accepted" };
-      },
-    };
-
-    const session = new MuxHarnessSession("hc-stop-pending", bindingOf(agent(), adapter), {
-      adapter,
-      capabilities: () => ({
-        closePane: true,
-        processIdentity: { local: true, remote: false },
-        guardedWrite: "best-effort",
-        terminalAttach: true,
-        ansiScreenRead: false,
-        nativeInterrupt: true,
-        liveSessionRef: true,
-        requireRecognisedInputBox: false,
-      }),
-      listAgents: async () => [agent()],
-      request: mockBackendRequest(async (method) => {
-        if (method === "pane.process_info") {
-          return {
-            type: "pane_process_info",
-            process_info: {
-              pane_id: "hc:t-1",
-              foreground_process_group_id: 200,
-              tty: "/dev/pts/2",
-              foreground_processes: [{ pid: 200, name: "fake" }],
-            },
-          };
-        }
-        if (method === "pane.interrupt") {
-          await nativeInterruptGate;
-          return { type: "pane_interrupted", outcome: "stopped", key: "esc" };
-        }
-        return { type: "ok" };
-      }),
-      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-      emit: (event) => events.push(event),
-    });
-    sessions.push(session);
-    await session.open(sessionConfig, "skip");
-    await session.live.reconcile();
-
-    await session.prompt(promptOf("hc-1", "Task 1"));
-    status = "working";
-    await session.live.reconcile();
+    const gate = gatedInterrupt();
+    const rig = await setupFakeSession({ nativeInterrupt: gate.nativeInterrupt });
+    await rig.startTurn("m1", "Task 1");
 
     // Native herdr-core pane.interrupt watches for up to 3 s (> Paseo's 2 s cancel window).
-    const stopPromise = session.interrupt("stop-hc");
-    await new Promise((r) => setTimeout(r, 10));
+    const stop = rig.session.interrupt("stop-hc");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    expect(rig.submitted).toEqual(["Task 1"]);
 
-    await session.prompt(promptOf("hc-2", "Sent while pane.interrupt awaits"));
-    expect(submitted).toEqual(["Task 1"]);
-    expect(promptResultsOf(events, "hc-2")[0]?.result).toEqual({
+    await gate.reply("stopped");
+    await stop;
+    expect(rig.session.state.tracker.isInterrupted).toBe(true);
+  });
+
+  it("goes back to the busy text once the fallback Stop's confirm window expires, and keeps the id retryable", async () => {
+    const rig = await setupFakeSession();
+    await rig.startTurn("m1", "First task");
+
+    await rig.session.interrupt("stop-ignored");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+
+    await vi.waitFor(() => expect(rig.stopWarnings()).toBe(1));
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+    await rig.session.prompt(promptOf("m2", "Next message"));
+    expect(promptResultsOf(rig.events, "m2")[0]?.result).toEqual({
       type: "failed",
-      error: { message: STOP_PENDING_BUSY_MESSAGE, code: "not_written" },
+      error: { message: BUSY_TEXT, code: "not_written" },
     });
 
-    releaseNativeInterrupt();
-    await stopPromise;
-    expect(session.state.tracker.isInterrupted).toBe(true);
+    rig.transcript.append({ id: "u1", kind: "user", text: "First task" });
+    rig.transcript.append({ id: "a1", kind: "assistant", text: "done", end: "completed" });
+    await rig.setStatus("idle");
+    await rig.session.prompt(promptOf("m2", "Next message"));
+    expect(rig.submitted).toEqual(["First task", "Next message"]);
+    expect(promptResultsOf(rig.events, "m2")[1]?.result.type).toBe("turn");
+  });
+
+  it("goes back to the busy text after native pane.interrupt reports still_working, and a second Stop is pending again", async () => {
+    const gate = gatedInterrupt();
+    const rig = await setupFakeSession({ nativeInterrupt: gate.nativeInterrupt });
+    await rig.startTurn("m1", "Task 1");
+
+    const first = rig.session.interrupt("stop-1");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    await gate.reply("still_working");
+    await first;
+    expect(rig.stopWarnings()).toBe(1);
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+
+    const second = rig.session.interrupt("stop-2");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    await gate.reply("still_working");
+    await second;
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+    expect(rig.submitted).toEqual(["Task 1"]);
+  });
+
+  it("reports a second fallback Stop as pending until its own confirm window expires", async () => {
+    const rig = await setupFakeSession();
+    await rig.startTurn("m1", "Task 1");
+
+    await rig.session.interrupt("stop-1");
+    await vi.waitFor(() => expect(rig.stopWarnings()).toBe(1));
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+
+    // The second interrupt() has returned, so only the tracker still knows about it.
+    await rig.session.interrupt("stop-2");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    await vi.waitFor(() => expect(rig.stopWarnings()).toBe(2));
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+  });
+
+  it("does not carry any Stop state from a failed Stop into the next turn", async () => {
+    const rig = await setupFakeSession();
+    await rig.startTurn("m1", "First task");
+    await rig.session.interrupt("stop-1");
+    await vi.waitFor(() => expect(rig.stopWarnings()).toBe(1));
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+
+    rig.transcript.append({ id: "u1", kind: "user", text: "First task" });
+    rig.transcript.append({ id: "a1", kind: "assistant", text: "done", end: "completed" });
+    await rig.setStatus("idle");
+    await rig.startTurn("m2", "Second task");
+    expect(rig.session.state.tracker.isInterrupted).toBe(false);
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+
+    await rig.session.interrupt("stop-2");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    expect(rig.submitted).toEqual(["First task", "Second task"]);
   });
 });
 

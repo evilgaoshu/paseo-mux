@@ -38,8 +38,8 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 | Message | Fix |
 |---|---|
-| Agent is already working | Wait, steer, or press **Stop** |
-| Stop is still finishing for the current turn; nothing was sent. Try again in a moment. | Wait a moment for the previous **Stop** to finish settling, then send again. If it does not clear, check the terminal or press **Sync status**. |
+| Agent is already working | Wait, steer, or press **Stop**. If you already pressed **Stop** and saw **Interrupt has not ended the turn**, the turn is still running: check the terminal and stop it there. |
+| Stop is still finishing for the current turn; nothing was sent. Try again in a moment. | Nothing was written. Wait a moment for the previous **Stop** to finish settling, then send again. If **Stop** does not end the turn, Mux warns **Interrupt has not ended the turn** and later messages get **Agent is already working** until the turn ends. |
 | A panel is open in the terminal; click Close panel or close it in the terminal, then send again. | Nothing was written. An interactive panel (such as `/config`, `/settings`, `/model`, or `/diff`) is open in the terminal. Click **Close panel** above the chat input to send one guarded `Esc`; if the toast reports `Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.`, click **Close panel** once more for two-`Esc` panels or close external editors (such as `vi`) directly in the terminal. |
 | A panel may still be open in the terminal (the screen could not be read); click Close panel or check the terminal before sending. | Nothing was written. The terminal screen could not be read to confirm whether the panel closed. Click **Close panel** to send one guarded `Esc` or check the terminal before sending again. If a press reports `Sent Esc, but the terminal screen could not be read; check the terminal.`, inspect and close the panel in the terminal. |
 | The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend still shows the agent busy; finish or abort in the terminal |
