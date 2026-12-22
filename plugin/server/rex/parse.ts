@@ -1,3 +1,4 @@
+import type { AuthScreen } from "../backend/screen-blocked.js";
 import { fileURLToPath } from "node:url";
 import type { AgentInfo, AgentSessionInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { RexProgramStatus } from "./parse-inspect.js";
@@ -33,6 +34,8 @@ export interface RexBlockInspectState {
   proc: PaneProcessInfo;
   agentKind: string | null;
   agentSession: AgentSessionInfo | null;
+  /** What the screen showed for a sign-in `blocked` report (unset when not probed). Kept with a preserved state. */
+  authScreen?: AuthScreen;
   /** A source of `agentSession` could not be read. */
   sessionUnreadable?: boolean;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */

@@ -11,8 +11,9 @@ import {
 } from "../backend/hook-status.js";
 import {
   detectScreenBlockedPrompt,
+  isAuthBlockedReport,
   isScreenBlockedCandidateKind,
-  isTransientAuthInProgressScreen,
+  type AuthScreen,
 } from "../backend/screen-blocked.js";
 import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
@@ -60,6 +61,7 @@ import {
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
+import { probeHcAuthScreen } from "./auth-screen.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
@@ -538,31 +540,10 @@ export class HerdrCoreSnapshots {
     }
   }
 
-  /**
-   * Narrow screen check for local terminals reporting OSC 7501 `state: "blocked", kind: "auth"`:
-   * CLIs can emit that status while automatically verifying saved credentials (`⣷ Signing in...`).
-   * Only downgrades `"blocked"` → `"working"` when the visible screen positively shows an in-progress
-   * sign-in spinner and no interactive login menu; any read error fails closed (`false`).
-   */
-  private async probeTransientAuthInProgress(addr: string, agentKind: string): Promise<boolean> {
-    try {
-      const reply = (await this.rpc.rpcCall(
-        "terminal.read",
-        { terminal: addr, lines: 0 },
-        UNREPORTED_SCREEN_PROBE_TIMEOUT_MS,
-      )) as { text?: string } | null;
-      const rawText = typeof reply?.text === "string" ? reply.text : "";
-      if (!rawText) return false;
-      return isTransientAuthInProgressScreen(agentKind, stripAnsi(rawText));
-    } catch {
-      return false;
-    }
-  }
-
   async mapTerminal(
     term: HcTerminal,
     hookDirListing?: HookEventDirListing,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null }> {
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -575,6 +556,7 @@ export class HerdrCoreSnapshots {
     const agentKind = detectHcAgentKind(term, proc, probes);
     const isRemote = isRemoteHcAddress(term.address);
     let fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    let authScreen: AuthScreen | null | undefined;
     if (
       agentKind !== null &&
       fallbackStatus === "unknown" &&
@@ -589,16 +571,15 @@ export class HerdrCoreSnapshots {
       }
     } else if (
       agentKind !== null &&
-      fallbackStatus === "blocked" &&
-      term.status?.kind?.trim().toLowerCase() === "auth" &&
+      isAuthBlockedReport(term.status) &&
       term.state !== "finished" &&
       !isRemote &&
       !proc.foreground_unknown &&
       isScreenBlockedCandidateKind(agentKind)
     ) {
-      if (await this.probeTransientAuthInProgress(term.address, agentKind)) {
-        fallbackStatus = "working";
-      }
+      // CLIs report `blocked`/`auth` while verifying saved credentials by themselves (`⣷ Signing in...`).
+      authScreen = await probeHcAuthScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
+      if (authScreen === "in_progress") fallbackStatus = "working";
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
@@ -764,6 +745,9 @@ export class HerdrCoreSnapshots {
           tokens: {},
           agent_session: agentSession,
           ...(sessionUnreadable ? { agent_session_unreadable: true } : {}),
+          ...(status === "blocked" && isAuthBlockedReport(term.status) && authScreen !== "prompt"
+            ? { blocked_unconfirmed: true }
+            : {}),
           workspace_id: workspaceId,
           tab_id: tabId,
           pane_id: paneId,
@@ -805,7 +789,7 @@ export class HerdrCoreSnapshots {
           }
         : null;
 
-    return { pane, agent };
+    return { pane, agent, ...(authScreen !== undefined ? { authScreen } : {}) };
   }
 
   async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {

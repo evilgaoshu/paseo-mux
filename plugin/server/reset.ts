@@ -39,7 +39,7 @@ import { BackendError } from "./backend/types.js";
 export { stripSessionArgsFromArgv };
 import { sameRef, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
-import { LaunchError, type LaunchResult } from "./launch.js";
+import { createBlockedGate, LaunchError, type LaunchResult } from "./launch.js";
 import { readPaneActivity } from "./origin-pre-reset.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
@@ -762,6 +762,7 @@ export async function resetAgentInPane(
   let agentEverSet = false;
   let ghostSince: number | null = null;
   const allowBlocked = supportsApprovals(adapter);
+  const blockedCounts = createBlockedGate(now);
 
   const getAgent = async (key: string): Promise<AgentInfo | null> => {
     let reply: unknown;
@@ -780,7 +781,7 @@ export async function resetAgentInPane(
 
   const freshReady = async (info: AgentInfo): Promise<LaunchResult | null> => {
     if (info.agent !== kind) return null;
-    const isBlockedAllowed = info.agent_status === "blocked" && allowBlocked;
+    const isBlockedAllowed = blockedCounts(info) && info.agent_status === "blocked" && allowBlocked;
     const isIdleReady = info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
     if (!isIdleReady && !isBlockedAllowed) return null;
 
@@ -825,7 +826,7 @@ export async function resetAgentInPane(
       if (byName.agent && byName.agent !== kind) {
         throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
       }
-      if (byName.agent_status === "blocked" && !allowBlocked) {
+      if (byName.agent_status === "blocked" && !allowBlocked && blockedCounts(byName)) {
         throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
       }
       const ready = await freshReady(byName);
@@ -876,7 +877,7 @@ export async function resetAgentInPane(
           }
           registered = true;
           agentEverSet = true;
-          if (byPane.agent_status === "blocked" && !allowBlocked) {
+          if (byPane.agent_status === "blocked" && !allowBlocked && blockedCounts(byPane)) {
             throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
           }
           const ready = await freshReady(byPane);

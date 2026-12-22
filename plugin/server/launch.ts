@@ -116,6 +116,25 @@ const UNREACHABLE_MS = 5_000;
 const MAX_NAMES = 3;
 const PANE_TAIL_LINES = 5;
 
+/** A blocked status the backend could not confirm (`blocked_unconfirmed`) counts only once it has lasted this long. */
+export const UNCONFIRMED_BLOCKED_MS = 3_000;
+
+/**
+ * Whether a polled `blocked` status may be acted on. An agent verifying saved credentials reports `blocked` for a
+ * moment before its screen says so, so one unconfirmed sample proves nothing; one that persists does.
+ */
+export function createBlockedGate(now: () => number): (info: AgentInfo) => boolean {
+  let since: number | null = null;
+  return (info) => {
+    if (info.agent_status !== "blocked" || !info.blocked_unconfirmed) {
+      since = null;
+      return true;
+    }
+    since ??= now();
+    return now() - since >= UNCONFIRMED_BLOCKED_MS;
+  };
+}
+
 async function defaultCheckDirectory(path: string): Promise<void> {
   if (!(await stat(path)).isDirectory()) throw new Error(`${path} is not a directory`);
   await access(path, constants.X_OK);
@@ -445,6 +464,7 @@ export async function launchAgent(
     let ghostSince: number | null = null;
 
     const allowBlocked = supportsApprovals(adapter);
+    const blockedCounts = createBlockedGate(now);
     const readyOf = (info: AgentInfo): boolean =>
       info.agent === kind && info.interactive_ready && (info.agent_status === "idle" || info.agent_status === "done");
     const resultOf = (info: AgentInfo): LaunchResult => ({
@@ -519,7 +539,7 @@ export async function launchAgent(
         if (byName.agent && byName.agent !== kind) {
           throw fail("not_ready", `The terminal backend detected agent "${byName.agent}" in the pane instead of "${kind}"`);
         }
-        if (byName.agent_status === "blocked") {
+        if (blockedCounts(byName) && byName.agent_status === "blocked") {
           if (!allowBlocked || byName.agent !== kind) {
             throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
           }
@@ -576,7 +596,7 @@ export async function launchAgent(
             }
             registered = true;
             agentEverSet = true;
-            if (byPane.agent_status === "blocked") {
+            if (blockedCounts(byPane) && byPane.agent_status === "blocked") {
               if (!allowBlocked) {
                 throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
               }

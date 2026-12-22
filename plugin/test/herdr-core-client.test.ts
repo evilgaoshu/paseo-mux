@@ -26,7 +26,7 @@ import { detectHcAgentKind } from "../server/herdr-core/parse.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { HC_SEND_TIMEOUT_MS, encodeHcFrame, HC_FRAME_KIND, resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
-import { isTransientAuthInProgressScreen } from "../server/backend/screen-blocked.js";
+import { classifyAuthScreen } from "../server/backend/screen-blocked.js";
 import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
 import { loadStaticTuiFixture } from "./support/tui-replay.js";
@@ -2575,10 +2575,10 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
     const trustPromptScreen = loadStaticTuiFixture("agy", "trust-prompt").screen;
 
     // Shared helper + tmux classifier parity
-    expect(isTransientAuthInProgressScreen("agy", signingInScreen)).toBe(true);
-    expect(isTransientAuthInProgressScreen("agy", loginMenuScreen)).toBe(false);
-    expect(isTransientAuthInProgressScreen("agy", trustPromptScreen)).toBe(false);
-    expect(isTransientAuthInProgressScreen("agy", "Sign in failed")).toBe(false);
+    expect(classifyAuthScreen("agy", signingInScreen)).toBe("in_progress");
+    expect(classifyAuthScreen("agy", loginMenuScreen)).toBe("prompt");
+    expect(classifyAuthScreen("agy", trustPromptScreen)).toBe("prompt");
+    expect(classifyAuthScreen("agy", "Sign in failed")).toBe("unconfirmed");
     expect(classifyTmuxScreenStatus("agy", signingInScreen)).toEqual({ status: "working", rule: "braille_spinner" });
     expect(classifyTmuxScreenStatus("agy", loginMenuScreen)).toEqual({ status: "blocked", rule: "selection_menu" });
 
@@ -2654,6 +2654,68 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       const approval = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t31" }));
       expect(approval.agent.agent_status).toBe("blocked");
       expect(readAddrs.length).toBe(readsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
+  const SPINNER = " ⣷  Signing in...";
+  const BANNER = " Welcome to the Antigravity CLI. You are currently not signed in.";
+
+  function authTerm(over: Record<string, unknown> = {}) {
+    return {
+      address: "t40",
+      pid: 700,
+      cwd: "/repo",
+      state: "live",
+      turn: 0,
+      reported: true,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: { app: "antigravity", kind: "auth", msg: "Sign in required", state: "blocked" },
+      foreground: { pid: 701, name: "agy", argv: ["agy"], cwd: "/repo" },
+      ...over,
+    };
+  }
+
+  it("treats only a live spinner as a running sign-in", () => {
+    expect(classifyAuthScreen("agy", `${BANNER}\n${SPINNER}`)).toBe("in_progress");
+    expect(classifyAuthScreen("agy", loadStaticTuiFixture("agy", "login-prompt").screen)).toBe("prompt");
+    for (const screen of [
+      BANNER,
+      `${SPINNER}\n Press Esc to go back`,
+      ` Open https://accounts.example.test/auth to continue\n${SPINNER}`,
+      ` Enter the authorization code shown in your browser\n${SPINNER}`,
+      ` Sign in failed\n${SPINNER}`,
+      ` Retrying\n${SPINNER}`,
+    ]) {
+      expect(classifyAuthScreen("agy", screen), screen).toBe("unconfirmed");
+    }
+  });
+
+  it("marks a sign-in block unconfirmed unless an input menu is on screen", async () => {
+    let screen: string | null = BANNER;
+    fake
+      .on("terminal.get", () => authTerm())
+      .on("terminal.read", () => {
+        if (screen === null) throw { kind: "internal", message: "read failed" };
+        return { text: screen, complete: true, how: "screen" };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const get = async () => AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t40" })).agent;
+    try {
+      expect(await get()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      screen = null;
+      expect(await get()).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      screen = loadStaticTuiFixture("agy", "login-prompt").screen;
+      const menu = await get();
+      expect(menu.agent_status).toBe("blocked");
+      expect(menu.blocked_unconfirmed).toBeUndefined();
+      screen = `${BANNER}\n${SPINNER}`;
+      const signingIn = await get();
+      expect(signingIn.agent_status).toBe("working");
+      expect(signingIn.blocked_unconfirmed).toBeUndefined();
     } finally {
       client.dispose();
     }

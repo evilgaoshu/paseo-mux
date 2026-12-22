@@ -746,6 +746,9 @@ describe("resetAgentInPane with freshSessionRef", () => {
       completionSeq: null as number | null,
       history: "",
       failedReads: 0,
+      /** Statuses the restarted agent reports before it settles on `idle`. */
+      startup: [] as Array<{ agent_status: string; blocked_unconfirmed?: boolean }>,
+      reported: "",
     };
     let clock = 0;
     const signals: number[] = [];
@@ -765,6 +768,8 @@ describe("resetAgentInPane with freshSessionRef", () => {
       }
       if (method === "agent.list" || method === "agent.get") {
         if (state.phase === "shell") return method === "agent.list" ? { type: "agent_list", agents: [] } : { type: "agent_info", agent: null };
+        const startup = method === "agent.get" ? state.startup.shift() : undefined;
+        if (method === "agent.get") state.reported = startup?.agent_status ?? "idle";
         const agent = {
           terminal_id: "hc:t9",
           name: "paseo-agy",
@@ -781,6 +786,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
           completion_seq: state.completionSeq,
           cwd: "/repo",
           revision: 1,
+          ...startup,
         };
         return method === "agent.list" ? { type: "agent_list", agents: [agent] } : { type: "agent_info", agent };
       }
@@ -899,6 +905,14 @@ describe("resetAgentInPane with freshSessionRef", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not take the restarted agent for ready on one unconfirmed sign-in block", async () => {
+    const { state, reset } = lazyRig();
+    state.startup = [{ agent_status: "blocked", blocked_unconfirmed: true }];
+    const launched = await reset({ terminalId: "hc:t9", paneId: "hc:t9" });
+    expect(launched?.sessionRef).toBeNull();
+    expect(state.reported).toBe("idle");
   });
 
   it("eager /clear provider flow skips the 10s waitForFreshRef stall and reuses freshProcess for lazy-ref agy", async () => {

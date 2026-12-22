@@ -261,18 +261,29 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
 const AUTH_IN_PROGRESS_SPINNER_RE =
   /^[\u2801-\u28FF◐◓◑◒✢✳✶✻✽]\s+(?:signing\s+in|logging\s+in|authenticating|verifying(?:\s+(?:account|login|session|credentials|sign[- ]?in))?|checking\s+(?:account|login|auth|credentials|session))(?:\.{0,3}|…)?\s*$/i;
 
+/** A sign-in that is not running on its own: a browser or code step to complete, or a failure. */
+const AUTH_NEEDS_USER_RE =
+  /https?:\/\/|\b(?:authorization|verification|one[- ]time|device)\s+code\b|\b(?:enter|paste)\b.*\bcode\b|\bfail(?:ed|ure)?\b|\berror\b|\bretry(?:ing)?\b|\btry\s+again\b|\bexpired\b/i;
+
 /**
- * True when a terminal screen whose OSC 7501 status reports `state: "blocked", kind: "auth"` is
- * actually running an automatic credential check / sign-in spinner (e.g. Antigravity's
- * `⣷  Signing in...`) rather than waiting at an interactive login menu (`Select login method:`).
- * Strictly fail-closed: returns `false` whenever any interactive prompt/selection menu is detected
- * or no active auth-verification spinner is visible.
+ * What a screen shows while OSC 7501 reports `state: "blocked", kind: "auth"`: `"in_progress"` for an automatic
+ * credential check (e.g. Antigravity's `⣷  Signing in...`), `"prompt"` for a positively recognised input menu
+ * (`Select login method:`), else `"unconfirmed"` (nothing painted yet, or something else).
  */
-export function isTransientAuthInProgressScreen(kind: string, plainScreen: string): boolean {
-  if (!plainScreen) return false;
-  if (detectScreenBlockedPrompt(kind, plainScreen) !== null) return false;
+export type AuthScreen = "in_progress" | "prompt" | "unconfirmed";
+
+/** True for an OSC 7501 record saying the agent is blocked on signing in. */
+export function isAuthBlockedReport(report: { state?: string | null; kind?: string | null } | null | undefined): boolean {
+  return report?.state?.trim().toLowerCase() === "blocked" && report.kind?.trim().toLowerCase() === "auth";
+}
+
+export function classifyAuthScreen(kind: string, plainScreen: string): AuthScreen {
+  if (!plainScreen) return "unconfirmed";
+  if (detectScreenBlockedPrompt(kind, plainScreen) !== null) return "prompt";
   const bottom8Lines = bottomNonEmptyLines(plainScreen, 8);
-  return bottom8Lines.some((line) => AUTH_IN_PROGRESS_SPINNER_RE.test(line));
+  // Only a spinner that is still the last line is live: anything printed below it has superseded it.
+  if (!AUTH_IN_PROGRESS_SPINNER_RE.test(bottom8Lines.at(-1) ?? "")) return "unconfirmed";
+  return bottom8Lines.some((line) => AUTH_NEEDS_USER_RE.test(line)) ? "unconfirmed" : "in_progress";
 }
 
 /**
