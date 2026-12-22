@@ -515,6 +515,7 @@ export const claudeAdapter: ClaudeAdapter = {
     label: "Claude Code",
     nativeKind: "claude",
     detectPanelMarker: hasClaudePanelMarker,
+    drawnCursor: true,
   }),
   parseBackgroundShellCount: parseClaudeBackgroundShellCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,

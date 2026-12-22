@@ -11,6 +11,7 @@ import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
+import { resolveUnstyledDraft } from "./prompt-guard-observe.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { verifyPastedInput } from "./prompt-guard-verify.js";
 import {
@@ -47,6 +48,8 @@ export interface TuiPromptOptions {
    * the Enter that follows; `/commands` stay typed so the completion menu opens as usual.
    */
   readonly pasteText?: boolean;
+  /** The TUI draws its cursor as an inverse cell, also over the first character of its grey suggestion. */
+  readonly drawnCursor?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
 }
@@ -243,7 +246,9 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     on dynamic placeholders; multi-line drafts, bash mode, and open menus are still rejected). For slash
  *     inputs (`/...`) on backends without `ansiScreenRead`, unrecognised single-line text that is not a
  *     known static placeholder is treated as a draft and refused with zero writes so slash commands are
- *     never pasted onto a terminal draft. On backends declaring `requireRecognisedInputBox`, bare `unknown`
+ *     never pasted onto a terminal draft. Before refusing such a one-line draft, a backend declaring
+ *     `styledObservation` is asked for one styled look, which lets a proven grey suggestion through
+ *     (`prompt-guard-observe.ts`). On backends declaring `requireRecognisedInputBox`, bare `unknown`
  *     (no input-box chrome or failed screen read) also refuses with `rejected` instead of typing into an
  *     open TUI panel or dialog.
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
@@ -337,8 +342,13 @@ export function createTuiPromptSupport(
       }
       const parseOptions =
         caps?.ansiScreenRead === false && isSlashInput(text) ? { allowUnstyledSingleLineDraft: true } : undefined;
-      const parsed: ParsedInputBox =
-        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" };
+      const { parsed, unverified } = await resolveUnstyledDraft(
+        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" },
+        { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
+      );
+      if (ctx.signal.aborted) {
+        return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+      }
       if (caps?.requireRecognisedInputBox === true && parsed.kind === "unknown" && !parsed.boxRecognised) {
         log.warn("pre_send_guard_rejected", {
           paneId: target.paneId,
@@ -365,7 +375,8 @@ export function createTuiPromptSupport(
         });
         return {
           type: "rejected",
-          message: formatPreSendRejection(options.label, parsed),
+          message: formatPreSendRejection(options.label, parsed, unverified),
+          ...(unverified ? { unverifiedDraft: true } : {}),
         };
       }
       // Run lexical pre-check (both trailing `@word` and leading `!`) on all backends BEFORE pasting
@@ -509,8 +520,13 @@ export function createTuiPromptSupport(
           (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true) && slashInput
             ? { allowUnstyledSingleLineDraft: true }
             : undefined;
-        const preParsed: ParsedInputBox =
-          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" };
+        const { parsed: preParsed, unverified } = await resolveUnstyledDraft(
+          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" },
+          { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
+        );
+        if (ctx.signal.aborted) {
+          return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
+        }
         const requireRecognisedBox =
           caps?.requireRecognisedInputBox === true || ctx.requireRecognisedInputBox === true;
         if (requireRecognisedBox && preParsed.kind === "unknown" && !preParsed.boxRecognised) {
@@ -541,7 +557,8 @@ export function createTuiPromptSupport(
           });
           return {
             type: "rejected",
-            message: formatPreSendRejection(options.label, preParsed),
+            message: formatPreSendRejection(options.label, preParsed, unverified),
+            ...(unverified ? { unverifiedDraft: true } : {}),
           };
         }
 

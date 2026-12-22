@@ -6,6 +6,7 @@ import {
   DEFAULT_ATTACH_ROWS,
   encodeHcFrame,
   HC_FRAME_KIND,
+  HC_OBSERVE_MAX_BYTES,
   IDEMPOTENT_RPC_METHODS,
   type JsonRpcResponse,
   mapHcRpcError,
@@ -14,6 +15,7 @@ import {
   RpcTransportError,
   SLOW_LIST_RPC_METHODS,
 } from "./transport.js";
+import { HC_PAINT_END_RE } from "./paint.js";
 import type { HcTerminal } from "./parse.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 
@@ -242,6 +244,104 @@ export class HerdrCoreRpc {
             params: { generation: 1, framed: true, features: ["automatic_input"] },
           }) + "\n",
         );
+      });
+    });
+  }
+
+  /**
+   * The first paint of one `terminal.attach` with `observe: true` (watch only: never types or resizes). The current
+   * size with `resumed: true` is passed too, so a core that ignored `observe` still would not resize the terminal.
+   * No input frame is ever written. `null` on timeout, abort, error, a paint over `HC_OBSERVE_MAX_BYTES` or one
+   * that does not reach its end marker; the connection is destroyed on every path.
+   */
+  observeFirstPaint(
+    addr: string,
+    size: { cols: number; rows: number },
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const effective = this.scope.effectiveSignal(signal);
+    if (effective.aborted) return Promise.resolve(null);
+    return new Promise<string | null>((resolve) => {
+      const sock = connect({ path: this.socketPath });
+      let settled = false;
+      let framed = false;
+      let channel: number | null = null;
+      let rxBuf: Buffer = Buffer.alloc(0);
+      let paint: Buffer = Buffer.alloc(0);
+
+      const finish = (result: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        effective.removeEventListener("abort", onAbort);
+        if (channel !== null && sock.writable) sock.write(encodeHcFrame(channel, HC_FRAME_KIND.CLOSE));
+        sock.destroy();
+        resolve(result);
+      };
+      const onAbort = () => finish(null);
+      effective.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      timer.unref?.();
+
+      const onFrame = (frameChannel: number, kind: number, payload: Buffer) => {
+        if (channel === null) {
+          if (frameChannel !== 0 || kind !== HC_FRAME_KIND.DATA) return;
+          const msg = JSON.parse(payload.toString("utf8")) as JsonRpcResponse;
+          if (msg.id !== 2) return;
+          const result = msg.result as { channel?: number } | undefined;
+          if (msg.error || typeof result?.channel !== "number") finish(null);
+          else channel = result.channel;
+          return;
+        }
+        if (frameChannel !== channel) return;
+        // A closed or resized stream means this paint is not the screen `pane.read` showed.
+        if (kind === HC_FRAME_KIND.CLOSE || kind === HC_FRAME_KIND.RESIZE) return finish(null);
+        if (kind !== HC_FRAME_KIND.DATA) return;
+        paint = Buffer.concat([paint, payload]);
+        if (paint.length >= HC_OBSERVE_MAX_BYTES) return finish(null);
+        const text = paint.toString("utf8");
+        if (HC_PAINT_END_RE.test(text)) finish(text);
+      };
+
+      const onData = (chunk: Buffer) => {
+        rxBuf = Buffer.concat([rxBuf, chunk]);
+        if (rxBuf.length > 2 * HC_OBSERVE_MAX_BYTES) return finish(null);
+        if (!framed) {
+          const nl = rxBuf.indexOf(0x0a);
+          if (nl === -1) return;
+          const hello = JSON.parse(rxBuf.subarray(0, nl).toString("utf8")) as JsonRpcResponse;
+          rxBuf = rxBuf.subarray(nl + 1);
+          if (!(hello.result as { framed?: boolean } | undefined)?.framed) return finish(null);
+          framed = true;
+          const attach = { terminal: addr, cols: size.cols, rows: size.rows, history: 0, resumed: true, observe: true };
+          const request = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "terminal.attach", params: attach });
+          sock.write(encodeHcFrame(0, HC_FRAME_KIND.DATA, Buffer.from(request, "utf8")));
+        }
+        while (!settled && rxBuf.length >= 9) {
+          const length = rxBuf.readUInt32LE(5);
+          if (rxBuf.length < 9 + length) return;
+          const frameChannel = rxBuf.readUInt32LE(0);
+          const kind = rxBuf.readUInt8(4);
+          const payload = rxBuf.subarray(9, 9 + length);
+          rxBuf = rxBuf.subarray(9 + length);
+          onFrame(frameChannel, kind, payload);
+        }
+      };
+
+      sock.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        try {
+          onData(chunk);
+        } catch {
+          finish(null);
+        }
+      });
+      sock.on("error", () => finish(null));
+      sock.on("close", () => finish(null));
+      sock.on("connect", () => {
+        const hello = { jsonrpc: "2.0", id: 1, method: "hello", params: { generation: 1, framed: true } };
+        sock.write(`${JSON.stringify(hello)}\n`);
       });
     });
   }

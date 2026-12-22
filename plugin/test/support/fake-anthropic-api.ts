@@ -3,6 +3,7 @@
 // - `bash: <command>`  one Bash tool call; after its result, `tool done: <result>` (or `tool refused: …`)
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
+// Claude Code's own "prompt suggestion" request (a grey hint in its input box) is answered with `PROMPT_SUGGESTION`.
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -44,6 +45,10 @@ const typedTexts = (message: ApiMessage): string[] =>
  * it to start before `terminal.send` returns.
  */
 const ANSWER_DELAY_MS = 500;
+
+export const PROMPT_SUGGESTION = "run the sample tests";
+const isSuggestionRequest = (messages: ApiMessage[]): boolean =>
+  JSON.stringify(messages.at(-1)?.content ?? "").includes("SUGGESTION MODE");
 
 type Answer = { text: string; hold?: string } | { command: string };
 
@@ -87,9 +92,10 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
         stream?: boolean;
       };
       // Side requests (titles, summaries) carry no tools and are not part of the conversation.
-      const main = (body.tools?.length ?? 0) > 0;
+      const suggestion = isSuggestionRequest(body.messages);
+      const main = !suggestion && (body.tools?.length ?? 0) > 0;
       if (main) conversation = body.messages;
-      const answer: Answer = main ? answerFor(body.messages) : { text: "ok" };
+      const answer: Answer = suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
       const id = `${++counter}`;
       setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
     });

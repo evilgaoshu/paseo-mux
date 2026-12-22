@@ -73,6 +73,7 @@ const SAMPLE_RESULTS: BackendResults = {
   ping: { type: "pong", version: "1.0.0", protocol: 1 },
   "integration.list": { type: "integration_list", integrations: [] },
   "workspace.list": { type: "workspace_list", workspaces: [] },
+  "pane.observe_styled": { type: "pane_styled_screen", screen: null },
   "workspace.create": {
     type: "workspace_created",
     workspace: { workspace_id: "tmux:$0" },

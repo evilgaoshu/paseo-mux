@@ -1,0 +1,430 @@
+// herdr-core `terminal.read` has no styling, so a grey one-line suggestion looks like a draft. One `terminal.attach`
+// observation may clear that refusal, only on positive proof (#140). The paints below are synthetic, in the shape
+// herdr-core 0.1.23 sends them; `herdr-core-smoke.integration.ts` checks the real thing.
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import { DisposeScope } from "../server/backend/dispose-scope.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { codexAdapter } from "../server/harness/codex/adapter.js";
+import type { HarnessAdapter, InputTarget, PromptDeliveryContext } from "../server/harness/types.js";
+import { LaunchError } from "../server/launch.js";
+import { createHerdrCoreClient } from "../server/herdr-core/client.js";
+import { renderHcPaint } from "../server/herdr-core/paint.js";
+import { HerdrCoreRpc } from "../server/herdr-core/rpc.js";
+import { encodeHcFrame, HC_FRAME_KIND, HC_OBSERVE_MAX_BYTES } from "../server/herdr-core/transport.js";
+import { resetAgentInPane } from "../server/reset.js";
+import { mockBackendRequest } from "./fake-backend.js";
+
+const SUGGESTION = "run the sample tests";
+const RULE = "─".repeat(40);
+const dim = (text: string) => `\x1b[0m\x1b[2m${text}\x1b[0m`;
+/** Claude Code under herdr-core: its own cursor is an inverse cell on the first character. */
+const cursorOnDim = (text: string) => `\x1b[0m\x1b[7m${text[0]}\x1b[0m\x1b[2m${text.slice(1)}\x1b[0m`;
+
+type Harness = "claude" | "codex" | "agy";
+const ADAPTERS: Record<Harness, HarnessAdapter> = { claude: claudeAdapter, codex: codexAdapter, agy: agyAdapter };
+const GLYPH: Record<Harness, string> = { claude: "❯", codex: "›", agy: ">" };
+
+const rows = (harness: Harness, content: string) => [
+  "reply sample",
+  "",
+  RULE,
+  `${GLYPH[harness]} ${content}`,
+  RULE,
+  "  ? for shortcuts",
+];
+const screen = (harness: Harness, content: string) => rows(harness, content).join("\n");
+
+const PREAMBLE = "\x18\x1b[!p\x1b[?2026l\x1b[?1049l\x1b[H\x1b[2J\x1b[?2004h\x1b[3g\x1b[9G\x1bH\x1b[H";
+const TRAILER = "\x1b[4;3H\x1b[0m\x1b[>4;2m\x1b[=5;1u\x1b(B\x1b]2;sample\x1b\\\x1b[?9001l\x1b]7501;state=done:app=x\x1b\\";
+const paint = (lines: readonly string[]) => `${PREAMBLE}${lines.join("\r\n")}${TRAILER}`;
+
+const HC: BackendCapabilities = {
+  closePane: true,
+  processIdentity: { local: true, remote: false },
+  guardedWrite: "best-effort",
+  terminalAttach: true,
+  ansiScreenRead: false,
+  styledObservation: true,
+  nativeInterrupt: true,
+  liveSessionRef: true,
+  requireRecognisedInputBox: true,
+};
+
+const OLD_MESSAGE = (text = SUGGESTION) =>
+  `Terminal input already has a draft ("${text}"); clear or send it in the terminal before sending from Paseo.`;
+const UNVERIFIED = /may be an unsent draft or .* grey suggestion.*type your command or message in the terminal/;
+
+const WRITES = new Set(["agent.prompt", "pane.send_text", "pane.send_keys", "pane.guarded_send_keys"]);
+
+/** A pane whose plain read shows `plain` and whose styled observation returns `styled` (`Error`: it throws). */
+function pane(harness: Harness, plain: string, styled: string | null | Error) {
+  const calls: string[] = [];
+  let written: string | null = null;
+  const agent = {
+    terminal_id: "hc:t1",
+    pane_id: "hc:t1",
+    agent: harness,
+    name: "demo",
+    agent_status: "idle",
+    interactive_ready: true,
+    focused: true,
+    workspace_id: "hc:ws:repo",
+    tab_id: "hc:tab:repo:main",
+    agent_session: { source: `herdr:${harness}`, agent: harness, kind: "id", value: "session-1" },
+    revision: 1,
+  };
+  const request = mockBackendRequest(async (method, params) => {
+    calls.push(method);
+    if (method === "pane.read") {
+      const text = written === null ? plain : screen(harness, written);
+      return { type: "pane_read", read: { pane_id: "hc:t1", text } };
+    }
+    if (method === "pane.observe_styled") {
+      if (styled instanceof Error) throw styled;
+      return { type: "pane_styled_screen", screen: styled };
+    }
+    if (method === "pane.send_text") written = String(params?.text);
+    if (method === "agent.get") return { type: "agent_info", agent };
+    if (method === "pane.process_info") {
+      return {
+        type: "pane_process_info",
+        process_info: {
+          pane_id: "hc:t1",
+          foreground_process_group_id: 4242,
+          foreground_processes: [{ pid: 4242, name: harness, argv: [harness] }],
+        },
+      };
+    }
+    if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+    return { type: "ok" };
+  });
+  const writes = () => calls.filter((method) => WRITES.has(method));
+  const observed = () => calls.filter((method) => method === "pane.observe_styled").length;
+  return { request, calls, writes, observed };
+}
+
+const target: InputTarget & { paneId: string; instanceId: string; terminalId: string } = {
+  pid: 4242,
+  ref: { kind: "id", value: "session-1" },
+  instanceId: "4242:start",
+  paneId: "hc:t1",
+  terminalId: "hc:t1",
+  agentKind: "claude",
+};
+const context = (request: PromptDeliveryContext["request"], caps: BackendCapabilities = HC): PromptDeliveryContext => ({
+  request,
+  signal: new AbortController().signal,
+  capabilities: () => caps,
+  promptSettleMs: 0,
+});
+const check = (harness: Harness, backend: ReturnType<typeof pane>, caps?: BackendCapabilities) =>
+  ADAPTERS[harness].checkPromptInput!(target, "/clear", context(backend.request, caps));
+
+describe.each(["claude", "codex", "agy"] as const)("%s: a one-line draft read without styling", (harness) => {
+  const plain = screen(harness, SUGGESTION);
+
+  it("lets a proven dim suggestion through, for the pre-check and for the slash command itself", async () => {
+    const backend = pane(harness, plain, screen(harness, dim(SUGGESTION)));
+    expect(await check(harness, backend)).toBeNull();
+    expect(backend.writes()).toEqual([]);
+    const delivery = await ADAPTERS[harness].submitPrompt(target, "/clear", context(backend.request));
+    expect(delivery).toEqual({ type: "accepted" });
+    expect(backend.writes()).toEqual(["pane.send_text", "pane.guarded_send_keys"]);
+  });
+
+  it("refuses a real draft with the draft message and zero writes", async () => {
+    const backend = pane(harness, plain, screen(harness, SUGGESTION));
+    const refusal = { type: "rejected", message: OLD_MESSAGE() };
+    expect(await check(harness, backend)).toEqual(refusal);
+    expect(await ADAPTERS[harness].submitPrompt(target, "/clear", context(backend.request))).toEqual(refusal);
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it.each([
+    ["partly dim", screen(harness, `run the ${dim("sample tests")}`)],
+    ["dim but different text", screen(harness, dim("run the other tests"))],
+    ["dim text the plain read only starts with", screen(harness, dim(`${SUGGESTION} now`))],
+    ["no input box", `${dim(SUGGESTION)}\n`],
+    ["no complete screen (timeout or partial paint)", null],
+    ["a failed request", new Error("boom")],
+  ])("keeps refusing on %s, without claiming it is a draft", async (_name, styled) => {
+    const backend = pane(harness, plain, styled);
+    const rejection = await check(harness, backend);
+    expect(rejection).toMatchObject({ type: "rejected", unverifiedDraft: true });
+    expect(rejection!.message).toMatch(UNVERIFIED);
+    const delivery = await ADAPTERS[harness].submitPrompt(target, "/clear", context(backend.request));
+    expect(delivery).toMatchObject({ type: "rejected" });
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it("never asks for a styled screen for multi-line drafts, styled reads, or backends that cannot give one", async () => {
+    const multi = pane(harness, screen(harness, "first line\n  second line"), null);
+    expect((await check(harness, multi))?.message).toContain("already has a draft");
+    const tmux = pane(harness, screen(harness, "draft text"), null);
+    expect((await check(harness, tmux, { ...HC, ansiScreenRead: true, styledObservation: false }))?.message).toBeUndefined();
+    const ansiDraft = pane(harness, screen(harness, "\x1b[39mdraft text\x1b[0m"), null);
+    expect((await check(harness, ansiDraft, { ...HC, ansiScreenRead: true }))?.message).toBe(OLD_MESSAGE("draft text"));
+    const unsupported = pane(harness, plain, screen(harness, dim(SUGGESTION)));
+    expect((await check(harness, unsupported, { ...HC, styledObservation: false }))?.message).toMatch(UNVERIFIED);
+    expect([multi, tmux, ansiDraft, unsupported].map((backend) => backend.observed())).toEqual([0, 0, 0, 0]);
+  });
+});
+
+describe("the agent's own drawn cursor", () => {
+  const plain = screen("claude", SUGGESTION);
+
+  it("counts an inverse first cell followed by dim text as Claude Code's cursor over a suggestion", async () => {
+    expect(await check("claude", pane("claude", plain, screen("claude", cursorOnDim(SUGGESTION))))).toBeNull();
+    // Only measured for Claude Code; the others still need every character dim.
+    const codex = pane("codex", screen("codex", SUGGESTION), screen("codex", cursorOnDim(SUGGESTION)));
+    expect(await check("codex", codex)).toMatchObject({ unverifiedDraft: true });
+  });
+
+  it.each([
+    ["a typed draft with the cursor at its start", `\x1b[0m\x1b[7mr\x1b[0m${SUGGESTION.slice(1)}`, SUGGESTION],
+    ["a one-character draft under the cursor", "\x1b[0m\x1b[7ms\x1b[0m", "s"],
+    ["a draft with the cursor in the middle", `run \x1b[0m\x1b[7mt\x1b[0m\x1b[2mhe sample tests\x1b[0m`, SUGGESTION],
+    ["non-dim text after dim text", `\x1b[0m\x1b[7mr\x1b[0m\x1b[2mun the\x1b[0m sample tests`, SUGGESTION],
+  ])("still refuses %s", async (_name, content, text) => {
+    const backend = pane("claude", screen("claude", text), screen("claude", content));
+    expect((await check("claude", backend))?.type).toBe("rejected");
+    expect(backend.writes()).toEqual([]);
+  });
+});
+
+describe("the /clear reset before a new chat's first message", () => {
+  async function reset(styled: string | null) {
+    const backend = pane("claude", screen("claude", SUGGESTION), styled);
+    let session = "claude-old";
+    let clock = 0;
+    const agent = () => ({
+      terminal_id: "hc:t1",
+      pane_id: "hc:t1",
+      name: "paseo-claude",
+      agent: "claude",
+      agent_status: "idle",
+      interactive_ready: true,
+      focused: true,
+      workspace_id: "hc:ws:repo",
+      tab_id: "hc:tab:repo:main",
+      agent_session: { source: "herdr:claude", agent: "claude", kind: "id", value: session },
+      cwd: "/repo",
+      revision: 1,
+    });
+    const request = mockBackendRequest(async (method, params) => {
+      if (method === "pane.list") {
+        const listed = { ...agent(), foreground_cwd: "/repo" };
+        return { type: "pane_list", panes: [listed] };
+      }
+      if (method === "agent.list") return { type: "agent_list", agents: [agent()] };
+      if (method === "agent.get") return { type: "agent_info", agent: agent() };
+      if (method === "pane.process_identity") {
+        const identity = { supported: true, remote: false, host: null, pid: 4242, instanceId: "4242@start", tty: null };
+        return { type: "pane_process_identity", ...identity };
+      }
+      if (method === "pane.guarded_send_keys") session = "claude-new";
+      return backend.request(method, params as never);
+    });
+    const result = resetAgentInPane(
+      {
+        request,
+        capabilities: () => HC,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        checkDirectory: async () => {},
+        readProcessInstanceId: async () => "4242@start",
+      },
+      { ...claudeAdapter, inspectInput: async () => ({ pid: 4242, instanceId: "inst-4242" }) },
+      { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true },
+      { terminalId: "hc:t1", paneId: "hc:t1" },
+      new AbortController().signal,
+    );
+    return { result, writes: backend.writes };
+  }
+
+  it("goes ahead over a suggestion", async () => {
+    const { result, writes } = await reset(screen("claude", cursorOnDim(SUGGESTION)));
+    expect((await result)?.sessionRef).toMatchObject({ value: "claude-new" });
+    expect(writes()).toEqual(["pane.send_text", "pane.guarded_send_keys"]);
+  });
+
+  it("keeps the workspace and tab ids out of the maybe-suggestion refusal, not out of a real draft's", async () => {
+    const unknown = await reset(null);
+    const error = await unknown.result.catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(LaunchError);
+    expect((error as Error).message).toMatch(/typing replaces it\)\. \(attach with: herdr-core attach t1\)$/);
+    expect((error as Error).message).not.toContain("hc:ws:");
+    const real = await reset(screen("claude", SUGGESTION));
+    await expect(real.result).rejects.toThrow(/already has a draft .* \(workspace hc:ws:repo, tab .*attach with/);
+    expect([...unknown.writes(), ...real.writes()]).toEqual([]);
+  });
+});
+
+describe("renderHcPaint", () => {
+  const lines = rows("claude", cursorOnDim(SUGGESTION));
+
+  it("returns the rows with their styling", () => {
+    const rendered = renderHcPaint(paint(lines))!;
+    expect(rendered).toContain("\x1b[7mr");
+    expect(stripAnsi(rendered)).toBe(stripAnsi(lines.join("\n")));
+  });
+
+  it("returns the alternate screen when it is the one shown, not the primary screen behind it", () => {
+    const behind = rows("claude", dim("stale suggestion"));
+    const alt = `${PREAMBLE}${behind.join("\r\n")}\x1b[4;3H\x1b[0m\x1b[?1049h\x1b[!p\x1b[3g\x1b[9G\x1bH\x1b[H`;
+    const rendered = stripAnsi(renderHcPaint(`${alt}${lines.join("\r\n")}${TRAILER}`)!);
+    expect(rendered).toContain(SUGGESTION);
+    expect(rendered).not.toContain("stale suggestion");
+  });
+
+  it("drops underline colour, which would otherwise read as dim", () => {
+    expect(renderHcPaint(paint(["\x1b[0m\x1b[58;2;1;2;3mtext\x1b[0m"]))).toBe("\x1b[0mtext\x1b[0m");
+  });
+
+  it.each([
+    ["a paint without its end", paint(lines).slice(0, -60)],
+    ["live output after the paint", `${paint(lines)}\x1b7\x1b[1;1Htick\x1b8`],
+    ["live output inside it", `${paint(lines).replace(/\x1b\[\?9001l[\s\S]*$/, "")}more\x1b[?9001l`],
+    ["cursor addressing between rows", paint(["one\x1b[5;1Htwo"])],
+    ["an unknown control byte", paint(["one\x07two"])],
+    ["an unknown escape", paint(["one\x1bPtwo"])],
+  ])("reads %s as unknown", (_name, bytes) => {
+    expect(renderHcPaint(bytes)).toBeNull();
+  });
+});
+
+describe("herdr-core observation channel", () => {
+  interface Fake {
+    socketPath: string;
+    frames: Array<{ channel: number; kind: number; payload: Buffer }>;
+    attaches: Array<Record<string, unknown>>;
+    /** Resolves once every connection the client opened has closed. */
+    allClosed: () => Promise<void>;
+  }
+  const servers: Array<{ server: Server; dir: string; sockets: Set<Socket> }> = [];
+  afterEach(async () => {
+    for (const { server, dir, sockets } of servers.splice(0)) {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  type Attach = (send: (kind: number, payload: string, channel?: number) => void, socket: Socket) => void;
+
+  async function fakeCore(onAttach: Attach): Promise<Fake> {
+    const dir = await mkdtemp(join(tmpdir(), "hc-observe-"));
+    const socketPath = join(dir, "s.sock");
+    const sockets = new Set<Socket>();
+    const closed: Array<Promise<unknown>> = [];
+    const fake: Fake = { socketPath, frames: [], attaches: [], allClosed: async () => void (await Promise.all(closed)) };
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      closed.push(new Promise((resolve) => socket.once("close", resolve)));
+      socket.on("error", () => {});
+      let rx: Buffer = Buffer.alloc(0);
+      let framed = false;
+      const send = (kind: number, payload: string, channel = 5) =>
+        void socket.write(encodeHcFrame(channel, kind, Buffer.from(payload, "utf8")));
+      socket.on("data", (chunk: Buffer) => {
+        rx = Buffer.concat([rx, chunk]);
+        while (!framed) {
+          const nl = rx.indexOf(10);
+          if (nl === -1) return;
+          const request = JSON.parse(rx.subarray(0, nl).toString("utf8"));
+          rx = rx.subarray(nl + 1);
+          framed = request.params?.framed === true;
+          const result = request.method === "terminal.get" ? { cols: 100, rows: 30 } : { framed };
+          socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`);
+        }
+        while (rx.length >= 9 && rx.length >= 9 + rx.readUInt32LE(5)) {
+          const length = rx.readUInt32LE(5);
+          const frame = { channel: rx.readUInt32LE(0), kind: rx.readUInt8(4), payload: Buffer.from(rx.subarray(9, 9 + length)) };
+          rx = rx.subarray(9 + length);
+          fake.frames.push(frame);
+          if (frame.channel !== 0) continue;
+          fake.attaches.push(JSON.parse(frame.payload.toString("utf8")).params);
+          onAttach(send, socket);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    servers.push({ server, dir, sockets });
+    return fake;
+  }
+
+  /** Accept the attach on channel 5, then send the given frames. */
+  const answer = (send: Parameters<Attach>[0], ...frames: Array<[number, string]>) => {
+    send(HC_FRAME_KIND.DATA, JSON.stringify({ jsonrpc: "2.0", id: 2, result: { channel: 5 } }), 0);
+    for (const [kind, payload] of frames) send(kind, payload);
+  };
+  const full = paint(rows("claude", dim(SUGGESTION)));
+  const observe = (fake: Fake, signal?: AbortSignal) =>
+    new HerdrCoreRpc({ socketPath: fake.socketPath, maxBufferBytes: 1024 * 1024, scope: new DisposeScope() }).observeFirstPaint(
+      "box/t7",
+      { cols: 100, rows: 30 },
+      250,
+      signal,
+    );
+  /** Nothing but the attach request and the channel close may ever be sent: no input, resize, focus or credit. */
+  const expectWatchOnly = (fake: Fake) => {
+    for (const frame of fake.frames) {
+      if (frame.channel !== 0) expect(frame.kind).toBe(HC_FRAME_KIND.CLOSE);
+    }
+  };
+
+  it("attaches as an observer at the current size, joins a split paint and closes the channel", async () => {
+    const fake = await fakeCore((send) =>
+      answer(send, [HC_FRAME_KIND.DATA, full.slice(0, 50)], [HC_FRAME_KIND.DATA, full.slice(50)]),
+    );
+    expect(await observe(fake)).toBe(full);
+    expect(fake.attaches).toEqual([{ terminal: "box/t7", cols: 100, rows: 30, history: 0, resumed: true, observe: true }]);
+    await fake.allClosed();
+    expectWatchOnly(fake);
+  });
+
+  it.each<[string, Attach]>([
+    ["an attach error", (send) => send(0, JSON.stringify({ id: 2, error: { message: "gone", data: { kind: "finished" } } }), 0)],
+    ["no reply at all", () => {}],
+    ["a partial paint (timeout)", (send) => answer(send, [HC_FRAME_KIND.DATA, full.slice(0, 80)])],
+    ["a paint larger than the window", (send) => answer(send, [HC_FRAME_KIND.DATA, "x".repeat(HC_OBSERVE_MAX_BYTES)])],
+    ["the stream closing", (send) => answer(send, [HC_FRAME_KIND.CLOSE, ""])],
+    ["a resize during the paint", (send) => answer(send, [HC_FRAME_KIND.RESIZE, ""], [HC_FRAME_KIND.DATA, full])],
+    ["garbage instead of a reply", (send) => send(0, "not json", 0)],
+    ["a dropped connection", (_send, socket) => socket.destroy()],
+  ])("returns null and closes the connection on %s", async (_name, onAttach) => {
+    const fake = await fakeCore(onAttach);
+    expect(await observe(fake)).toBeNull();
+    await fake.allClosed();
+    expectWatchOnly(fake);
+  });
+
+  it("returns null and closes the connection when aborted", async () => {
+    const abort = new AbortController();
+    const fake = await fakeCore(() => abort.abort());
+    expect(await observe(fake, abort.signal)).toBeNull();
+    await fake.allClosed();
+  });
+
+  it("serves pane.observe_styled for a remote pane by its machine/terminal address", async () => {
+    const fake = await fakeCore((send) => answer(send, [HC_FRAME_KIND.DATA, full]));
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath });
+    try {
+      const result = await client.request("pane.observe_styled", { pane_id: "hc:box/t7" });
+      expect(stripAnsi(result.screen!)).toContain(SUGGESTION);
+      expect(fake.attaches[0]).toMatchObject({ terminal: "box/t7", cols: 100, rows: 30, observe: true });
+      expect(client.capabilities("hc:box/t7")).toMatchObject({ styledObservation: true, ansiScreenRead: false });
+    } finally {
+      client.dispose();
+    }
+  });
+});

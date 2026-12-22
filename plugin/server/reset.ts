@@ -267,10 +267,8 @@ export async function resetAgentInPane(
     if (code === "exited" || code === "unreachable") return read ? `${base}; inspect the pane with: ${read}` : base;
     return attach ? `${base}; attach with: ${attach}` : base;
   };
-  const fail = (code: LaunchError["code"], message: string): LaunchError => {
-    const place = where(code);
-    return new LaunchError(place ? `${message} (${place})` : message, code, resources());
-  };
+  const fail = (code: LaunchError["code"], message: string, place = where(code)): LaunchError =>
+    new LaunchError(place ? `${message} (${place})` : message, code, resources());
   const abortedError = (): LaunchError => fail("aborted", "Launch aborted");
 
   const foreground = async (): Promise<PaneProcessInfo> =>
@@ -405,7 +403,9 @@ export async function resetAgentInPane(
         const preCheck = await checkInput(resetTarget, promptCtx);
         if (signal.aborted) throw abortedError();
         if (preCheck) {
-          throw fail("not_ready", preCheck.message);
+          // A maybe-suggestion refusal is read by people: keep the attach command, not the workspace and tab ids.
+          const attach = preCheck.unverifiedDraft ? attachHint(target.paneId) : null;
+          throw fail("not_ready", preCheck.message, attach ? `attach with: ${attach}` : undefined);
         }
       }
 

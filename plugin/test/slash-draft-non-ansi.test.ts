@@ -43,6 +43,12 @@ const TMUX_CAPABILITIES: BackendCapabilities = {
   requireRecognisedInputBox: false,
 };
 
+const LABELS: Record<GuardedPromptHarnessId, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
+
+/** These backends give no styled look either, so the refusal must not claim the text is certainly a draft. */
+const unverified = (text: string, label: string) =>
+  `Terminal input shows "${text}", which may be an unsent draft or ${label}'s grey suggestion. Send or clear a draft in the terminal, then send again; if it is a suggestion, type your command or message in the terminal instead (typing replaces it).`;
+
 const WRITE_METHODS = new Set([
   "agent.prompt",
   "pane.send_text",
@@ -235,20 +241,19 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
         const { adapter } = ADAPTERS[harness];
         const target = makeTarget(harness, "hc:t1");
         const screen = SINGLE_LINE_DRAFT_SCREENS[harness];
-        const expectedMsg =
-          'Terminal input already has a draft ("draft text"); clear or send it in the terminal before sending from Paseo.';
+        const expectedMsg = unverified("draft text", LABELS[harness]);
 
         for (const slashText of ["/compact", "  /compact", "/clear", "/zzqnotacommand"]) {
           const checkBackend = makeBackend({ harness, preScreen: screen });
           expect(
             await adapter.checkPromptInput!(target, slashText, makeCtx(checkBackend.request, HC_CAPABILITIES)),
-          ).toEqual({ type: "rejected", message: expectedMsg });
+          ).toEqual({ type: "rejected", message: expectedMsg, unverifiedDraft: true });
           expect(writeCallsOf(checkBackend.calls)).toEqual([]);
 
           const submitBackend = makeBackend({ harness, preScreen: screen });
           expect(
             await adapter.submitPrompt(target, slashText, makeCtx(submitBackend.request, HC_CAPABILITIES)),
-          ).toEqual({ type: "rejected", message: expectedMsg });
+          ).toEqual({ type: "rejected", message: expectedMsg, unverifiedDraft: true });
           expect(writeCallsOf(submitBackend.calls)).toEqual([]);
         }
 
@@ -260,7 +265,7 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
             "/custom-skill",
             makeCtx(steerBackend.request, HC_CAPABILITIES, { delivery: "steer" }),
           ),
-        ).toEqual({ type: "rejected", message: expectedMsg });
+        ).toEqual({ type: "rejected", message: expectedMsg, unverifiedDraft: true });
         expect(writeCallsOf(steerBackend.calls)).toEqual([]);
       },
     );
@@ -283,7 +288,7 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
           makeCtx(checkBackend.request, HC_CAPABILITIES),
         );
         expect(checkRes?.type).toBe("rejected");
-        expect(checkRes?.message).toContain("Terminal input already has a draft");
+        expect(checkRes?.message).toContain("may be an unsent draft or");
         expect(writeCallsOf(checkBackend.calls)).toEqual([]);
 
         const submitBackend = makeBackend({ harness, preScreen: plain });
@@ -294,7 +299,7 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
         );
         expect(submitRes.type).toBe("rejected");
         if (submitRes.type === "rejected") {
-          expect(submitRes.message).toContain("Terminal input already has a draft");
+          expect(submitRes.message).toContain("may be an unsent draft or");
         }
         expect(writeCallsOf(submitBackend.calls)).toEqual([]);
       },
@@ -315,8 +320,9 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
       const res = await claudeAdapter.submitPrompt(target, "/compact", makeCtx(backend.request, HC_CAPABILITIES));
       expect(res).toEqual({
         type: "rejected",
+        unverifiedDraft: true,
         message:
-          'Terminal input already has a draft ("run the e2e suite and inspect the logs"); clear or send it in the terminal before sending from Paseo.',
+          unverified("run the e2e suite and inspect the logs", LABELS.claude),
       });
       expect(writeCallsOf(backend.calls)).toEqual([]);
     });
@@ -335,8 +341,9 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
       const res = await codexAdapter.submitPrompt(target, "/compact", makeCtx(backend.request, HC_CAPABILITIES));
       expect(res).toEqual({
         type: "rejected",
+        unverifiedDraft: true,
         message:
-          'Terminal input already has a draft ("draft text"); clear or send it in the terminal before sending from Paseo.',
+          unverified("draft text", LABELS.codex),
       });
       expect(writeCallsOf(backend.calls)).toEqual([]);
     });
@@ -358,8 +365,9 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
       );
       expect(res).toEqual({
         type: "rejected",
+        unverifiedDraft: true,
         message:
-          'Terminal input already has a draft ("draft text"); clear or send it in the terminal before sending from Paseo.',
+          unverified("draft text", LABELS.claude),
       });
       expect(writeCallsOf(backend.calls)).toEqual([]);
     });
@@ -405,8 +413,9 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
       );
       expect(res).toEqual({
         type: "rejected",
+        unverifiedDraft: true,
         message:
-          'Terminal input already has a draft ("draft text"); clear or send it in the terminal before sending from Paseo.',
+          unverified("draft text", LABELS.agy),
       });
       expect(writeCallsOf(backend.calls)).toEqual([]);
     });
@@ -623,7 +632,7 @@ describe("non-ANSI slash-input single-line draft guard (Option 2 / Bug A)", () =
             error: {
               code: "not_written",
               message:
-                'Terminal input already has a draft ("draft text"); clear or send it in the terminal before sending from Paseo.',
+                unverified("draft text", LABELS.claude),
             },
           });
         }
