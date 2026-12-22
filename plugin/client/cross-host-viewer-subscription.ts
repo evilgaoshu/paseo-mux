@@ -10,9 +10,12 @@ import type {
   CrossHostPaneViewingSubInput,
   CrossHostPaneViewingSubscriber,
 } from "./cross-host-viewer-hub.js";
+import { VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS } from "./viewer-subscription.js";
 
 /** Fallback renewal interval when Host A is in RPC mode while Host B holds a timer-free subscription lease. */
 export const CROSS_HOST_VIEWER_RENEW_MS = 20_000;
+/** Bounded timeout (ms) waiting for `handle.ready` on cross-host `mux.pane.viewing` subscriptions. */
+export const CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS = VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS;
 /** Exponential backoff delays (ms) when retrying to upgrade a degraded cross-host viewer entry back to `mux.pane.viewing`. */
 export const CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS = SUBSCRIPTION_RETRY_DELAYS_MS;
 
@@ -25,8 +28,10 @@ export interface ForwardedTargetEntry {
   subscriptionBacked: boolean;
   gen: number;
   subHandle: PluginSubscriptionHandle | null;
+  subReadyTimer: ReturnType<typeof setTimeout> | null;
   pendingUpgradeHandle: PluginSubscriptionHandle | null;
   pendingUpgradeGen: number;
+  pendingUpgradeReadyTimer: ReturnType<typeof setTimeout> | null;
   fallbackTimer: ReturnType<typeof setInterval> | null;
   upgradeRetryTimer: ReturnType<typeof setTimeout> | null;
   upgradeRetryAttempt: number;
@@ -49,7 +54,9 @@ export interface CrossHostSubscriptionOpsContext {
 
 export interface CrossHostSubscriptionOps {
   clearFallbackTimer(entry: ForwardedTargetEntry): void;
+  clearReadyTimers(entry: ForwardedTargetEntry): void;
   clearUpgradeRetryTimer(entry: ForwardedTargetEntry): void;
+  cancelPendingUpgrade(entry: ForwardedTargetEntry): void;
   syncFallbackTimer(entry: ForwardedTargetEntry, remoteTerminalId: string): void;
   attemptEntryUpgradeToSubscription(
     entry: ForwardedTargetEntry,
@@ -74,6 +81,11 @@ export interface CrossHostSubscriptionOps {
     active: Map<string, ForwardedTargetEntry>,
     remoteTerminalId: string,
   ): void;
+  recoverEntry(
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+  ): void;
 }
 
 export function createCrossHostSubscriptionOps(
@@ -94,11 +106,38 @@ export function createCrossHostSubscriptionOps(
     }
   };
 
+  const clearSubReadyTimer = (entry: ForwardedTargetEntry): void => {
+    if (entry.subReadyTimer !== null) {
+      clearTimeout(entry.subReadyTimer);
+      entry.subReadyTimer = null;
+    }
+  };
+
+  const clearPendingUpgradeReadyTimer = (entry: ForwardedTargetEntry): void => {
+    if (entry.pendingUpgradeReadyTimer !== null) {
+      clearTimeout(entry.pendingUpgradeReadyTimer);
+      entry.pendingUpgradeReadyTimer = null;
+    }
+  };
+
+  const clearReadyTimers = (entry: ForwardedTargetEntry): void => {
+    clearSubReadyTimer(entry);
+    clearPendingUpgradeReadyTimer(entry);
+  };
+
   const clearUpgradeRetryTimer = (entry: ForwardedTargetEntry): void => {
     if (entry.upgradeRetryTimer !== null) {
       clearTimeout(entry.upgradeRetryTimer);
       entry.upgradeRetryTimer = null;
     }
+  };
+
+  const cancelPendingUpgrade = (entry: ForwardedTargetEntry): void => {
+    entry.pendingUpgradeGen += 1;
+    clearPendingUpgradeReadyTimer(entry);
+    const prevUpgrade = entry.pendingUpgradeHandle;
+    entry.pendingUpgradeHandle = null;
+    safeCloseHandle(prevUpgrade);
   };
 
   const syncFallbackTimer = (entry: ForwardedTargetEntry, remoteTerminalId: string): void => {
@@ -113,20 +152,25 @@ export function createCrossHostSubscriptionOps(
     }, CROSS_HOST_VIEWER_RENEW_MS);
   };
 
-  const handleEntryUpgradeFailure = (
+  const handlePendingFailure = (
     entry: ForwardedTargetEntry,
     active: Map<string, ForwardedTargetEntry>,
     remoteTerminalId: string,
     upgradeGen: number,
     error: unknown,
   ): void => {
-    if (entry.mode !== "rpc" || active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
+    if (active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
       return;
     }
     entry.pendingUpgradeGen += 1;
+    clearPendingUpgradeReadyTimer(entry);
     const prevUpgrade = entry.pendingUpgradeHandle;
     entry.pendingUpgradeHandle = null;
     safeCloseHandle(prevUpgrade);
+    if (entry.mode === "subscription") {
+      fallbackEntryToRpc(entry, active, remoteTerminalId, entry.gen, error);
+      return;
+    }
     if (isUnsupportedSubscriptionError(error)) {
       markSubscribeUnsupported();
       return;
@@ -136,14 +180,14 @@ export function createCrossHostSubscriptionOps(
     }
   };
 
-  const attemptEntryUpgradeToSubscription = (
+  const openPendingEntrySubscription = (
     entry: ForwardedTargetEntry,
     active: Map<string, ForwardedTargetEntry>,
     remoteTerminalId: string,
+    openedSettled: boolean,
   ): void => {
     const activeSubscriber = getSubscriber();
     if (
-      entry.mode !== "rpc" ||
       active.get(remoteTerminalId) !== entry ||
       entry.pendingUpgradeHandle !== null ||
       !activeSubscriber ||
@@ -152,9 +196,9 @@ export function createCrossHostSubscriptionOps(
       return;
     }
     const upgradeGen = ++entry.pendingUpgradeGen;
-    const openedSettled = entry.settled;
     let promoted = false;
     let promotedGen = 0;
+    let readySettled = false;
     const input: CrossHostPaneViewingSubInput = {
       terminalId: remoteTerminalId,
       ...(openedSettled ? { settled: true } : {}),
@@ -169,20 +213,37 @@ export function createCrossHostSubscriptionOps(
             if (promoted) {
               fallbackEntryToRpc(entry, active, remoteTerminalId, promotedGen, closed?.error);
             } else {
-              handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, closed?.error);
+              handlePendingFailure(entry, active, remoteTerminalId, upgradeGen, closed?.error);
             }
           },
         },
       );
-      if (entry.mode !== "rpc" || active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
+      if (active.get(remoteTerminalId) !== entry || entry.pendingUpgradeGen !== upgradeGen) {
         safeCloseHandle(handle);
         return;
       }
       entry.pendingUpgradeHandle = handle;
+      entry.pendingUpgradeReadyTimer = setTimeout(() => {
+        entry.pendingUpgradeReadyTimer = null;
+        if (
+          active.get(remoteTerminalId) !== entry ||
+          entry.pendingUpgradeGen !== upgradeGen ||
+          entry.pendingUpgradeHandle !== handle ||
+          readySettled
+        ) {
+          return;
+        }
+        handlePendingFailure(
+          entry,
+          active,
+          remoteTerminalId,
+          upgradeGen,
+          new Error("Cross-host viewer subscription ready timed out"),
+        );
+      }, CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
       void Promise.resolve(handle.ready).then(
         () => {
           if (
-            entry.mode !== "rpc" ||
             active.get(remoteTerminalId) !== entry ||
             entry.pendingUpgradeGen !== upgradeGen ||
             entry.pendingUpgradeHandle !== handle
@@ -190,16 +251,21 @@ export function createCrossHostSubscriptionOps(
             safeCloseHandle(handle);
             return;
           }
-          // Subscription lease is active on the server: switch over and immediately release the RPC lease
-          // so there is neither an unleased gap nor a double-held lease.
+          readySettled = true;
+          clearPendingUpgradeReadyTimer(entry);
+          // Subscription lease is active on the server: switch over and immediately release the prior lease
+          // (RPC lease or previous subscription handle) so there is neither an unleased gap nor a double-hold.
           promoted = true;
           promotedGen = ++entry.gen;
           entry.pendingUpgradeHandle = null;
+          clearSubReadyTimer(entry);
           clearUpgradeRetryTimer(entry);
           entry.upgradeRetryAttempt = 0;
           clearFallbackTimer(entry);
+          const prevSub = entry.subHandle;
           entry.mode = "subscription";
           entry.subHandle = handle;
+          safeCloseHandle(prevSub);
           if (entry.hasRpcLease) {
             entry.hasRpcLease = false;
             dispatchPaneSeen(remoteTerminalId, false, entry.viewerId);
@@ -209,12 +275,21 @@ export function createCrossHostSubscriptionOps(
           }
         },
         (error) => {
-          handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, error);
+          handlePendingFailure(entry, active, remoteTerminalId, upgradeGen, error);
         },
       );
     } catch (error) {
-      handleEntryUpgradeFailure(entry, active, remoteTerminalId, upgradeGen, error);
+      handlePendingFailure(entry, active, remoteTerminalId, upgradeGen, error);
     }
+  };
+
+  const attemptEntryUpgradeToSubscription = (
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+  ): void => {
+    if (entry.mode !== "rpc") return;
+    openPendingEntrySubscription(entry, active, remoteTerminalId, entry.settled);
   };
 
   const scheduleEntryUpgradeRetry = (
@@ -250,18 +325,18 @@ export function createCrossHostSubscriptionOps(
       markSubscribeUnsupported();
     }
     entry.gen += 1;
-    entry.pendingUpgradeGen += 1;
+    clearSubReadyTimer(entry);
     const prevSub = entry.subHandle;
-    const prevUpgrade = entry.pendingUpgradeHandle;
     entry.subHandle = null;
-    entry.pendingUpgradeHandle = null;
-    safeCloseHandle(prevUpgrade);
     safeCloseHandle(prevSub);
+    if ((unsupported || !getSubscriber() || isSubscribeUnsupported()) && entry.pendingUpgradeHandle) {
+      cancelPendingUpgrade(entry);
+    }
     entry.mode = "rpc";
     entry.hasRpcLease = Boolean(getSender());
     dispatchPaneSeen(remoteTerminalId, true, entry.viewerId, entry.settled);
     syncFallbackTimer(entry, remoteTerminalId);
-    if (!unsupported && getSubscriber() && !isSubscribeUnsupported()) {
+    if (!unsupported && getSubscriber() && !isSubscribeUnsupported() && entry.pendingUpgradeHandle === null) {
       scheduleEntryUpgradeRetry(entry, active, remoteTerminalId);
     }
   };
@@ -282,7 +357,9 @@ export function createCrossHostSubscriptionOps(
     }
     entry.mode = "subscription";
     clearFallbackTimer(entry);
+    clearSubReadyTimer(entry);
     const gen = ++entry.gen;
+    let readySettled = false;
     const input: CrossHostPaneViewingSubInput = {
       terminalId: remoteTerminalId,
       ...(settled ? { settled: true } : {}),
@@ -303,9 +380,38 @@ export function createCrossHostSubscriptionOps(
         return;
       }
       entry.subHandle = handle;
+      entry.subReadyTimer = setTimeout(() => {
+        entry.subReadyTimer = null;
+        if (
+          entry.gen !== gen ||
+          active.get(remoteTerminalId) !== entry ||
+          entry.mode !== "subscription" ||
+          entry.subHandle !== handle ||
+          readySettled
+        ) {
+          return;
+        }
+        fallbackEntryToRpc(
+          entry,
+          active,
+          remoteTerminalId,
+          gen,
+          new Error("Cross-host viewer subscription ready timed out"),
+        );
+      }, CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
       void Promise.resolve(handle.ready).then(
         () => {
-          if (entry.gen !== gen || active.get(remoteTerminalId) !== entry || entry.mode !== "subscription") return;
+          if (
+            entry.gen !== gen ||
+            active.get(remoteTerminalId) !== entry ||
+            entry.mode !== "subscription" ||
+            entry.subHandle !== handle
+          ) {
+            safeCloseHandle(handle);
+            return;
+          }
+          readySettled = true;
+          clearSubReadyTimer(entry);
           if (entry.hasRpcLease) {
             entry.hasRpcLease = false;
             dispatchPaneSeen(remoteTerminalId, false, entry.viewerId);
@@ -330,58 +436,42 @@ export function createCrossHostSubscriptionOps(
       fallbackEntryToRpc(entry, active, remoteTerminalId, entry.gen, undefined);
       return;
     }
-    const oldHandle = entry.subHandle;
-    const prevUpgrade = entry.pendingUpgradeHandle;
-    entry.pendingUpgradeHandle = null;
-    safeCloseHandle(prevUpgrade);
+    if (entry.pendingUpgradeHandle) {
+      cancelPendingUpgrade(entry);
+    }
+    openPendingEntrySubscription(entry, active, remoteTerminalId, true);
+  };
 
-    const upgradeGen = ++entry.gen;
-    const input: CrossHostPaneViewingSubInput = {
-      terminalId: remoteTerminalId,
-      settled: true,
-      clientId: getClientSubscriptionId(),
-    };
-    try {
-      const newHandle = activeSubscriber(
-        input,
-        () => {},
-        {
-          onClosed: (closed) => {
-            fallbackEntryToRpc(entry, active, remoteTerminalId, upgradeGen, closed?.error);
-          },
-        },
-      );
-      if (entry.gen !== upgradeGen || active.get(remoteTerminalId) !== entry || entry.mode !== "subscription") {
-        safeCloseHandle(newHandle);
-        return;
+  const recoverEntry = (
+    entry: ForwardedTargetEntry,
+    active: Map<string, ForwardedTargetEntry>,
+    remoteTerminalId: string,
+  ): void => {
+    if (active.get(remoteTerminalId) !== entry) return;
+    if (getSubscriber() && !isSubscribeUnsupported()) {
+      clearUpgradeRetryTimer(entry);
+      entry.upgradeRetryAttempt = 0;
+      if (entry.pendingUpgradeHandle) {
+        cancelPendingUpgrade(entry);
       }
-      entry.pendingUpgradeHandle = newHandle;
-      void Promise.resolve(newHandle.ready).then(
-        () => {
-          if (entry.gen !== upgradeGen || active.get(remoteTerminalId) !== entry || entry.mode !== "subscription") {
-            safeCloseHandle(newHandle);
-            return;
-          }
-          entry.subHandle = newHandle;
-          entry.pendingUpgradeHandle = null;
-          safeCloseHandle(oldHandle);
-        },
-        (error) => {
-          fallbackEntryToRpc(entry, active, remoteTerminalId, upgradeGen, error);
-        },
-      );
-    } catch (error) {
-      fallbackEntryToRpc(entry, active, remoteTerminalId, upgradeGen, error);
+      openPendingEntrySubscription(entry, active, remoteTerminalId, entry.settled);
+    } else if (entry.mode === "subscription") {
+      fallbackEntryToRpc(entry, active, remoteTerminalId, entry.gen, undefined);
+    } else {
+      dispatchPaneSeen(remoteTerminalId, true, entry.viewerId, entry.settled);
     }
   };
 
   return {
     clearFallbackTimer,
+    clearReadyTimers,
     clearUpgradeRetryTimer,
+    cancelPendingUpgrade,
     syncFallbackTimer,
     attemptEntryUpgradeToSubscription,
     fallbackEntryToRpc,
     openTargetSubscription,
     upgradeTargetSubscriptionSettled,
+    recoverEntry,
   };
 }

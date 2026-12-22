@@ -19,10 +19,12 @@ import {
 import { markAgentViewed } from "./viewed-agents.js";
 import { safeCloseSubscriptionHandle, SUBSCRIPTION_RETRY_DELAYS_MS } from "./subscription-support.js";
 import {
+  isDocumentHidden,
   isViewerSubscriptionAvailable,
   noteViewerSubscriptionError,
   openPaneViewingSubscription,
   subscribeViewerHostRecovery,
+  VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS,
 } from "./viewer-subscription.js";
 
 interface WebSentinelElement {
@@ -104,6 +106,8 @@ function querySentinelElement(testId: string): WebSentinelElement | null {
 
 /** Renew active-viewer leases well before the server's 45 s TTL expires. */
 export const CHAT_VIEWER_RENEW_MS = 20_000;
+/** Bounded timeout (ms) waiting for `handle.ready` on `mux.pane.viewing` before falling back / retrying. */
+export const CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS = VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS;
 /** Exponential backoff delays (ms) when retrying to upgrade from unary RPC fallback back to `mux.pane.viewing`. */
 export const CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS = SUBSCRIPTION_RETRY_DELAYS_MS;
 /**
@@ -193,8 +197,11 @@ function MuxChatViewerActive({
     let hasRpcLease = false;
     let subscriptionBacked = false;
     let subHandle: PluginSubscriptionHandle | null = null;
+    let subGen = 0;
+    let subReadyTimer: ReturnType<typeof setTimeout> | null = null;
     let pendingUpgradeHandle: PluginSubscriptionHandle | null = null;
     let pendingUpgradeGen = 0;
+    let pendingUpgradeReadyTimer: ReturnType<typeof setTimeout> | null = null;
     let upgradeRetryTimer: ReturnType<typeof setTimeout> | null = null;
     let upgradeRetryAttempt = 0;
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -206,11 +213,33 @@ function MuxChatViewerActive({
 
     const safeCloseHandle = safeCloseSubscriptionHandle;
 
+    const clearSubReadyTimer = () => {
+      if (subReadyTimer !== null) {
+        clearTimeout(subReadyTimer);
+        subReadyTimer = null;
+      }
+    };
+
+    const clearPendingUpgradeReadyTimer = () => {
+      if (pendingUpgradeReadyTimer !== null) {
+        clearTimeout(pendingUpgradeReadyTimer);
+        pendingUpgradeReadyTimer = null;
+      }
+    };
+
     const clearUpgradeRetryTimer = () => {
       if (upgradeRetryTimer !== null) {
         clearTimeout(upgradeRetryTimer);
         upgradeRetryTimer = null;
       }
+    };
+
+    const cancelPendingUpgrade = () => {
+      pendingUpgradeGen += 1;
+      clearPendingUpgradeReadyTimer();
+      const prevUpgrade = pendingUpgradeHandle;
+      pendingUpgradeHandle = null;
+      safeCloseHandle(prevUpgrade);
     };
 
     const send = (viewing: boolean) => {
@@ -252,25 +281,41 @@ function MuxChatViewerActive({
       else if (tidChanged || settledChanged) publishRemote("update");
     };
 
-    const handleUpgradeFailure = (
+    const handlePendingFailure = (
       gen: number,
       upgradeGen: number,
       observedEl: WebSentinelElement | null,
       error: unknown,
     ) => {
-      if (gen !== leaseGen || !holding || !usingRpcFallback || upgradeGen !== pendingUpgradeGen) return;
+      if (gen !== leaseGen || !holding || upgradeGen !== pendingUpgradeGen) return;
       pendingUpgradeGen += 1;
+      clearPendingUpgradeReadyTimer();
       const prevUpgrade = pendingUpgradeHandle;
       pendingUpgradeHandle = null;
       safeCloseHandle(prevUpgrade);
       const unsupported = noteViewerSubscriptionError(error);
+      if (observedEl && !isDomElementVisible(observedEl)) {
+        releaseLease();
+        return;
+      }
+      if (!usingRpcFallback) {
+        // Recovery rebuild failed or timed out: do not assume the pre-recovery subscription is still alive
+        // on the server — close it too and fall back to RPC immediately.
+        subGen += 1;
+        clearSubReadyTimer();
+        const prevSub = subHandle;
+        subHandle = null;
+        safeCloseHandle(prevSub);
+        startRpcFallback(gen, observedEl, !unsupported && isViewerSubscriptionAvailable());
+        return;
+      }
       if (!unsupported && isViewerSubscriptionAvailable()) {
         scheduleUpgradeRetry(gen, observedEl);
       }
     };
 
-    const attemptUpgradeToSubscription = (gen: number, observedEl: WebSentinelElement | null) => {
-      if (gen !== leaseGen || !holding || !usingRpcFallback || pendingUpgradeHandle || !isViewerSubscriptionAvailable()) {
+    const openPendingSubscription = (gen: number, observedEl: WebSentinelElement | null) => {
+      if (gen !== leaseGen || !holding || pendingUpgradeHandle || !isViewerSubscriptionAvailable()) {
         return;
       }
       if (observedEl && !isDomElementVisible(observedEl)) {
@@ -279,57 +324,78 @@ function MuxChatViewerActive({
       }
       const upgradeGen = ++pendingUpgradeGen;
       let promoted = false;
+      let promotedSubGen = 0;
+      let readySettled = false;
       const handle = openPaneViewingSubscription(
         { agentId },
         () => {},
         {
           onClosed: (closed) => {
             if (promoted) {
-              fallbackFromSubscription(gen, observedEl, closed?.error);
+              fallbackFromSubscription(gen, promotedSubGen, observedEl, closed?.error);
             } else {
-              handleUpgradeFailure(gen, upgradeGen, observedEl, closed?.error);
+              handlePendingFailure(gen, upgradeGen, observedEl, closed?.error);
             }
           },
         },
       );
       if (!handle) {
-        handleUpgradeFailure(gen, upgradeGen, observedEl, undefined);
+        handlePendingFailure(gen, upgradeGen, observedEl, undefined);
         return;
       }
-      if (gen !== leaseGen || !holding || !usingRpcFallback || upgradeGen !== pendingUpgradeGen) {
+      if (gen !== leaseGen || !holding || upgradeGen !== pendingUpgradeGen) {
         safeCloseHandle(handle);
         return;
       }
       pendingUpgradeHandle = handle;
+      pendingUpgradeReadyTimer = setTimeout(() => {
+        pendingUpgradeReadyTimer = null;
+        if (
+          gen !== leaseGen ||
+          !holding ||
+          upgradeGen !== pendingUpgradeGen ||
+          pendingUpgradeHandle !== handle ||
+          readySettled
+        ) {
+          return;
+        }
+        handlePendingFailure(gen, upgradeGen, observedEl, new Error("Viewer subscription ready timed out"));
+      }, CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
       void Promise.resolve(handle.ready).then(
         () => {
           if (
             gen !== leaseGen ||
             !holding ||
-            !usingRpcFallback ||
             upgradeGen !== pendingUpgradeGen ||
             pendingUpgradeHandle !== handle
           ) {
             safeCloseHandle(handle);
             return;
           }
+          readySettled = true;
+          clearPendingUpgradeReadyTimer();
           if (observedEl && !isDomElementVisible(observedEl)) {
             releaseLease();
             return;
           }
-          // Subscription lease is now held on the server: switch over and release the RPC lease immediately
-          // so there is neither an unleased gap nor a double-held lease.
+          // Subscription lease is now held on the server: switch over and release the prior lease
+          // (RPC lease or previous subscription handle) immediately so there is neither an unleased
+          // gap nor a double-held lease.
           promoted = true;
+          promotedSubGen = ++subGen;
           pendingUpgradeHandle = null;
+          clearSubReadyTimer();
           clearUpgradeRetryTimer();
           upgradeRetryAttempt = 0;
           if (timer !== null) {
             clearInterval(timer);
             timer = null;
           }
+          const prevSub = subHandle;
           usingRpcFallback = false;
           subHandle = handle;
           subscriptionBacked = true;
+          safeCloseHandle(prevSub);
           if (hasRpcLease) {
             hasRpcLease = false;
             send(false);
@@ -337,9 +403,14 @@ function MuxChatViewerActive({
           publishRemote("update");
         },
         (error) => {
-          handleUpgradeFailure(gen, upgradeGen, observedEl, error);
+          handlePendingFailure(gen, upgradeGen, observedEl, error);
         },
       );
+    };
+
+    const attemptUpgradeToSubscription = (gen: number, observedEl: WebSentinelElement | null) => {
+      if (!usingRpcFallback) return;
+      openPendingSubscription(gen, observedEl);
     };
 
     const scheduleUpgradeRetry = (gen: number, observedEl: WebSentinelElement | null) => {
@@ -378,8 +449,15 @@ function MuxChatViewerActive({
       }
     };
 
-    const fallbackFromSubscription = (gen: number, observedEl: WebSentinelElement | null, error: unknown) => {
-      if (gen !== leaseGen || !holding || usingRpcFallback) return;
+    const fallbackFromSubscription = (
+      gen: number,
+      sGen: number,
+      observedEl: WebSentinelElement | null,
+      error: unknown,
+    ) => {
+      if (gen !== leaseGen || !holding || usingRpcFallback || sGen !== subGen) return;
+      subGen += 1;
+      clearSubReadyTimer();
       const unsupported = noteViewerSubscriptionError(error);
       const prev = subHandle;
       subHandle = null;
@@ -388,7 +466,11 @@ function MuxChatViewerActive({
         releaseLease();
         return;
       }
-      startRpcFallback(gen, observedEl, !unsupported && isViewerSubscriptionAvailable());
+      if ((unsupported || !isViewerSubscriptionAvailable()) && pendingUpgradeHandle) {
+        cancelPendingUpgrade();
+      }
+      const shouldScheduleRetry = !unsupported && isViewerSubscriptionAvailable() && pendingUpgradeHandle === null;
+      startRpcFallback(gen, observedEl, shouldScheduleRetry);
     };
 
     const acquireLease = (observedEl: WebSentinelElement | null) => {
@@ -433,26 +515,48 @@ function MuxChatViewerActive({
       }
 
       if (isViewerSubscriptionAvailable()) {
+        const sGen = ++subGen;
+        let readySettled = false;
         const handle = openPaneViewingSubscription(
           { agentId },
           () => {},
           {
             onClosed: (closed) => {
-              fallbackFromSubscription(gen, observedEl, closed?.error);
+              fallbackFromSubscription(gen, sGen, observedEl, closed?.error);
             },
           },
         );
         if (handle) {
-          if (gen !== leaseGen || !holding || usingRpcFallback) {
+          if (gen !== leaseGen || !holding || usingRpcFallback || sGen !== subGen) {
             safeCloseHandle(handle);
             return;
           }
           subHandle = handle;
           subscriptionBacked = true;
           publishRemote("heartbeat");
-          void Promise.resolve(handle.ready).catch((error) => {
-            fallbackFromSubscription(gen, observedEl, error);
-          });
+          subReadyTimer = setTimeout(() => {
+            subReadyTimer = null;
+            if (gen !== leaseGen || !holding || usingRpcFallback || sGen !== subGen || subHandle !== handle || readySettled) {
+              return;
+            }
+            fallbackFromSubscription(gen, sGen, observedEl, new Error("Viewer subscription ready timed out"));
+          }, CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
+          void Promise.resolve(handle.ready).then(
+            () => {
+              if (gen !== leaseGen || !holding || usingRpcFallback || sGen !== subGen || subHandle !== handle) {
+                safeCloseHandle(handle);
+                return;
+              }
+              readySettled = true;
+              clearSubReadyTimer();
+              if (observedEl && !isDomElementVisible(observedEl)) {
+                releaseLease();
+              }
+            },
+            (error) => {
+              fallbackFromSubscription(gen, sGen, observedEl, error);
+            },
+          );
           return;
         }
         startRpcFallback(gen, observedEl, isViewerSubscriptionAvailable());
@@ -467,7 +571,10 @@ function MuxChatViewerActive({
       holding = false;
       currentObservedEl = null;
       leaseGen += 1;
+      subGen += 1;
       pendingUpgradeGen += 1;
+      clearSubReadyTimer();
+      clearPendingUpgradeReadyTimer();
       clearUpgradeRetryTimer();
       upgradeRetryAttempt = 0;
       const shouldReleaseRpc = hasRpcLease;
@@ -530,15 +637,23 @@ function MuxChatViewerActive({
 
     const unsubscribeHostRecovery = subscribeViewerHostRecovery((recoveredHostId) => {
       if (recoveredHostId && hostId && recoveredHostId !== hostId) return;
-      if (!holding || !usingRpcFallback) return;
+      if (!holding || isDocumentHidden()) return;
+      if (currentObservedEl && !isDomElementVisible(currentObservedEl)) {
+        releaseLease();
+        return;
+      }
       if (isViewerSubscriptionAvailable()) {
         clearUpgradeRetryTimer();
         upgradeRetryAttempt = 0;
-        if (!pendingUpgradeHandle) {
-          attemptUpgradeToSubscription(leaseGen, currentObservedEl);
+        // Cancel any pre-recovery in-flight upgrade/rebuild so a hung handshake never blocks recovery.
+        if (pendingUpgradeHandle) {
+          cancelPendingUpgrade();
         }
-      } else {
+        openPendingSubscription(leaseGen, currentObservedEl);
+      } else if (usingRpcFallback) {
         send(true);
+      } else {
+        fallbackFromSubscription(leaseGen, subGen, currentObservedEl, undefined);
       }
     });
 

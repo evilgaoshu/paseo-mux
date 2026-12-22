@@ -27,6 +27,7 @@ function agentMapKey(serverId: string, agentId: string): string {
 
 export interface CrossHostTargetResolver {
   resolveTargets(view: CrossHostActiveView): Set<string>;
+  getLocalHostId(): string | null;
   registerAliasesReader(nextReader: CrossHostAliasesReader): () => void;
   setLocalHostId(hostId: string | null | undefined): void;
   recordOpenedRemoteChat(serverId: string, remoteAgentId: string, remoteTerminalId: string): void;
@@ -149,6 +150,9 @@ export function createCrossHostTargetResolver(options: {
       }
 
       return targets;
+    },
+    getLocalHostId() {
+      return myHostId;
     },
     registerAliasesReader(nextReader) {
       aliasesReader = nextReader;
