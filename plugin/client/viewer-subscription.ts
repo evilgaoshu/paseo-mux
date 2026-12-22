@@ -18,6 +18,21 @@ export type ViewerSubscribeFn = (
   options?: PluginSubscribeOptions,
 ) => PluginSubscriptionHandle;
 
+/**
+ * Bounded timeout (ms) waiting for `handle.ready` to settle on a newly opened `mux.pane.viewing`
+ * subscription (initial open, upgrade from RPC fallback, or same-host recovery rebuild).
+ * Matches `OVERVIEW_SUBSCRIPTION_READY_TIMEOUT_MS` (10 s): long enough for cold daemon startup or
+ * remote hops, well below the server's 45 s viewing-lease TTL (`DEFAULT_VIEWER_LEASE_TTL_MS`) and
+ * half of the 20 s RPC renewal cadence (`CHAT_VIEWER_RENEW_MS`), so hung handshakes fall back to
+ * `mux.pane.seen` promptly and overlap during recovery stays tightly bounded.
+ */
+export const VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS = 10_000;
+
+/** True when running in a web document whose page is currently hidden (`visibilityState === "hidden"`). */
+export function isDocumentHidden(): boolean {
+  return (globalThis as { document?: { visibilityState?: string } }).document?.visibilityState === "hidden";
+}
+
 let subscriber: ViewerSubscribeFn | null = null;
 let permanentlyUnsupported = false;
 type ViewerHostRecoveryListener = (hostId: string | null) => void;
@@ -83,6 +98,7 @@ export function subscribeViewerHostRecovery(listener: ViewerHostRecoveryListener
 /** Notifies mounted chat viewers that `hostId` transitioned back to online. */
 export function notifyViewerHostRecovery(hostId: string | null): void {
   for (const listener of [...hostRecoveryListeners]) {
+    if (!hostRecoveryListeners.has(listener)) continue;
     listener(hostId);
   }
 }

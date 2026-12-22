@@ -9,6 +9,7 @@ import {
   createCrossHostSubscriptionOps,
   type ForwardedTargetEntry,
 } from "./cross-host-viewer-subscription.js";
+import { isDocumentHidden, subscribeViewerHostRecovery } from "./viewer-subscription.js";
 
 const MAX_SEQ_ENTRIES = 512;
 
@@ -32,6 +33,7 @@ export interface CrossHostLeaseManager {
 
 export function createCrossHostLeaseManager(options: {
   readonly markViewed: (terminalId: string) => () => void;
+  readonly getLocalHostId?: () => string | null;
   readonly ensureHubSubscription: () => void;
   readonly unsubscribeHub: () => void;
   readonly releaseOwnPublishedViews: () => void;
@@ -39,6 +41,7 @@ export function createCrossHostLeaseManager(options: {
 }): CrossHostLeaseManager {
   const {
     markViewed,
+    getLocalHostId,
     ensureHubSubscription,
     unsubscribeHub,
     releaseOwnPublishedViews,
@@ -48,6 +51,7 @@ export function createCrossHostLeaseManager(options: {
   let sender: CrossHostPaneSeenSender | null = null;
   let subscriber: CrossHostPaneViewingSubscriber | null = null;
   let subscribeUnsupported = false;
+  let unsubscribeHostRecovery: (() => void) | null = null;
 
   /** `view.key` -> (`remoteTerminalId` -> active forwarded lease handle). */
   const forwardedByViewKey = new Map<string, Map<string, ForwardedTargetEntry>>();
@@ -118,6 +122,7 @@ export function createCrossHostLeaseManager(options: {
     entry.gen += 1;
     entry.pendingUpgradeGen += 1;
     subOps.clearFallbackTimer(entry);
+    subOps.clearReadyTimers(entry);
     subOps.clearUpgradeRetryTimer(entry);
     entry.upgradeRetryAttempt = 0;
     const prevSub = entry.subHandle;
@@ -131,6 +136,27 @@ export function createCrossHostLeaseManager(options: {
       entry.hasRpcLease = false;
       dispatchPaneSeen(remoteTerminalId, false, entry.viewerId);
     }
+  };
+
+  const ensureHostRecoverySubscription = (): void => {
+    if (unsubscribeHostRecovery) return;
+    unsubscribeHostRecovery = subscribeViewerHostRecovery((recoveredHostId) => {
+      if (!hasActiveTransport()) return;
+      const localHostId = getLocalHostId?.() ?? null;
+      if (recoveredHostId && localHostId && recoveredHostId !== localHostId) return;
+      if (isDocumentHidden()) return;
+      for (const targets of [...forwardedByViewKey.values()]) {
+        for (const [remoteTerminalId, entry] of [...targets]) {
+          if (targets.get(remoteTerminalId) !== entry) continue;
+          subOps.recoverEntry(entry, targets, remoteTerminalId);
+        }
+      }
+    });
+  };
+
+  const clearHostRecoverySubscription = (): void => {
+    unsubscribeHostRecovery?.();
+    unsubscribeHostRecovery = null;
   };
 
   const releaseAllForKey = (viewKey: string, notifyServer: boolean): void => {
@@ -147,6 +173,7 @@ export function createCrossHostLeaseManager(options: {
     registerRpc(nextSender) {
       sender = nextSender;
       ensureHubSubscription();
+      ensureHostRecoverySubscription();
       reconcileAllActive();
       return () => {
         if (sender !== nextSender) return;
@@ -156,6 +183,7 @@ export function createCrossHostLeaseManager(options: {
             releaseAllForKey(viewKey, true);
           }
           sender = null;
+          clearHostRecoverySubscription();
           unsubscribeHub();
           return;
         }
@@ -179,6 +207,7 @@ export function createCrossHostLeaseManager(options: {
       subscriber = nextSubscriber;
       subscribeUnsupported = false;
       ensureHubSubscription();
+      ensureHostRecoverySubscription();
       for (const targets of forwardedByViewKey.values()) {
         for (const [remoteTerminalId, entry] of targets) {
           if (entry.mode === "rpc") {
@@ -199,6 +228,7 @@ export function createCrossHostLeaseManager(options: {
           for (const viewKey of [...forwardedByViewKey.keys()]) {
             releaseAllForKey(viewKey, false);
           }
+          clearHostRecoverySubscription();
           unsubscribeHub();
           return;
         }
@@ -208,10 +238,7 @@ export function createCrossHostLeaseManager(options: {
             if (entry.mode === "subscription") {
               subOps.fallbackEntryToRpc(entry, targets, remoteTerminalId, entry.gen, undefined);
             } else if (entry.pendingUpgradeHandle) {
-              entry.pendingUpgradeGen += 1;
-              const prevUpgrade = entry.pendingUpgradeHandle;
-              entry.pendingUpgradeHandle = null;
-              safeCloseHandle(prevUpgrade);
+              subOps.cancelPendingUpgrade(entry);
             }
           }
         }
@@ -252,8 +279,10 @@ export function createCrossHostLeaseManager(options: {
             subscriptionBacked: nextSubscriptionBacked,
             gen: 0,
             subHandle: null,
+            subReadyTimer: null,
             pendingUpgradeHandle: null,
             pendingUpgradeGen: 0,
+            pendingUpgradeReadyTimer: null,
             fallbackTimer: null,
             upgradeRetryTimer: null,
             upgradeRetryAttempt: 0,
@@ -299,6 +328,7 @@ export function createCrossHostLeaseManager(options: {
     },
     releaseAllForKey,
     dispose() {
+      clearHostRecoverySubscription();
       for (const viewKey of [...forwardedByViewKey.keys()]) {
         releaseAllForKey(viewKey, false);
       }
