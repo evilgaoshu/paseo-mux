@@ -241,6 +241,57 @@ describe("Claude manual /compact missing logicalParentUuid fallback (#546 item 1
     const fullAfterReal = parseClaudeSnapshot([...c1, ...c2], "claude:real-later", UPDATED_AT);
     expect(afterReal.chainIds).toEqual(["root", "b", "summary", "real-parent", "u-after"]);
     expect(comparableSnapshot(afterReal)).toEqual(comparableSnapshot(fullAfterReal));
+    // Dropping `tail` (which was already included via fallback in `beforeReal`) breaks prefix
+    // continuity, so `extendsPrevious` is `false` and a live chat freezes (`conversation_branched`).
+    expect(afterReal.extendsPrevious!(beforeReal as never)).toBe(false);
+
+    // 3. When the late-arriving `real-parent` still descends from `tail` (e.g. a delayed `turn_duration`
+    //    child of `tail`), `beforeReal.chainIds` stays an exact prefix and live chat does NOT freeze.
+    const sameBranchParser = createClaudeIncrementalParser("claude:real-later-same-branch");
+    const sameBranchPath = "/tmp/manual-compact-real-later-same-branch.jsonl";
+    const sameBranchState = sameBranchParser.createState({ path: sameBranchPath });
+    sameBranchParser.fold(sameBranchState, c1, 0, { path: sameBranchPath, updatedAt: UPDATED_AT });
+    const beforeSameBranch = sameBranchParser.toSnapshot(sameBranchState, {
+      path: sameBranchPath,
+      updatedAt: UPDATED_AT,
+    });
+    const c2SameBranch = [
+      line({
+        type: "system",
+        subtype: "turn_duration",
+        uuid: "real-parent",
+        parentUuid: "tail",
+        sessionId: SESSION_ID,
+        isSidechain: false,
+        durationMs: 100,
+        timestamp: "2026-12-22T13:39:03.000Z",
+      }),
+      line({
+        type: "user",
+        uuid: "u-after",
+        parentUuid: "summary",
+        sessionId: SESSION_ID,
+        isSidechain: false,
+        timestamp: "2026-12-22T13:39:11.000Z",
+        message: { role: "user", content: "After same-branch real parent arrived" },
+      }),
+    ];
+    sameBranchParser.fold(sameBranchState, c2SameBranch, c1.length, {
+      path: sameBranchPath,
+      updatedAt: UPDATED_AT,
+    });
+    const afterSameBranch = sameBranchParser.toSnapshot(sameBranchState, {
+      path: sameBranchPath,
+      updatedAt: UPDATED_AT,
+    });
+    const fullAfterSameBranch = parseClaudeSnapshot(
+      [...c1, ...c2SameBranch],
+      "claude:real-later-same-branch",
+      UPDATED_AT,
+    );
+    expect(afterSameBranch.chainIds).toEqual(["root", "tail", "b", "summary", "real-parent", "u-after"]);
+    expect(comparableSnapshot(afterSameBranch)).toEqual(comparableSnapshot(fullAfterSameBranch));
+    expect(afterSameBranch.extendsPrevious!(beforeSameBranch as never)).toBe(true);
   });
 
   it("refuses fallback on cross-session, missing sessionId, auto compact, missing metadata, sidechain, and real branches", () => {
@@ -358,6 +409,57 @@ describe("Claude manual /compact missing logicalParentUuid fallback (#546 item 1
       reader.close();
     }
   });
+
+  it("treats compact_boundary with parentUuid: null as an explicit root on a 1-entry transcript (#565)", async () => {
+    const singleRoot = [preCompactTurn()[0]!];
+
+    // 1. Disconnected auto-compact / cross-session boundary directly after a single explicit root
+    //    must enter tree mode (`explicitRootCount >= 2`) and refuse to extend `root`.
+    for (const tc of [
+      {
+        name: "1-entry auto compact",
+        boundary: manualCompactBoundary({ compactMetadata: { trigger: "auto", preTokens: 20000 } }),
+      },
+      {
+        name: "1-entry cross-session compact",
+        boundary: manualCompactBoundary({ sessionId: "other-session" }),
+      },
+    ]) {
+      const parser = createClaudeIncrementalParser(`claude:${tc.name}`);
+      const path = `/tmp/${tc.name}.jsonl`;
+      const state = parser.createState({ path });
+      parser.fold(state, singleRoot, 0, { path, updatedAt: UPDATED_AT });
+      const s1 = parser.toSnapshot(state, { path, updatedAt: UPDATED_AT });
+      expect(s1.chainIds, tc.name).toEqual(["root"]);
+
+      parser.fold(state, [tc.boundary], singleRoot.length, { path, updatedAt: UPDATED_AT });
+      const s2 = parser.toSnapshot(state, { path, updatedAt: UPDATED_AT });
+      expect(s2.chainIds, tc.name).toEqual(["b"]);
+      expect(s2.extendsPrevious!(s1 as never), tc.name).toBe(false);
+      expect(comparableSnapshot(s2), tc.name).toEqual(
+        comparableSnapshot(parseClaudeSnapshot([...singleRoot, tc.boundary], `claude:${tc.name}`, UPDATED_AT)),
+      );
+    }
+
+    // 2. File rewrite introducing a manual compact boundary right after a single explicit root
+    //    must record `syntheticCompactUuids` and refuse to extend across the rewrite.
+    const file = join(dir, "rewrite-1-entry.jsonl");
+    await writeFile(file, `${singleRoot.join("\n")}\n`);
+    const reader = openClaudeTranscript({ path: file, nativeSessionKey: SESSION_ID, resolved: true }, { pollMs: 20 });
+    try {
+      const s1 = await reader.snapshot();
+      expect(s1.chainIds).toEqual(["root"]);
+
+      const tmp = join(dir, "rewrite-1-entry.tmp");
+      await writeFile(tmp, `${[...singleRoot, manualCompactBoundary()].join("\n")}\n`);
+      await rename(tmp, file);
+      const sRewritten = await reader.snapshot();
+      expect(sRewritten.chainIds).toEqual(["root", "b"]);
+      expect(sRewritten.extendsPrevious(s1)).toBe(false);
+    } finally {
+      reader.close();
+    }
+  });
 });
 
 describe("Claude manual /compact success stdout turn completion (#546 item 2)", () => {
@@ -400,6 +502,92 @@ describe("Claude manual /compact success stdout turn completion (#546 item 2)", 
     // Full vs incremental exact parity.
     const full = parseClaudeSnapshot([...poll1, ...poll2], "claude:compact-end", UPDATED_AT);
     expect(comparableSnapshot(s2)).toEqual(comparableSnapshot(full));
+  });
+
+  it("ends the turn when PreCompact hook output after the first line contains 'failed' or 'error' (#565)", () => {
+    const hookSuccessCases: Array<{ name: string; outRow: string; expectedId: string }> = [
+      {
+        name: "real CLI 2.1.353 PreCompact hook stdout containing 'failed'",
+        outRow: compactStdoutRow(
+          "cmd-compact",
+          "<local-command-stdout>\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m\nPreCompact [echo lint: 0 failed] completed successfully: lint: 0 failed</local-command-stdout>",
+          "out-hook-failed",
+        ),
+        expectedId: "out-hook-failed",
+      },
+      {
+        name: "CRLF and leading whitespace with 'error' on later line",
+        outRow: compactStdoutRow(
+          "cmd-compact",
+          "<local-command-stdout>\r\n  \u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m  \r\nPreCompact [check] completed successfully: 0 error(s)\r\n</local-command-stdout>",
+          "out-hook-crlf-error",
+        ),
+        expectedId: "out-hook-crlf-error",
+      },
+      {
+        name: "system local_command variant with PreCompact hook 'failed' on line 2",
+        outRow: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "out-sys-hook",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          content:
+            "<local-command-stdout>Conversation compacted\nPreCompact [lint] completed successfully: 0 failed, 0 error</local-command-stdout>",
+        }),
+        expectedId: "out-sys-hook",
+      },
+    ];
+
+    for (const tc of hookSuccessCases) {
+      const parser = createClaudeIncrementalParser(`claude:${tc.name}`);
+      const path = `/tmp/${tc.name}.jsonl`;
+      const state = parser.createState({ path });
+      const base = [
+        manualCompactBoundary({ logicalParentUuid: null }),
+        compactSummaryRow("b"),
+        compactCaveatRow("summary"),
+        compactCommandRow("caveat", "", "cmd-compact"),
+      ];
+      parser.fold(state, base, 0, { path, updatedAt: UPDATED_AT });
+      parser.fold(state, [tc.outRow], base.length, { path, updatedAt: UPDATED_AT });
+      const inc = parser.toSnapshot(state, { path, updatedAt: UPDATED_AT });
+      const full = parseClaudeSnapshot([...base, tc.outRow], `claude:${tc.name}`, UPDATED_AT);
+      expect(inc.lastTurnEnd, tc.name).toBe("completed");
+      expect(inc.lastTurnEndId, tc.name).toBe(tc.expectedId);
+      expect(comparableSnapshot(inc), tc.name).toEqual(comparableSnapshot(full));
+    }
+
+    // Failure words on the FIRST line must still be rejected even when starting with "Compacted".
+    const firstLineFailures = [
+      compactStdoutRow("cmd-compact", "<local-command-stdout>Compacted failed: timeout</local-command-stdout>", "fail-l1-a"),
+      compactStdoutRow(
+        "cmd-compact",
+        "<local-command-stdout>Compacted with error: incomplete summary</local-command-stdout>",
+        "fail-l1-b",
+      ),
+      line({
+        type: "system",
+        subtype: "local_command",
+        uuid: "fail-outcome",
+        parentUuid: "cmd-compact",
+        sessionId: SESSION_ID,
+        isSidechain: false,
+        commandRun: { command: "compact", args: "" },
+        commandOutcome: { kind: "failed" },
+        content: "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>",
+      }),
+    ];
+    for (const badRow of firstLineFailures) {
+      const snap = parseClaudeSnapshot(
+        [compactCaveatRow(null as never), compactCommandRow("caveat"), badRow],
+        "claude:first-line-fail",
+      );
+      expect(snap.lastTurnEnd).toBeUndefined();
+      expect(snap.lastTurnEndId).toBeUndefined();
+    }
   });
 
   it("does not end a turn on auto compaction, failed stderr, back-to-back no-op stdout, or mismatched parentUuid", () => {
