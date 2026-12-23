@@ -436,8 +436,7 @@ export class TmuxClient implements PaneBackend {
         const nsTarget = toTmuxPaneId(rawTarget);
         const targetProc = snap.processByPaneId.get(nsTarget);
         const targetState = snap.paneStateByPaneId.get(nsTarget);
-        const targetAgent = snap.agents.find((a) => a.pane_id === nsTarget);
-        if (targetProc?.foreground_unknown && !targetState?.paneDead && (!targetAgent || targetAgent.stale)) {
+        if (targetProc?.foreground_unknown && !targetState?.paneDead) {
           throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${nsTarget}`);
         }
       }
