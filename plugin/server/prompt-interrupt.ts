@@ -29,6 +29,8 @@ export class PromptInterruptController {
   private interruptWatchSeq = 0;
   /** Reference counts of in-flight `interrupt()` calls per active turn id. */
   private readonly stoppingTurns = new Map<string, number>();
+  /** Count of `interrupt()` calls waiting on an in-flight prompt delivery before arming a turn stop. */
+  private awaitingInFlightStops = 0;
 
   constructor(private readonly session: MuxHarnessSession) {}
 
@@ -37,10 +39,16 @@ export class PromptInterruptController {
     return turnId !== null && (this.stoppingTurns.get(turnId) ?? 0) > 0;
   }
 
+  /** True while an `interrupt()` call is waiting on an in-flight prompt delivery to settle. */
+  get isAwaitingInFlightStop(): boolean {
+    return this.awaitingInFlightStops > 0;
+  }
+
   /** Stop any active confirmation watch and clear in-flight stop markers on session close. */
   close(): void {
     this.cancelWatch();
     this.stoppingTurns.clear();
+    this.awaitingInFlightStops = 0;
   }
 
   /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
@@ -203,13 +211,25 @@ export class PromptInterruptController {
       session.emit({ type: "request.completed", requestId });
     };
     if (session.isAborted) return;
+    let armedAwaiting = false;
+    const clearAwaiting = () => {
+      if (!armedAwaiting) return;
+      armedAwaiting = false;
+      this.awaitingInFlightStops = Math.max(0, this.awaitingInFlightStops - 1);
+    };
     // A Stop pressed while the prompt is still being delivered applies to that turn once it starts;
     // a rejected delivery has no turn to stop, an uncertain one is handled below.
-    if (inFlight) await inFlight.catch(() => undefined);
-    if (session.isAborted) return;
+    if (inFlight) {
+      if (state.outcome === "active" && state.connected && state.terminalOverlay === "closed") {
+        armedAwaiting = true;
+        this.awaitingInFlightStops += 1;
+      }
+      await inFlight.catch(() => undefined);
+    }
+    if (session.isAborted) { clearAwaiting(); return; }
     const stoppable = () => state.tracker.isActive || state.tracker.isUncertain;
     const overlayOpen = () => state.terminalOverlay !== "closed";
-    if (state.outcome !== "active" || !state.connected || (!stoppable() && !overlayOpen())) { done(); return; }
+    if (state.outcome !== "active" || !state.connected || (!stoppable() && !overlayOpen())) { clearAwaiting(); done(); return; }
     const generation = state.generation;
     let phase: "validate_agent" | "adapter_interrupt" | "native_interrupt" | "process_info" | "send_keys" = "validate_agent";
     let paneId = state.paneId ?? undefined;
@@ -229,6 +249,7 @@ export class PromptInterruptController {
       armedTurnId = null;
     };
     if (!overlayOpen()) armStopping();
+    clearAwaiting();
     try {
       const agent = await session.validateAgent();
       if (!session.current(generation) || !agent || !state.connected || (!stoppable() && !overlayOpen())) return;
@@ -474,6 +495,7 @@ export class PromptInterruptController {
         description: error instanceof Error ? error.message : String(error),
       } });
     } finally {
+      clearAwaiting();
       clearStopping();
       done();
     }
