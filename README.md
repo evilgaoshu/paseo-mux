@@ -355,3 +355,5 @@ Linux CI runs all of these except the fixture scripts. macOS CI (`ci-macos.yml`,
 ## Credits
 
 Started as a fork of [frdminc/paseo4herdr](https://github.com/frdminc/paseo4herdr), itself a fork of [sdananjay/paseo-herdr](https://github.com/sdananjay/paseo-herdr), which first brought OMP agents running in Herdr into Paseo chats. MIT licensed; the original copyright notice is kept in [LICENSE](LICENSE).
+
+Thanks to everyone whose issues and PRs have improved this project: [@spellyaohui](https://github.com/spellyaohui).

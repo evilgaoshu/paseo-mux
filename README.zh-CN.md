@@ -355,3 +355,5 @@ Linux CI 会运行以上除 fixture 脚本外的全部测试。macOS CI（`ci-ma
 ## 致谢
 
 本项目最初 fork 自 [frdminc/paseo4herdr](https://github.com/frdminc/paseo4herdr)（其本身 fork 自最早将 Herdr 中 OMP Agent 引入 Paseo 的 [sdananjay/paseo-herdr](https://github.com/sdananjay/paseo-herdr)）。采用 MIT 协议开源，原始版权声明保留于 [LICENSE](LICENSE)。
+
+感谢提交 issue 和 PR 帮助改进本项目的贡献者：[@spellyaohui](https://github.com/spellyaohui)。
