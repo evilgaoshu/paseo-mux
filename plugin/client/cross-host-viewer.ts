@@ -93,6 +93,7 @@ export function createCrossHostViewerParticipant(options?: {
 
   const leases = createCrossHostLeaseManager({
     markViewed,
+    getLocalHostId: () => targets.getLocalHostId(),
     ensureHubSubscription,
     unsubscribeHub: () => unsubscribeHub?.(),
     releaseOwnPublishedViews,

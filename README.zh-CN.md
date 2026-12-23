@@ -194,7 +194,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 
 ### Pi Input Companion
 
-Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后还可以实时切换模型和思考强度、原生中止、自动发现会话，并获得精确的草稿与弹窗保护。在 **Mux** 中点击 **Install companion**，再到 Pi 中执行 `/reload` 即可。
+Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后还可以实时切换模型和思考强度、原生中止、自动发现会话，并获得精确的草稿与弹窗保护。在 **Mux** 的本地 Pi 行点击 **Enable input**（或 **⋯**）再点击 **Install**，或在 **Settings → Plugins → Mux → Pi input companion** 点击 **Install**，再到 Pi 中执行 `/reload` 即可。
 
 ---
 
@@ -278,7 +278,7 @@ paseo daemon restart
 | 可选项 | 适合的情况 | 安装方法 |
 |---|---|---|
 | **会话 Hook** | 在同一目录运行多个 Agent，或需要 Claude Code 配额和直接审批（[完整列表](#需要-hook-的功能)） | **Mux → Hooks → Install hooks → Confirm install**，然后重启正在运行的 Agent |
-| **Pi Input Companion** | 使用 Pi（[作用](#pi-input-companion)） | 在 **Mux** 中点击 **Install companion**，再到 Pi 中执行 `/reload` |
+| **Pi Input Companion** | 使用 Pi（[作用](#pi-input-companion)） | 在 **Mux** 的本地 Pi 行点击 **Enable input**（或 **⋯**）→ **Install**，或在 **Settings → Plugins → Mux → Pi input companion** 点击 **Install**，再到 Pi 中执行 `/reload` |
 
 两者都不会自动安装。直接审批最多等待 30 秒，并且只在有人查看该对话时等待；可在 **Settings → Plugins → Mux → Approvals → Hook approval wait (seconds)** 中调整，设为 `0` 则关闭。
 

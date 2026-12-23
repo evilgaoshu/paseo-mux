@@ -260,13 +260,17 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
     const extDir = path.join(dir, ".pi", "agent", "extensions");
     const host = { home: dir, env: {} };
 
-    // 1. Missing extensions dir -> ENOENT -> install notice.
+    // 1. Missing extensions dir -> ENOENT -> install notice (no visible "Install companion" button exists on Mux).
     expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toEqual({
       unresolvable: true,
       notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION },
     });
+    expect(PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION).toContain("Enable input or ⋯");
+    expect(PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION).toContain("press Install");
+    expect(PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION).toContain("Settings → Plugins → Mux → Pi input companion");
+    expect(PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION).not.toContain("Install companion");
 
-    // 2. Foreign file at companion path -> replace notice (the Mux button is "Replace file", not "Install companion").
+    // 2. Foreign file at companion path -> replace notice (names row Enable input/⋯ -> Replace, overview banner Replace file, and Settings Replace).
     await mkdir(extDir, { recursive: true });
     const companionPath = path.join(extDir, PI_COMPANION_NAME);
     await writeFile(companionPath, "// some unrelated file\n");
@@ -275,16 +279,24 @@ describe("predictPiUnresolvableSessionRef (unit)", () => {
       unresolvable: true,
       notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION },
     });
+    expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).toContain("Enable input or ⋯");
+    expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).toContain("confirm Replace");
     expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).toContain("Replace file");
+    expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).toContain("Settings → Plugins → Mux → Pi input companion");
     expect(PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION).not.toContain("Install companion");
 
-    // 3. Outdated companion (marker present, stale contents) -> update notice.
+    // 3. Outdated companion (marker present, stale contents) -> update notice (names row Enable input/⋯ -> Update, overview banner Update companion, and Settings Update).
     await writeFile(companionPath, `${PI_COMPANION_MARKER}\n// old version\n`);
     clearPiCompanionStatusCache();
     expect(await predictPiUnresolvableSessionRef(["pi"], capsWith(false), { isRemote: false, host })).toEqual({
       unresolvable: true,
       notice: { title: PI_UNRESOLVED_SESSION_TITLE, description: PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION },
     });
+    expect(PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION).toContain("Enable input or ⋯");
+    expect(PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION).toContain("press Update");
+    expect(PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION).toContain("Update companion");
+    expect(PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION).toContain("Settings → Plugins → Mux → Pi input companion");
+    expect(PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION).not.toContain("Install companion");
 
     // 4. Current companion on disk (not loaded in this Pi process) -> reload notice.
     await writeFile(companionPath, COMPANION_SOURCE);

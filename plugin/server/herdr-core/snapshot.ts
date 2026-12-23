@@ -46,6 +46,7 @@ import { hcEventsStateDir, resolveHcSessionRef } from "./session-resolve.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_ABORT_MESSAGE } from "./transport.js";
 import {
   buildProcessInfo,
+  classifyHcStatusState,
   cleanHcLabel,
   DEFAULT_SPACE_ID,
   DEFAULT_TAB_ID,
@@ -601,7 +602,9 @@ export class HerdrCoreSnapshots {
       typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
     let statusChangedMs: number | null = validTs(term.status_ms);
     let stateChangeSeq = turn;
-    let completionSeq: number | null = (status === "idle" || status === "done") && turn > 0 ? turn : null;
+    // herdr-core counts a turn once its report leaves `working`, which is only when the last background shell exits.
+    const endedTurns = classifyHcStatusState(term.status).rule === "osc_working_shells_only" ? turn + 1 : turn;
+    let completionSeq: number | null = (status === "idle" || status === "done") && endedTurns > 0 ? endedTurns : null;
     let revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
     const preferHook = this.config.preferHookStatus();

@@ -1,7 +1,11 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import type { AgentInfo, PaneInfo } from "../server/backend/protocol.js";
 import { createPollObserver, type PollObserverSnapshot } from "../server/backend/poll-observer.js";
+import { TmuxStateTracker } from "../server/tmux/detect.js";
 
 function makePane(overrides: Partial<PaneInfo> = {}): PaneInfo {
   return {
@@ -182,5 +186,83 @@ describe("createPollObserver", () => {
     expect(events).toContain("observer.connected");
     expect(events).toContain("observer.disconnected");
     expect(events.filter((e) => e === "observer.connected")).toHaveLength(2);
+  });
+
+  it("emits pane.updated (without faking working) when an idle tmux pane opens, closes, or fast-reopens a passive panel (#534)", async () => {
+    const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
+    const idleScreen = await readFile(path.join(fixturesDir, "claude/panel-composer-80x24.screen.txt"), "utf8");
+    const configOpen = await readFile(path.join(fixturesDir, "claude/slash-config-idle-80x24.screen.txt"), "utf8");
+    const configSearch = await readFile(path.join(fixturesDir, "claude/slash-config-idle-search-80x24.screen.txt"), "utf8");
+
+    const tracker = new TmuxStateTracker();
+    const screens = [
+      idleScreen, // poll 1: initial idle (panelOpen: false)
+      idleScreen, // poll 2: steady idle -> no event
+      configOpen, // poll 3: open /config while idle -> pane.updated (status stays idle)
+      configSearch, // poll 4: type in /config search -> panel stays open, no event
+      configSearch, // poll 5: steady /config search -> no event
+      idleScreen, // poll 6: close /config back to idle -> pane.updated (status stays idle)
+      configOpen, // poll 7: reopen /config -> pane.updated
+      configOpen, // poll 8 (after simulated live pane.read saw close + reopen before poll): pane.updated
+    ];
+
+    let pollCount = 0;
+    const controller = new AbortController();
+    const sub = createPollObserver(
+      {
+        snapshotState: async (): Promise<PollObserverSnapshot> => {
+          const idx = pollCount++;
+          if (idx >= screens.length) {
+            controller.abort();
+            return { panes: [], agents: [] };
+          }
+          if (idx === 7) {
+            // Simulate Close panel's live visible `pane.read` observing idle-after-close, followed by
+            // `/config` reopening with identical bytes before the next observer poll fires (#532).
+            tracker.observeVisiblePanel("tmux:%1", idleScreen);
+          }
+          const screen = screens[idx]!;
+          const { state } = tracker.observe("tmux:%1", "claude", screen);
+          expect(state.status).toBe("idle");
+          expect(state.stateChangeSeq).toBe(1);
+          expect(state.completionSeq).toBeNull();
+          return {
+            panes: [makePane({ agent_status: state.status, revision: state.revision })],
+            agents: [
+              makeAgent({
+                agent_status: state.status,
+                state_change_seq: state.stateChangeSeq,
+                completion_seq: state.completionSeq,
+                revision: state.revision,
+              }),
+            ],
+            paneOverlayTokens: new Map([["tmux:%1", `${state.panelOpen ? "1" : "0"}:${state.panelChangeSeq}`]]),
+          };
+        },
+      },
+      {
+        pollMs: 10,
+        signal: controller.signal,
+        subscriptions: [
+          { type: "pane.agent_detected" },
+          { type: "pane.agent_status_changed", pane_id: "tmux:%1" },
+          { type: "pane.updated" },
+        ],
+      },
+    );
+
+    const received: Array<{ poll: number; event: string }> = [];
+    for await (const ev of sub) {
+      received.push({ poll: pollCount, event: ev.event });
+    }
+
+    expect(received).toEqual([
+      { poll: 1, event: "observer.connected" },
+      { poll: 1, event: "pane.agent_detected" },
+      { poll: 3, event: "pane.updated" },
+      { poll: 6, event: "pane.updated" },
+      { poll: 7, event: "pane.updated" },
+      { poll: 8, event: "pane.updated" },
+    ]);
   });
 });

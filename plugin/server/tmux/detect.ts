@@ -14,6 +14,7 @@ import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
+import { locatePanelChange, type PanelChange } from "./panel-change.js";
 
 const statusLog = createLogger("status");
 
@@ -165,15 +166,18 @@ const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
 const COMPOSER_IDLE_FOOTER_RE =
   /(?:\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions)\b|!\s*for shell mode|paste again to expand)/i;
 
+/** Rows below the composer: a custom multi-row `statusLine`, then the mode line. */
+const MAX_COMPOSER_FOOTER_LINES = 6;
+
 /**
- * Extract the 1..3 non-empty footer lines directly below the bottom composer horizontal rule
+ * Extract the 1..6 non-empty footer lines directly below the bottom composer horizontal rule
  * when prompt/rule composer chrome sits immediately above it.
  */
 function findComposerFooterLines(bottomLines: readonly string[]): readonly string[] | null {
   for (let i = bottomLines.length - 1; i >= 0; i--) {
     if (!COMPOSER_RULE_RE.test(bottomLines[i]!)) continue;
     const footerLines = bottomLines.slice(i + 1);
-    if (footerLines.length < 1 || footerLines.length > 3) return null;
+    if (footerLines.length < 1 || footerLines.length > MAX_COMPOSER_FOOTER_LINES) return null;
     const above = bottomLines.slice(Math.max(0, i - 8), i);
     if (!above.some((line) => /^[❯!]\s*/.test(line) || COMPOSER_RULE_RE.test(line))) return null;
     return footerLines;
@@ -216,7 +220,12 @@ export interface TmuxStatusClassification {
 export function classifyTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
-  options: { changedSinceLastSample?: boolean } = {},
+  options: {
+    changedSinceLastSample?: boolean;
+    /** Where that change happened, when the caller kept the previous sample; omitted means inside the panel. */
+    panelChange?: PanelChange;
+    probes?: AgentProbeTable;
+  } = {},
 ): TmuxStatusClassification {
   const clean = stripAnsi(screenText);
   const bottom2 = bottomNonEmptyLines(clean, 2).join("\n").toLowerCase();
@@ -255,7 +264,8 @@ export function classifyTmuxScreenStatus(
   ) {
     return { status: "working", rule: "working_indicator" };
   }
-  if (isModelPicker) {
+  const panelChange = options.changedSinceLastSample ? (options.panelChange ?? "inside") : "inside";
+  if (isModelPicker && panelChange !== "outside") {
     // Keep interactive `/model` / reasoning-effort pickers `idle_default` even across arrow-key redraws
     // (never claiming positive `idle_prompt`, and never flickering to `working` via `screen_changed`).
     return { status: "idle", rule: "idle_default" };
@@ -267,8 +277,16 @@ export function classifyTmuxScreenStatus(
     (kind === "pi" && hasPiIdlePrompt(clean));
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
-    if (!looksIdle) return { status: "working", rule: "screen_changed" };
-    return { status: "idle", rule: "idle_prompt" };
+    if (looksIdle) return { status: "idle", rule: "idle_prompt" };
+    // Positively recognised passive terminal panels (e.g. `/config`, `/status`, `/resume`, `/usage`, `/effort`,
+    // Pi `/model`) redraw on search typing, scrolling, and tab switches without being an agent turn; keep them
+    // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`. A panel also hides
+    // the spinner of a running turn, so this needs a change proven to be inside the panel of an idle pane.
+    const probes = options.probes ?? getDefaultAgentProbes();
+    if (panelChange === "inside" && probes.detectTerminalPanelMarker?.(kind, clean) === true) {
+      return { status: "idle", rule: "idle_default" };
+    }
+    return { status: "working", rule: "screen_changed" };
   }
 
   return { status: "idle", rule: looksIdle ? "idle_prompt" : "idle_default" };
@@ -277,9 +295,13 @@ export function classifyTmuxScreenStatus(
 export function detectTmuxScreenStatus(
   kind: TmuxDetectedAgentKind | string,
   screenText: string,
-  options: { changedSinceLastSample?: boolean } = {},
+  options: { changedSinceLastSample?: boolean; probes?: AgentProbeTable } = {},
 ): AgentStatus {
   return classifyTmuxScreenStatus(kind, screenText, options).status;
+}
+
+function isRecognisedPassivePanel(kind: string, cleanScreen: string, probes: AgentProbeTable): boolean {
+  return isInteractiveModelPickerScreen(kind, cleanScreen) || probes.detectTerminalPanelMarker?.(kind, cleanScreen) === true;
 }
 
 export interface TrackedPaneState {
@@ -287,7 +309,15 @@ export interface TrackedPaneState {
   status: AgentStatus;
   /** Pure screen-detected status (independent of hook-first overrides), used as fallback on transient `capture-pane` failure. */
   screenStatus: AgentStatus;
+  /** True when the last readable idle screen positively matched a passive terminal panel (e.g. `/config`, `/model`). */
+  panelOpen: boolean;
+  /** Monotonic counter incremented when `panelOpen` toggles, so fast close->reopen cycles notify poll observers. */
+  panelChangeSeq: number;
   screenHash: string | null;
+  /** The last readable screen, kept to locate the next change; never logged or returned. */
+  screen: string | null;
+  /** A live `pane.read` toggled `panelOpen`, so the next sample re-evaluates it even on an unchanged screen. */
+  panelRecheck: boolean;
   stateChangeSeq: number;
   completionSeq: number | null;
   revision: number;
@@ -323,7 +353,11 @@ export class TmuxStateTracker {
       agent: null,
       status: "unknown",
       screenStatus: "unknown",
+      panelOpen: false,
+      panelChangeSeq: 0,
       screenHash: null,
+      screen: null,
+      panelRecheck: false,
       stateChangeSeq: 0,
       completionSeq: null,
       revision: 1,
@@ -341,7 +375,11 @@ export class TmuxStateTracker {
       agent: existing?.agent ?? null,
       status: "unknown",
       screenStatus: "unknown",
+      panelOpen: false,
+      panelChangeSeq: existing?.panelChangeSeq ?? 0,
       screenHash: existing?.screenHash ?? null,
+      screen: existing?.screen ?? null,
+      panelRecheck: false,
       stateChangeSeq: (existing?.stateChangeSeq ?? 0) + 1,
       completionSeq: existing?.completionSeq ?? null,
       revision: (existing?.revision ?? 0) + 1,
@@ -366,6 +404,31 @@ export class TmuxStateTracker {
     }
   }
 
+  /**
+   * Sync tracked passive-panel state from a live visible `pane.read` without altering `status`,
+   * `stateChangeSeq`, or `completionSeq`, so fast close->reopen cycles (e.g. Close panel -> Esc ->
+   * reopen `/config` within one poll interval) still emit `pane.updated` on the next poll.
+   */
+  observeVisiblePanel(
+    paneId: string,
+    screenText: string,
+    probes: AgentProbeTable = getDefaultAgentProbes(),
+  ): void {
+    const existing = this.states.get(paneId);
+    if (!existing || existing.agent === null || existing.screenStatus !== "idle") return;
+    const clean = stripAnsi(screenText);
+    const classified = classifyTmuxScreenStatus(existing.agent, clean, { probes });
+    const nextPanelOpen =
+      classified.status === "idle" && isRecognisedPassivePanel(existing.agent, clean, probes);
+    if (nextPanelOpen !== existing.panelOpen) {
+      existing.panelOpen = nextPanelOpen;
+      existing.panelChangeSeq++;
+      // A reopened panel can render identical bytes to the pre-close screen. The sample itself is kept, so the
+      // next poll still sees whether the screen changed.
+      existing.panelRecheck = true;
+    }
+  }
+
   observe(
     paneId: string,
     agent: TmuxDetectedAgentKind | null,
@@ -377,6 +440,8 @@ export class TmuxStateTracker {
       nowMs?: number;
       /** Read only while the pane is launching; without it a pending launch stays pending. */
       launch?: LaunchObservation;
+      /** Probe table supplying positively recognised panel detectors; defaults to `getDefaultAgentProbes()`. */
+      probes?: AgentProbeTable;
     },
   ): {
     state: TrackedPaneState;
@@ -397,19 +462,41 @@ export class TmuxStateTracker {
 
     let screenStatus: AgentStatus;
     let screenRule: string;
+    let panelOpen: boolean;
+    const probes = options?.probes ?? getDefaultAgentProbes();
     if (agent === null) {
       screenStatus = "unknown";
       screenRule = "no_agent";
+      panelOpen = false;
     } else if (screenText !== null) {
-      const classified = classifyTmuxScreenStatus(agent, screenText, { changedSinceLastSample });
+      // Only a pane that was idle can change inside its panel without that being a turn.
+      const panelChange = !changedSinceLastSample
+        ? undefined
+        : prev?.agent === agent && prev.screenStatus === "idle" && prev.screen !== null
+          ? locatePanelChange(prev.screen, screenText)
+          : "outside";
+      const classified = classifyTmuxScreenStatus(agent, screenText, {
+        changedSinceLastSample,
+        ...(panelChange ? { panelChange } : {}),
+        probes,
+      });
       screenStatus = classified.status;
       screenRule = classified.rule;
+      if (screenStatus !== "idle") {
+        panelOpen = false;
+      } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample && !prev.panelRecheck) {
+        panelOpen = prev.panelOpen;
+      } else {
+        panelOpen = isRecognisedPassivePanel(agent, stripAnsi(screenText), probes);
+      }
     } else if (prev?.agent === agent) {
       screenStatus = prev.screenStatus;
       screenRule = "screen_unreadable_preserved";
+      panelOpen = prev.panelOpen;
     } else {
       screenStatus = "unknown";
       screenRule = "screen_unreadable_unknown";
+      panelOpen = false;
     }
 
     // When `capture-pane` fails (`screenText === null`), preserve `prev.status` whenever no validated hook status
@@ -460,6 +547,8 @@ export class TmuxStateTracker {
 
     const agentChanged = previousAgent !== agent;
     const statusChanged = previousStatus !== status;
+    const panelChanged = prev !== undefined && prev.panelOpen !== panelOpen;
+    const panelChangeSeq = (prev?.panelChangeSeq ?? 0) + (panelChanged ? 1 : 0);
 
     let stateChangeSeq = prev?.stateChangeSeq ?? 0;
     let completionSeq = prev?.completionSeq ?? null;
@@ -476,7 +565,7 @@ export class TmuxStateTracker {
         { key: `tmux:${paneId}` },
       );
     }
-    if (agentChanged || statusChanged || changedSinceLastSample || !prev) {
+    if (agentChanged || statusChanged || panelChanged || changedSinceLastSample || !prev) {
       revision++;
     }
 
@@ -501,7 +590,11 @@ export class TmuxStateTracker {
       agent,
       status,
       screenStatus,
+      panelOpen,
+      panelChangeSeq,
       screenHash: screenHash ?? prev?.screenHash ?? null,
+      screen: screenText ?? prev?.screen ?? null,
+      panelRecheck: screenText === null && prev?.panelRecheck === true,
       stateChangeSeq,
       completionSeq,
       revision,

@@ -17,7 +17,16 @@ const log = createLogger("prompt");
  * cursor at its start (`❯ ESC[7ms ESC[0mam`) does not match.
  */
 const DRAWN_CURSOR_RE =
-  /^([ \t]*(?:[│┃][ \t]*)?❯[ \u00a0](?:\x1b\[0?m)*)\x1b\[7m([^\x1b\s])\x1b\[0m\x1b\[2m(?=[^\x1b\n]*[^\x1b\s])/gmu;
+  /^((?:\x1b\[[0-9;]*m)*[ \t]*(?:[│┃](?:\x1b\[[0-9;]*m)*[ \t]*)?(?:\x1b\[[0-9;]*m)*❯[ \u00a0](?:\x1b\[[0-9;]*m)*)\x1b\[7m([^\x1b\s])\x1b\[(?:0?m\x1b\[2|0;2|27m\x1b\[2|2;27|27;2)m(?=[^\x1b\n]*[^\x1b\s])/gmu;
+
+/**
+ * Normalize an inverse-video TUI cursor drawn over the first cell of a dim grey suggestion
+ * (`❯ ESC[7mr ESC[0m ESC[2mun the tests`) into a dim cell so `parseInputBox` recognizes the whole
+ * suggestion as placeholder text rather than a one-character draft.
+ */
+export function normalizeDrawnCursor(screen: string): string {
+  return screen.replace(DRAWN_CURSOR_RE, "$1\x1b[2m$2");
+}
 
 export interface DraftStyleContext {
   readonly harness: GuardedPromptHarnessId;
@@ -46,7 +55,7 @@ async function observeDraftStyle(text: string, ctx: DraftStyleContext): Promise<
   const strict = { allowUnstyledSingleLineDraft: true };
   const observed = parseInputBox(ctx.harness, plain, strict);
   if (observed.kind !== "draft" || observed.text !== text) return "unknown";
-  const styled = parseInputBox(ctx.harness, ctx.drawnCursor ? screen.replace(DRAWN_CURSOR_RE, "$1\x1b[2m$2") : screen, strict);
+  const styled = parseInputBox(ctx.harness, ctx.drawnCursor ? normalizeDrawnCursor(screen) : screen, strict);
   if (styled.kind === "empty") return "suggestion";
   return styled.kind === "draft" && styled.text === text ? "draft" : "unknown";
 }

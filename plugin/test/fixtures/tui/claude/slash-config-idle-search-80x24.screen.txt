@@ -1,0 +1,24 @@
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Settings  Status   Config   Usage   Stats
+
+  ⌕ auto
+
+  ❯ Auto-compact                      on
+    Auto-compact window               auto (400k tokens) ›
+    Auto-scroll                       on
+    Auto-update channel               disabled (set by env: DISABLE_AUTOUP…
+    Auto-connect to IDE (external     off
+      terminal)
+    Continue automatically at usage   on
+      limit
+    Switch models when a message is   Switch automatically ›
+      flagged
+    Time format                       auto ›
+    Default permission mode           Auto (default)
+    Use auto mode during plan         on
+    Local notifications               Auto
+    ↓ 2 more
+
+  ↓ to navigate · ↑ to switch tabs · esc to clear

@@ -27,6 +27,7 @@ const HARNESS_CORE_FILES = [
   "process-identity.ts",
   "tui-configure.ts",
   "tui-approvals.ts",
+  "tui-approval-cutoff-stability.ts",
   "tui-approval-detail.ts",
   "tui-approval-dialog.ts",
   "tui-approval-hook.ts",

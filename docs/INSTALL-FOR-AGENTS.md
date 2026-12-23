@@ -92,7 +92,7 @@ paseo plugin logs paseo-mux
 - Open **Mux** from the Paseo sidebar or the command center to see agent and terminal panes.
 - Optional, from the Mux screen:
   - **Hooks** installs session hooks, for exact pane-to-transcript binding and Claude Code hook approvals.
-  - **Install companion** installs the Pi input companion, for exact Pi input.
+  - **Enable input** (or **⋯**) → **Install** on a local Pi row (or **Settings → Plugins → Mux → Pi input companion**) installs the Pi input companion, for exact Pi input.
 - Updating: `paseo plugin update paseo-mux`. A registry install moves to the newest reviewed release; a git install takes `--ref <tag>`.
 - Removing: `paseo plugin remove paseo-mux`. This also removes the hooks and the Pi companion that the plugin installed.
 

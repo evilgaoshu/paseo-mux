@@ -593,11 +593,12 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
         'process.stdin.setRawMode(true);',
         'const w = (s) => process.stdout.write(s);',
         'const rule = "\\u2500".repeat(40);',
-        'const draw = (box) => w(["\\x1b[2J\\x1b[Hreply sample", "", rule, "\\u276f\\u00a0" + box, rule, "  ? for shortcuts"].join("\\r\\n"));',
+        'const draw = (box, reply = "reply sample") => w(["\\x1b[2J\\x1b[H" + reply, "", rule, "\\u276f\\u00a0" + box, rule, "  ? for shortcuts"].join("\\r\\n"));',
         'let bytes = 0;',
         'process.stdin.on("data", (data) => {',
         '  bytes += data.length;',
-        '  draw(data.toString() === "d" ? "run the sample tests" : "received " + bytes);',
+        '  if (data.toString() === "d") draw("run the sample tests", "typed reply");',
+        '  else draw("received " + bytes);',
         '});',
         'w("\\x1b[?1004h\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
         'draw("\\x1b[7mr\\x1b[27;2mun the sample tests\\x1b[22m");',
@@ -634,9 +635,9 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     expect(await read()).not.toContain("received");
     expect(await get()).toEqual(before);
 
-    // The same words typed for real are still refused.
+    // The same words typed for real are still refused. Wait for the redraw's own marker: the box text is unchanged.
     await client.request("pane.send_text", { pane_id: paneId, text: "d" });
-    await waitForOutput(read, "\u276f\u00a0run the sample tests");
+    expect(await waitForOutput(read, "typed reply")).toContain("\u276f\u00a0run the sample tests");
     expect((await claudeAdapter.checkPromptInput!(target, "/clear", ctx))?.message).toContain("already has a draft");
     await client.request("pane.close", { pane_id: paneId });
   }, 30_000);

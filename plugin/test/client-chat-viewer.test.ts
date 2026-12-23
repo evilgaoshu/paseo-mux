@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OVERVIEW_QUERY_KEY } from "../client/helpers.js";
-import { registerViewerSubscriber, resetViewerSubscriptionState } from "../client/viewer-subscription.js";
+import {
+  notifyViewerHostRecovery,
+  registerViewerSubscriber,
+  resetViewerSubscriptionState,
+} from "../client/viewer-subscription.js";
 import { overviewAgentSchema, type OverviewAgent } from "../shared/rpc.js";
 
 type EffectEntry = {
@@ -1259,10 +1263,13 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
       expect(harness.opens[0]!.input.agentId).toBe("agent-sub-1");
       expect(harness.opens[0]!.input.clientId).toMatch(/^mux-c-/);
       expect(mockMarkSeen).not.toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(0);
+      // Bounded ready timeout timer is armed while `handle.ready` is pending.
+      expect(vi.getTimerCount()).toBe(1);
 
       harness.opens[0]!.resolveReady();
       await Promise.resolve();
+      // Once ready settles, zero timers remain (no 20s heartbeat timer).
+      expect(vi.getTimerCount()).toBe(0);
 
       // Advancing past multiple 20s renewal windows keeps zero timers and sends zero RPCs.
       vi.advanceTimersByTime(CHAT_VIEWER_RENEW_MS * 4);
@@ -1326,7 +1333,12 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
       expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
       expect(mockMarkSeen).not.toHaveBeenCalled();
       expect(viewedAgentIds().has("chat-sub-frozen")).toBe(true);
-      // Only the web window-attention check timer (zero 20s heartbeat renewal timer; RPC mode has 2).
+      // Web window-attention check timer + bounded ready timeout while `handle.ready` is pending.
+      expect(vi.getTimerCount()).toBe(2);
+
+      harness.opens[0]!.resolveReady();
+      await Promise.resolve();
+      // Once ready settles, only the web window-attention check timer remains (zero 20s heartbeat timer).
       expect(vi.getTimerCount()).toBe(1);
 
       // Tab hidden via display:none + react-freeze: NO React re-render occurs; handle() is called immediately.
@@ -1572,6 +1584,365 @@ describe("MuxChatViewer push viewer lease subscription (#194 P2)", () => {
       expect(mockMarkSeen).toHaveBeenCalledTimes(2);
     } finally {
       unregister();
+    }
+  });
+
+  it("times out hung initial and upgrade handle.ready handshakes to RPC fallback / retry and ignores late callbacks (#546)", async () => {
+    const { FinishedUnseenStore } = await import("../server/finished-unseen.js");
+    const store = new FinishedUnseenStore();
+    mockMarkSeen.mockImplementation(async (input: Record<string, unknown>) => {
+      store.setViewing({
+        agentId: String(input.agentId),
+        viewing: Boolean(input.viewing),
+        viewerId: String(input.viewerId),
+        seq: Number(input.seq),
+      });
+      return { cleared: false };
+    });
+
+    const opens: Array<{
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      closeFromServer: (error?: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+    const subscribeFn = vi.fn(
+      (
+        input: { agentId?: string },
+        _onEvent: (event: { cleared: boolean }) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        let resolveReady!: () => void;
+        let rejectReady!: (error: Error) => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        let closed = false;
+        let serverLease: { release: () => void } | null = null;
+        const releaseSpy = vi.fn(() => {
+          if (closed) return;
+          closed = true;
+          serverLease?.release();
+          serverLease = null;
+        });
+        const handle = Object.assign(() => releaseSpy(), {
+          ready,
+          release: async () => releaseSpy(),
+        });
+        opens.push({
+          resolveReady: () => {
+            if (!closed) {
+              serverLease = store.acquireViewingLease({
+                agentId: input.agentId,
+                leaseId: `sub-${opens.length}`,
+              });
+            }
+            resolveReady();
+          },
+          rejectReady,
+          closeFromServer: (error) => {
+            serverLease?.release();
+            serverLease = null;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    const unregister = registerViewerSubscriber(subscribeFn);
+    try {
+      const modPath = "../client/chat-viewer.js";
+      const {
+        CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS,
+        CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS,
+        MuxChatViewer,
+      } = (await import(modPath)) as {
+        CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS: number;
+        CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS: readonly number[];
+        MuxChatViewer: (props: Record<string, unknown>) => unknown;
+      };
+      mockPlatformOS = "ios";
+
+      // 1. Initial acquireLease hangs on `handle.ready` without firing `onClosed`.
+      renderComponent(MuxChatViewer, { agentId: "agent-hang-init", workspaceId: "ws-1" });
+      expect(subscribeFn).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-hang-init")).toBe(false);
+
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS - 1);
+      expect(opens[0]!.releaseSpy).not.toHaveBeenCalled();
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+
+      // At the bounded ready timeout, the hung handle is closed and RPC fallback immediately establishes a lease.
+      vi.advanceTimersByTime(1);
+      expect(opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-hang-init", viewing: true });
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-hang-init")).toBe(true);
+
+      // Late resolve or late permanent-unsupported close from timed-out handle #0 must be ignored.
+      opens[0]!.resolveReady();
+      opens[0]!.closeFromServer(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 2. First upgrade retry (#1) also hangs on `handle.ready` without firing `onClosed`.
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(2);
+      expect(opens[1]!.releaseSpy).not.toHaveBeenCalled();
+
+      // Upgrade ready timeout closes hung handle #1 and unblocks `pendingUpgradeHandle` for subsequent retries.
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
+      expect(opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-hang-init")).toBe(true);
+
+      // Next backoff retry (#2) is NOT blocked by hung #1 and promotes cleanly once ready resolves.
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[1]!);
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+      opens[2]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockMarkSeen.mock.calls.at(-1)![0]).toMatchObject({ agentId: "agent-hang-init", viewing: false });
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-hang-init")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Late callbacks from timed-out handles #0 and #1 must NEVER close or replace promoted handle #2!
+      opens[0]!.closeFromServer(new Error("late dead socket 0"));
+      opens[1]!.resolveReady();
+      opens[1]!.closeFromServer(new Error("late dead socket 1"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(opens[2]!.releaseSpy).not.toHaveBeenCalled();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-hang-init")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Unmounting while a ready timer is pending clears every timer cleanly.
+      resetHookRuntime();
+      expect(opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+
+      renderComponent(MuxChatViewer, { agentId: "agent-unmount-pending", workspaceId: "ws-1" });
+      expect(vi.getTimerCount()).toBe(1);
+      resetHookRuntime();
+      expect(opens[3]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("rebuilds live subscription make-before-break on same-host recovery, falls back if rebuild hangs, and ignores other hosts/hidden/unmounted (#546)", async () => {
+    const { FinishedUnseenStore } = await import("../server/finished-unseen.js");
+    const store = new FinishedUnseenStore();
+    mockMarkSeen.mockImplementation(async (input: Record<string, unknown>) => {
+      store.setViewing({
+        agentId: String(input.agentId),
+        viewing: Boolean(input.viewing),
+        viewerId: String(input.viewerId),
+        seq: Number(input.seq),
+      });
+      return { cleared: false };
+    });
+
+    const opens: Array<{
+      resolveReady: () => void;
+      rejectReady: (error: Error) => void;
+      closeFromServer: (error?: Error) => void;
+      releaseSpy: ReturnType<typeof vi.fn>;
+    }> = [];
+    const subscribeFn = vi.fn(
+      (
+        input: { agentId?: string },
+        _onEvent: (event: { cleared: boolean }) => void,
+        options?: { onClosed?: (closed: { error?: Error }) => void },
+      ) => {
+        let resolveReady!: () => void;
+        let rejectReady!: (error: Error) => void;
+        const ready = new Promise<void>((res, rej) => {
+          resolveReady = res;
+          rejectReady = rej;
+        });
+        let closed = false;
+        let serverLease: { release: () => void } | null = null;
+        const releaseSpy = vi.fn(() => {
+          if (closed) return;
+          closed = true;
+          serverLease?.release();
+          serverLease = null;
+        });
+        const handle = Object.assign(() => releaseSpy(), {
+          ready,
+          release: async () => releaseSpy(),
+        });
+        opens.push({
+          resolveReady: () => {
+            if (!closed) {
+              serverLease = store.acquireViewingLease({
+                agentId: input.agentId,
+                leaseId: `rec-${opens.length}`,
+              });
+            }
+            resolveReady();
+          },
+          rejectReady,
+          closeFromServer: (error) => {
+            serverLease?.release();
+            serverLease = null;
+            options?.onClosed?.(error ? { error } : {});
+          },
+          releaseSpy,
+        });
+        return handle;
+      },
+    );
+
+    const unregister = registerViewerSubscriber(subscribeFn);
+    try {
+      const modPath = "../client/chat-viewer.js";
+      const { CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS, MuxChatViewer } = (await import(modPath)) as {
+        CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS: number;
+        MuxChatViewer: (props: Record<string, unknown>) => unknown;
+      };
+      mockPlatformOS = "ios";
+
+      renderComponent(MuxChatViewer, {
+        agentId: "agent-rec-1",
+        workspaceId: "ws-1",
+        host: { id: "host-a", label: "Mac" },
+      });
+      opens[0]!.resolveReady();
+      await Promise.resolve();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-rec-1")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Recovery of a DIFFERENT host is ignored.
+      notifyViewerHostRecovery("host-b");
+      expect(subscribeFn).toHaveBeenCalledTimes(1);
+      expect(opens[0]!.releaseSpy).not.toHaveBeenCalled();
+
+      // Recovery of the SAME host rebuilds subscription even while `!usingRpcFallback` (silent death recovery).
+      notifyViewerHostRecovery("host-a");
+      expect(subscribeFn).toHaveBeenCalledTimes(2);
+      // Make-before-break: old handle #0 stays open while #1 connects -> ZERO gap in the server lease!
+      expect(opens[0]!.releaseSpy).not.toHaveBeenCalled();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-rec-1")).toBe(true);
+
+      // Once #1 resolves ready, old handle #0 is closed immediately (no long double-hold) and 0 timers remain.
+      opens[1]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(opens[1]!.releaseSpy).not.toHaveBeenCalled();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-rec-1")).toBe(true);
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Late onClosed from old handle #0 must NEVER close or replace handle #1.
+      opens[0]!.closeFromServer(new Error("stale close from old handle"));
+      expect(opens[1]!.releaseSpy).not.toHaveBeenCalled();
+      expect(mockMarkSeen).not.toHaveBeenCalled();
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-rec-1")).toBe(true);
+
+      // If a recovery rebuild hangs past the ready timeout, BOTH the hung rebuild and pre-recovery handle close
+      // and RPC fallback kicks in immediately so the server lease is restored even if #1 had died silently.
+      notifyViewerHostRecovery("host-a");
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+      expect(opens[1]!.releaseSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(CHAT_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
+      expect(opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen).toHaveBeenCalledTimes(1);
+      expect(mockMarkSeen.mock.calls[0]![0]).toMatchObject({ agentId: "agent-rec-1", viewing: true });
+      expect(store.hasActiveViewerLease("tmux:%1", "agent-rec-1")).toBe(true);
+
+      // Unmounted component does NOT reconnect on recovery and clears all timers.
+      resetHookRuntime();
+      expect(vi.getTimerCount()).toBe(0);
+      notifyViewerHostRecovery("host-a");
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("does not reconnect hidden pages or hidden frozen tabs on same-host recovery and clears ready timers on hide (#546)", async () => {
+    const harness = makeViewerSubHarness();
+    const unregister = registerViewerSubscriber(harness.subscribeFn);
+    const { MuxChatViewer } = await loadChatViewer();
+    let visible = true;
+    let observerCallback: ((entries: readonly { isIntersecting: boolean }[]) => void) | null = null;
+    const fakeEl = {
+      getClientRects: () => (visible ? [{ width: 1, height: 1 }] : []),
+    };
+    let visibilityState: "visible" | "hidden" = "visible";
+
+    const prevIO = (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = class MockIntersectionObserver {
+      constructor(cb: (entries: readonly { isIntersecting: boolean }[]) => void) {
+        observerCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+    (globalThis as { document?: unknown }).document = {
+      get visibilityState() {
+        return visibilityState;
+      },
+      hasFocus: () => true,
+      querySelector: () => fakeEl,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    try {
+      renderComponent(MuxChatViewer, {
+        agentId: "agent-hidden-rec",
+        workspaceId: "ws-1",
+        host: { id: "host-a", label: "Mac" },
+      });
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+      // Attention check timer + pending ready timeout timer.
+      expect(vi.getTimerCount()).toBe(2);
+
+      // Hiding the frozen tab while ready is still pending releases the handle and clears the ready timer immediately.
+      visible = false;
+      observerCallback!([{ isIntersecting: false }]);
+      expect(harness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      // Same-host recovery while hidden tab is not visible must NOT reconnect.
+      notifyViewerHostRecovery("host-a");
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(1);
+
+      // Tab becomes visible again and resolves ready.
+      visible = true;
+      observerCallback!([{ isIntersecting: true }]);
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      harness.opens[1]!.resolveReady();
+      await Promise.resolve();
+
+      // Hidden document (`document.visibilityState === "hidden"`) must NOT reconnect on recovery.
+      visibilityState = "hidden";
+      notifyViewerHostRecovery("host-a");
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+
+      // Hidden DOM element (before IntersectionObserver fires) releases lease and does NOT reconnect.
+      visibilityState = "visible";
+      visible = false;
+      notifyViewerHostRecovery("host-a");
+      expect(harness.subscribeFn).toHaveBeenCalledTimes(2);
+      expect(harness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+      resetHookRuntime();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      unregister();
+      (globalThis as { IntersectionObserver?: unknown }).IntersectionObserver = prevIO;
+      (globalThis as { document?: unknown }).document = prevDoc;
     }
   });
 });

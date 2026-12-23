@@ -60,6 +60,9 @@ export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): Agent
       ...(adapter.readPidSessionId ? { readPidSessionId: adapter.readPidSessionId.bind(adapter) } : {}),
       ...(adapter.readPidSessionRef ? { readPidSessionRef: adapter.readPidSessionRef.bind(adapter) } : {}),
       ...(adapter.pidSessionStrategy ? { pidStrategy: adapter.pidSessionStrategy } : {}),
+      ...(adapter.detectTerminalPanelMarker
+        ? { detectTerminalPanelMarker: adapter.detectTerminalPanelMarker.bind(adapter) }
+        : {}),
     });
   }
   const extra: AgentProcessProbe[] = [];

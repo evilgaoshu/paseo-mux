@@ -30,7 +30,7 @@ Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证。使用个�
 
 ### 可选 Pi Input Companion
 
-Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见屏幕的草稿检测与 `Esc` 停止），不具备精确草稿或弹窗防护、原生中止以及实时模型与思考控制。如需上述能力，可将内置的 Pi Input Companion 扩展安装到 `~/.pi/agent/extensions`（或 `$PI_CODING_AGENT_DIR/extensions`）。Mux 绝不会自动安装该扩展：请在 **Settings → Plugins → Mux → Pi input companion** 中点击 **Install**（或在 **Mux** 界面的本地 Pi 行点击 **Enable input** 后再点击 **Install**），随后在 Pi 中重新加载或重启。如果不存在 Pi 配置目录，或目标路径解析到 `~/.omp` 目录内，安装将被拒绝；若目标位置已存在非托管文件，除非你显式确认 **Replace file**（或在设置中点击 **Replace**），否则不会覆盖。
+Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见屏幕的草稿检测与 `Esc` 停止），不具备精确草稿或弹窗防护、原生中止以及实时模型与思考控制。如需上述能力，可将内置的 Pi Input Companion 扩展安装到 `~/.pi/agent/extensions`（或 `$PI_CODING_AGENT_DIR/extensions`）。Mux 绝不会自动安装该扩展：请在 **Settings → Plugins → Mux → Pi input companion** 中点击 **Install**（或在 **Mux** 界面的本地 Pi 行点击 **Enable input** 或 **⋯** 后再点击 **Install**；更新时在同一位置点击 **Update**，或在总览横幅显示时点击 **Update companion**），随后在 Pi 中重新加载或重启。如果不存在 Pi 配置目录，或目标路径解析到 `~/.omp` 目录内，安装将被拒绝；若目标位置已存在非托管文件，除非你在面板详情或设置中显式确认 **Replace**（或在总览横幅点击 **Replace file** 后再确认 **Replace**），否则不会覆盖。
 
 ## 核心能力与设置
 

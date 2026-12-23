@@ -7,8 +7,10 @@ import type {
 } from "../client/cross-host-viewer-hub.js";
 import {
   CROSS_HOST_VIEWER_RENEW_MS,
+  CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS,
   CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS,
 } from "../client/cross-host-viewer-subscription.js";
+import { notifyViewerHostRecovery, resetViewerSubscriptionState } from "../client/viewer-subscription.js";
 import { markTerminalViewed, viewedTerminalIds } from "../client/viewed-agents.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "../server/rpc-pane-seen.js";
@@ -29,6 +31,7 @@ afterEach(() => {
   while (createdParticipants.length > 0) {
     createdParticipants.pop()!.dispose();
   }
+  resetViewerSubscriptionState();
 });
 
 function createLocalDaemonPaneSeenHarness(initialClock = 1_000_000) {
@@ -700,10 +703,12 @@ describe("cross-host viewer push subscription & mixed-version fallback (#194 P2)
       expect(subHarness.opens[0]!.input.clientId).toMatch(/^mux-c-/);
       expect(localRpc).not.toHaveBeenCalled();
       expect(viewedLocally.has("hc:homelab/t3")).toBe(true);
-      expect(vi.getTimerCount()).toBe(0);
+      // Bounded ready timeout timer is armed while `handle.ready` is pending.
+      expect(vi.getTimerCount()).toBe(1);
 
       subHarness.opens[0]!.resolveReady();
       await Promise.resolve();
+      expect(vi.getTimerCount()).toBe(0);
 
       // Remote chat settles while user is viewing -> opens new subscription with settled: true,
       // keeping old subscription alive until the new one is ready (zero unleased gap!).
@@ -1205,5 +1210,253 @@ describe("cross-host viewer push subscription & mixed-version fallback (#194 P2)
     hostB.releaseView("remote-chat-hc", "v-hc-1");
     hostB.releaseView("remote-chat-rex", "v-rex-1");
     hostOther.releaseView("other-chat", "v-other-1");
+  });
+
+  it("times out hung initial, upgrade, and settled cross-host ready handshakes, ignores late callbacks, and clears timers on release (#546)", async () => {
+    vi.useFakeTimers();
+    try {
+      const localDaemon = createLocalDaemonPaneSeenHarness();
+      const subHarness = makeSubHarness();
+
+      const hostA = createParticipant();
+      hostA.registerRpc(localDaemon.callPaneSeen);
+      hostA.registerSubscribe(subHarness.subscribeFn);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-hang", "hc:homelab/t40"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-hang",
+        localTerminalId: "hc:t40",
+        viewerId: "v-hang-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(1);
+      expect(localDaemon.calls).toHaveLength(0);
+
+      // 1. Initial `openTargetSubscription` hangs -> falls back to RPC at ready timeout.
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS - 1);
+      expect(subHarness.opens[0]!.releaseSpy).not.toHaveBeenCalled();
+      expect(localDaemon.calls).toHaveLength(0);
+
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+      expect(subHarness.opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(localDaemon.calls).toHaveLength(1);
+      expect(localDaemon.calls[0]).toMatchObject({ terminalId: "hc:homelab/t40", viewing: true });
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t40")).toBe(true);
+
+      // Late resolve or close from timed-out handle #0 must be ignored.
+      subHarness.opens[0]!.resolveReady();
+      subHarness.opens[0]!.closeFromServer(new Error("Update the host to use plugin subscriptions and binary plugin RPC"));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 2. First upgrade retry (#1) hangs -> times out, unblocks `pendingUpgradeHandle`, schedules next retry.
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
+      expect(subHarness.opens[1]!.releaseSpy).toHaveBeenCalledTimes(1);
+
+      // Next retry (#2) opens and promotes cleanly; late callbacks from #1 do not close #2.
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[1]!);
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(3);
+      subHarness.opens[2]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(localDaemon.calls.at(-1)).toMatchObject({ terminalId: "hc:homelab/t40", viewing: false });
+      expect(vi.getTimerCount()).toBe(0);
+
+      subHarness.opens[1]!.resolveReady();
+      subHarness.opens[1]!.closeFromServer(new Error("late close #1"));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(subHarness.opens[2]!.releaseSpy).not.toHaveBeenCalled();
+
+      // 3. `upgradeTargetSubscriptionSettled` (#3) hangs -> closes BOTH #3 and #2 and falls back to RPC with settled: true.
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-hang",
+        localTerminalId: "hc:t40",
+        viewerId: "v-hang-1",
+        settled: true,
+        subscriptionBacked: true,
+      });
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(4);
+      expect(subHarness.opens[2]!.releaseSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_READY_TIMEOUT_MS);
+      await Promise.resolve();
+      expect(subHarness.opens[3]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(subHarness.opens[2]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(localDaemon.calls.at(-1)).toMatchObject({ terminalId: "hc:homelab/t40", viewing: true, settled: true });
+
+      // 4. Releasing view while an upgrade retry / ready timer is pending clears every timer cleanly.
+      vi.advanceTimersByTime(CROSS_HOST_VIEWER_SUBSCRIPTION_RETRY_DELAYS_MS[0]!);
+      expect(subHarness.subscribeFn).toHaveBeenCalledTimes(5);
+      hostB.releaseView("remote-hang", "v-hang-1");
+      expect(subHarness.opens[4]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rebuilds cross-host subscriptions make-before-break on same-host recovery, keeps zero lease gap if old closes mid-rebuild, and ignores other hosts/hidden/disposed (#546)", async () => {
+    vi.useFakeTimers();
+    const origDoc = (globalThis as { document?: unknown }).document;
+    let visibilityState: "visible" | "hidden" = "visible";
+    (globalThis as { document?: unknown }).document = {
+      get visibilityState() {
+        return visibilityState;
+      },
+    };
+    try {
+      const localDaemon = createLocalDaemonPaneSeenHarness();
+      const opens: Array<{
+        input: CrossHostPaneViewingSubInput;
+        resolveReady: () => void;
+        rejectReady: (error: Error) => void;
+        closeFromServer: (error?: Error) => void;
+        releaseSpy: ReturnType<typeof vi.fn>;
+      }> = [];
+      const subscribeFn = vi.fn(
+        (
+          input: CrossHostPaneViewingSubInput,
+          _onEvent: (event: { cleared: boolean }) => void,
+          options?: { onClosed?: (closed: { error?: Error }) => void },
+        ) => {
+          let resolveReady!: () => void;
+          let rejectReady!: (error: Error) => void;
+          const ready = new Promise<void>((res, rej) => {
+            resolveReady = res;
+            rejectReady = rej;
+          });
+          let closed = false;
+          let lease: { release: () => void } | null = null;
+          const releaseSpy = vi.fn(() => {
+            if (closed) return;
+            closed = true;
+            lease?.release();
+            lease = null;
+          });
+          const handle = Object.assign(() => releaseSpy(), {
+            ready,
+            release: async () => releaseSpy(),
+          });
+          opens.push({
+            input,
+            resolveReady: () => {
+              if (!closed) {
+                lease = localDaemon.finishedUnseen.acquireViewingLease({
+                  terminalId: input.terminalId,
+                  settled: input.settled,
+                  leaseId: `xh-rec-${opens.length}`,
+                });
+              }
+              resolveReady();
+            },
+            rejectReady,
+            closeFromServer: (error) => {
+              lease?.release();
+              lease = null;
+              options?.onClosed?.(error ? { error } : {});
+            },
+            releaseSpy,
+          });
+          return handle;
+        },
+      );
+
+      const hostA = createParticipant();
+      hostA.registerRpc(localDaemon.callPaneSeen);
+      hostA.registerSubscribe(subscribeFn);
+      hostA.syncRemoteHostMappings({
+        currentServerId: "srv_local",
+        machinesByServerId: new Map([["srv_homelab", new Set(["homelab"])]]),
+        backendsByMachine: new Map<string, ReadonlySet<BackendKind>>([["homelab", new Set(["herdr-core"])]]),
+        agentToRemoteTerminalId: new Map([["srv_homelab\0remote-rec", "hc:homelab/t50"]]),
+      });
+
+      const hostB = createParticipant();
+      hostB.publishView("heartbeat", {
+        hostId: "srv_homelab",
+        hostLabel: "homelab",
+        agentId: "remote-rec",
+        localTerminalId: "hc:t50",
+        viewerId: "v-rec-1",
+        settled: false,
+        subscriptionBacked: true,
+      });
+      opens[0]!.resolveReady();
+      await Promise.resolve();
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t50")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Recovery for another host is ignored.
+      notifyViewerHostRecovery("srv_other");
+      expect(subscribeFn).toHaveBeenCalledTimes(1);
+
+      // Recovery while page is hidden is ignored.
+      visibilityState = "hidden";
+      notifyViewerHostRecovery("srv_local");
+      expect(subscribeFn).toHaveBeenCalledTimes(1);
+
+      // Same-host recovery while visible rebuilds make-before-break (zero lease gap).
+      visibilityState = "visible";
+      notifyViewerHostRecovery("srv_local");
+      expect(subscribeFn).toHaveBeenCalledTimes(2);
+      expect(opens[0]!.releaseSpy).not.toHaveBeenCalled();
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t50")).toBe(true);
+
+      opens[1]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(opens[0]!.releaseSpy).toHaveBeenCalledTimes(1);
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t50")).toBe(true);
+      expect(localDaemon.calls).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Late close from old handle #0 must NOT disrupt #1.
+      opens[0]!.closeFromServer(new Error("late close #0"));
+      expect(opens[1]!.releaseSpy).not.toHaveBeenCalled();
+      expect(localDaemon.calls).toHaveLength(0);
+
+      // If old handle #1 dies mid-rebuild before #2 resolves ready, temporary RPC fallback holds the lease
+      // with zero gap until #2 resolves and releases the temporary RPC lease.
+      notifyViewerHostRecovery("srv_local");
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+      opens[1]!.closeFromServer(new Error("old socket died mid-rebuild"));
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(1);
+      expect(localDaemon.calls[0]).toMatchObject({ terminalId: "hc:homelab/t50", viewing: true });
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t50")).toBe(true);
+      expect(opens[2]!.releaseSpy).not.toHaveBeenCalled();
+
+      opens[2]!.resolveReady();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(localDaemon.calls).toHaveLength(2);
+      expect(localDaemon.calls[1]).toMatchObject({ terminalId: "hc:homelab/t50", viewing: false });
+      expect(localDaemon.finishedUnseen.isViewing("hc:homelab/t50")).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Disposing Host A unsubscribes recovery and clears all timers.
+      hostA.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      notifyViewerHostRecovery("srv_local");
+      expect(subscribeFn).toHaveBeenCalledTimes(3);
+    } finally {
+      if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = origDoc;
+      vi.useRealTimers();
+    }
   });
 });

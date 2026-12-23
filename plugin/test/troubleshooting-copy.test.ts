@@ -777,6 +777,12 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
     expect(quoteMatchesCorpus("No online Paseo host named <machine> matched. …", corpus)).toBe(false);
     expect(quoteMatchesCorpus("Multiple Paseo hosts match <machine>, so Mux won't guess …", corpus)).toBe(false);
     expect(quoteMatchesCorpus("Paseo host <label> is online, but paseo-mux is not installed on it yet. …", corpus)).toBe(false);
+    expect(
+      quoteMatchesCorpus(
+        "Install the Pi input companion (Install companion on the Mux screen or Install in Settings → Plugins → Mux → Pi input companion)",
+        corpus,
+      ),
+    ).toBe(false);
   });
 
   it("every quoted message, notice, status, and error code in docs/TROUBLESHOOTING.md exists in plugin sources", () => {
@@ -838,10 +844,13 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
       "Restart to enable companion",
       "Restart to enable input",
       "Pi (Mux)",
-      "Install companion",
+      "Enable input",
+      "Install",
+      "Update",
       "Update companion",
       "Install hooks",
       "Remove hooks",
+      "Replace",
       "Replace file",
       "Close pane",
       "Close anyway",
@@ -863,6 +872,10 @@ describe("docs/TROUBLESHOOTING.md copy alignment", () => {
         `UI label "${label}" referenced in docs/TROUBLESHOOTING.md was not found in plugin sources`,
       ).toBe(true);
     }
+
+    // "Install companion" is only an accessibilityLabel (never a visible button label).
+    expect(markdown).not.toContain("**Install companion**");
+    expect(markdown).not.toContain("Install companion on the Mux screen");
   });
 
   it("all internal #anchor links in docs/TROUBLESHOOTING.md resolve to an existing heading", () => {

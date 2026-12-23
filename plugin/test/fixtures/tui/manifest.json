@@ -1276,6 +1276,123 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-statusline",
+      "screenFile": "claude/background-shell-statusline.screen.txt",
+      "metaFile": "claude/background-shell-statusline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-statusline-rows",
+      "screenFile": "claude/background-shell-statusline-rows.screen.txt",
+      "metaFile": "claude/background-shell-statusline-rows.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "panel-composer-80x24",
+      "screenFile": "claude/panel-composer-80x24.screen.txt",
+      "metaFile": "claude/panel-composer-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-idle-80x24",
+      "screenFile": "claude/slash-config-idle-80x24.screen.txt",
+      "metaFile": "claude/slash-config-idle-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-idle-search-80x24",
+      "screenFile": "claude/slash-config-idle-search-80x24.screen.txt",
+      "metaFile": "claude/slash-config-idle-search-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-midturn-a-80x24",
+      "screenFile": "claude/slash-config-midturn-a-80x24.screen.txt",
+      "metaFile": "claude/slash-config-midturn-a-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-midturn-b-80x24",
+      "screenFile": "claude/slash-config-midturn-b-80x24.screen.txt",
+      "metaFile": "claude/slash-config-midturn-b-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-config-turn-ended-80x24",
+      "screenFile": "claude/slash-config-turn-ended-80x24.screen.txt",
+      "metaFile": "claude/slash-config-turn-ended-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-midturn-a-80x24",
+      "screenFile": "codex/slash-status-midturn-a-80x24.screen.txt",
+      "metaFile": "codex/slash-status-midturn-a-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-midturn-b-80x24",
+      "screenFile": "codex/slash-status-midturn-b-80x24.screen.txt",
+      "metaFile": "codex/slash-status-midturn-b-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-turn-ended-80x24",
+      "screenFile": "codex/slash-status-turn-ended-80x24.screen.txt",
+      "metaFile": "codex/slash-status-turn-ended-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-diff-midturn-a",
+      "screenFile": "codex/slash-diff-midturn-a.screen.txt",
+      "metaFile": "codex/slash-diff-midturn-a.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-diff-midturn-b",
+      "screenFile": "codex/slash-diff-midturn-b.screen.txt",
+      "metaFile": "codex/slash-diff-midturn-b.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [

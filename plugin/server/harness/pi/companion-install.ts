@@ -3,7 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { COMPANION_INSTALL_NAME, COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
+import {
+  COMPANION_INSTALL_NAME,
+  COMPANION_INSTALL_STEP,
+  COMPANION_REPLACE_STEP,
+  COMPANION_UPDATE_STEP,
+} from "../../../shared/companion.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
 import { COMPANION_SOURCE } from "./companion-source.js";
 import { piAgentDir } from "./session-path.js";
@@ -133,6 +138,6 @@ export async function piCompanionDiagnostic(env?: NodeJS.ProcessEnv, home?: stri
   const status = await piCompanionInstallStatus(env, home);
   if (status.state === "current") return { ok: true };
   if (status.state === "missing") return { ok: false, diagnostic: `Pi input companion is not installed at ${status.path}; imported agents are read-only. To install it, set up Pi once, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Mux screen.` };
-  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Mux screen.` };
-  return { ok: false, diagnostic: `A different file exists at ${status.path}; it was left untouched. Inspect it, then choose Replace file on the Mux screen or in Settings → Plugins → Mux to put the companion there.` };
+  if (status.state === "outdated") return { ok: false, diagnostic: `Pi input companion is outdated. To update it, ${COMPANION_UPDATE_STEP}, then run /reload in Pi (or restart it) and reopen any open chat from the Mux screen.` };
+  return { ok: false, diagnostic: `A different file exists at ${status.path}; it was left untouched. Inspect it, then ${COMPANION_REPLACE_STEP} to put the companion there.` };
 }

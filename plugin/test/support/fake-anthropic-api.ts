@@ -1,6 +1,7 @@
 // Local stand-in for the Anthropic Messages API (`127.0.0.1` only), so tests can run the real Claude Code CLI without
 // a login, tokens or network access. The last user text decides the answer:
 // - `bash: <command>`  one Bash tool call; after its result, `tool done: <result>` (or `tool refused: …`)
+// - `bg: <command>`    the same with `run_in_background`, so the turn ends while the command still runs
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
 // Claude Code's own "prompt suggestion" request (a grey hint in its input box) is answered with `PROMPT_SUGGESTION`.
@@ -50,7 +51,7 @@ export const PROMPT_SUGGESTION = "run the sample tests";
 const isSuggestionRequest = (messages: ApiMessage[]): boolean =>
   JSON.stringify(messages.at(-1)?.content ?? "").includes("SUGGESTION MODE");
 
-type Answer = { text: string; hold?: string } | { command: string };
+type Answer = { text: string; hold?: string } | { command: string; background?: boolean };
 
 function answerFor(messages: ApiMessage[]): Answer {
   const last = messages.findLast((m) => m.role === "user");
@@ -62,6 +63,7 @@ function answerFor(messages: ApiMessage[]): Answer {
   }
   const text = typed ?? "";
   if (text.startsWith("bash: ")) return { command: text.slice("bash: ".length) };
+  if (text.startsWith("bg: ")) return { command: text.slice("bg: ".length), background: true };
   if (text.startsWith("hold: ")) return { text: `partial ${text.slice("hold: ".length)}`, hold: text.slice("hold: ".length) };
   return { text: `reply: ${text}` };
 }
@@ -106,10 +108,13 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
     const usage = { input_tokens: 10, output_tokens: 5 };
     const message = { id: `msg_${id}`, type: "message", role: "assistant", model, stop_sequence: null, usage };
     const toolUse = { type: "tool_use", id: `toolu_${id}`, name: "Bash" };
+    const toolInput = isTool
+      ? { command: answer.command, description: "test command", ...(answer.background ? { run_in_background: true } : {}) }
+      : null;
     const stopReason = isTool ? "tool_use" : "end_turn";
     if (!stream) {
       const content = isTool
-        ? [{ ...toolUse, input: { command: answer.command, description: "test command" } }]
+        ? [{ ...toolUse, input: toolInput }]
         : [{ type: "text", text: answer.text }];
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ...message, content, stop_reason: stopReason }));
       return;
@@ -123,7 +128,7 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
       type: "content_block_delta",
       index: 0,
       delta: isTool
-        ? { type: "input_json_delta", partial_json: JSON.stringify({ command: answer.command, description: "test command" }) }
+        ? { type: "input_json_delta", partial_json: JSON.stringify(toolInput) }
         : { type: "text_delta", text: answer.text },
     });
     if (!isTool && answer.hold !== undefined) {
