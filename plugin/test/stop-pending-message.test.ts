@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { openPiTranscript } from "../server/harness/pi/transcript-reader.js";
-import type { HarnessAdapter, InterruptResult } from "../server/harness/types.js";
+import type { HarnessAdapter, InterruptResult, PromptDelivery } from "../server/harness/types.js";
 import { observability } from "../server/observability.js";
 import {
   AGENT_BUSY_MESSAGE,
@@ -198,7 +198,12 @@ async function setupFakePiSession(opts: {
 }
 
 /** A session over the fake harness with one idle pane: fallback keystroke Stop, or native `pane.interrupt`. */
-async function setupFakeSession(opts: { nativeInterrupt?: () => Promise<unknown> } = {}) {
+async function setupFakeSession(
+  opts: {
+    nativeInterrupt?: () => Promise<unknown>;
+    submitPrompt?: (text: string) => Promise<PromptDelivery>;
+  } = {},
+) {
   const transcript = new FakeTranscript();
   transcript.set([
     { id: "u0", kind: "user", text: "init" },
@@ -237,7 +242,7 @@ async function setupFakeSession(opts: { nativeInterrupt?: () => Promise<unknown>
     ...makeFakeAdapter(transcript),
     submitPrompt: async (_target, text) => {
       submitted.push(text);
-      return { type: "accepted" };
+      return opts.submitPrompt ? opts.submitPrompt(text) : { type: "accepted" };
     },
   };
   const { nativeInterrupt } = opts;
@@ -288,12 +293,18 @@ async function setupFakeSession(opts: { nativeInterrupt?: () => Promise<unknown>
     await session.live.reconcile();
   };
   let probes = 0;
-  /** Send one message and return the text it was refused with. */
+  /** Send one message, assert it is refused with `not_written` + `agent_busy`, and return the refusal text. */
   const refusal = async (): Promise<string | undefined> => {
     const id = `probe-${++probes}`;
+    const beforeBusy = observability.snapshot()?.delivery?.byReason?.agent_busy ?? 0;
+    const beforeNotWritten = observability.snapshot()?.delivery?.notWritten ?? 0;
     await session.prompt(promptOf(id, "Probe"));
     const result = promptResultsOf(events, id)[0]?.result;
-    return result?.type === "failed" ? result.error.message : undefined;
+    if (result?.type !== "failed") return undefined;
+    expect(result.error.code).toBe("not_written");
+    expect(observability.snapshot()?.delivery?.byReason?.agent_busy).toBe(beforeBusy + 1);
+    expect(observability.snapshot()?.delivery?.notWritten).toBe(beforeNotWritten + 1);
+    return result.error.message;
   };
   const stopWarnings = () =>
     events.filter((e) => e.type === "session.notice" && e.notice.title === "Interrupt has not ended the turn").length;
@@ -532,6 +543,80 @@ describe("prompt refusal while Stop is still finishing (#528)", () => {
     await rig.session.interrupt("stop-2");
     expect(await rig.refusal()).toBe(STOP_TEXT);
     expect(rig.submitted).toEqual(["First task", "Second task"]);
+  });
+
+  it("explains that Stop is finishing when Stop is pressed while a reserved prompt is still being delivered", async () => {
+    let enteredSubmit!: () => void;
+    const submitStarted = new Promise<void>((resolve) => {
+      enteredSubmit = resolve;
+    });
+    let resolveSubmit!: (outcome: PromptDelivery) => void;
+    const submitGate = new Promise<PromptDelivery>((resolve) => {
+      resolveSubmit = resolve;
+    });
+    const rig = await setupFakeSession({
+      submitPrompt: async () => {
+        enteredSubmit();
+        return submitGate;
+      },
+    });
+
+    const delivery = rig.session.prompt(promptOf("m1", "In-flight prompt"));
+    await submitStarted;
+    expect(rig.session.state.admitting).toBe(true);
+    expect(rig.session.state.tracker.activeTurn).not.toBeNull();
+    // Before Stop is pressed, another prompt still gets the normal busy refusal.
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
+
+    // Stop pressed while submitPrompt is still in flight -> follow-up prompt sees STOP_TEXT.
+    const stop = rig.session.interrupt("stop-during-delivery");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    expect(rig.submitted).toEqual(["In-flight prompt"]);
+
+    // Once delivery accepts, Stop proceeds to interrupt the turn with no flicker back to generic busy.
+    resolveSubmit({ type: "accepted" });
+    await delivery;
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+    await stop;
+    expect(rig.session.state.tracker.isInterrupted).toBe(true);
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+  });
+
+  it("does not leak Stop-pending state when an in-flight prompt is rejected while Stop is waiting", async () => {
+    let enteredSubmit!: () => void;
+    const submitStarted = new Promise<void>((resolve) => {
+      enteredSubmit = resolve;
+    });
+    let resolveSubmit!: (outcome: PromptDelivery) => void;
+    const submitGate = new Promise<PromptDelivery>((resolve) => {
+      resolveSubmit = resolve;
+    });
+    let calls = 0;
+    const rig = await setupFakeSession({
+      submitPrompt: async () => {
+        calls += 1;
+        if (calls === 1) {
+          enteredSubmit();
+          return submitGate;
+        }
+        return { type: "accepted" };
+      },
+    });
+
+    const first = rig.session.prompt(promptOf("m1", "Rejected prompt"));
+    await submitStarted;
+    const stop = rig.session.interrupt("stop-during-rejected-delivery");
+    expect(await rig.refusal()).toBe(STOP_TEXT);
+
+    resolveSubmit({ type: "rejected", message: "Input box was dirty" });
+    await first;
+    await stop;
+    expect(rig.session.state.tracker.activeTurn).toBeNull();
+
+    // Next turn has no pending Stop and must report the normal busy message.
+    await rig.startTurn("m2", "Clean follow-up");
+    expect(rig.session.state.tracker.isInterrupted).toBe(false);
+    expect(await rig.refusal()).toBe(BUSY_TEXT);
   });
 });
 

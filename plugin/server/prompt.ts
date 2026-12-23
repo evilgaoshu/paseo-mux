@@ -45,6 +45,7 @@ import {
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
+import { isSubmittedMessageLinked } from "./submitted-prompt.js";
 
 const log = createLogger("prompt");
 
@@ -280,7 +281,12 @@ export class PromptController {
   /** True while a Stop for the active turn is in flight or still settling; false once it is reported as not working. */
   private isStopPendingForActiveTurn(): boolean {
     const activeTurn = this.session.state.tracker.activeTurn;
-    return activeTurn !== null && (this.session.state.tracker.isStopPending || this.interrupts.isStoppingTurn(activeTurn));
+    return (
+      activeTurn !== null &&
+      (this.session.state.tracker.isStopPending ||
+        this.interrupts.isStoppingTurn(activeTurn) ||
+        this.interrupts.isAwaitingInFlightStop)
+    );
   }
 
   /** Apply side effects and emit the refusal for a non-idle live busy verdict during prompt admission. */
@@ -693,6 +699,7 @@ export class PromptController {
         applyTerminalOverlayFromRejection(session, preCheck);
         return fail(preCheck.message, "not_written", "pre_send_check_rejected");
       }
+      let linkedBeforeDelivery = false;
       if (isSteer) {
         if (!steerTurnId || state.tracker.activeTurn !== steerTurnId || state.tracker.isPending) {
           if (await this.deliverAfterTurnEnded(prompt, parsed, fail, progress)) { handedOver = true; return; }
@@ -704,6 +711,7 @@ export class PromptController {
           this.isStopPendingForActiveTurn(),
         );
         if (preReserveBusy) return fail(preReserveBusy.message, "not_written", preReserveBusy.reason);
+        linkedBeforeDelivery = isSubmittedMessageLinked(state.binding.submittedMessages, prompt.clientMessageId);
         state.pending = {
           clientMessageId: prompt.clientMessageId,
           text: fallbackText,
@@ -839,7 +847,11 @@ export class PromptController {
         await session.live.reconcile(appliedOverlay ? { skipOverlay: true } : undefined);
       } else {
         state.settledWorkingHead = null;
-        if (outcome.type === "uncertain") {
+        // If the transcript already linked this prompt while post-Enter verification ran, delivery is proven;
+        // settle directly via acceptPending() instead of emitting a sticky false prompt-uncertain warning.
+        const linkedInTranscript =
+          !linkedBeforeDelivery && isSubmittedMessageLinked(state.binding.submittedMessages, prompt.clientMessageId);
+        if (outcome.type === "uncertain" && !linkedInTranscript) {
           this.withResultMeta(
             { outcomeOverride: "delivery_uncertain", reason: deliveryReason ?? "adapter_uncertain", delivery: "auto", pastedCount },
             () => state.tracker.pendingUncertain(outcome.message),
