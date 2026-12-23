@@ -26,6 +26,8 @@ import { checkDirectory } from "./rpc-support.js";
 export type { ManagementDeps } from "./rpc-context.js";
 export { DEFAULT_FIND_ON_PATH_TTL_MS } from "./rpc-support.js";
 
+const MAX_TRACKED_ARCHIVES = 512;
+
 export function registerManagementRpcs(server: Pick<PluginServerContext, "handle">, deps: ManagementDeps): () => void {
   const check = deps.checkDirectory ?? checkDirectory;
   const home = () => (deps.homedir ?? homedir)();
@@ -74,6 +76,19 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     overviewHub?.onBackendInvalidated();
   });
   const unsubscribeOverviewDirty = deps.subscribeOverviewDirty?.(notifyOverviewDirty);
+  let currentArchiveSeq = 0;
+  const lastArchivedSeq = new Map<string, number>();
+  const unsubscribeAgentArchived = deps.subscribeAgentArchived?.((agentId) => {
+    if (!agentId) return;
+    currentArchiveSeq += 1;
+    if (lastArchivedSeq.has(agentId)) {
+      lastArchivedSeq.delete(agentId);
+    } else if (lastArchivedSeq.size >= MAX_TRACKED_ARCHIVES) {
+      const oldest = lastArchivedSeq.keys().next().value;
+      if (oldest !== undefined) lastArchivedSeq.delete(oldest);
+    }
+    lastArchivedSeq.set(agentId, currentArchiveSeq);
+  });
 
   const ctx: ManagementContext = {
     deps,
@@ -110,6 +125,11 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     probes: createStatusProbes({ deps, resolver, now, home, hostContext, transcripts }),
     lastRequiresAttention,
     notifyOverviewDirty,
+    archiveSeq: () => currentArchiveSeq,
+    wasArchivedSince: (agentId, sinceSeq) => {
+      const seq = lastArchivedSeq.get(agentId);
+      return seq !== undefined && seq > sinceSeq;
+    },
   };
 
   const unsubscribeSettingsChange = deps.subscribeSettingsChange?.(() => {
@@ -178,6 +198,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     unsubscribeBackendInvalidation?.();
     unsubscribeSettingsChange?.();
     unsubscribeOverviewDirty?.();
+    unsubscribeAgentArchived?.();
     overviewHub?.stop();
     stopPaneViewing();
     for (const cleanup of [...activeSteerSubscriptions]) cleanup();

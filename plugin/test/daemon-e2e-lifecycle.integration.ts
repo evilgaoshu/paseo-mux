@@ -1168,8 +1168,10 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(reloaded.error ?? null).toBeNull();
 
       // Overview recovers the existing pane and its linked Paseo chat after reload.
+      // Use `noAutoStart: true` so background auto-reconnect (`ref.reload()`) cannot race with the
+      // `sendMessage` persistence-reopen check immediately below.
       const recovered = await waitFor("overview after reload", async () => {
-        const overview = await ctx.call(muxOverviewRpc, {});
+        const overview = await ctx.call(muxOverviewRpc, { noAutoStart: true });
         const row = findOverviewAgent(overview, terminalId);
         return row && row.kind === "claude" && row.paseoAgentId === newAgentId ? row : undefined;
       });

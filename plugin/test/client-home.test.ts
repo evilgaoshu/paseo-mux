@@ -925,7 +925,7 @@ describe("Declarative Mux composer pills", () => {
     }
   });
 
-  it("falls back to paseo.agents.ref(agentId).reload() when reconnect RPC is unavailable", async () => {
+  it("falls back to paseo.agents.ref(agentId).reload() when reconnect RPC is unavailable and never unarchives an archived agent", async () => {
     const { MuxReconnectPill } = await loadHomeModule();
     mockRpcSupported = false;
     mockAgentSnapshots.set("a", { id: "a", provider: "mux-claude", workspaceId: "ws-1", status: "error" });
@@ -933,8 +933,23 @@ describe("Declarative Mux composer pills", () => {
     const root = createInstance(MuxReconnectPill, makePillProps({ agentId: "a" }));
     const pill = renderInstance(root) as ElementNode;
     expect(pill).not.toBeNull();
+    await flushMicrotasks();
     expect(mockAgentReload).toHaveBeenCalledExactlyOnceWith("a");
     (pill.props!.onPress as () => void)();
+    await flushMicrotasks();
+    expect(mockAgentReload).toHaveBeenCalledTimes(2);
+
+    // If the live daemon snapshot reports `archivedAt`, the fallback must refuse to call `reload()`.
+    mockFullAgents.set("a", {
+      id: "a",
+      provider: "mux-claude",
+      workspaceId: "ws-1",
+      status: "error",
+      lastError: null,
+      archivedAt: "2026-12-23T00:00:00.000Z",
+    });
+    (pill.props!.onPress as () => void)();
+    await flushMicrotasks();
     expect(mockAgentReload).toHaveBeenCalledTimes(2);
   });
 

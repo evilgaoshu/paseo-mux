@@ -733,8 +733,20 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
         if (typeof reconnectRpc === "function") {
           pending = reconnectRpc(force ? { agentId, force: true } : { agentId });
         } else if (typeof paseo?.agents?.ref === "function") {
-          const ref = paseo.agents.ref(agentId) as unknown as { reload?: () => Promise<unknown> };
-          if (typeof ref?.reload === "function") pending = ref.reload();
+          const ref = paseo.agents.ref(agentId) as unknown as { refresh?: () => Promise<unknown>; reload?: () => Promise<unknown> };
+          if (typeof ref?.reload === "function") {
+            pending = (async () => {
+              if (typeof ref.refresh === "function") {
+                const snap = await ref.refresh();
+                const rec = snap && typeof snap === "object" ? (snap as { agent?: { archivedAt?: unknown } | null; archivedAt?: unknown }) : null;
+                const agent = rec && "agent" in rec ? rec.agent : rec;
+                if (!agent || typeof agent !== "object" || Boolean(agent.archivedAt)) {
+                  return { reconnected: [], skipped: [agentId], skipReasons: { [agentId]: "pane_unavailable" } };
+                }
+              }
+              return ref.reload!();
+            })();
+          }
         }
       } catch (error) {
         pending = Promise.reject(error);
