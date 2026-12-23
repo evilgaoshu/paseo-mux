@@ -52,6 +52,7 @@ import {
   formatLogViolations,
   type LogAllowlistEntry,
 } from "./support/e2e-log-gate.js";
+import { collectRestartFailureDiagnostics } from "./support/e2e-restart-diagnostics.js";
 import {
   writeIsolatedDaemonConfig,
   writeRexUnreachableStub,
@@ -1347,49 +1348,64 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const promptsTo = async (pid: number) =>
         (await readEvents(ctx.eventLogPath)).filter((e) => e.pid === pid && e.event === "prompt_received").map((e) => e.text);
 
+      const restartStartedMs = Date.now();
       await driver.restartBackend(ctx, paneId);
 
-      if (driver.agentsSurviveRestart) {
-        // Until the chat has reconnected, input is refused with nothing written. Each retry needs a new message id: the
-        // Paseo daemon answers a reused one from its own receipts.
-        const retryWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
-        intentionalWriteWindows.push(retryWindow);
-        for (let attempt = 1; ; attempt++) {
-          const error = await ctx.client
-            .sendMessage(oldChat, "after-restart", { messageId: `lc-after-restart-${attempt}` })
-            .then(() => null, (err: unknown) => err);
-          retryWindow.endMs = Date.now();
-          if (error === null) break;
-          if (attempt >= 20 || !String(error).includes("Input is suspended until the terminal backend")) throw error;
-          await new Promise((r) => setTimeout(r, 1_000));
+      try {
+        if (driver.agentsSurviveRestart) {
+          // Until the chat has reconnected, input is refused with nothing written. Each retry needs a new message id: the
+          // Paseo daemon answers a reused one from its own receipts.
+          const retryWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+          intentionalWriteWindows.push(retryWindow);
+          for (let attempt = 1; ; attempt++) {
+            const error = await ctx.client
+              .sendMessage(oldChat, "after-restart", { messageId: `lc-after-restart-${attempt}` })
+              .then(() => null, (err: unknown) => err);
+            retryWindow.endMs = Date.now();
+            if (error === null) break;
+            if (attempt >= 20 || !String(error).includes("Input is suspended until the terminal backend")) throw error;
+            await new Promise((r) => setTimeout(r, 1_000));
+          }
+          await waitForReply(ctx, oldChat, "after-restart");
+          expect(await promptsTo(oldPid)).toEqual(["before-restart", "after-restart"]);
+          expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat))).not.toBe("readonly");
+          return;
         }
-        await waitForReply(ctx, oldChat, "after-restart");
-        expect(await promptsTo(oldPid)).toEqual(["before-restart", "after-restart"]);
-        expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat))).not.toBe("readonly");
-        return;
+
+        await waitFor("fake-claude exit with its backend", () => (pidAlive(oldPid) ? undefined : true), 10_000);
+        const newPid = await launchIdleAgent(ctx, driver, paneId);
+
+        // Send at once: the old chat may not have noticed the replacement yet.
+        const frozenWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
+        intentionalWriteWindows.push(frozenWindow);
+        const refused = await ctx.client
+          .sendMessage(oldChat, "must-never-reach-new-occupant", { messageId: "lc-restart-frozen" })
+          .then(() => false, () => true);
+        frozenWindow.endMs = Date.now();
+        expect(refused).toBe(true);
+        await waitFor("old chat is read-only", async () =>
+          extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat)) === "readonly" ? true : undefined,
+        );
+        frozenWindow.endMs = Date.now();
+
+        // A new chat on the same pane id works, and only its message reached the new process.
+        const newChat = await bindChat(ctx, paneId);
+        await ctx.client.sendMessage(newChat, "after-restart", { messageId: "lc-after-restart" });
+        await waitForReply(ctx, newChat, "after-restart");
+        expect(await promptsTo(newPid)).toEqual(["after-restart"]);
+      } catch (error) {
+        const diagnostics = await collectRestartFailureDiagnostics({
+          backend: driver.backend,
+          paneId,
+          agentId: oldChat,
+          restartStartedMs,
+          pluginId: PLUGIN_ID,
+          client: ctx.client,
+          redactTexts: ["before-restart", "after-restart", "must-never-reach-new-occupant"],
+        });
+        const baseMessage = error instanceof Error ? error.message : String(error);
+        throw new Error(`${baseMessage}\n\n${diagnostics}`, { cause: error });
       }
-
-      await waitFor("fake-claude exit with its backend", () => (pidAlive(oldPid) ? undefined : true), 10_000);
-      const newPid = await launchIdleAgent(ctx, driver, paneId);
-
-      // Send at once: the old chat may not have noticed the replacement yet.
-      const frozenWindow = { agentId: oldChat, startMs: Date.now(), endMs: Date.now(), allowSuspended: true };
-      intentionalWriteWindows.push(frozenWindow);
-      const refused = await ctx.client
-        .sendMessage(oldChat, "must-never-reach-new-occupant", { messageId: "lc-restart-frozen" })
-        .then(() => false, () => true);
-      frozenWindow.endMs = Date.now();
-      expect(refused).toBe(true);
-      await waitFor("old chat is read-only", async () =>
-        extractMuxMetadataOutcome(await ctx.client.fetchAgent(oldChat)) === "readonly" ? true : undefined,
-      );
-      frozenWindow.endMs = Date.now();
-
-      // A new chat on the same pane id works, and only its message reached the new process.
-      const newChat = await bindChat(ctx, paneId);
-      await ctx.client.sendMessage(newChat, "after-restart", { messageId: "lc-after-restart" });
-      await waitForReply(ctx, newChat, "after-restart");
-      expect(await promptsTo(newPid)).toEqual(["after-restart"]);
     }, 120_000);
 
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {

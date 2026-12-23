@@ -71,6 +71,34 @@ describe("index.server.ts lifecycle hooks", () => {
       stop();
     }
   });
+
+  it("disposes PaseoHost on plugin stop so late captures are ignored and getPaseo returns null (#565)", async () => {
+    let capturedHost: PaseoHost | null = null;
+    const origCapture = PaseoHost.prototype.capture;
+    vi.spyOn(PaseoHost.prototype, "capture").mockImplementation(function (this: PaseoHost, paseo: PaseoSessionApi) {
+      capturedHost = this;
+      return origCapture.call(this, paseo);
+    });
+    const disposeSpy = vi.spyOn(PaseoHost.prototype, "dispose");
+    const handlers = new Map<string, HookHandler>();
+    const { stop } = contributeWith({
+      addHook: vi.fn((name: string, handler: HookHandler) => { handlers.set(name, handler); return () => {}; }),
+    });
+    const turnHook = handlers.get("agent.turn.before")!;
+    await turnHook({}, { paseo: fakePaseo, signal });
+    expect(capturedHost).not.toBeNull();
+    expect(capturedHost!.get()).toBe(fakePaseo);
+    expect(capturedHost!.isDisposed()).toBe(false);
+
+    stop();
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(capturedHost!.isDisposed()).toBe(true);
+    expect(capturedHost!.get()).toBeNull();
+
+    // A stray hook firing after stop must not re-populate the disposed handle.
+    await turnHook({}, { paseo: fakePaseo, signal });
+    expect(capturedHost!.get()).toBeNull();
+  });
 });
 
 describe("paseo-plugin.json requirements", () => {

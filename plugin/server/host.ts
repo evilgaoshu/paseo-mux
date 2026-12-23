@@ -29,15 +29,25 @@ const MAX_REMEMBERED_ARCHIVED_AGENTS = 512;
 /**
  * Holder for the Paseo API handle and recently observed agent archive events. Paseo hands one `PaseoApi` to every
  * lifecycle hook and RPC handler of a plugin (plugin-process.ts: created at initialize, closed at stop), so a handle
- * captured in a hook stays usable after the hook returns, until the plugin stops. Provider code has no other way to
- * reach it.
+ * captured in a hook stays usable after the hook returns, until the plugin stops (`dispose()` clears it so in-flight
+ * best-effort callers can distinguish our own shutdown from an unexpected runtime disconnect). Provider code has no
+ * other way to reach it.
  */
 export class PaseoHost {
   paseo: PaseoSessionApi | null = null;
+  private disposed = false;
   private readonly archivedIds = new Set<string>();
 
-  capture(paseo: PaseoSessionApi): void { this.paseo = paseo; }
+  capture(paseo: PaseoSessionApi): void {
+    if (this.disposed) return;
+    this.paseo = paseo;
+  }
   get(): PaseoSessionApi | null { return this.paseo; }
+  isDisposed(): boolean { return this.disposed; }
+  dispose(): void {
+    this.disposed = true;
+    this.paseo = null;
+  }
 
   noteArchived(agentId: string): void {
     if (!agentId) return;

@@ -269,3 +269,208 @@ describe("every backend passes the flag on", () => {
     expect(agent?.agent_session_unreadable).toBeUndefined();
   });
 });
+
+describe("foreground_unknown with an app or command hint fails transiently instead of freezing", () => {
+  const probes = createAgentProbeTable([{
+    kind: "claude",
+    appHints: ["claude", "claude-code"],
+    readPidSessionId: async () => "sess-1",
+    isProcess: (proc) => proc.foreground_processes.some((p) => p.name === "claude"),
+  }]);
+
+  type ClientSpec = {
+    terminalId: string;
+    create: () => Promise<{
+      request(method: "agent.list", params: Record<string, unknown>): Promise<unknown>;
+      dispose(): void | Promise<void>;
+    }>;
+  };
+
+  const backends: Record<string, ClientSpec> = {
+    "herdr-core": {
+      terminalId: "hc:t1",
+      create: async () => {
+        const term = {
+          address: "t1",
+          state: "live",
+          pid: 1000,
+          turn: 1,
+          status: { app: "claude", state: "idle" },
+          foreground: null,
+        };
+        const server = createServer((sock) => {
+          sock.on("error", () => {});
+          sock.on("data", (chunk) => {
+            for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+              const req = JSON.parse(line) as { id: number; method: string };
+              const result =
+                req.method === "hello"
+                  ? { generation: 1, version: "0.1.23" }
+                  : req.method === "terminal.get"
+                    ? term
+                    : { terminals: [term] };
+              sock.write(`${JSON.stringify({ id: req.id, result })}\n`);
+            }
+          });
+        });
+        const socketPath = join(dir, "hc-fg-unknown.sock");
+        await new Promise<void>((done) => server.listen(socketPath, done));
+        cleanups.push(() => new Promise<void>((done) => server.close(() => done())));
+        return createHerdrCoreClient({ socketPath, home: dir, env: {}, probes, snapshotCacheTtlMs: 0 });
+      },
+    },
+    rex: {
+      terminalId: "rex:block:b1",
+      create: async () =>
+        createRexClient({
+          home: dir,
+          env: {},
+          localCacheTtlMs: 0,
+          probes,
+          readProcArgv: async () => null,
+          readProcTty: async () => null,
+          execRex: async (args) => {
+            const sub = args.filter((a) => !a.startsWith("--autostart"));
+            const block: Record<string, unknown> = {
+              process: { child: { pid: 1000, name: "zsh" }, foreground: null },
+              program_status: { records: [{ app: "claude", state: "idle" }] },
+            };
+            const reply =
+              sub[0] === "ls"
+                ? [{ id: "session:s1", label: "work" }]
+                : sub[0] === "window"
+                  ? [{ id: "window:w1", label: "main", active: true, layers: [{ blocks: [{ id: "block:b1", label: "claude" }] }] }]
+                  : (block[sub.at(-1) ?? ""] ?? {});
+            return { stdout: JSON.stringify(reply), stderr: "" };
+          },
+        }),
+    },
+    tmux: {
+      terminalId: "tmux:%1",
+      create: async () => {
+        const row = ["%1", "$0", "main", "@0", "work", "0", "1", "/repo", "1000", "/dev/pts/1", "claude", "0", "0", "0", "120", "40", ""];
+        return createTmuxClient({
+          snapshotCacheTtlMs: 0,
+          probes,
+          hookStore: { stateDir: dir, home: dir, env: {} },
+          execTmux: async (args) => ({ stdout: args[0] === "list-panes" ? `${row.join(TMUX_FIELD_SEP)}\n` : "", stderr: "" }),
+          inspectProcess: async () => ({
+            pane_id: "tmux:%1",
+            shell_pid: 1000,
+            foreground_process_group_id: null,
+            tty: "/dev/pts/1",
+            foreground_processes: [],
+            foreground_unknown: true,
+            foreground_command_hint: "claude",
+          }),
+        });
+      },
+    },
+  };
+
+  it.each(Object.keys(backends))("%s: targeted agent.list throws unavailable and untargeted marks agent_session_unreadable", async (name) => {
+    const spec = backends[name]!;
+    const client = await spec.create();
+    cleanups.push(() => client.dispose());
+
+    await expect(client.request("agent.list", { terminal_id: spec.terminalId })).rejects.toMatchObject({
+      code: "unavailable",
+    });
+
+    const listed = AgentListResultSchema.parse(await client.request("agent.list", {})).agents;
+    expect(listed).toMatchObject([
+      {
+        terminal_id: spec.terminalId,
+        agent: "claude",
+        agent_session: null,
+        agent_session_unreadable: true,
+      },
+    ]);
+  });
+
+  it("herdr-core bound session stays active (disconnected) on transient foreground=null after reconnect instead of freezing", async () => {
+    let foreground: { pid: number; name: string; argv: string[]; cwd: string } | null = {
+      pid: 2000,
+      name: "claude",
+      argv: ["claude"],
+      cwd: "/repo",
+    };
+    const server = createServer((sock) => {
+      sock.on("error", () => {});
+      sock.on("data", (chunk) => {
+        for (const line of chunk.toString("utf8").split("\n").filter(Boolean)) {
+          const req = JSON.parse(line) as { id: number; method: string };
+          const term = {
+            address: "t1",
+            state: "live",
+            pid: 1000,
+            turn: 1,
+            status: { app: "claude", state: "idle" },
+            foreground,
+          };
+          const result =
+            req.method === "hello"
+              ? { generation: 1, version: "0.1.23" }
+              : req.method === "terminal.get"
+                ? term
+                : { terminals: [term] };
+          sock.write(`${JSON.stringify({ id: req.id, result })}\n`);
+        }
+      });
+    });
+    const socketPath = join(dir, "hc-session-fg-unknown.sock");
+    await new Promise<void>((done) => server.listen(socketPath, done));
+    cleanups.push(() => new Promise<void>((done) => server.close(() => done())));
+
+    const client = createHerdrCoreClient({
+      socketPath,
+      home: dir,
+      env: {},
+      probes,
+      snapshotCacheTtlMs: 0,
+      resolveTty: async () => "/dev/pts/1",
+      readProcessInstanceId: async (pid) => `${pid}@start`,
+    });
+    cleanups.push(() => client.dispose());
+
+    const initialAgents = AgentListResultSchema.parse(
+      await client.request("agent.list", { terminal_id: "hc:t1" }),
+    ).agents;
+    expect(initialAgents).toHaveLength(1);
+
+    const store = new FakeTranscript();
+    store.set([{ id: "u", kind: "user", text: "q" }, { id: "a", kind: "assistant", text: "a" }]);
+    const adapter = {
+      ...makeFakeAdapter(store, {
+        id: "claude",
+        nativeKinds: ["claude"],
+      }),
+      isOccupant: (proc: { foreground_processes: Array<{ name: string }> }) =>
+        proc.foreground_processes.some((p) => p.name === "claude"),
+    };
+    const session = new MuxHarnessSession("s-hc", bindingOf(initialAgents[0]!, adapter), {
+      adapter,
+      listAgents: async (signal, terminalId) =>
+        AgentListResultSchema.parse(
+          await client.request("agent.list", terminalId ? { terminal_id: terminalId } : {}, { signal }),
+        ).agents,
+      request: client.request.bind(client),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: () => {},
+    });
+    cleanups.push(() => session.close());
+
+    await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+    expect(session.state).toMatchObject({ outcome: "active", connected: true });
+
+    // Transient foreground=null right after reconnect must disconnect transiently, never freeze.
+    foreground = null;
+    await session.live.reconcile();
+    expect(session.state).toMatchObject({ outcome: "active", connected: false });
+
+    // Once foreground returns, the session reconnects cleanly.
+    foreground = { pid: 2000, name: "claude", argv: ["claude"], cwd: "/repo" };
+    await session.live.reconcile();
+    expect(session.state).toMatchObject({ outcome: "active", connected: true });
+  });
+});

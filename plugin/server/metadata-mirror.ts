@@ -34,6 +34,12 @@ export const METADATA_MAX_FAILURES = 6;
 /** Default upper bound (ms) for `MetadataMirror.flush()` waiting on an in-flight metadata write. */
 export const DEFAULT_METADATA_FLUSH_TIMEOUT_MS = 2_000;
 
+const DAEMON_CLIENT_CLOSED_RE = /\bDaemon client closed\b/;
+
+function isDaemonClientClosedError(detail: string): boolean {
+  return DAEMON_CLIENT_CLOSED_RE.test(detail);
+}
+
 function waitForSettlement(
   promise: Promise<void>,
   signal: AbortSignal | undefined,
@@ -66,6 +72,8 @@ function waitForSettlement(
 export interface MetadataMirrorDeps {
   agentId: () => string | null;
   getPaseo?: () => PaseoSessionApi | null;
+  /** True once the plugin itself is shutting down (so `Daemon client closed` on in-flight writes is expected). */
+  isShuttingDown?: () => boolean;
   retryBaseMs?: number;
   retryMaxMs?: number;
   maxFailures?: number;
@@ -142,6 +150,13 @@ export class MetadataMirror {
     this.timer = null;
   }
 
+  private isPluginShuttingDown(): boolean {
+    if (this.deps.isShuttingDown?.()) return true;
+    // `drain()` only dispatches a write after `getPaseo()` returns a handle; if the host
+    // subsequently clears it to `null` (`PaseoHost.dispose()` on plugin shutdown), we are stopping.
+    return this.deps.getPaseo !== undefined && this.deps.getPaseo() === null;
+  }
+
   private schedule(attempt: number): void {
     if (this.closed || this.timer) return;
     const base = this.deps.retryBaseMs ?? METADATA_RETRY_BASE_MS;
@@ -188,6 +203,11 @@ export class MetadataMirror {
         },
         (error: unknown) => {
           const detail = error instanceof Error ? error.message : String(error);
+          if (this.isPluginShuttingDown() && isDaemonClientClosedError(detail)) {
+            this.pending = null;
+            this.clearTimer();
+            return;
+          }
           if (detail !== this.lastError) {
             this.lastError = detail;
             (this.deps.warn ?? console.warn)(`[paseo-mux] failed to mirror agent metadata for ${agentId}: ${detail}`);

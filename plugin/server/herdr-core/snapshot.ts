@@ -584,7 +584,7 @@ export class HerdrCoreSnapshots {
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
-    let sessionUnreadable = false;
+    let sessionUnreadable = !isRemote && Boolean(proc.foreground_unknown);
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {

@@ -485,6 +485,10 @@ export async function resolveLayeredSessionRef(opts: LayeredSessionRefOptions): 
     }
   };
 
+  if (opts.isLocal && opts.proc?.foreground_unknown) {
+    opts.onUnreadable?.();
+  }
+
   const livePids =
     liveForegroundPids(opts.proc) ??
     (typeof opts.pid === "number" && Number.isSafeInteger(opts.pid) && opts.pid > 1 ? new Set([opts.pid]) : null);

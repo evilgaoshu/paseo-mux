@@ -424,10 +424,18 @@ export class RexAgents {
    * Live agents for a validation or prompt check: the target block alone when it still holds an agent, otherwise all
    * blocks (so a moved or restarted agent can be recovered by its native ref) unless `paneOnly` is set. Never cached.
    */
-  private async liveAgentsFor(blockId: string, options: RequestOptions, paneOnly = false): Promise<AgentInfo[]> {
+  private async liveAgentsFor(
+    blockId: string,
+    options: RequestOptions,
+    paneOnly = false,
+    strictForeground = true,
+  ): Promise<AgentInfo[]> {
     const block = (await this.snapshots.rawListBlocks(options)).find((b) => b.id === blockId);
     if (block) {
       const item = await this.inspector.inspectBlock(block, options, { live: true });
+      if (strictForeground && item?.proc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not inspect foreground process for Rex pane ${toRexPaneId(block.id)}`);
+      }
       if (item?.agent) {
         // A status change seen here, between two polls, must reach subscribers soon: wake a backed-off poll.
         const polled = this.snapshots.freshSnapshot()?.agents.find((a) => a.pane_id === item.pane.pane_id);
@@ -446,7 +454,7 @@ export class RexAgents {
     const blockId = parseRexPaneId(target);
     // Prompt readiness checks (working/blocked) read live state, never the overview cache.
     const agents = blockId
-      ? await this.liveAgentsFor(blockId, options)
+      ? await this.liveAgentsFor(blockId, options, false, false)
       : target.startsWith("rex:")
         ? []
         : (await this.snapshots.snapshotState(options)).agents;

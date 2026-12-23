@@ -233,6 +233,7 @@ export default function contribute(server: PluginServerContext) {
   });
   return () => {
     disposed = true;
+    host.dispose();
     clearCachedRexBin();
     stopRpcs();
     for (const runtime of hookRuntimes.values()) {
