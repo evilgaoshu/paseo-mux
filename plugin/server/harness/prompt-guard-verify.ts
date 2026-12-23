@@ -18,49 +18,26 @@ const CODEX_PASTED_BADGE_RE = /^\[Pasted Content (\d+) chars?\]$/i;
 const CODEX_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted Content (\d+) chars?\]$/i;
 const LONG_PASTE_COLLAPSE_MIN_CHARS = 200;
 
-/** Recognised TUI image attachment chip tokens allowed in leading prefixes when `allowLeadingAttachments` is true. */
-const ATTACHMENT_CHIP_RE = /^(?:\[(?:Image|image|Attached image)(?:\s+#?\d+|\s*:\s*[^\]]+)?\]|<image(?:\s+\d+)?>)/;
-
 /**
- * Match a recognised TUI attachment chip at `(startLine, startCol)`, allowing display line breaks
- * inside the chip (e.g. `[Image\n#1]` or `[Attached image:\n/tmp/img.png]`) up to its first
- * matching closing delimiter (`]` or `>`).
+ * Recognised numbered TUI image attachment chip tokens allowed in leading prefixes when
+ * `allowLeadingAttachments` is true (`[Image #1]`, `[image #2]`, `[Image 1]`, `[Attached image #1]`,
+ * `<image 1>`). Bare no-number/no-path forms (`[Image]`, `<image>`) and arbitrary colon-chip text
+ * are refused; colon chips require an exact match against `expectedAttachmentPaths`.
  */
-function matchWrappedChip(
-  lines: readonly string[],
-  startLine: number,
-  startCol: number,
-): { line: number; col: number } | null {
-  const firstLine = lines[startLine]!;
-  const sameLineMatch = firstLine.slice(startCol).match(ATTACHMENT_CHIP_RE);
-  if (sameLineMatch) {
-    return { line: startLine, col: startCol + sameLineMatch[0].length };
-  }
+const NUMBERED_ATTACHMENT_CHIP_RE = /^(?:\[(?:Image|image|Attached image)\s+#?\d+\]|<image\s+\d+>)/;
 
-  const openChar = firstLine[startCol];
-  const closeChar = openChar === "[" ? "]" : openChar === "<" ? ">" : null;
-  if (!closeChar) return null;
+const NUMBERED_CHIP_PREFIXES: ReadonlyArray<{
+  readonly prefix: string;
+  readonly allowHash: boolean;
+  readonly closeChar: "]" | ">";
+}> = [
+  { prefix: "[Attached image", allowHash: true, closeChar: "]" },
+  { prefix: "[Image", allowHash: true, closeChar: "]" },
+  { prefix: "[image", allowHash: true, closeChar: "]" },
+  { prefix: "<image", allowHash: false, closeChar: ">" },
+];
 
-  const firstSlice = firstLine.slice(startCol);
-  if (firstSlice.includes(closeChar)) return null;
-
-  const parts: string[] = [firstSlice];
-  for (let l = startLine + 1; l < lines.length; l++) {
-    const line = lines[l]!;
-    const closeIdx = line.indexOf(closeChar);
-    if (closeIdx >= 0) {
-      parts.push(line.slice(0, closeIdx + 1));
-      const candidate = normalizeComparisonText(parts.join(" "));
-      const match = candidate.match(ATTACHMENT_CHIP_RE);
-      if (match && match[0].length === candidate.length) {
-        return { line: l, col: closeIdx + 1 };
-      }
-      return null;
-    }
-    parts.push(line);
-  }
-  return null;
-}
+const COLON_CHIP_PREFIXES = ["[Attached image:", "[Image:", "[image:"] as const;
 
 /**
  * Match an exact attachment path variant starting at `(startLine, startCol)` across display line
@@ -126,9 +103,120 @@ function advancePastWhitespace(
 }
 
 /**
+ * Match a recognised numbered TUI attachment chip at `(startLine, startCol)` (e.g. `[Image #1]`,
+ * `[image #2]`, `<image 1>`), allowing display line breaks inside the chip.
+ */
+function matchWrappedNumberedChip(
+  lines: readonly string[],
+  startLine: number,
+  startCol: number,
+): { line: number; col: number } | null {
+  const firstLine = lines[startLine]!;
+  const sameLineMatch = firstLine.slice(startCol).match(NUMBERED_ATTACHMENT_CHIP_RE);
+  if (sameLineMatch) {
+    return { line: startLine, col: startCol + sameLineMatch[0].length };
+  }
+
+  const openChar = firstLine[startCol];
+  if (openChar !== "[" && openChar !== "<") return null;
+
+  for (const spec of NUMBERED_CHIP_PREFIXES) {
+    if (spec.prefix[0] !== openChar) continue;
+    const prefixEnd = matchWrappedVariant(lines, startLine, startCol, spec.prefix);
+    if (!prefixEnd) continue;
+
+    // Numbered chips require whitespace (or a display line wrap) between the label and the number.
+    const afterSep = advancePastWhitespace(lines, prefixEnd.line, prefixEnd.col);
+    if (afterSep.line === prefixEnd.line && afterSep.col === prefixEnd.col) continue;
+    if (afterSep.line >= lines.length) continue;
+
+    let l = afterSep.line;
+    let c = afterSep.col;
+
+    if (spec.allowHash && lines[l]![c] === "#") {
+      c += 1;
+      if (c === lines[l]!.length) {
+        l += 1;
+        c = 0;
+        if (l >= lines.length) continue;
+      }
+    }
+
+    let digitCount = 0;
+    while (l < lines.length) {
+      const ch = lines[l]![c];
+      if (ch !== undefined && ch >= "0" && ch <= "9") {
+        digitCount += 1;
+        c += 1;
+        if (c === lines[l]!.length) {
+          l += 1;
+          c = 0;
+        }
+      } else {
+        break;
+      }
+    }
+    if (digitCount === 0) continue;
+
+    if (l < lines.length && lines[l]![c] === spec.closeChar) {
+      return { line: l, col: c + 1 };
+    }
+  }
+  return null;
+}
+
+/**
+ * Match a colon-form attachment chip (`[Image: <path>]`, `[image: <path>]`, or
+ * `[Attached image: <path>]`) at `(startLine, startCol)` ONLY when the payload after `:` matches an
+ * entry in `normalizedPaths` verbatim (preserving display-wrap semantics via `matchWrappedVariant`,
+ * never accepting arbitrary free text).
+ */
+function matchWrappedColonChip(
+  lines: readonly string[],
+  startLine: number,
+  startCol: number,
+  normalizedPaths: readonly string[],
+): { line: number; col: number } | null {
+  if (normalizedPaths.length === 0) return null;
+  if (lines[startLine]![startCol] !== "[") return null;
+
+  for (const prefix of COLON_CHIP_PREFIXES) {
+    const prefixEnd = matchWrappedVariant(lines, startLine, startCol, prefix);
+    if (!prefixEnd) continue;
+
+    const pathStart = advancePastWhitespace(lines, prefixEnd.line, prefixEnd.col);
+    if (pathStart.line >= lines.length) return null;
+
+    for (const p of normalizedPaths) {
+      const chipEnd = matchWrappedVariant(lines, pathStart.line, pathStart.col, `${p}]`);
+      if (chipEnd) return chipEnd;
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Match a recognised TUI attachment chip at `(startLine, startCol)`, allowing display line breaks
+ * inside the chip (e.g. `[Image\n#1]` or `[Attached image:\n/tmp/img.png]`).
+ */
+function matchWrappedChip(
+  lines: readonly string[],
+  startLine: number,
+  startCol: number,
+  normalizedPaths: readonly string[],
+): { line: number; col: number } | null {
+  return (
+    matchWrappedNumberedChip(lines, startLine, startCol) ??
+    matchWrappedColonChip(lines, startLine, startCol, normalizedPaths)
+  );
+}
+
+/**
  * Strictly validate that a leading prefix before `expectedText` (when `allowLeadingAttachments` is true)
- * consists ONLY of recognised TUI image chips (e.g. `[Image #1]`) and/or the exact attachment paths we pasted
- * (preserving line breaks so terminal-wrapped paths match without accepting literal spaces or leftover drafts).
+ * consists ONLY of recognised TUI image chips (e.g. `[Image #1]` or `[Image: <expected path>]`) and/or
+ * the exact attachment paths we pasted (preserving line breaks so terminal-wrapped paths match without
+ * accepting literal spaces or leftover drafts).
  * Any leftover user draft text in the prefix fails this check.
  */
 function isOnlyAttachmentPrefix(
@@ -151,8 +239,8 @@ function isOnlyAttachmentPrefix(
 
   let cursor = { line: 0, col: 0 };
   while (cursor.line < lines.length) {
-    // 1. Recognised TUI attachment chip (`[Image #1]`, `[image #2]`, `<image 1>`, etc.)
-    const chipEnd = matchWrappedChip(lines, cursor.line, cursor.col);
+    // 1. Recognised TUI attachment chip (`[Image #1]`, `[image #2]`, `<image 1>`, or `[Image: <expected path>]`)
+    const chipEnd = matchWrappedChip(lines, cursor.line, cursor.col, normalizedPaths);
     if (chipEnd) {
       cursor = advancePastWhitespace(lines, chipEnd.line, chipEnd.col);
       continue;
@@ -169,7 +257,7 @@ function isOnlyAttachmentPrefix(
         if (
           after.length === 0 ||
           /^\s/.test(after) ||
-          matchWrappedChip(lines, end.line, end.col) !== null
+          matchWrappedChip(lines, end.line, end.col, normalizedPaths) !== null
         ) {
           cursor = advancePastWhitespace(lines, end.line, end.col);
           matchedPath = true;
