@@ -59,6 +59,8 @@ export interface ManagementDeps {
   subscribeSettingsChange?(listener: () => void): () => void;
   /** Optional external overview-dirty notification source (e.g. Paseo agent lifecycle hooks). */
   subscribeOverviewDirty?(listener: () => void): () => void;
+  /** Optional subscription fired when Paseo archives an agent (`agent.archive.after`), so in-flight overview snapshots drop stale pre-archive owners without blocking later unarchives. */
+  subscribeAgentArchived?(listener: (agentId: string) => void): () => void;
   /** Absolute path of the `tmux` CLI, or null. Defaults to a PATH lookup when `tmuxClient` is configured. */
   findTmux?(): Promise<string | null>;
   /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */
@@ -191,4 +193,8 @@ export interface ManagementContext {
   lastRequiresAttention: Map<string, boolean>;
   /** Marks the overview subscription hub dirty so subscribed clients receive a coalesced snapshot push. */
   notifyOverviewDirty: () => void;
+  /** Monotonic sequence counter bumped whenever `agent.archive.after` fires. */
+  archiveSeq: () => number;
+  /** True when `agentId` was observed archived after `sinceSeq` (strictly per-snapshot; never blocks later unarchives). */
+  wasArchivedSince: (agentId: string, sinceSeq: number) => boolean;
 }

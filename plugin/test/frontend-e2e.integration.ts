@@ -1725,22 +1725,57 @@ esac
       .getByTestId(`workspace-tab-agent_${fakeClaudeAgentId}`)
       .waitFor({ state: "detached", timeout: 15_000 });
     await waitFor(
-      "old agent archived on daemon before sending in /clear draft",
+      "old agent archivedAt set on daemon before sending in /clear draft",
       async () => {
-        const snap = await client.fetchAgent(fakeClaudeAgentId).catch(() => null);
+        let snap: unknown;
+        try {
+          snap = await client.fetchAgent(fakeClaudeAgentId);
+        } catch (err) {
+          throw new Error(
+            `fetchAgent(${fakeClaudeAgentId}) failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
         const rec = snap as {
-          agent?: { archivedAt?: string | null };
+          agent?: { archivedAt?: string | null; status?: string | null };
           archivedAt?: string | null;
+          status?: string | null;
         } | null;
-        const archivedAt = rec?.agent?.archivedAt ?? rec?.archivedAt;
-        if (!archivedAt) return undefined;
+        const archivedAt = rec?.agent?.archivedAt ?? rec?.archivedAt ?? null;
+        if (archivedAt) return archivedAt;
+        const status = rec?.agent?.status ?? rec?.status ?? null;
+        throw new Error(
+          `agentId=${fakeClaudeAgentId} archivedAt=${JSON.stringify(archivedAt)} status=${JSON.stringify(status)}`,
+        );
+      },
+      10_000,
+    );
+    await waitFor(
+      "overview row unbound from archived old agent before sending in /clear draft",
+      async () => {
         const overview = await call(muxOverviewRpc, {});
         const row = overview.workspaces
           .flatMap((w) => w.tabs.flatMap((t) => t.agents))
           .find((a) => a.terminalId === fakeClaudePaneId);
-        return row?.paseoAgentId !== fakeClaudeAgentId ? true : undefined;
+        if (row?.paseoAgentId !== fakeClaudeAgentId) return true;
+        const liveDaemon = await client
+          .fetchAgent(fakeClaudeAgentId)
+          .then((s) => {
+            const rec = s as { agent?: { archivedAt?: string | null; status?: string | null }; archivedAt?: string | null; status?: string | null } | null;
+            return {
+              archivedAt: rec?.agent?.archivedAt ?? rec?.archivedAt ?? null,
+              status: rec?.agent?.status ?? rec?.status ?? null,
+            };
+          })
+          .catch((err) => ({ fetchError: err instanceof Error ? err.message : String(err) }));
+        throw new Error(
+          `oldAgentId=${fakeClaudeAgentId} pane=${fakeClaudePaneId} row=${JSON.stringify({
+            terminalId: row.terminalId,
+            status: row.status,
+            paseoAgentId: row.paseoAgentId,
+          })} daemon=${JSON.stringify(liveDaemon)}`,
+        );
       },
-      20_000,
+      10_000,
     );
     await composer.waitFor({ state: "visible", timeout: 15_000 });
 
@@ -1825,59 +1860,123 @@ esac
   }, 90_000);
 
   it("displays live permission mode updates from transcript evidence on a running mux-claude session and refuses runtime mode switches (#455)", async () => {
-    const eventsNow = await readFakeClaudeEvents(eventLogPath);
-    const activeInit = [...eventsNow].reverse().find((e) => e.event === "session_init" && e.transcriptPath);
-    expect(activeInit?.transcriptPath).toBeTruthy();
+    if (!(await desktopPage.getByTestId("plugin-sidebar-paseo-mux-mux-agents").isVisible().catch(() => false))) {
+      await approvePluginIfPrompted(desktopPage);
+    }
 
-    // Append a standalone `permission-mode` record for `acceptEdits` (distinct from both `f[0]` Plan mode and
-    // default Always ask, proving live transcript evidence drives Paseo's mode display without a new turn).
-    await appendFile(
-      activeInit!.transcriptPath!,
-      `${JSON.stringify({ type: "permission-mode", permissionMode: "acceptEdits", sessionId: activeInit!.newSessionId ?? activeInit!.sessionId })}\n`,
-      "utf8",
-    );
+    // Self-contained pane + bound chat so #455 never inherits tab/session state from #438.
+    let modeRawPane: string | null = null;
+    let modeAgentId: string | null = null;
+    try {
+      const eventsBefore = await readFakeClaudeEvents(eventLogPath);
+      const pidsBefore = new Set(eventsBefore.map((e) => e.pid));
+      const createdPane = await call(muxPaneCreateRpc, { workspaceId: tmuxWorkspaceId });
+      const modePaneId = createdPane.terminalId;
+      modeRawPane = modePaneId.slice("tmux:".length);
+      await tmux(["select-pane", "-t", modeRawPane, "-T", "E2E Mode Claude"]);
+      await tmux(["send-keys", "-t", modeRawPane, `export PATH="${binDir}:$PATH"; cd "${workDir}" && "${claudeBin}"`, "Enter"]);
 
-    const modeControl = desktopPage.locator("[data-testid='mode-control']:visible").first();
-    await waitFor(
-      "running mux-claude chat displays live Accept file edits from transcript evidence",
-      async () => {
-        if ((await modeControl.count()) === 0) return undefined;
-        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-        const text = (await modeControl.innerText()).trim();
-        return /Accept file edits/i.test(text) ? text : undefined;
-      },
-      15_000,
-    );
-    await desktopPage.screenshot({ path: shot("05a-running-session-permission-mode-1280.png") });
+      const activeInit = await waitFor(
+        "dedicated fake-claude session_init with transcriptPath for #455",
+        async () => {
+          const events = await readFakeClaudeEvents(eventLogPath);
+          return [...events]
+            .reverse()
+            .find((e) => e.event === "session_init" && !pidsBefore.has(e.pid) && Boolean(e.transcriptPath));
+        },
+        20_000,
+      );
+      await waitFor(
+        "dedicated fake-claude pane detected as idle claude in mux.overview for #455",
+        async () => {
+          const overview = await call(muxOverviewRpc, {});
+          const agents = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+          const match = agents.find(
+            (a) => a.terminalId === modePaneId && a.kind === "claude" && (a.status === "idle" || a.status === "done"),
+          );
+          return match ? true : undefined;
+        },
+        25_000,
+      );
 
-    // Click the mode control on the running session and attempt to switch to Auto mode; verify Paseo surfaces
-    // the refusal toast and keeps `acceptEdits` (`Accept file edits`) unchanged.
-    await modeControl.click();
-    const autoOption = desktopPage.getByText(/Auto mode/i).first();
-    await autoOption.waitFor({ state: "visible", timeout: 5_000 });
-    await autoOption.click();
-    await waitFor(
-      "runtime mode change refusal toast visible and mode remains Accept file edits",
-      async () => {
-        const text = await readPageText(desktopPage);
-        const hasRefusal =
-          text.includes("The permission mode of a running terminal session can only be changed in the terminal");
-        if (!hasRefusal) return undefined;
-        expect(text).not.toContain("Provider does not support session.configure");
-        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
-        const currentLabel = (await modeControl.innerText()).trim();
-        return /Accept file edits/i.test(currentLabel) ? true : undefined;
-      },
-      10_000,
-    );
-    await desktopPage.waitForTimeout(250);
-    await desktopPage.screenshot({ path: shot("05b-runtime-mode-refusal-1280.png") });
+      const modeBound = await client.createAgent({
+        provider: "mux-claude",
+        cwd: workDir,
+        workspaceId: paseoWorkspaceId,
+        title: "E2E Mode Claude",
+        providerOptions: { [MUX_BIND_OPTION]: { terminalId: modePaneId, paneId: modePaneId } },
+      });
+      modeAgentId = modeBound.id;
 
-    const snap = await client.fetchAgent(fakeClaudeAgentId);
-    const modeId =
-      (snap as { agent?: { currentModeId?: string | null }; currentModeId?: string | null } | null)?.agent
-        ?.currentModeId ?? (snap as { currentModeId?: string | null } | null)?.currentModeId;
-    expect(modeId).toBe("acceptEdits");
+      // Navigate explicitly to this test's own bound chat tab.
+      const wsRow = desktopPage.getByTestId("sidebar-project-workspace-list-scroll").getByText("work", { exact: true }).last();
+      await wsRow.waitFor({ state: "visible", timeout: 15_000 });
+      await wsRow.click();
+      const modeTab = desktopPage.getByTestId(`workspace-tab-agent_${modeAgentId}`);
+      await modeTab.waitFor({ state: "visible", timeout: 15_000 });
+      await modeTab.click();
+      await desktopPage
+        .locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible")
+        .first()
+        .waitFor({ state: "visible", timeout: 15_000 });
+
+      // Append a standalone `permission-mode` record for `acceptEdits` (distinct from both `f[0]` Plan mode and
+      // default Always ask, proving live transcript evidence drives Paseo's mode display without a new turn).
+      await appendFile(
+        activeInit.transcriptPath!,
+        `${JSON.stringify({ type: "permission-mode", permissionMode: "acceptEdits", sessionId: activeInit.newSessionId ?? activeInit.sessionId })}\n`,
+        "utf8",
+      );
+
+      const modeControl = desktopPage.locator("[data-testid='mode-control']:visible").first();
+      await waitFor(
+        "running mux-claude chat displays live Accept file edits from transcript evidence",
+        async () => {
+          if ((await modeControl.count()) === 0) return undefined;
+          // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+          const text = (await modeControl.innerText()).trim();
+          return /Accept file edits/i.test(text) ? text : undefined;
+        },
+        15_000,
+      );
+      await desktopPage.screenshot({ path: shot("05a-running-session-permission-mode-1280.png") });
+
+      // Click the mode control on the running session and attempt to switch to Auto mode; verify Paseo surfaces
+      // the refusal toast and keeps `acceptEdits` (`Accept file edits`) unchanged.
+      await modeControl.click();
+      const autoOption = desktopPage.getByText(/Auto mode/i).first();
+      await autoOption.waitFor({ state: "visible", timeout: 5_000 });
+      await autoOption.click();
+      await waitFor(
+        "runtime mode change refusal toast visible and mode remains Accept file edits",
+        async () => {
+          const text = await readPageText(desktopPage);
+          const hasRefusal =
+            text.includes("The permission mode of a running terminal session can only be changed in the terminal");
+          if (!hasRefusal) return undefined;
+          expect(text).not.toContain("Provider does not support session.configure");
+          // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+          const currentLabel = (await modeControl.innerText()).trim();
+          return /Accept file edits/i.test(currentLabel) ? true : undefined;
+        },
+        10_000,
+      );
+      await desktopPage.waitForTimeout(250);
+      await desktopPage.screenshot({ path: shot("05b-runtime-mode-refusal-1280.png") });
+
+      const snap = await client.fetchAgent(modeAgentId);
+      const modeId =
+        (snap as { agent?: { currentModeId?: string | null }; currentModeId?: string | null } | null)?.agent
+          ?.currentModeId ?? (snap as { currentModeId?: string | null } | null)?.currentModeId;
+      expect(modeId).toBe("acceptEdits");
+    } finally {
+      if (modeAgentId) {
+        await client.archiveAgent(modeAgentId).catch(() => {});
+      }
+      if (modeRawPane) {
+        await tmux(["kill-pane", "-t", modeRawPane]).catch(() => {});
+      }
+    }
   }, 60_000);
 
   it("opens a pane in the right workspace/dir from group header + and prefills merged project groups (Issue #192, #239)", async () => {

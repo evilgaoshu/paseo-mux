@@ -75,6 +75,7 @@ export async function buildOverviewSnapshot(
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
+  const archiveSeqBeforeChats = ctx.archiveSeq();
   const [chatResult, backendResult, { companion, companions }, paseoUsageGuard] = await Promise.all([
     muxChats(paseo, deps.harnesses).then(
       (value) => ({ status: "fulfilled" as const, value }),
@@ -88,8 +89,9 @@ export async function buildOverviewSnapshot(
     probes.readUsageGuard(),
   ]);
   const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
+  const freshChats = () => chats.filter((chat) => !ctx.wasArchivedSince(chat.agentId, archiveSeqBeforeChats));
   if (chatResult.status === "fulfilled") {
-    reconnects.prune(new Set(chats.map((chat) => chat.agentId)));
+    reconnects.prune(new Set(freshChats().map((chat) => chat.agentId)));
   } else {
     reconnects.prune();
   }
@@ -134,7 +136,8 @@ export async function buildOverviewSnapshot(
         processCache.set(target.pane_id, Promise.resolve(proc));
       }
     }
-    const initialReconciled = reconcileChats(chats, live, resolver, fetchedProcesses, { openSessions: deps.openSessions });
+    const initialChats = freshChats();
+    const initialReconciled = reconcileChats(initialChats, live, resolver, fetchedProcesses, { openSessions: deps.openSessions });
     const localAgents = agents.filter(
       (agent) => (remoteHostOf(agent.terminal_id) ?? remoteHostOf(agent.pane_id)) === null,
     );
@@ -211,7 +214,8 @@ export async function buildOverviewSnapshot(
         staleOpenSessions.map((session) => withDeadline(session.live.reconcile(), FACTS_DEADLINE_MS)),
       );
     }
-    const reconciled = reconcileChats(chats, live, resolver, fetchedProcesses, {
+    const liveChats = freshChats();
+    const reconciled = reconcileChats(liveChats, live, resolver, fetchedProcesses, {
       openSessions: deps.openSessions,
       inputModes: inputReady,
     });
@@ -261,7 +265,7 @@ export async function buildOverviewSnapshot(
     }
     if (chatResult.status === "fulfilled") {
       agentIdToTerminalId.clear();
-      for (const chat of chats) {
+      for (const chat of liveChats) {
         agentIdToTerminalId.set(chat.agentId, chat.terminalId);
         paneSeenCache.delete(chat.agentId);
       }
@@ -316,7 +320,7 @@ export async function buildOverviewSnapshot(
           });
         }
         if (chatResult.status === "fulfilled") {
-          const activeChatIds = new Set(chats.map((chat) => chat.agentId));
+          const activeChatIds = new Set(liveChats.map((chat) => chat.agentId));
           for (const [terminalId, entry] of reconciled) {
             const owner = entry.owner;
             if (typeof owner.requiresAttention === "boolean") {
