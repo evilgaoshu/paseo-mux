@@ -769,10 +769,10 @@ export async function deliverSessionSlashCommand(params: {
       }
       return;
     }
-    if (outcome.type !== "accepted") {
-      if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
-        applyTerminalOverlayFromRejection(session, outcome);
-      }
+    // Only `rejected` and `written_not_submitted` return immediately; `uncertain` may still have
+    // submitted the command, so poll for a confirmed session switch before reporting uncertainty.
+    if (outcome.type !== "accepted" && outcome.type !== "uncertain") {
+      applyTerminalOverlayFromRejection(session, outcome);
       settleNonAcceptedDelivery(outcome, fail);
       return;
     }
@@ -796,10 +796,14 @@ export async function deliverSessionSlashCommand(params: {
         return;
       }
       const updated = agents.find((candidate) => candidate.terminal_id === state.binding.terminalId);
-      if (updated && adapterAcceptsKind(session.adapter, updated.agent)) {
+      // An unreadable ref is unknown and proves neither a new ref nor a cleared lazy ref.
+      if (updated && adapterAcceptsKind(session.adapter, updated.agent) && updated.agent_session_unreadable !== true) {
         const newRef = sessionRefOf(updated);
         const switchedToNewRef = newRef !== null && !sameRef(newRef, oldRef);
-        const clearedLazyRef = newRef === null && oldRef !== null && session.lazySessionRef;
+        // After an `uncertain` delivery, a cleared `null` ref is too weak to prove the command ran
+        // (hooks/probes can drop to null without a reset); require a concrete new ref instead.
+        const clearedLazyRef =
+          outcome.type === "accepted" && newRef === null && oldRef !== null && session.lazySessionRef;
         if (switchedToNewRef || clearedLazyRef) {
           const pidCheck = await verifySameOccupantPid(session, updated, occupantPid, newRef);
           if (!session.current(generation) || state.outcome !== "active") {
@@ -834,6 +838,10 @@ export async function deliverSessionSlashCommand(params: {
       }
       emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
       emitLocalCommandRow(session, commandLabel);
+      return;
+    }
+    if (outcome.type === "uncertain") {
+      settleNonAcceptedDelivery(outcome, fail);
       return;
     }
     emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
