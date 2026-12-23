@@ -166,11 +166,12 @@ export function createCrossHostSubscriptionOps(
     clearPendingUpgradeReadyTimer(entry);
     const prevUpgrade = entry.pendingUpgradeHandle;
     entry.pendingUpgradeHandle = null;
-    safeCloseHandle(prevUpgrade);
     if (entry.mode === "subscription") {
       fallbackEntryToRpc(entry, active, remoteTerminalId, entry.gen, error);
+      safeCloseHandle(prevUpgrade);
       return;
     }
+    safeCloseHandle(prevUpgrade);
     if (isUnsupportedSubscriptionError(error)) {
       markSubscribeUnsupported();
       return;
@@ -328,13 +329,15 @@ export function createCrossHostSubscriptionOps(
     clearSubReadyTimer(entry);
     const prevSub = entry.subHandle;
     entry.subHandle = null;
-    safeCloseHandle(prevSub);
     if ((unsupported || !getSubscriber() || isSubscribeUnsupported()) && entry.pendingUpgradeHandle) {
       cancelPendingUpgrade(entry);
     }
     entry.mode = "rpc";
     entry.hasRpcLease = Boolean(getSender());
+    // Start the RPC lease before closing the previous subscription handle so a still-healthy server
+    // lease never drops to zero during fallback.
     dispatchPaneSeen(remoteTerminalId, true, entry.viewerId, entry.settled);
+    safeCloseHandle(prevSub);
     syncFallbackTimer(entry, remoteTerminalId);
     if (!unsupported && getSubscriber() && !isSubscribeUnsupported() && entry.pendingUpgradeHandle === null) {
       scheduleEntryUpgradeRetry(entry, active, remoteTerminalId);
