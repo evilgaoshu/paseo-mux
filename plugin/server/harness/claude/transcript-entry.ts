@@ -238,8 +238,10 @@ export function isClaudeManualCompactCommandEntry(entry: ClaudeEntry): boolean {
 /**
  * True when an entry is a successful `<local-command-stdout>` receipt for manual `/compact`
  * (e.g. `<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>`).
- * Strips ANSI escapes before matching and rejects `<local-command-stderr>`, failed `commandOutcome`,
- * and non-compaction stdout such as `"Not enough messages to compact."`.
+ * Strips ANSI escapes and evaluates the first non-empty line so trailing PreCompact hook output
+ * containing words such as `"failed"` or `"error"` does not hide a successful compaction, while still
+ * rejecting `<local-command-stderr>`, failed `commandOutcome`, failure words on the first line, and
+ * non-compaction stdout such as `"Not enough messages to compact."`.
  */
 export function isClaudeSuccessfulCompactStdoutEntry(entry: ClaudeEntry): boolean {
   if (entry.type === "system" && string(record(entry.raw.commandOutcome)?.kind) === "failed") {
@@ -250,6 +252,8 @@ export function isClaudeSuccessfulCompactStdoutEntry(entry: ClaudeEntry): boolea
   const match = LOCAL_COMMAND_STDOUT_RE.exec(raw.trim());
   if (!match) return false;
   const plain = stripAnsi(match[1]!).trim();
-  if (!plain || COMPACT_FAILURE_WORD_RE.test(plain)) return false;
-  return COMPACT_SUCCESS_STDOUT_RE.test(plain);
+  if (!plain) return false;
+  const firstLine = plain.split(/\r?\n/, 1)[0]!.trim();
+  if (!firstLine || COMPACT_FAILURE_WORD_RE.test(firstLine)) return false;
+  return COMPACT_SUCCESS_STDOUT_RE.test(firstLine);
 }
