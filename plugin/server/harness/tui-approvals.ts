@@ -6,6 +6,7 @@ import type { ApprovalHarnessId } from "./approval-options.js";
 import type { ProcessIdentityReadOptions } from "./process-identity.js";
 import {
   isCutoffReplacementEligible,
+  resetCutoffCandidateStability,
   stepCutoffReplacement,
 } from "./tui-approval-cutoff-stability.js";
 import {
@@ -162,6 +163,9 @@ export function createTuiApprovalSupport(
       }
       const paneId = ctx.pane.paneId();
       if (!paneId) return { ...snapshot(), pending: [] };
+      const activeAtStart = state.active;
+      const seqAtStart = state.seq;
+      const stateChanged = () => state.active !== activeAtStart || state.seq !== seqAtStart;
       let screenText = "";
       try {
         screenText = await readVisibleScreen(ctx, paneId, signal);
@@ -173,6 +177,7 @@ export function createTuiApprovalSupport(
           { key: `screen_read:${paneId}`, windowMs: 60_000, maxInWindow: 5 },
         );
       }
+      if (stateChanged()) return snapshot();
       let dialog = parseDialog(screenText, options.label, options.harness);
       const resolvedInEpisode = state.lastResolvedKey !== null || state.lastResolvedFingerprint !== null;
       // The dialog we just answered may still be on screen or mid-redraw until status leaves `blocked`.
@@ -244,6 +249,7 @@ export function createTuiApprovalSupport(
         // Late hook arrival for a cut-off screen-only card: NEVER mutate under the same `pending.id`;
         // instead check once (no wait) and supersede with a fresh `pending.id` if a verified match arrived.
         const lateLookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+        if (stateChanged()) return snapshot();
         if (lateLookup.status === "matched") {
           if (matchesHookCommandOnScreen(dialog, lateLookup.detail.command)) {
             lateHookUpgradeMatch = lateLookup.detail;
@@ -258,7 +264,12 @@ export function createTuiApprovalSupport(
       }
 
       if (active && sameDecision && !lateHookUpgradeMatch) {
-        state.cutoffCandidate = null;
+        // An unrecognised frame or failed read (`dialog.key === null`) is unknown rather than proof the screen
+        // returned to `active.key`: reset only `stablePolls` so alternating frames cannot defeat the wait bounds.
+        state.cutoffCandidate =
+          dialog.key === null
+            ? resetCutoffCandidateStability(state.cutoffCandidate)
+            : null;
         if (dialog.key !== null) state.unrecognizedPolls = 0;
         // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id`
         // and `allowScope` stable. For hook-backed cards, NEVER silently swap card content under the same `pending.id`.
@@ -340,6 +351,7 @@ export function createTuiApprovalSupport(
         if (dialog.commandCandidate !== null && options.hookDetailSource) {
           checkedCutoffHook = true;
           const hookLookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+          if (stateChanged()) return snapshot();
           if (hookLookup.status === "matched") {
             if (matchesHookCommandOnScreen(dialog, hookLookup.detail.command)) {
               matchedHook = hookLookup.detail;
@@ -352,7 +364,7 @@ export function createTuiApprovalSupport(
             }
           }
         }
-        if (!matchedHook && state.active === active) {
+        if (!matchedHook) {
           const step = stepCutoffReplacement(state.cutoffCandidate, dialog.key!, now());
           if (step.action === "defer") {
             state.cutoffCandidate = step.next;
@@ -380,6 +392,7 @@ export function createTuiApprovalSupport(
 
       if (!matchedHook && !checkedCutoffHook && dialog.key !== null && dialog.commandCandidate !== null && options.hookDetailSource) {
         let lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+        if (stateChanged()) return snapshot();
         let waited = false;
         if (lookup.status === "none" && lookup.hooksInstalled && hookWaitDelaysMs.length > 0) {
           for (const delayMs of hookWaitDelaysMs) {
@@ -387,11 +400,14 @@ export function createTuiApprovalSupport(
             try {
               await sleep(delayMs, signal);
             } catch {
+              if (stateChanged()) return snapshot();
               break;
             }
+            if (stateChanged()) return snapshot();
             if (signal?.aborted) break;
             waited = true;
             lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+            if (stateChanged()) return snapshot();
             if (lookup.status !== "none") break;
           }
         }
@@ -399,6 +415,7 @@ export function createTuiApprovalSupport(
           // Re-read the live screen after a bounded wait so we only match against what is currently visible.
           try {
             const refreshedScreen = await readVisibleScreen(ctx, paneId, signal);
+            if (stateChanged()) return snapshot();
             const refreshed = parseDialog(refreshedScreen, options.label, options.harness);
             if (
               refreshed.key === null ||
@@ -411,6 +428,7 @@ export function createTuiApprovalSupport(
             }
             dialog = refreshed;
           } catch (error) {
+            if (stateChanged()) return snapshot();
             // If re-read fails after waiting, fail closed and fall back to screen without hook detail.
             approvalsLog.warn(
               "screen_read_failed",
