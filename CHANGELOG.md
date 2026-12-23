@@ -4,9 +4,26 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## 0.6.1 (unreleased)
 
+### Features
+
+- Claude Code: the **Terminal** pill now shows how many background shells are running (such as `· 2 shells`), and the pane's Details sheet lists them under **Background shells**. The count is read from the terminal footer and is left out when the footer cannot be read (#543, #544).
+
 ### Fixes
 
 - Claude Code: running `/restart` in the terminal no longer makes the open chat read-only. Claude Code deletes its session file and writes it again a second or two later, and Mux took the missing file for a changed session. Mux now pauses the chat until the file is back.
+- A message is no longer reported as sent when the agent's terminal ignored the Enter. On tmux and Rex, and for slash commands on `herdr-core`, Mux now looks at the input box again after pressing Enter. If your exact text is still there, it asks you to check the terminal; it never presses Enter or sends the text a second time (#546, #561).
+- Claude Code: a manual `/compact` now ends its turn, so the chat no longer keeps showing it as running, and the chat stays usable when the compaction record points to an earlier entry that is missing from the session file (#546, #557).
+- A message sent while **Stop** is still finishing is now refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.` instead of `Agent is already working`. Once Mux warns that the interrupt has not ended the turn, the refusal goes back to `Agent is already working`. Nothing is written in either case (#528, #559).
+- tmux: long messages (over 8 KiB) no longer fail with `command too long` or `E2BIG`. Mux now passes them to tmux through a paste buffer instead of a command-line argument (#546, #556).
+- A message with an attachment is no longer refused when the attachment's path wraps onto the next line in the terminal input box, including paths with spaces and several attachments. Leftover drafts and partial paths are still refused (#546, #554).
+- Approvals: resizing the terminal while an approval is cut off on screen no longer fills the chat with replacement **Deny**-only cards (#546, #560).
+- An open chat no longer stops being counted as viewed when its viewer subscription hangs or its connection drops silently. Mux now gives up on a hanging subscription after 10 s and uses its fallback, and rebuilds the subscription when the host comes back (#546, #558).
+- tmux: **Close panel** now works right after you type or move inside a panel such as Claude Code's `/config`. Before, Mux took the changing screen for a running turn. A turn that is still running under an open panel keeps showing as working (#534, #555).
+- Pi: the instructions for installing, updating or replacing the Pi input companion now name the buttons that are really on the screen (#534, #555).
+- `/clear` on Antigravity (`agy`) no longer starts the agent twice and fails on the first message when its sign-in check is slow. An automatic sign-in in progress now shows as working instead of as an approval request, and a restart made by `/clear` is reused only while its pane is provably unchanged (#545).
+- `herdr-core`: Claude Code's grey prompt suggestion no longer makes Mux refuse a message with "Terminal input already has a draft". Mux takes one extra read-only look at the text style and still refuses unless all of the text is proven to be a suggestion; a suggestion that wraps onto a second line is still refused (#140, #549).
+- Antigravity (`agy`): the Context window now counts against the 512k auto-compact window that `agy /context` uses (or `AGY_CLI_AUTO_COMPACT_OVERRIDE`) instead of the model's full window, which showed about half the real fill. The Context window also says how to get quota for Claude Code, Codex and Antigravity when none is available (#547).
+- Approvals: when **Allow once** is refused because the terminal has a session or permanent option selected, the message no longer says that option is read-only on mobile; it points to the option's own button if the card has one (#539, #541).
 
 ## 0.6.0 (2026-12-21)
 
