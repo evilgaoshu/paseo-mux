@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MetadataMirror, METADATA_MAX_FAILURES } from "../server/metadata-mirror.js";
-import type { AgentMetadataPatch, PaseoSessionApi } from "../server/host.js";
+import { PaseoHost, type AgentMetadataPatch, type PaseoSessionApi } from "../server/host.js";
 import { MUX_METADATA_KEY, type MuxAgentMetadata } from "../shared/contracts.js";
 
 const ACTIVE: MuxAgentMetadata = {
@@ -206,5 +206,128 @@ describe("MetadataMirror", () => {
     await vi.advanceTimersByTimeAsync(1);
     await timeoutFlush;
     expect(timedOut).toBe(true);
+  });
+
+  it("stays quiet on 'Daemon client closed' only when caused by plugin shutdown, never while running (#565)", async () => {
+    // 1. In-flight write rejected by Paseo's daemonClient.close() after PaseoHost.dispose() during plugin shutdown:
+    //    matches the real shutdown order (closeAllAgents -> session.close -> contribute cleanup -> daemonClient.close).
+    let rejectShutdownWrite!: (error: Error) => void;
+    const shutdownCalls: AgentMetadataPatch[] = [];
+    const shutdownHost = new PaseoHost();
+    shutdownHost.capture({
+      agents: {
+        ref: () => ({
+          respondToPermission: async () => {},
+          setMetadata: (patch: AgentMetadataPatch) => {
+            shutdownCalls.push(patch);
+            return new Promise<void>((_resolve, reject) => { rejectShutdownWrite = reject; });
+          },
+        }),
+      },
+    });
+    const shutdownWarn = vi.fn();
+    const shutdownMirror = new MetadataMirror({
+      agentId: () => "a-shutdown",
+      getPaseo: () => shutdownHost.get(),
+      retryBaseMs: 10,
+      warn: shutdownWarn,
+    });
+    shutdownMirror.update(ACTIVE);
+    shutdownMirror.update(READONLY);
+    shutdownMirror.close();
+    shutdownHost.dispose();
+    rejectShutdownWrite(new Error("Daemon client closed"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(shutdownWarn).not.toHaveBeenCalled();
+    expect(shutdownCalls).toHaveLength(1);
+
+    // 2. Same 'Daemon client closed' error while the plugin is still running (even after a single session closes):
+    //    MUST still warn so unexpected disconnects are never hidden.
+    const runningHost = new PaseoHost();
+    const runningFake = fakeHost({ reject: () => new Error("Daemon client closed") });
+    runningHost.capture(runningFake.paseo);
+    const runningWarn = vi.fn();
+    const runningMirror = new MetadataMirror({
+      agentId: () => "a-running",
+      getPaseo: () => runningHost.get(),
+      retryBaseMs: 10,
+      warn: runningWarn,
+    });
+    runningMirror.update(ACTIVE);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(runningWarn).toHaveBeenCalledTimes(1);
+    expect(runningWarn.mock.calls[0]?.[0]).toContain("Daemon client closed");
+
+    let rejectClosedSessionWrite!: (error: Error) => void;
+    const closedSessionHost = new PaseoHost();
+    closedSessionHost.capture({
+      agents: {
+        ref: () => ({
+          respondToPermission: async () => {},
+          setMetadata: () => new Promise<void>((_resolve, reject) => { rejectClosedSessionWrite = reject; }),
+        }),
+      },
+    });
+    const closedSessionWarn = vi.fn();
+    const closedSessionMirror = new MetadataMirror({
+      agentId: () => "a-session-close",
+      getPaseo: () => closedSessionHost.get(),
+      retryBaseMs: 10,
+      warn: closedSessionWarn,
+    });
+    closedSessionMirror.update(READONLY);
+    closedSessionMirror.close();
+    rejectClosedSessionWrite(new Error("Daemon client closed"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(closedSessionWarn).toHaveBeenCalledTimes(1);
+
+    // 3. Unrelated errors during plugin shutdown still warn (only 'Daemon client closed' is silenced).
+    let rejectOtherWrite!: (error: Error) => void;
+    const otherHost = new PaseoHost();
+    otherHost.capture({
+      agents: {
+        ref: () => ({
+          respondToPermission: async () => {},
+          setMetadata: () => new Promise<void>((_resolve, reject) => { rejectOtherWrite = reject; }),
+        }),
+      },
+    });
+    const otherWarn = vi.fn();
+    const otherMirror = new MetadataMirror({
+      agentId: () => "a-other-err",
+      getPaseo: () => otherHost.get(),
+      retryBaseMs: 10,
+      warn: otherWarn,
+    });
+    otherMirror.update(ACTIVE);
+    otherHost.dispose();
+    rejectOtherWrite(new Error("no entity metadata"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(otherWarn).toHaveBeenCalledTimes(1);
+    expect(otherWarn.mock.calls[0]?.[0]).toContain("no entity metadata");
+
+    // 4. Explicit isShuttingDown() dep also silences 'Daemon client closed' even without clearing getPaseo.
+    let shuttingDown = false;
+    let rejectExplicitWrite!: (error: Error) => void;
+    const explicitWarn = vi.fn();
+    const explicitMirror = new MetadataMirror({
+      agentId: () => "a-explicit",
+      getPaseo: () => ({
+        agents: {
+          ref: () => ({
+            respondToPermission: async () => {},
+            setMetadata: () => new Promise<void>((_resolve, reject) => { rejectExplicitWrite = reject; }),
+          }),
+        },
+      }),
+      isShuttingDown: () => shuttingDown,
+      retryBaseMs: 10,
+      warn: explicitWarn,
+    });
+    explicitMirror.update(ACTIVE);
+    shuttingDown = true;
+    rejectExplicitWrite(new Error("Daemon client closed"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(explicitWarn).not.toHaveBeenCalled();
   });
 });
