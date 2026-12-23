@@ -12,11 +12,13 @@ const SHELL_SEGMENT_RE = /^([1-9]\d{0,3}) shells?$/i;
 const PROMPT_ROW_RE = /^\s*❯/;
 /** How far above the footer's rule the composer's top rule may sit (a multi-line draft grows the box). */
 const MAX_COMPOSER_ROWS = 12;
-const MAX_FOOTER_LINES = 3;
+/** Rows below the composer: any custom `statusLine` rows, then the mode line. */
+const MAX_FOOTER_LINES = 10;
 
 /**
  * Number of background shells (`Bash` with `run_in_background`) Claude Code reports in its composer footer
- * (`⏸ manual mode on · 2 shells · ← for agents · ↓ to manage`), read from the live visible screen.
+ * (`⏸ manual mode on · 2 shells · ← for agents · ↓ to manage`), read from the live visible screen. A custom
+ * `statusLine` is drawn between the composer and that line, so the last recognised row is the one that counts.
  *
  * - `null`: unknown. The composer box or its footer is not positively recognised (a panel, dialog, working screen,
  *   or an unreadable screen), or the footer is cut off with `…` before a shell segment could be seen.
@@ -37,10 +39,8 @@ export function parseClaudeBackgroundShellCount(screenText: string): number | nu
   if (bottomRule < 0 || !isComposerAbove(lines, bottomRule)) return null;
   const footerLines = lines.slice(bottomRule + 1).filter((line) => line.trim() !== "");
   if (footerLines.length === 0 || footerLines.length > MAX_FOOTER_LINES) return null;
-  // The right-aligned effort indicator sits on this line in wide panes, separated by a wide gap.
-  const left = footerLines[0]!.trim().split(/\s{2,}/)[0]!;
-  const segments = left.split(" · ").map((segment) => segment.trim());
-  if (!segments.some((segment) => MODE_SEGMENT_RE.test(segment) || SHORTCUTS_SEGMENT_RE.test(segment))) return null;
+  const segments = footerLines.map(footerSegments).findLast(isModeLine);
+  if (!segments) return null;
   const counts = segments.flatMap((segment) => {
     const match = SHELL_SEGMENT_RE.exec(segment);
     return match ? [Number(match[1])] : [];
@@ -48,7 +48,16 @@ export function parseClaudeBackgroundShellCount(screenText: string): number | nu
   if (counts.length > 1) return null;
   if (counts.length === 1) return counts[0]!;
   // A footer cut off with `…` may have lost its shell segment: unknown, not zero.
-  return left.includes("…") ? null : 0;
+  return segments.some((segment) => segment.includes("…")) ? null : 0;
+}
+
+/** The ` · `-separated left part of a footer row, without the right-aligned effort indicator (after a wide gap). */
+function footerSegments(line: string): string[] {
+  return line.trim().split(/\s{2,}/)[0]!.split(" · ").map((segment) => segment.trim());
+}
+
+function isModeLine(segments: readonly string[]): boolean {
+  return segments.some((segment) => MODE_SEGMENT_RE.test(segment) || SHORTCUTS_SEGMENT_RE.test(segment));
 }
 
 /** True when a `❯` prompt row sits directly under an earlier composer rule above `bottomRule` (the box, not a dialog). */

@@ -1279,6 +1279,24 @@
     },
     {
       "agent": "claude",
+      "scenario": "background-shell-statusline",
+      "screenFile": "claude/background-shell-statusline.screen.txt",
+      "metaFile": "claude/background-shell-statusline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-statusline-rows",
+      "screenFile": "claude/background-shell-statusline-rows.screen.txt",
+      "metaFile": "claude/background-shell-statusline-rows.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
       "scenario": "panel-composer-80x24",
       "screenFile": "claude/panel-composer-80x24.screen.txt",
       "metaFile": "claude/panel-composer-80x24.meta.json",
