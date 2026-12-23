@@ -1,5 +1,11 @@
 import { remoteHostOf } from "../shared/remote.js";
-import type { DiscoveredSubagent, SubagentTerminalStatus, SubagentTurnState } from "./harness/subagent-types.js";
+import {
+  type DiscoveredSubagent,
+  findParentSpawnForDiscovered,
+  groupParentSpawnsByToolCallId,
+  type SubagentTerminalStatus,
+  type SubagentTurnState,
+} from "./harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { type ChildRowBudget, selectBoundedChildRows } from "./subsessions-bounds.js";
@@ -11,6 +17,7 @@ import {
   DEFAULT_MAX_SUBAGENTS,
   LiveSubsessionRunner,
   MAX_SUBAGENT_DEPTH,
+  SubagentChildLinks,
   transcriptFileKey,
   unreadableChildMessage,
 } from "./subsessions-live.js";
@@ -37,7 +44,7 @@ interface PreparedSubsession {
   readonly turnState: SubagentTurnState;
   readonly cancelledWithParentTurn: boolean;
   hasDiscoveredChildren: boolean;
-  childIdsByToolItemId: Map<string, string>;
+  childLinks: SubagentChildLinks;
 }
 
 /** Read-only sub-agent subsession replay and teardown; isolated from parent turn, config, usage, and freeze state. */
@@ -49,7 +56,7 @@ export class SubsessionManager {
     capped: boolean;
     maxSubagents: number;
   } | null = null;
-  private readonly rootLinks = new Map<string, string>();
+  private readonly rootLinks = new SubagentChildLinks();
   private readonly live: LiveSubsessionRunner;
   /** Newest parent snapshot seen while a prepared replay is still held back (bind path). */
   private heldParent: { locator: TranscriptLocator | null; snapshot: TranscriptSnapshot } | null = null;
@@ -60,17 +67,13 @@ export class SubsessionManager {
     this.live = new LiveSubsessionRunner(session, {
       isLocalEligible: () => this.isLocalEligible(),
       allocateId: (canonicalId, onClose) => this.allocateIdWithHandler(canonicalId, onClose),
-      recordRootLink: (timelineItemId, sessionId) => {
-        if (this.rootLinks.get(timelineItemId) === sessionId) return false;
-        this.rootLinks.set(timelineItemId, sessionId);
-        return true;
-      },
+      recordRootLink: (timelineItemId, sessionId) => this.rootLinks.record(timelineItemId, sessionId),
       emitCapNotice: (maxSubagents, kind) => this.emitCapNotice(maxSubagents, kind),
       emitTerminalTurn: (sessionId, turnId, state, message) => this.emitTerminalTurn(sessionId, turnId, state, message),
     });
   }
   get hasPreparedReplay(): boolean { return this.prepared !== null; }
-  get rootChildLinks(): ReadonlyMap<string, string> { return this.rootLinks; }
+  get rootChildLinks(): ReadonlyMap<string, string> { return this.rootLinks.unambiguous; }
 
   private isLocalEligible(): boolean {
     if (this.closed || this.session.isAborted || !this.session.adapter.subagents) return false;
@@ -96,7 +99,7 @@ export class SubsessionManager {
   async prepareReplay(parentLocator: TranscriptLocator, parentSnapshot: TranscriptSnapshot): Promise<ReadonlyMap<string, string>> {
     this.discardPrepared();
     const support = this.session.adapter.subagents;
-    if (!support || !this.isLocalEligible() || !parentSnapshot.subagentSpawns?.length) return this.rootLinks;
+    if (!support || !this.isLocalEligible() || !parentSnapshot.subagentSpawns?.length) return this.rootLinks.unambiguous;
 
     const maxSubagents = Math.max(1, this.session.deps.subsessionMaxCount ?? DEFAULT_MAX_SUBAGENTS);
     const { cwd } = this.session.state.binding;
@@ -110,7 +113,7 @@ export class SubsessionManager {
     const visit = async (
       locator: TranscriptLocator, snapshot: TranscriptSnapshot, parentCanonicalId: string | null,
       parentAgentId: string | null, parentSessionId: string, depth: number,
-      parentLinksOut: Map<string, string>, parentNode: PreparedSubsession | null,
+      parentLinksOut: SubagentChildLinks, parentNode: PreparedSubsession | null,
     ): Promise<PreparedSubsession[]> => {
       if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return [];
       const discovered = await support.discover({
@@ -118,7 +121,7 @@ export class SubsessionManager {
       }).catch(() => [] as readonly DiscoveredSubagent[]);
       if (this.closed || this.session.isAborted) return [];
 
-      const spawnByToolId = new Map(snapshot.subagentSpawns.map((s) => [s.toolCallId, s]));
+      const spawnsByToolId = groupParentSpawnsByToolCallId(snapshot.subagentSpawns);
       const subtreesNewestFirst: PreparedSubsession[][] = [];
       for (let i = discovered.length - 1; i >= 0; i--) {
         const child = discovered[i]!;
@@ -127,7 +130,7 @@ export class SubsessionManager {
         if (totalSelected >= maxSubagents) {
           capped = true;
           // Live discovery must not bring these back in place of newer ones.
-          this.live.dismiss(discovered.slice(0, i + 1).map((omitted) => omitted.canonicalId));
+          this.live.dismiss(parentSessionId, discovered.slice(0, i + 1));
           break;
         }
         visited.add(child.canonicalId);
@@ -142,18 +145,18 @@ export class SubsessionManager {
         try { childSnapshot = await reader.snapshot(this.session.signal); } catch { readFailed = true; } finally { reader.close(); }
         if (this.closed || this.session.isAborted) return [];
 
-        const parentSpawn = spawnByToolId.get(child.toolCallId);
+        const parentSpawn = findParentSpawnForDiscovered(spawnsByToolId.get(child.toolCallId), child);
         const turnState = childSnapshot ? support.childTurnState({ discovered: child, childSnapshot, parentSpawn }) : null;
         const node: PreparedSubsession = {
           sessionId, parentSessionId, discovered: child, depth, snapshot: childSnapshot, readFailed, fileKey, turnState,
           cancelledWithParentTurn: child.cancelledWithParentTurn ?? parentSpawn?.cancelledWithParentTurn ?? false,
-          hasDiscoveredChildren: false, childIdsByToolItemId: new Map(),
+          hasDiscoveredChildren: false, childLinks: new SubagentChildLinks(),
         };
         if (parentNode) parentNode.hasDiscoveredChildren = true;
-        if (child.parentTimelineItemId) parentLinksOut.set(child.parentTimelineItemId, sessionId);
+        if (child.parentTimelineItemId) parentLinksOut.record(child.parentTimelineItemId, sessionId);
         let descendants: PreparedSubsession[] = [];
         if (support.supportsNesting && childSnapshot && !childSnapshot.unreadable && childSnapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
-          descendants = await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childIdsByToolItemId, node);
+          descendants = await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childLinks, node);
         }
         if (this.closed || this.session.isAborted) return [];
         subtreesNewestFirst.push([node, ...descendants]);
@@ -170,10 +173,10 @@ export class SubsessionManager {
     if (this.closed || this.session.isAborted) {
       for (const id of allocatedIds) this.session.deps.subsessionRegistry?.release(id);
       this.rootLinks.clear();
-      return this.rootLinks;
+      return this.rootLinks.unambiguous;
     }
     if (nodes.length > 0 || capped) this.prepared = { parentLocator, parentSnapshot, nodes, capped, maxSubagents };
-    return this.rootLinks;
+    return this.rootLinks.unambiguous;
   }
 
   /**
@@ -240,7 +243,7 @@ export class SubsessionManager {
             outcome: node.turnState === "running" ? null : node.turnState,
             turnStarted: node.turnState === "running",
             cancelledWithParentTurn: node.cancelledWithParentTurn,
-            childLinks: node.childIdsByToolItemId,
+            childLinks: node.childLinks,
           },
           batch.parentLocator,
           batch.parentSnapshot,
@@ -276,7 +279,7 @@ export class SubsessionManager {
       });
       return { timeline: new Map(), budget };
     }
-    const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childIdsByToolItemId));
+    const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childLinks.unambiguous));
     for (const row of budget.seed(seeded.rows)) {
       this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
     }
