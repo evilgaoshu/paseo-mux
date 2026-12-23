@@ -24,7 +24,7 @@ import { asNonEmptyString, asRecord } from "./transcript.js";
 
 export const MAX_AGY_SUBAGENT_META_BYTES = 64 * 1024;
 export const MAX_AGY_SUBAGENT_FILE_BYTES = 32 * 1024 * 1024;
-const MAX_AGY_MESSAGES_CHECK = 16;
+const MAX_AGY_MESSAGES_CHECK = 256;
 const SAFE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 export interface AgySubagentLocator extends TranscriptLocator {
@@ -127,10 +127,14 @@ async function verifyChildMessageStepIndex(
   if (!entries) return true;
 
   let sawToolStepIndex = false;
+  let scanExhausted = true;
   let checked = 0;
   for (const entry of entries) {
-    if (checked >= MAX_AGY_MESSAGES_CHECK) break;
     if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json") || entry.name === "read.json") continue;
+    if (checked >= MAX_AGY_MESSAGES_CHECK) {
+      scanExhausted = false;
+      break;
+    }
     checked++;
     const msg = await readSafeAgyJson(join(realMsgDir, entry.name), realRoots, signal);
     const step = asRecord(asRecord(msg?.data.sourceMetadata)?.tool)?.stepIndex;
@@ -139,7 +143,7 @@ async function verifyChildMessageStepIndex(
       if (step === expectedStepIndex) return true;
     }
   }
-  return !sawToolStepIndex;
+  return !scanExhausted || !sawToolStepIndex;
 }
 
 function parentConversationIdOf(locator: TranscriptLocator): string | null {
@@ -226,16 +230,18 @@ export function createAgySubagentSupport(
 
     childTurnState({ discovered, childSnapshot, parentSpawn }): SubagentTurnState {
       if (childSnapshot.unreadable) return null;
+      if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
+      if (childSnapshot.lastTurnEnd === "error") return "failed";
+      // A child that already completed its latest turn cleanly must stay "completed" even if the parent
+      // subsequently ran `manage_subagents` `kill` / `kill_all` cleanup (writing `SUBAGENT_STATE_KILLED`).
+      if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed") return "completed";
       const lastRowAt = lastRowAtMs(childSnapshot);
       const isStale = (recordedAt: number) => recordedAt < lastRowAt;
       const parentOutcome = isStale(Date.parse(parentSpawn?.parentOutcomeAt ?? "")) ? null : (parentSpawn?.parentOutcome ?? null);
       const statusHint = isStale(discovered.statusHintAtMs ?? Number.NaN) ? null : (discovered.statusHint ?? null);
       if (parentOutcome === "canceled" || statusHint === "canceled") return "canceled";
       if (parentOutcome === "failed") return "failed";
-      if (childSnapshot.lastTurnEnd === "aborted") return "canceled";
-      if (childSnapshot.lastTurnEnd === "error") return "failed";
       if (childSnapshot.turnState === "working") return "running";
-      if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed") return "completed";
       if (childSnapshot.turnState === "unknown") return null;
       return "running";
     },

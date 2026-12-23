@@ -110,13 +110,14 @@ export function parseAgySnapshot(
   options?: AgySnapshotOptions,
 ): ParsedJsonlSnapshot {
   const entries = parseAgyEntries(lines, 0, options);
-  const { items, timestamps } = mapAgyEntriesToProviderItems(entries, namespace);
+  const { items, timestamps, subagentSpawns } = mapAgyEntriesToProviderItems(entries, namespace);
   const observed = observeAgyEntries(entries, options);
   const chainIds: string[] = [];
   appendAgyChainIds(chainIds, new Map(), entries);
   return {
     items,
     timestamps,
+    ...(subagentSpawns ? { subagentSpawns } : {}),
     updatedAt,
     chainHead: chainIds.at(-1) ?? null,
     chainIds,
