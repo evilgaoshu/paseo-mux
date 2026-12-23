@@ -64,11 +64,20 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
     }
   };
 
-  const isArchivedSnapshot = (snap: unknown): boolean => {
-    if (!snap || typeof snap !== "object") return true;
-    const rec = snap as { agent?: { archivedAt?: unknown } | null; archivedAt?: unknown };
+  const parseRefreshedAgent = (snap: unknown): { archived: boolean; running: boolean } | null => {
+    if (!snap || typeof snap !== "object") return null;
+    const rec = snap as {
+      agent?: { archivedAt?: unknown; status?: unknown; activeTurn?: unknown } | null;
+      archivedAt?: unknown;
+      status?: unknown;
+      activeTurn?: unknown;
+    };
     const agent = "agent" in rec ? rec.agent : rec;
-    return !agent || typeof agent !== "object" || Boolean(agent.archivedAt);
+    if (!agent || typeof agent !== "object") return null;
+    return {
+      archived: Boolean(agent.archivedAt),
+      running: agent.status === "running" || Boolean(agent.activeTurn),
+    };
   };
 
   const reloadPaseoAgent = async (
@@ -82,9 +91,10 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
       reload?: () => Promise<unknown>;
     };
     if (typeof ref?.reload !== "function") return "reload_failed";
-    // `ref.reload()` sends `refresh_agent_request`, which unarchives an archived agent on Paseo.
-    // Re-verify live `archivedAt` via read-only `ref.refresh()` right before reloading so an archive
-    // racing with an in-flight overview or reconnect listing is never resurrected.
+    // `ref.reload()` sends `refresh_agent_request`, which unarchives an archived agent and interrupts
+    // any running turn on Paseo. Re-verify live state via read-only `ref.refresh()` right before
+    // reloading so a concurrent archive is never resurrected and background auto-reconnect never
+    // cancels an in-flight user prompt.
     if (typeof ref.refresh === "function") {
       let snap: unknown;
       try {
@@ -92,7 +102,9 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
       } catch {
         return "reload_failed";
       }
-      if (isArchivedSnapshot(snap)) return "pane_unavailable";
+      const parsed = parseRefreshedAgent(snap);
+      if (!parsed || parsed.archived) return "pane_unavailable";
+      if (!options.force && parsed.running) return "already_connected";
       if (isStopped()) return "stopped";
       const sessionsAfterRefresh = deps.openSessions?.byAgentId(agentId) ?? [];
       if (sessionsAfterRefresh.some((session) => session.state?.outcome !== "readonly")) {

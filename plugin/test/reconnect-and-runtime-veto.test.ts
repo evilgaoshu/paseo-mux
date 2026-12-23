@@ -575,12 +575,15 @@ describe("mux.chat.reconnect", () => {
       pane_id: "p-rec-race",
       agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-rec-race" },
     });
-    let refreshMode: "archived" | "error" | "reopen" | "live" = "archived";
+    let refreshMode: "archived" | "running" | "error" | "reopen" | "live" = "archived";
     const harness = setupRpcHarness({
       liveAgents: [live],
       paseoEntries: [makePaseoEntry("chat-rec", adapter, live)],
       refreshImpl: async (id) => {
         if (refreshMode === "error") throw new Error("daemon refresh failed");
+        if (refreshMode === "running") {
+          return { agent: { id, archivedAt: null, status: "running", activeTurn: { id: "turn-1" } } };
+        }
         if (refreshMode === "reopen") {
           harness.openSessions.add({ isAborted: false, paseoAgentId: id, state: { outcome: "active" } } as never);
           return { agent: { id, archivedAt: null } };
@@ -594,6 +597,15 @@ describe("mux.chat.reconnect", () => {
         reconnected: [],
         skipped: ["chat-rec"],
         skipReasons: { "chat-rec": "pane_unavailable" },
+      });
+      expect(harness.reloadCalls).toEqual([]);
+
+      // 1b. Non-forced reconnect refuses to interrupt a running turn (`status: "running"` / `activeTurn`).
+      refreshMode = "running";
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-rec"],
+        skipReasons: { "chat-rec": "already_connected" },
       });
       expect(harness.reloadCalls).toEqual([]);
 
