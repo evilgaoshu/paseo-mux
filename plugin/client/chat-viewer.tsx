@@ -292,23 +292,26 @@ function MuxChatViewerActive({
       clearPendingUpgradeReadyTimer();
       const prevUpgrade = pendingUpgradeHandle;
       pendingUpgradeHandle = null;
-      safeCloseHandle(prevUpgrade);
       const unsupported = noteViewerSubscriptionError(error);
       if (observedEl && !isDomElementVisible(observedEl)) {
+        safeCloseHandle(prevUpgrade);
         releaseLease();
         return;
       }
       if (!usingRpcFallback) {
         // Recovery rebuild failed or timed out: do not assume the pre-recovery subscription is still alive
-        // on the server — close it too and fall back to RPC immediately.
+        // on the server — start the RPC lease before closing the prior handles so a still-healthy lease
+        // never drops to zero during fallback.
         subGen += 1;
         clearSubReadyTimer();
         const prevSub = subHandle;
         subHandle = null;
-        safeCloseHandle(prevSub);
         startRpcFallback(gen, observedEl, !unsupported && isViewerSubscriptionAvailable());
+        safeCloseHandle(prevSub);
+        safeCloseHandle(prevUpgrade);
         return;
       }
+      safeCloseHandle(prevUpgrade);
       if (!unsupported && isViewerSubscriptionAvailable()) {
         scheduleUpgradeRetry(gen, observedEl);
       }
@@ -461,8 +464,8 @@ function MuxChatViewerActive({
       const unsupported = noteViewerSubscriptionError(error);
       const prev = subHandle;
       subHandle = null;
-      safeCloseHandle(prev);
       if (observedEl && !isDomElementVisible(observedEl)) {
+        safeCloseHandle(prev);
         releaseLease();
         return;
       }
@@ -471,6 +474,7 @@ function MuxChatViewerActive({
       }
       const shouldScheduleRetry = !unsupported && isViewerSubscriptionAvailable() && pendingUpgradeHandle === null;
       startRpcFallback(gen, observedEl, shouldScheduleRetry);
+      safeCloseHandle(prev);
     };
 
     const acquireLease = (observedEl: WebSentinelElement | null) => {
