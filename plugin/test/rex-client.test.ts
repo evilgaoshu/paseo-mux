@@ -2880,6 +2880,7 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
         }
         if (rest[0] === "send-key") {
           ops.push(`key:${rest.slice(5).join(",")}`);
+          if (rest.includes("enter")) visibleScreen = emptyBox;
           return { stdout: "", stderr: "" };
         }
         return { stdout: "{}", stderr: "" };

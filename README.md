@@ -193,7 +193,7 @@ You can use both side by side.
 
 ### Pi input companion
 
-Pi uses a separate add-on, not a hook. Without it Pi still chats. With it you also get live model and thinking changes, native abort, automatic session discovery, and exact draft and dialog protection. Install it with **Install companion** in **Mux**, then run `/reload` in Pi.
+Pi uses a separate add-on, not a hook. Without it Pi still chats. With it you also get live model and thinking changes, native abort, automatic session discovery, and exact draft and dialog protection. Install it by clicking **Enable input** (or **⋯**) on a local Pi row in **Mux** and pressing **Install** — or pressing **Install** in **Settings → Plugins → Mux → Pi input companion** — then run `/reload` in Pi.
 
 ---
 
@@ -277,7 +277,7 @@ Or set it in `~/.paseo/config.json` and restart the daemon:
 | Extra | Install it when | How |
 |---|---|---|
 | **Session hooks** | You run several agents in one folder, or want Claude Code quota and direct approvals ([full list](#what-needs-hooks)) | **Mux → Hooks → Install hooks → Confirm install**, then restart running agents |
-| **Pi input companion** | You use Pi ([what it adds](#pi-input-companion)) | **Install companion** in **Mux**, then `/reload` in Pi |
+| **Pi input companion** | You use Pi ([what it adds](#pi-input-companion)) | **Enable input** (or **⋯**) → **Install** on a local Pi row in **Mux**, or **Install** in **Settings → Plugins → Mux → Pi input companion**, then `/reload` in Pi |
 
 Neither is ever installed automatically. Direct approvals wait up to 30 s, and only while someone is viewing the chat; change that or set it to `0` in **Settings → Plugins → Mux → Approvals → Hook approval wait (seconds)**.
 

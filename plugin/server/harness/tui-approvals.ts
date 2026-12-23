@@ -5,6 +5,10 @@ import { observability } from "../observability.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
 import type { ProcessIdentityReadOptions } from "./process-identity.js";
 import {
+  isCutoffReplacementEligible,
+  stepCutoffReplacement,
+} from "./tui-approval-cutoff-stability.js";
+import {
   classifyAllowScopeDegradeReason,
   computeAllowScope,
   formatCardDetail,
@@ -51,6 +55,8 @@ export interface TuiApprovalOptions {
   readonly denyKeys?: readonly string[];
   /** Optional sleep override for tests; defaults to `backend/async.js` sleep. */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Optional clock override for tests; defaults to `Date.now`. */
+  readonly now?: () => number;
   /** Optional agent-neutral hook detail source to enrich verified command approval cards (display only). */
   readonly hookDetailSource?: TuiApprovalHookDetailSource;
   /** Optional override for bounded wait delays before first card emission when local hooks are installed. */
@@ -89,6 +95,7 @@ export function createTuiApprovalSupport(
   const approveKeys = [...(options.approveKeys ?? ["enter"])];
   const denyKeys = [...(options.denyKeys ?? ["esc"])];
   const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
   const hookWaitDelaysMs = options.hookWaitDelaysMs ?? DEFAULT_HOOK_ARRIVAL_WAIT_DELAYS_MS;
   const adapterId = options.harness ?? "unknown";
   const resolveConfig: TuiApprovalResolveConfig = {
@@ -116,6 +123,7 @@ export function createTuiApprovalSupport(
         nextId: 0,
         seq: 0,
         active: null,
+        cutoffCandidate: null,
         lastResolvedKey: null,
         lastResolvedFingerprint: null,
         unrecognizedPolls: 0,
@@ -146,6 +154,7 @@ export function createTuiApprovalSupport(
       });
       if (ctx.status !== "blocked") {
         state.active = null;
+        state.cutoffCandidate = null;
         state.lastResolvedKey = null;
         state.lastResolvedFingerprint = null;
         state.unrecognizedPolls = 0;
@@ -171,6 +180,7 @@ export function createTuiApprovalSupport(
         (dialog.key !== null && dialog.key === state.lastResolvedKey) ||
         (dialog.key === null && resolvedInEpisode)
       ) {
+        state.cutoffCandidate = null;
         return { ...snapshot(), pending: [] };
       }
       const active = state.active;
@@ -248,6 +258,7 @@ export function createTuiApprovalSupport(
       }
 
       if (active && sameDecision && !lateHookUpgradeMatch) {
+        state.cutoffCandidate = null;
         if (dialog.key !== null) state.unrecognizedPolls = 0;
         // Same blocked dialog episode (spinner, status bar redraw, or transient unrecognised flicker): keep `pending.id`
         // and `allowScope` stable. For hook-backed cards, NEVER silently swap card content under the same `pending.id`.
@@ -287,6 +298,7 @@ export function createTuiApprovalSupport(
         }
         state.active = {
           key: active.key,
+          titleLine: active.titleLine,
           optionsKey: active.optionsKey,
           truncated: active.truncated,
           ...(active.truncationReason ? { truncationReason: active.truncationReason } : {}),
@@ -295,6 +307,64 @@ export function createTuiApprovalSupport(
         };
         return snapshot();
       }
+
+      let matchedHook: HookApprovalDetailMatch | null = lateHookUpgradeMatch;
+      let checkedCutoffHook = false;
+      if (
+        !matchedHook &&
+        active !== null &&
+        isCutoffReplacementEligible(
+          {
+            key: active.key,
+            titleLine: active.titleLine,
+            title: active.pending.title,
+            optionsKey: active.optionsKey,
+            truncated: active.truncated,
+            truncationReason: active.truncationReason,
+            allowScope: prevScope,
+            hasHookDetail: active.hookDetail !== null,
+          },
+          {
+            key: dialog.key,
+            titleLine: dialog.titleLine ?? null,
+            title: dialog.title,
+            optionsKey: dialogOptionsKey,
+            truncated: dialog.truncated,
+            screenCutOff: dialog.screenCutOff === true,
+            truncationReason: dialog.truncationReason,
+            allowScope: screenScope,
+          },
+        )
+      ) {
+        // Verified hook details bypass the cut-off stability wait immediately.
+        if (dialog.commandCandidate !== null && options.hookDetailSource) {
+          checkedCutoffHook = true;
+          const hookLookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
+          if (hookLookup.status === "matched") {
+            if (matchesHookCommandOnScreen(dialog, hookLookup.detail.command)) {
+              matchedHook = hookLookup.detail;
+            } else {
+              approvalsLog.warn(
+                "hook_detail_skipped",
+                { paneId, adapter: adapterId, detailStatus: "unavailable", reason: "command_not_on_screen" },
+                { key: `hook_detail:${paneId}:command_not_on_screen`, windowMs: 60_000, maxInWindow: 3 },
+              );
+            }
+          }
+        }
+        if (!matchedHook && state.active === active) {
+          const step = stepCutoffReplacement(state.cutoffCandidate, dialog.key!, now());
+          if (step.action === "defer") {
+            state.cutoffCandidate = step.next;
+            state.unrecognizedPolls = 0;
+            // Keep `state.active` (id, key, pending) completely unchanged while waiting so a stale card
+            // is never rebound to a different request and any click on it refuses with zero keys sent.
+            return snapshot();
+          }
+        }
+      }
+      state.cutoffCandidate = null;
+
       if (dialog.key === null) {
         if (isTerminalOnlyConfirmScreen(screenText)) {
           state.unrecognizedPolls = UNRECOGNIZED_BLIND_CARD_POLLS;
@@ -308,8 +378,7 @@ export function createTuiApprovalSupport(
         state.unrecognizedPolls = 0;
       }
 
-      let matchedHook: HookApprovalDetailMatch | null = lateHookUpgradeMatch;
-      if (!matchedHook && dialog.key !== null && dialog.commandCandidate !== null && options.hookDetailSource) {
+      if (!matchedHook && !checkedCutoffHook && dialog.key !== null && dialog.commandCandidate !== null && options.hookDetailSource) {
         let lookup = await queryLocalHookDetail(options.hookDetailSource, target, ctx, paneId, signal, adapterId);
         let waited = false;
         if (lookup.status === "none" && lookup.hooksInstalled && hookWaitDelaysMs.length > 0) {
@@ -426,10 +495,12 @@ export function createTuiApprovalSupport(
           { key: `ambiguous_cursor:${paneId}`, windowMs: 60_000, maxInWindow: 10 },
         );
       }
+      state.cutoffCandidate = null;
       state.lastResolvedKey = null;
       state.lastResolvedFingerprint = null;
       state.active = {
         key: dialog.key,
+        titleLine: dialog.titleLine ?? null,
         optionsKey: dialog.optionsKey ?? null,
         truncated: effectiveTruncated,
         ...(effectiveTruncationReason ? { truncationReason: effectiveTruncationReason } : {}),

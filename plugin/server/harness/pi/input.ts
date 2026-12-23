@@ -12,7 +12,7 @@ import { monotonicNow } from "../../backend/ps-table-cache.js";
 import { createLogger, extractErrorCode } from "../../log.js";
 import { observability } from "../../observability.js";
 import { InputValidationFreezeError, type ConfigureResult, type HarnessConfig, type HarnessModel, type InterruptResult, type PromptDelivery } from "../types.js";
-import { COMPANION_INSTALL_STEP } from "../../../shared/companion.js";
+import { COMPANION_INSTALL_STEP, COMPANION_UPDATE_STEP } from "../../../shared/companion.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import { COMPANION_SHA256 } from "./companion-hash.js";
 import { normalizePiSessionPath } from "./session-path.js";
@@ -428,7 +428,7 @@ export async function inspectPiInput(pid: number, ref: AgentSessionRef, signal?:
     throw new InputValidationFreezeError(
       "companion_incompatible",
       "Input companion unavailable",
-      `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_INSTALL_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
+      `The running Pi input companion differs from this plugin's version; this session is read-only. To update it, ${COMPANION_UPDATE_STEP}, then run /reload in Pi and reopen it from the Mux screen.`,
     );
   }
   if (reply.type !== "inspected" || reply.mode !== "tui" || !sameSession(ref, reply) || typeof reply.idle !== "boolean" ||

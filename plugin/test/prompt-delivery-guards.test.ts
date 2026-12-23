@@ -779,6 +779,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     const promptText = "Refactor the parser cleanly";
     const postScreen = claudeScreenWith(`❯ ${promptText}`);
     let readCount = 0;
+    let submitted = false;
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
@@ -793,11 +794,14 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           readCount += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+            read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen },
           };
         }
         if (method === "pane.send_text") return { type: "ok" };
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected method: ${method}`);
       }),
     });
@@ -820,6 +824,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           mark_prompt_submitted: true,
         },
       },
+      { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", strip_ansi: false } },
     ]);
   });
 
@@ -845,7 +850,10 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           const screen = wrote ? CODEX_EMPTY_SCREEN.replace("› ", `› ${text}`) : CODEX_EMPTY_SCREEN;
           return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
         }
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          wrote = false;
+          return { type: "ok", mode: "best-effort" };
+        }
         writes.push(params);
         wrote = true;
         if (method === "agent.prompt") {
@@ -864,6 +872,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
     const promptText = "Line one\nLine two";
     const postScreen = claudeScreenWith("❯ Line one\n  Line two");
     let readCount = 0;
+    let submitted = false;
     const sendTextCalls: Array<Record<string, unknown> | undefined> = [];
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
@@ -877,14 +886,17 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           readCount += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+            read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen },
           };
         }
         if (method === "pane.send_text") {
           sendTextCalls.push(params);
           return { type: "ok" };
         }
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected method: ${method}`);
       }),
     });
@@ -983,6 +995,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
   it("allows standalone /cost on tmux even when Claude's above-box slash popup opens after paste (Point 5a)", async () => {
     let readCount = 0;
+    let submitted = false;
     const postScreen = [
       "▎ https://code.claude.com/docs/en/permission-modes",
       "  ❯ /usage (cost)               Show session cost, plan usage, and activity stats",
@@ -1004,16 +1017,19 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
         if (occupant !== undefined) return occupant;
         if (method === "pane.read") {
           readCount += 1;
-          return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen } };
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen } };
         }
         if (method === "pane.send_text") return { type: "ok" };
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected call: ${method}`);
       }),
     });
 
     expect(result).toEqual({ type: "accepted" });
-    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read", "pane.guarded_send_keys"]);
+    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read", "pane.guarded_send_keys", "pane.read"]);
   });
 
   it("returns written_not_submitted (never rejected) if follow-up send_text fails after images were pasted (Point 4) or if leftover draft precedes text (Point 2)", async () => {
@@ -1142,6 +1158,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
 
     // Case 1: unstyled text was a placeholder -> pasting replaces it -> exact match -> accepted!
     let readCount1 = 0;
+    let submitted1 = false;
     const okRes = await claudeAdapter.submitPrompt(makeTarget(), "hello world", {
       signal: new AbortController().signal,
       capabilities: tmuxCaps,
@@ -1153,11 +1170,17 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
           readCount1 += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount1 === 1 ? unstyledPreScreen : claudeScreenWith("❯ hello world") },
+            read: {
+              pane_id: "tmux:%1",
+              text: submitted1 ? CLAUDE_EMPTY_SCREEN : readCount1 === 1 ? unstyledPreScreen : claudeScreenWith("❯ hello world"),
+            },
           };
         }
         if (method === "pane.send_text") return { type: "ok" };
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted1 = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected call: ${method}`);
       }),
     });
@@ -1280,7 +1303,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       let attempts = 0;
       const screen = () => {
         reads += 1;
-        if (texts === 0) return CLAUDE_EMPTY_SCREEN;
+        if (texts === 0 || enters > 0) return CLAUDE_EMPTY_SCREEN;
         const box = opts.box?.(reads) ?? "❯ hello";
         return claudeScreenWith(box).replace("Claude Code", `${"▐▛█".repeat(1 + Math.min(reads, opts.frames))} Claude Code`);
       };
@@ -1920,6 +1943,7 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
 
   it("checks the occupant against the adapter's own native kind (Codex)", async () => {
     let readCount = 0;
+    let submitted = false;
     const calls: string[] = [];
     const result = await codexAdapter.submitPrompt(makeTarget({ agentKind: "codex" }), "Fix the build", {
       signal: new AbortController().signal,
@@ -1933,17 +1957,20 @@ describe("tmux split path: live occupant check before writing (#86)", () => {
           readCount += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount === 1 ? CODEX_EMPTY_SCREEN : CODEX_EMPTY_SCREEN.replace("› ", "› Fix the build") },
+            read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CODEX_EMPTY_SCREEN : CODEX_EMPTY_SCREEN.replace("› ", "› Fix the build") },
           };
         }
         if (method === "pane.send_text") return { type: "ok" };
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected call: ${method}`);
       }),
     });
 
     expect(result).toEqual({ type: "accepted" });
-    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read", "pane.guarded_send_keys"]);
+    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read", "pane.guarded_send_keys", "pane.read"]);
   });
 });
 
@@ -2429,6 +2456,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
 
     for (const postScreen of [claudeScreenWith(wrappedBox), claudeScreenWith("❯ [Pasted text #1]")]) {
       let readCount = 0;
+      let submitted = false;
       const sendTextCalls: Array<Record<string, unknown> | undefined> = [];
       const guardedCalls: Array<Record<string, unknown> | undefined> = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
@@ -2440,13 +2468,14 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
           if (occupant !== undefined) return occupant;
           if (method === "pane.read") {
             readCount += 1;
-            return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen } };
+            return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen } };
           }
           if (method === "pane.send_text") {
             sendTextCalls.push(params);
             return { type: "ok" };
           }
           if (method === "pane.guarded_send_keys") {
+            submitted = true;
             guardedCalls.push(params);
             return { type: "ok", mode: "best-effort" };
           }
@@ -2498,6 +2527,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
 
     const run = async (postScreen: string) => {
       let readCount = 0;
+      let submitted = false;
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
         signal: new AbortController().signal,
@@ -2509,10 +2539,13 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
           if (occupant !== undefined) return occupant;
           if (method === "pane.read") {
             readCount += 1;
-            return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen } };
+            return { type: "pane_read", read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen } };
           }
           if (method === "pane.send_text") return { type: "ok" };
-          if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+          if (method === "pane.guarded_send_keys") {
+            submitted = true;
+            return { type: "ok", mode: "best-effort" };
+          }
           throw new Error(`unexpected call: ${method}`);
         }),
       });
@@ -2586,6 +2619,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     const promptText = "col1\tcol2";
     const postScreen = claudeScreenWith("❯ col1    col2");
     let readCount = 0;
+    let submitted = false;
     const sendTextCalls: Array<Record<string, unknown> | undefined> = [];
 
     const result = await claudeAdapter.submitPrompt(makeTarget(), promptText, {
@@ -2599,14 +2633,17 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
           readCount += 1;
           return {
             type: "pane_read",
-            read: { pane_id: "tmux:%1", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+            read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen },
           };
         }
         if (method === "pane.send_text") {
           sendTextCalls.push(params);
           return { type: "ok" };
         }
-        if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
         throw new Error(`unexpected method: ${method}`);
       }),
     });
@@ -2813,6 +2850,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
     // Both tmux and Rex have ansiScreenRead: true -> run full split paste -> verify -> guarded Enter with expected_pid.
     for (const paneId of ["tmux:%1", "rex:block:b1"] as const) {
       let readCount = 0;
+      let submitted = false;
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
       const result = await claudeAdapter.submitPrompt(
         makeTarget({ paneId, terminalId: paneId, pid: 5555 }),
@@ -2832,11 +2870,14 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
               readCount += 1;
               return {
                 type: "pane_read",
-                read: { pane_id: paneId, text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+                read: { pane_id: paneId, text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen },
               };
             }
             if (method === "pane.send_text") return { type: "ok" };
-            if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+            if (method === "pane.guarded_send_keys") {
+              submitted = true;
+              return { type: "ok", mode: "best-effort" };
+            }
             throw new Error(`unexpected ${paneId} call: ${method}`);
           }),
         },
@@ -2860,6 +2901,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
             mark_prompt_submitted: true,
           },
         },
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: false } },
       ]);
     }
 
@@ -2984,6 +3026,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
 
     // An hc: pane whose capabilities declare ansiScreenRead: true DOES run split paste -> verify -> guarded Enter.
     let readCount = 0;
+    let submitted = false;
     const hcEnabledCalls: string[] = [];
     const hcEnabled = await claudeAdapter.submitPrompt(
       makeTarget({ paneId: "hc:custom", terminalId: "hc:custom", pid: 7002 }),
@@ -3003,11 +3046,14 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
             readCount += 1;
             return {
               type: "pane_read",
-              read: { pane_id: "hc:custom", text: readCount === 1 ? CLAUDE_EMPTY_SCREEN : postScreen },
+              read: { pane_id: "hc:custom", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : postScreen },
             };
           }
           if (method === "pane.send_text") return { type: "ok" };
-          if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+          if (method === "pane.guarded_send_keys") {
+            submitted = true;
+            return { type: "ok", mode: "best-effort" };
+          }
           throw new Error(`unexpected call: ${method}`);
         }),
       },
@@ -3020,6 +3066,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
       "pane.send_text",
       "pane.read",
       "pane.guarded_send_keys",
+      "pane.read",
     ]);
   });
 
@@ -3077,6 +3124,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
         if (method === "pane.guarded_send_keys") {
           expect(params?.expected_pid).toBe(77);
           expect(params?.mark_prompt_submitted).toBe(true);
+          screen = CLAUDE_EMPTY_SCREEN;
           return { type: "ok", mode: "best-effort" };
         }
         throw new Error(`unexpected call: ${method}`);
@@ -3229,6 +3277,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
       const postScreen = await loadPlainFixture(harness, postScenario);
       const paneId = `hc:${harness}-2`;
       let readCount = 0;
+      let submitted = false;
       const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
 
       const result = await ADAPTER_BY_KIND[harness].submitPrompt(
@@ -3256,10 +3305,13 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
             }
             if (method === "pane.read") {
               readCount += 1;
-              return { type: "pane_read", read: { pane_id: paneId, text: readCount === 1 ? preScreen : postScreen } };
+              return { type: "pane_read", read: { pane_id: paneId, text: readCount === 1 || submitted ? preScreen : postScreen } };
             }
             if (method === "pane.send_text") return { type: "ok" };
-            if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+            if (method === "pane.guarded_send_keys") {
+              submitted = true;
+              return { type: "ok", mode: "best-effort" };
+            }
             throw new Error(`unexpected call: ${method}`);
           }),
         },
@@ -3283,6 +3335,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
             mark_prompt_submitted: true,
           },
         },
+        { method: "pane.read", params: { pane_id: paneId, source: "visible", strip_ansi: false } },
       ]);
     },
   );

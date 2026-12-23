@@ -18,13 +18,13 @@ const PI_NOT_REPORTING =
   "Pi is not reporting a session file to Paseo (no active Pi input companion, session hook, or live session ref), so prior history and replies will not appear here (messages still run in Pi in the terminal).";
 
 export const PI_UNRESOLVED_SESSION_INSTALL_DESCRIPTION =
-  `${PI_NOT_REPORTING} Install the Pi input companion (Install companion on the Mux screen or Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
+  `${PI_NOT_REPORTING} Install the Pi input companion (click Enable input or ⋯ on the Pi row on the Mux screen and press Install, or press Install in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
 
 export const PI_UNRESOLVED_SESSION_UPDATE_DESCRIPTION =
-  `${PI_NOT_REPORTING} Update the Pi input companion (Update companion on the Mux screen or Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
+  `${PI_NOT_REPORTING} Update the Pi input companion (click Enable input or ⋯ on the Pi row on the Mux screen and press Update, press Update companion on the Mux banner if shown, or press Update in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
 
 export const PI_UNRESOLVED_SESSION_FOREIGN_DESCRIPTION =
-  `${PI_NOT_REPORTING} A file that is not this plugin's companion is in the companion's place: inspect it, then press Replace file on the Mux screen (or Replace in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
+  `${PI_NOT_REPORTING} A file that is not this plugin's companion is in the companion's place: inspect it, then replace it (click Enable input or ⋯ on the Pi row on the Mux screen and confirm Replace, press Replace file on the Mux banner and then Replace if shown, or confirm Replace in Settings → Plugins → Mux → Pi input companion), run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;
 
 export const PI_UNRESOLVED_SESSION_RELOAD_DESCRIPTION =
   `The Pi input companion is installed on disk but not active in this Pi process (and no session hook or live session ref is reporting a session file), so prior history and replies will not appear here (messages still run in Pi in the terminal). Run /reload in Pi (or restart it), then reopen this chat from the Mux screen.${PI_NO_SESSION_HINT}`;

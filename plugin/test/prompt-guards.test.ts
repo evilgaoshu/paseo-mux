@@ -1991,6 +1991,365 @@ describe("verifyPastedInput", () => {
     ).toEqual({ ok: false, reason: "mismatch" });
   });
 
+  it("accepts terminal-wrapped expected attachment paths across Claude, Codex, and Agy (including spaces and multiple attachments)", () => {
+    const threeLinePrompt = "line 1\nline 2\nline 3";
+
+    // Claude paste badge preceded by a wrapped attachment path (#546 item 5).
+    const claudeWrappedPathBadge = claudeRuled([
+      "❯ /tmp/long-na",
+      "  me.png [Pasted text #1 +2 lines]",
+    ]);
+    expect(
+      verifyPastedInput("claude", claudeWrappedPathBadge, threeLinePrompt, {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // 3-line wrapped path with paste badge on its own following line.
+    const claudeThreeLinePathBadge = claudeRuled([
+      "❯ /tmp/very-long-di",
+      "  rectory/attach",
+      "  ment.png",
+      "  [Pasted text #1 +2 lines]",
+    ]);
+    expect(
+      verifyPastedInput("claude", claudeThreeLinePathBadge, threeLinePrompt, {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/very-long-directory/attachment.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Codex paste badge preceded by a wrapped attachment path.
+    const codexLongText = "z".repeat(260);
+    const codexWrappedPathBadge = [
+      RULE,
+      "› /tmp/long-na",
+      "  me.png [Pasted Content 260 chars]",
+      RULE,
+      "  ? for shortcuts",
+    ].join("\n");
+    expect(
+      verifyPastedInput("codex", codexWrappedPathBadge, codexLongText, {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Normal (non-badge) follow-up text after a wrapped path across Claude, Codex, and Agy.
+    const claudeWrappedInline = claudeRuled([
+      "❯ /tmp/long-na",
+      "  me.png describe this error",
+    ]);
+    expect(
+      verifyPastedInput("claude", claudeWrappedInline, "describe this error", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    const claudeWrappedNextLine = claudeRuled([
+      "❯ /tmp/long-na",
+      "  me.png",
+      "  describe this error",
+    ]);
+    expect(
+      verifyPastedInput("claude", claudeWrappedNextLine, "describe this error", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    const codexWrappedInline = [
+      "› /tmp/long-na",
+      "  me.png summarize this chart",
+      "",
+      "  ? for shortcuts   90% context left",
+    ].join("\n");
+    expect(
+      verifyPastedInput("codex", codexWrappedInline, "summarize this chart", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    const agyWrappedInline = claudeRuled(
+      ["> /tmp/long-na", "  me.png explain this diagram"],
+      ["  auto · Gemini 4 Neon · high"],
+    );
+    expect(
+      verifyPastedInput("agy", agyWrappedInline, "explain this diagram", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Wrapped path + soft-wrapped CJK follow-up text.
+    const wrappedPathAndCjk = claudeRuled([
+      "❯ /tmp/long-na",
+      "  me.png 请帮我检查一下身份验证中间件的",
+      "  过期时间处理逻辑",
+    ]);
+    expect(
+      verifyPastedInput("claude", wrappedPathAndCjk, "请帮我检查一下身份验证中间件的过期时间处理逻辑", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Paths containing real spaces: unwrapped, mid-word wrapped, space-wrapped, mixed, and quoted.
+    const spacedPath = "/tmp/my screenshots/very-long-name.png";
+    expect(
+      verifyPastedInput("claude", claudeRuled([`❯ ${spacedPath} check this`]), "check this", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: [spacedPath],
+      }),
+    ).toEqual({ ok: true });
+
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/my screenshots/very-long-na", "  me.png check this"]),
+        "check this",
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [spacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/my", "  screenshots/very-long-name.png check this"]),
+        "check this",
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [spacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/my", "  screenshots/very-long-na", "  me.png [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [spacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ '/tmp/my", "  screenshots/very-long-na", "  me.png' check this"]),
+        "check this",
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [spacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(['❯ "/tmp/my', '  screenshots/very-long-na', '  me.png" check this']),
+        "check this",
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [spacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+
+    // Multiple wrapped paths sharing a continuation line, and mixed with image chips.
+    const multiWrappedPaths = claudeRuled([
+      "❯ /tmp/very-long-fi",
+      "  rst.png /tmp/very-long-se",
+      "  cond.png compare these",
+    ]);
+    expect(
+      verifyPastedInput("claude", multiWrappedPaths, "compare these", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/very-long-first.png", "/tmp/very-long-second.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    const mixedChipsAndWrappedPath = claudeRuled([
+      "❯ [Image",
+      "  #1] /tmp/long-na",
+      "  me.png[Image #2] compare these",
+    ]);
+    expect(
+      verifyPastedInput("claude", mixedChipsAndWrappedPath, "compare these", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/long-name.png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Path with two consecutive real spaces matches exact input (and wrapped mid-word).
+    const doubleSpacedPath = "/tmp/my  dir/long-name.png";
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/my  dir/long-na", "  me.png check this"]),
+        "check this",
+        {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [doubleSpacedPath],
+        },
+      ),
+    ).toEqual({ ok: true });
+  });
+
+  it("refuses drafts, partials, lookalikes, and invalid whitespace around wrapped attachment paths", () => {
+    const threeLinePrompt = "line 1\nline 2\nline 3";
+    const expected = ["/tmp/long-name.png"];
+    const spacedExpected = ["/tmp/my screenshots/long-name.png"];
+    const opts = { allowLeadingAttachments: true, expectedAttachmentPaths: expected };
+    const spacedOpts = { allowLeadingAttachments: true, expectedAttachmentPaths: spacedExpected };
+
+    // Draft prefix (same line and separate line).
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ draft /tmp/long-na", "  me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ draft", "  /tmp/long-na", "  me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ draft /tmp/long-na", "  me.png [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Draft infix between wrapped path pieces or between two attachments.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  draft", "  me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  draft me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/a.png draft /tmp/long-na", "  me.png summarize"]),
+        "summarize",
+        { allowLeadingAttachments: true, expectedAttachmentPaths: ["/tmp/a.png", "/tmp/long-name.png"] },
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Draft suffix after wrapped path before prompt or badge (including across a blank line), and after badge.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.png draft summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.png", "", "  draft", "  summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/long-na", "  me.png draft [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/long-na", "  me.png [Pasted text #1 +2 lines] draft"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Partial paths must be refused.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.pn summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-", "  name.png"]), "name.png", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Lookalike strings (extra chars, wrong extension, mismatched/unclosed quotes, unlisted path, wrong badge count).
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.png2 summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.png", "  2 summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.jpg summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ '/tmp/long-na", '  me.png" summarize']), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ '/tmp/long-na", "  me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.png summarize"]), "summarize", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/other.png"],
+      }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/long-na", "  me.png [Pasted text #1 +5 lines]"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Literal space on the same line is NOT a display wrap, and extra/missing spaces inside a path are refused.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na me.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/long-na me.png [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/myscreenshots/long-name.png summarize"]), "summarize", spacedOpts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/my   screenshots/long-name.png summarize"]), "summarize", spacedOpts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ /tmp/my   screenshots/long-na", "  me.png [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        spacedOpts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Glued paths without separator and glued path + prompt without space.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/a.png/tmp/b.png summarize"]), "summarize", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/a.png", "/tmp/b.png"],
+      }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/long-na", "  me.pngsummarize"]), "summarize", opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+  });
+
   it("returns accurate failure reasons for completion_menu, bash_mode, unrecognised, and mismatch", () => {
     const completionScreen = claudeRuled(
       ["❯ check @src/app"],

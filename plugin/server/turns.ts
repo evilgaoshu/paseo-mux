@@ -225,6 +225,11 @@ export class TurnTracker {
     return this.interruptedAt !== null;
   }
 
+  /** A Stop is armed and the interrupt-pending warning has not yet reported it as failing to end the turn. */
+  get isStopPending(): boolean {
+    return this.interruptedAt !== null && !this.interruptNoticed;
+  }
+
   /** Reserve a Paseo submission before `agent.prompt` is sent. */
   reservePending(submission: PendingSubmission): void {
     if (this.phase.kind !== "idle") {

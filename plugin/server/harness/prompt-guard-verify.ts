@@ -22,26 +22,139 @@ const LONG_PASTE_COLLAPSE_MIN_CHARS = 200;
 const ATTACHMENT_CHIP_RE = /^(?:\[(?:Image|image|Attached image)(?:\s+#?\d+|\s*:\s*[^\]]+)?\]|<image(?:\s+\d+)?>)/;
 
 /**
+ * Match a recognised TUI attachment chip at `(startLine, startCol)`, allowing display line breaks
+ * inside the chip (e.g. `[Image\n#1]` or `[Attached image:\n/tmp/img.png]`) up to its first
+ * matching closing delimiter (`]` or `>`).
+ */
+function matchWrappedChip(
+  lines: readonly string[],
+  startLine: number,
+  startCol: number,
+): { line: number; col: number } | null {
+  const firstLine = lines[startLine]!;
+  const sameLineMatch = firstLine.slice(startCol).match(ATTACHMENT_CHIP_RE);
+  if (sameLineMatch) {
+    return { line: startLine, col: startCol + sameLineMatch[0].length };
+  }
+
+  const openChar = firstLine[startCol];
+  const closeChar = openChar === "[" ? "]" : openChar === "<" ? ">" : null;
+  if (!closeChar) return null;
+
+  const firstSlice = firstLine.slice(startCol);
+  if (firstSlice.includes(closeChar)) return null;
+
+  const parts: string[] = [firstSlice];
+  for (let l = startLine + 1; l < lines.length; l++) {
+    const line = lines[l]!;
+    const closeIdx = line.indexOf(closeChar);
+    if (closeIdx >= 0) {
+      parts.push(line.slice(0, closeIdx + 1));
+      const candidate = normalizeComparisonText(parts.join(" "));
+      const match = candidate.match(ATTACHMENT_CHIP_RE);
+      if (match && match[0].length === candidate.length) {
+        return { line: l, col: closeIdx + 1 };
+      }
+      return null;
+    }
+    parts.push(line);
+  }
+  return null;
+}
+
+/**
+ * Match an exact attachment path variant starting at `(startLine, startCol)` across display line
+ * breaks. Every character on a line must match verbatim; a display wrap (`\n`) at the end of a
+ * line matches either zero characters (mid-token wrap) or a single real space in `variant` whose
+ * trailing/leading space was trimmed at the wrap boundary.
+ */
+function matchWrappedVariant(
+  lines: readonly string[],
+  startLine: number,
+  startCol: number,
+  variant: string,
+): { line: number; col: number } | null {
+  let l = startLine;
+  let c = startCol;
+  let vPos = 0;
+
+  while (vPos < variant.length) {
+    if (l >= lines.length) return null;
+    const line = lines[l]!;
+    const remLineLen = line.length - c;
+    const remVariantLen = variant.length - vPos;
+
+    if (remLineLen >= remVariantLen) {
+      if (!line.startsWith(variant.slice(vPos), c)) return null;
+      return { line: l, col: c + remVariantLen };
+    }
+
+    if (remLineLen === 0) return null;
+    const remLine = line.slice(c);
+    if (!variant.startsWith(remLine, vPos)) return null;
+    vPos += remLineLen;
+    l += 1;
+    c = 0;
+    // A display wrap at a real space inside the path loses that single space when lines are trimmed.
+    if (vPos < variant.length && variant[vPos] === " ") {
+      vPos += 1;
+    }
+  }
+
+  return null;
+}
+
+function advancePastWhitespace(
+  lines: readonly string[],
+  line: number,
+  col: number,
+): { line: number; col: number } {
+  let l = line;
+  let c = col;
+  while (l < lines.length) {
+    const cur = lines[l]!;
+    while (c < cur.length && /\s/.test(cur[c]!)) {
+      c += 1;
+    }
+    if (c < cur.length) {
+      return { line: l, col: c };
+    }
+    l += 1;
+    c = 0;
+  }
+  return { line: l, col: 0 };
+}
+
+/**
  * Strictly validate that a leading prefix before `expectedText` (when `allowLeadingAttachments` is true)
- * consists ONLY of recognised TUI image chips (e.g. `[Image #1]`) and/or the exact attachment paths we pasted.
+ * consists ONLY of recognised TUI image chips (e.g. `[Image #1]`) and/or the exact attachment paths we pasted
+ * (preserving line breaks so terminal-wrapped paths match without accepting literal spaces or leftover drafts).
  * Any leftover user draft text in the prefix fails this check.
  */
 function isOnlyAttachmentPrefix(
-  prefix: string,
+  prefix: string | readonly string[],
   expectedAttachmentPaths?: readonly string[],
 ): boolean {
-  let rest = normalizeComparisonText(prefix);
-  const normalizedPaths = (expectedAttachmentPaths ?? [])
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0)
+  const rawLines = typeof prefix === "string" ? prefix.split("\n") : prefix;
+  const lines = rawLines.map((line) => line.trim()).filter((line) => line.length > 0);
+  if (lines.length === 0) return true;
+
+  const normalizedPaths = Array.from(
+    new Set(
+      (expectedAttachmentPaths ?? [])
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0),
+    ),
+  )
     // Match longer paths first so one path doesn't partially match another.
     .sort((a, b) => b.length - a.length);
 
-  while (rest.length > 0) {
+  let cursor = { line: 0, col: 0 };
+  while (cursor.line < lines.length) {
     // 1. Recognised TUI attachment chip (`[Image #1]`, `[image #2]`, `<image 1>`, etc.)
-    const chipMatch = rest.match(ATTACHMENT_CHIP_RE);
-    if (chipMatch) {
-      rest = rest.slice(chipMatch[0].length).trimStart();
+    const chipEnd = matchWrappedChip(lines, cursor.line, cursor.col);
+    if (chipEnd) {
+      cursor = advancePastWhitespace(lines, chipEnd.line, chipEnd.col);
       continue;
     }
 
@@ -50,13 +163,17 @@ function isOnlyAttachmentPrefix(
     for (const p of normalizedPaths) {
       const variants = [p, `'${p}'`, `"${p}"`];
       for (const variant of variants) {
-        if (rest.startsWith(variant)) {
-          const after = rest.slice(variant.length);
-          if (after.length === 0 || /^\s/.test(after) || ATTACHMENT_CHIP_RE.test(after)) {
-            rest = after.trimStart();
-            matchedPath = true;
-            break;
-          }
+        const end = matchWrappedVariant(lines, cursor.line, cursor.col, variant);
+        if (!end) continue;
+        const after = lines[end.line]!.slice(end.col);
+        if (
+          after.length === 0 ||
+          /^\s/.test(after) ||
+          matchWrappedChip(lines, end.line, end.col) !== null
+        ) {
+          cursor = advancePastWhitespace(lines, end.line, end.col);
+          matchedPath = true;
+          break;
         }
       }
       if (matchedPath) break;
@@ -70,27 +187,54 @@ function isOnlyAttachmentPrefix(
 }
 
 /**
+ * Locate the start index in `rawLine` whose whitespace-normalized suffix equals `normalizedSuffix`,
+ * preserving exact internal whitespace in the preceding prefix slice.
+ */
+function findNormalizedSuffixStart(rawLine: string, normalizedSuffix: string): number {
+  let rawIdx = rawLine.length;
+  let sufIdx = normalizedSuffix.length;
+  while (sufIdx > 0) {
+    if (rawIdx <= 0) return -1;
+    const targetChar = normalizedSuffix[sufIdx - 1]!;
+    if (targetChar === " ") {
+      if (!/\s/.test(rawLine[rawIdx - 1]!)) return -1;
+      while (rawIdx > 0 && /\s/.test(rawLine[rawIdx - 1]!)) {
+        rawIdx--;
+      }
+      sufIdx--;
+    } else {
+      if (rawLine[rawIdx - 1] !== targetChar) return -1;
+      rawIdx--;
+      sufIdx--;
+    }
+  }
+  return rawIdx;
+}
+
+/**
  * Linear O(N) segment matcher allowing each `\n` line break in `parsedText` to match either
  * zero characters (soft-wrapped CJK / long URLs) or a single space (word-boundary wrap / explicit newline),
  * while requiring exact character equality within every segment.
  *
- * When `allowLeadingAttachments` is true, returns the unmatched leading prefix (or `null` on mismatch)
- * so the caller can strictly verify that the prefix contains ONLY image chips / pasted attachment paths.
+ * When `allowLeadingAttachments` is true, returns the unmatched leading lines (preserving display
+ * line breaks and exact internal whitespace) so the caller can strictly verify that the prefix
+ * contains ONLY image chips / pasted attachment paths.
  */
 function matchWrappedSegments(
   parsedText: string,
   expectedText: string,
   allowLeadingAttachments: boolean,
-): { matched: true; leadingPrefix: string } | { matched: false } {
-  const segments = parsedText
+): { matched: true; leadingLines: readonly string[] } | { matched: false } {
+  const rawLines = parsedText
     .split("\n")
-    .map((segment) => normalizeComparisonText(segment))
-    .filter((segment) => segment.length > 0);
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const segments = rawLines.map((segment) => normalizeComparisonText(segment));
   const target = normalizeComparisonText(expectedText);
 
   if (!allowLeadingAttachments) {
     if (segments.length === 0) {
-      return target.length === 0 ? { matched: true, leadingPrefix: "" } : { matched: false };
+      return target.length === 0 ? { matched: true, leadingLines: [] } : { matched: false };
     }
     let pos = 0;
     for (let i = 0; i < segments.length; i++) {
@@ -103,7 +247,7 @@ function matchWrappedSegments(
       }
       pos += seg.length;
     }
-    return pos === target.length ? { matched: true, leadingPrefix: "" } : { matched: false };
+    return pos === target.length ? { matched: true, leadingLines: [] } : { matched: false };
   }
 
   if (target.length === 0 || segments.length === 0) return { matched: false };
@@ -119,21 +263,27 @@ function matchWrappedSegments(
       }
       end -= seg.length;
       if (end === 0) {
-        const leadingPrefix = segments.slice(0, i).join(" ");
-        return { matched: true, leadingPrefix };
+        return { matched: true, leadingLines: rawLines.slice(0, i) };
       }
     } else {
       const remaining = target.slice(0, end);
       if (!seg.endsWith(remaining)) {
         return { matched: false };
       }
-      const sameLinePrefix = seg.slice(0, seg.length - remaining.length);
-      if (sameLinePrefix.length > 0 && !sameLinePrefix.endsWith(" ") && !/[\])>]$/.test(sameLinePrefix)) {
+      const rawLine = rawLines[i]!;
+      const suffixStart = findNormalizedSuffixStart(rawLine, remaining);
+      if (suffixStart < 0) {
         return { matched: false };
       }
-      const earlierLines = segments.slice(0, i).join(" ");
-      const leadingPrefix = [earlierLines, sameLinePrefix.trimEnd()].filter(Boolean).join(" ");
-      return { matched: true, leadingPrefix };
+      const sameLinePrefix = rawLine.slice(0, suffixStart);
+      if (sameLinePrefix.length > 0 && !/\s$/.test(sameLinePrefix) && !/[\])>]$/.test(sameLinePrefix)) {
+        return { matched: false };
+      }
+      const trimmedSameLinePrefix = sameLinePrefix.trimEnd();
+      const leadingLines = trimmedSameLinePrefix
+        ? [...rawLines.slice(0, i), trimmedSameLinePrefix]
+        : rawLines.slice(0, i);
+      return { matched: true, leadingLines };
     }
   }
   return { matched: false };
@@ -208,7 +358,7 @@ function matchesExpectedBoxText(
   const res = matchWrappedSegments(boxText, expectedText, allowLeading);
   if (!res.matched) return false;
   if (!allowLeading) return true;
-  return isOnlyAttachmentPrefix(res.leadingPrefix, options?.expectedAttachmentPaths);
+  return isOnlyAttachmentPrefix(res.leadingLines, options?.expectedAttachmentPaths);
 }
 
 function isBareSlashCommand(text: string): boolean {

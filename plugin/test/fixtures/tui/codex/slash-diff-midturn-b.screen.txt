@@ -1,0 +1,40 @@
+› stream-now                                                                   │ Diff       ×                     +  ›
+• streamed line 1 of the answer                                                │ `/diff` — _not inside a git
+                                                                               │ repository_
+  streamed line 2 of the answer                                                │
+                                                                               │
+  streamed line 3 of the answer                                                │
+                                                                               │
+  streamed line 4 of the answer                                                │
+                                                                               │
+  streamed line 5 of the answer                                                │
+                                                                               │
+  streamed line 6 of the answer                                                │
+                                                                               │
+  streamed line 7 of the answer                                                │
+                                                                               │
+  streamed line 8 of the answer                                                │
+                                                                               │
+  streamed line 9 of the answer                                                │
+                                                                               │
+  streamed line 10 of the answer                                               │
+                                                                               │
+  streamed line 11 of the answer                                               │
+                                                                               │
+  streamed line 12 of the answer                                               │
+                                                                               │
+  streamed line 13 of the answer                                               │
+                                                                               │
+  streamed line 14 of the answer                                               │
+                                                                               │
+  streamed line 15 of the answer                                               │
+                                                                               │
+  streamed line 16 of the answer                                               │
+                                                                               │
+  streamed line 17 of the answer                                               │
+                                                                               │
+───────────────────────────────────────────────────────────────────────────────│
+›                                                                              │
+───────────────────────────────────────────────────────────────────────────────│
+  gpt-fixture default · /tmp/pmx-workspace · stream-now                       │
+                                                                               │ esc close · ↑/↓ read · f3 find …

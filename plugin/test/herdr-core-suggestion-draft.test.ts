@@ -102,7 +102,10 @@ function pane(harness: Harness, plain: string, styled: string | null | Error) {
         },
       };
     }
-    if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
+    if (method === "pane.guarded_send_keys") {
+      written = "";
+      return { type: "ok", mode: "best-effort" };
+    }
     return { type: "ok" };
   });
   const writes = () => calls.filter((method) => WRITES.has(method));

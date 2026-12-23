@@ -11,6 +11,12 @@ export function string(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function count(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
@@ -119,15 +125,52 @@ interface ReconstructedClaudeBranch {
   readonly activeToolUseIds: Set<string>;
   readonly inactiveAssistantMsgIds: Set<string>;
   readonly inactiveToolResultIds: Set<string>;
+  readonly syntheticCompactUuids: Set<string>;
 }
 
 function isExplicitRoot(entry: ClaudeEntry): boolean {
-  return Boolean(entry.uuid && entry.parentUuid === null && !entry.logicalParentUuid);
+  return Boolean(entry.uuid && entry.parentUuid === null);
+}
+
+/**
+ * Defensive fallback when a manual `compact_boundary` has a missing or unpersisted `logicalParentUuid`.
+ * Links ONLY with positive evidence: main chain (not sidechain), `parentUuid === null`, explicit
+ * `compactMetadata.trigger === "manual"`, strict file order, and the exact same non-empty `sessionId`
+ * on both the boundary and its immediately preceding entry. Never overrides a real parent in `byUuid`.
+ */
+function resolveManualCompactFallbackParent(
+  node: ClaudeEntry,
+  allNodes: readonly ClaudeEntry[],
+  byUuid: ReadonlyMap<string, ClaudeEntry>,
+  indexByEntry: ReadonlyMap<ClaudeEntry, number>,
+  includeSidechain: boolean,
+): string | undefined {
+  if (includeSidechain) return undefined;
+  if (!node.uuid || node.parentUuid !== null) return undefined;
+  if (node.type !== "system" || string(node.raw.subtype) !== "compact_boundary") return undefined;
+  if (node.raw.isSidechain !== undefined && node.raw.isSidechain !== false) return undefined;
+  if (typeof node.logicalParentUuid === "string" && byUuid.has(node.logicalParentUuid)) return undefined;
+  const meta = record(node.raw.compactMetadata) ?? record(node.raw.compact_metadata);
+  if (string(meta?.trigger) !== "manual") return undefined;
+  const boundarySessionId = nonEmptyString(node.raw.sessionId);
+  if (!boundarySessionId) return undefined;
+
+  const nodeIdx = indexByEntry.get(node);
+  if (nodeIdx === undefined || nodeIdx <= 0) return undefined;
+  const prev = allNodes[nodeIdx - 1];
+  if (!prev?.uuid || prev.uuid === node.uuid) return undefined;
+  if (prev.lineIndex >= node.lineIndex) return undefined;
+  if (prev.raw.isSidechain !== undefined && prev.raw.isSidechain !== false) return undefined;
+  const prevSessionId = nonEmptyString(prev.raw.sessionId);
+  if (!prevSessionId || prevSessionId !== boundarySessionId) return undefined;
+  if (byUuid.get(prev.uuid) !== prev) return undefined;
+  return prev.uuid;
 }
 
 function reconstructClaudeBranch(
   allNodes: readonly ClaudeEntry[],
   byUuid: ReadonlyMap<string, ClaudeEntry>,
+  includeSidechain: boolean,
 ): ReconstructedClaudeBranch {
   let hasParentLink = false;
   let explicitRootCount = 0;
@@ -151,6 +194,7 @@ function reconstructClaudeBranch(
       activeToolUseIds: new Set(),
       inactiveAssistantMsgIds: new Set(),
       inactiveToolResultIds: new Set(),
+      syntheticCompactUuids: new Set(),
     };
   }
 
@@ -171,12 +215,19 @@ function reconstructClaudeBranch(
       activeToolUseIds: new Set(),
       inactiveAssistantMsgIds: new Set(),
       inactiveToolResultIds: new Set(),
+      syntheticCompactUuids: new Set(),
     };
+  }
+
+  const indexByEntry = new Map<ClaudeEntry, number>();
+  for (let i = 0; i < allNodes.length; i++) {
+    indexByEntry.set(allNodes[i]!, i);
   }
 
   const activeUuids = new Set<string>();
   const activeMsgIds = new Set<string>();
   const activeToolUseIds = new Set<string>();
+  const syntheticCompactUuids = new Set<string>();
 
   const addWithAncestors = (startUuid: string | null | undefined): boolean => {
     let added = false;
@@ -191,7 +242,21 @@ function reconstructClaudeBranch(
         if (msgId) activeMsgIds.add(msgId);
         for (const toolId of assistantToolUseIds(node)) activeToolUseIds.add(toolId);
       }
-      cursor = node.parentUuid ?? node.logicalParentUuid;
+      let nextCursor = node.parentUuid ?? node.logicalParentUuid;
+      if (!nextCursor || !byUuid.has(nextCursor)) {
+        const fallbackParent = resolveManualCompactFallbackParent(
+          node,
+          allNodes,
+          byUuid,
+          indexByEntry,
+          includeSidechain,
+        );
+        if (fallbackParent) {
+          syntheticCompactUuids.add(cursor);
+          nextCursor = fallbackParent;
+        }
+      }
+      cursor = nextCursor;
     }
     return added;
   };
@@ -253,6 +318,7 @@ function reconstructClaudeBranch(
     activeToolUseIds,
     inactiveAssistantMsgIds,
     inactiveToolResultIds,
+    syntheticCompactUuids,
   };
 }
 
@@ -331,7 +397,7 @@ export function parseClaudeTranscript(
     if (uuid) byUuid.set(uuid, entry);
   }
 
-  const { branch } = reconstructClaudeBranch(allNodes, byUuid);
+  const { branch } = reconstructClaudeBranch(allNodes, byUuid, includeSidechain);
   return {
     branch,
     title,
@@ -359,6 +425,7 @@ export interface ClaudeTranscriptState {
   unresolvedParentUuids: Set<string>;
   inactiveAssistantMsgIds: Set<string>;
   inactiveToolResultIds: Set<string>;
+  syntheticCompactUuids: Set<string>;
   branch: ClaudeEntry[];
 }
 
@@ -375,6 +442,7 @@ export function createClaudeTranscriptState(): ClaudeTranscriptState {
     unresolvedParentUuids: new Set(),
     inactiveAssistantMsgIds: new Set(),
     inactiveToolResultIds: new Set(),
+    syntheticCompactUuids: new Set(),
     branch: [],
   };
 }
@@ -516,7 +584,7 @@ export function foldClaudeTranscriptLinesIncremental(
   }
 
   if (needsRebuild) {
-    const rebuilt = reconstructClaudeBranch(state.allNodes, state.byUuid);
+    const rebuilt = reconstructClaudeBranch(state.allNodes, state.byUuid, includeSidechain);
     state.hasTreeLinks = rebuilt.hasTreeLinks;
     state.lastLeafUuid = rebuilt.lastLeafUuid;
     state.activeUuids = rebuilt.activeUuids;
@@ -524,6 +592,7 @@ export function foldClaudeTranscriptLinesIncremental(
     state.activeToolUseIds = rebuilt.activeToolUseIds;
     state.inactiveAssistantMsgIds = rebuilt.inactiveAssistantMsgIds;
     state.inactiveToolResultIds = rebuilt.inactiveToolResultIds;
+    state.syntheticCompactUuids = rebuilt.syntheticCompactUuids;
     state.branch = rebuilt.branch;
     return { kind: "rebuild", branch: state.branch };
   }

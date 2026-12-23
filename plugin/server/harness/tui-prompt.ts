@@ -22,6 +22,10 @@ import {
   type GuardedPromptHarnessId,
   type ParsedInputBox,
 } from "./prompt-guards.js";
+import {
+  verifyPostEnterSubmission,
+  type PostEnterTimingOptions,
+} from "./tui-prompt-post-enter.js";
 import type { HarnessAdapter, InputTarget, PromptDelivery, TerminalOverlayState } from "./types.js";
 
 const log = createLogger("prompt");
@@ -52,6 +56,8 @@ export interface TuiPromptOptions {
   readonly drawnCursor?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
+  /** Optional timing overrides for the read-only post-Enter submission check (primarily for tests). */
+  readonly postEnterCheck?: PostEnterTimingOptions;
 }
 
 async function readVisibleScreen(
@@ -770,7 +776,7 @@ export function createTuiPromptSupport(
             if (attempt > 1) {
               log.info("guarded_enter_retried", { paneId: target.paneId, adapter: options.harness, attempts: attempt });
             }
-            return { type: "accepted" };
+            break;
           } catch (error) {
             log.warn("guarded_enter_failed", {
               paneId: target.paneId,
@@ -785,6 +791,23 @@ export function createTuiPromptSupport(
             };
           }
         }
+
+        // Read-only bounded post-Enter check: never loops back to resend Enter or text.
+        return await verifyPostEnterSubmission({
+          harness: options.harness,
+          paneId: target.paneId,
+          text,
+          hasAttachments,
+          ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
+          drawnCursor: options.drawnCursor,
+          detectPanelMarker: options.detectPanelMarker,
+          request: ctx.request,
+          signal: ctx.signal,
+          ...(options.postEnterCheck ?? {}),
+          ...(options.postEnterCheck?.initialDelayMs === undefined && ctx.promptSettleMs === 0
+            ? { initialDelayMs: 0 }
+            : {}),
+        });
       }
 
       // Non-ANSI backends (e.g. herdr-core), steer, or fallback when the input box could not be recognised: use `agent.prompt`.

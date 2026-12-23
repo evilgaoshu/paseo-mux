@@ -164,13 +164,19 @@ export function reconcilePendingPrompt(
     return;
   }
   const rows = userRowsSince(snapshot, pending);
-  const user = findRow(session, rows, pending);
-  if (user) {
-    if (recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
-      session.persist();
+  const alreadyLinked = isSubmittedMessageLinked(state.binding.submittedMessages, pending.clientMessageId);
+  const user = alreadyLinked ? undefined : findRow(session, rows, pending);
+  if (user && recordSubmittedMessage(state.binding, user.id, pending.clientMessageId)) {
+    session.persist();
+  }
+  if (alreadyLinked || user) {
+    // Wait until `admitAndDeliver` finishes post-Enter verification and clears `state.admitting`
+    // before emitting `prompt_accepted` + `turn started`, so an immediate mid-turn steer after
+    // `sendMessage` resolves never races `state.admitting === true` (`already_admitting`).
+    if (!state.admitting) {
+      state.tracker.acceptPending();
     }
-    state.tracker.acceptPending();
-  } else if (state.tracker.isUncertain) {
+  } else if (!state.admitting && state.tracker.isUncertain) {
     // Only the transcript can prove an uncertain prompt arrived; status alone never settles it.
     const foreignUserEntry = rows.some(
       (row) =>

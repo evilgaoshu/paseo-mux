@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BackendError } from "../server/backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../server/backend/types.js";
 import {
   AgentInfoResultSchema,
   AgentListResultSchema,
@@ -19,7 +19,7 @@ import {
 } from "../server/backend/protocol.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
-import { safeRawListPanes } from "../server/tmux/exec.js";
+import { createTmuxExec, safeRawListPanes } from "../server/tmux/exec.js";
 import { TmuxPaneProcesses } from "../server/tmux/pane-process.js";
 import { TmuxSnapshotStore } from "../server/tmux/snapshot.js";
 import { TmuxStateTracker } from "../server/tmux/detect.js";
@@ -1958,5 +1958,227 @@ describe("TmuxClient (mocked tmux runner)", () => {
       client.sendText("tmux:%2", "/tmp/bad.png", { expectedPid: 0 }, true),
     ).rejects.toMatchObject({ code: "invalid_params" });
     expect(writeCalls().length).toBe(writesBeforeMismatch);
+  });
+
+  it("streams long UTF-8 text over stdin via load-buffer -b <name> - in bracketed, literal, and agent.prompt paths and cleans up on failure (#546)", async () => {
+    const calls: Array<{ args: string[]; stdin?: string; signal?: AbortSignal }> = [];
+    let liveFgPid = 5050;
+    let paneInMode: "0" | "1" = "0";
+    let failLoadBuffer = false;
+    let failPasteBuffer = false;
+    let mutatePidOnLoad = false;
+    let abortOnLoad: AbortController | null = null;
+
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      hookStore: { stateDir: join(dir, "long-utf8-hooks"), home: dir, env: {} },
+      execTmux: async (args, opts) => {
+        calls.push({ args: [...args], stdin: opts?.stdin, signal: opts?.signal });
+        if (args[0] === "list-panes") {
+          return {
+            stdout:
+              [
+                "%2",
+                "$0",
+                "dev",
+                "@0",
+                "main",
+                "0",
+                "1",
+                "/repo",
+                "100",
+                "/dev/pts/2",
+                "claude",
+                paneInMode,
+                "0",
+                "0",
+                "120",
+                "40",
+                "claude",
+              ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+        }
+        if (args[0] === "load-buffer") {
+          if (abortOnLoad) {
+            abortOnLoad.abort();
+            throw new BackendError("aborted", "tmux request aborted");
+          }
+          if (failLoadBuffer) throw new Error("load-buffer failed");
+          if (mutatePidOnLoad) liveFgPid = 9999;
+        }
+        if (args[0] === "paste-buffer" && failPasteBuffer) {
+          throw new Error("paste-buffer failed");
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: liveFgPid,
+        tty: seed.paneTty,
+        foreground_processes: [
+          { pid: liveFgPid, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" },
+        ],
+      }),
+    });
+    const ioCalls = () =>
+      calls.filter(
+        (c) =>
+          c.args[0] === "set-buffer" ||
+          c.args[0] === "load-buffer" ||
+          c.args[0] === "paste-buffer" ||
+          c.args[0] === "delete-buffer" ||
+          c.args[0] === "send-keys",
+      );
+
+    // 1. Multi-byte UTF-8 whose JS string `.length` (3,000) is below 8 KiB, while UTF-8 byte length (9,000) exceeds it.
+    const multibyteBoundary = "长文本".repeat(1000);
+    expect(multibyteBoundary.length).toBe(3000);
+    expect(Buffer.byteLength(multibyteBoundary, "utf8")).toBe(9000);
+    await client.request("pane.send_text", {
+      pane_id: "tmux:%2",
+      text: multibyteBoundary,
+      bracketed: true,
+      expected_pid: 5050,
+    });
+    const boundaryOps = ioCalls();
+    expect(boundaryOps.map((c) => c.args[0])).toEqual(["load-buffer", "paste-buffer"]);
+    const boundaryBuf = boundaryOps[0]!.args[2]!;
+    expect(boundaryOps[0]!.args).toEqual(["load-buffer", "-b", boundaryBuf, "-"]);
+    expect(boundaryOps[0]!.stdin).toBe(multibyteBoundary);
+    expect(boundaryOps[1]!.args).toEqual(["paste-buffer", "-p", "-d", "-b", boundaryBuf, "-t", "%2"]);
+
+    // 2. 180,000-byte UTF-8 bracketed paste strips paste markers and streams over stdin (never in argv).
+    calls.length = 0;
+    const longUtf8 = "长文本".repeat(20000);
+    expect(Buffer.byteLength(longUtf8, "utf8")).toBe(180000);
+    await client.request("pane.send_text", {
+      pane_id: "tmux:%2",
+      text: `\x1b[200~${longUtf8}\x1b[201~`,
+      bracketed: true,
+      expected_pid: 5050,
+    });
+    const bracketOps = ioCalls();
+    expect(bracketOps.map((c) => c.args[0])).toEqual(["load-buffer", "paste-buffer"]);
+    expect(bracketOps.every((c) => c.args.every((arg) => Buffer.byteLength(arg, "utf8") < 128))).toBe(true);
+    expect(bracketOps[0]!.stdin).toBe(longUtf8);
+    expect(bracketOps[1]!.args).toEqual(["paste-buffer", "-p", "-d", "-b", bracketOps[0]!.args[2], "-t", "%2"]);
+
+    // 3. 180,000-byte UTF-8 literal send_text streams over stdin and uses `paste-buffer -d -r` (no `-p`, preserves LF/CR/Tab).
+    calls.length = 0;
+    const longLiteral = `line1\nline2\rc\td${longUtf8}`;
+    await client.request("pane.send_text", {
+      pane_id: "tmux:%2",
+      text: longLiteral,
+      bracketed: false,
+      expected_pid: 5050,
+    });
+    const literalOps = ioCalls();
+    expect(literalOps.map((c) => c.args[0])).toEqual(["load-buffer", "paste-buffer"]);
+    expect(literalOps.every((c) => c.args.every((arg) => Buffer.byteLength(arg, "utf8") < 128))).toBe(true);
+    expect(literalOps[0]!.stdin).toBe(longLiteral);
+    expect(literalOps[1]!.args).toEqual(["paste-buffer", "-d", "-r", "-b", literalOps[0]!.args[2], "-t", "%2"]);
+
+    // 4. Long single-line `agent.prompt` (no CR/LF/Tab, bracketed unset) also avoids argv E2BIG and submits Enter once.
+    calls.length = 0;
+    await client.request("agent.prompt", { target: "tmux:%2", text: longUtf8, expected_pid: 5050 });
+    const promptOps = ioCalls();
+    expect(promptOps.map((c) => c.args[0])).toEqual(["load-buffer", "paste-buffer", "send-keys"]);
+    expect(promptOps[0]!.stdin).toBe(longUtf8);
+    expect(promptOps[1]!.args).toEqual(["paste-buffer", "-d", "-r", "-b", promptOps[0]!.args[2], "-t", "%2"]);
+    expect(promptOps[2]!.args).toEqual(["send-keys", "-t", "%2", "Enter"]);
+
+    // 5. Control characters in long text are still rejected before any tmux call.
+    calls.length = 0;
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: `${longUtf8}\x03`, bracketed: false }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: `${longUtf8}\x1b[31m`, bracketed: true }),
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    expect(calls).toEqual([]);
+
+    // 6. Copy-mode rejects long text with `agent_not_ready` and zero buffer operations.
+    paneInMode = "1";
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: longUtf8, bracketed: true, expected_pid: 5050 }),
+    ).rejects.toMatchObject({ code: "agent_not_ready" });
+    expect(ioCalls()).toEqual([]);
+    paneInMode = "0";
+
+    // 7. Foreground PID changing during `load-buffer` fails pre-paste with `process_changed` (definite pre-write error),
+    //    deletes the loaded buffer, and NEVER calls `paste-buffer`.
+    calls.length = 0;
+    mutatePidOnLoad = true;
+    const pidErr = await client
+      .request("pane.send_text", { pane_id: "tmux:%2", text: longUtf8, bracketed: true, expected_pid: 5050 })
+      .catch((e: unknown) => e);
+    mutatePidOnLoad = false;
+    liveFgPid = 5050;
+    expect(pidErr).toBeInstanceOf(BackendError);
+    expect((pidErr as BackendError).code).toBe("process_changed");
+    expect(DEFINITE_PRE_WRITE_ERRORS.has((pidErr as BackendError).code)).toBe(true);
+    const pidOps = ioCalls();
+    expect(pidOps.map((c) => c.args[0])).toEqual(["load-buffer", "delete-buffer"]);
+    expect(pidOps[1]!.args).toEqual(["delete-buffer", "-b", pidOps[0]!.args[2]]);
+
+    // 8. `load-buffer` failure or request abort cleans up the named buffer without forwarding the aborted request signal.
+    calls.length = 0;
+    failLoadBuffer = true;
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: longUtf8, bracketed: false, expected_pid: 5050 }),
+    ).rejects.toThrow("load-buffer failed");
+    failLoadBuffer = false;
+    expect(ioCalls().map((c) => c.args[0])).toEqual(["load-buffer", "delete-buffer"]);
+
+    calls.length = 0;
+    const ac = new AbortController();
+    abortOnLoad = ac;
+    await expect(
+      client.sendText("tmux:%2", longUtf8, { expectedPid: 5050, signal: ac.signal }, true),
+    ).rejects.toMatchObject({ code: "aborted" });
+    abortOnLoad = null;
+    const abortOps = ioCalls();
+    expect(abortOps.map((c) => c.args[0])).toEqual(["load-buffer", "delete-buffer"]);
+    expect(abortOps[1]!.signal?.aborted).toBe(false);
+
+    // 9. `paste-buffer` failure cleans up the named buffer and never throws a `DEFINITE_PRE_WRITE_ERRORS` code.
+    calls.length = 0;
+    failPasteBuffer = true;
+    const pasteErr = await client
+      .request("pane.send_text", { pane_id: "tmux:%2", text: longUtf8, bracketed: true, expected_pid: 5050 })
+      .catch((e: unknown) => e);
+    failPasteBuffer = false;
+    expect(pasteErr).toBeInstanceOf(Error);
+    expect(pasteErr instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(pasteErr.code)).toBe(false);
+    const pasteOps = ioCalls();
+    expect(pasteOps.map((c) => c.args[0])).toEqual(["load-buffer", "paste-buffer", "delete-buffer"]);
+    expect(pasteOps[2]!.args).toEqual(["delete-buffer", "-b", pasteOps[0]!.args[2]]);
+  });
+
+  it("createTmuxExec streams UTF-8 stdin to the spawned process and honors AbortSignal (#546)", async () => {
+    const execNode = createTmuxExec({
+      tmuxBin: process.execPath,
+      effectiveSignal: (s) => s ?? new AbortController().signal,
+    });
+    const payload = "长文本".repeat(20000);
+    const { stdout } = await execNode(
+      [
+        "-e",
+        'const chunks=[]; process.stdin.on("data",(c)=>chunks.push(c)); process.stdin.on("end",()=>process.stdout.write(String(Buffer.concat(chunks).byteLength)));',
+      ],
+      { stdin: payload },
+    );
+    expect(stdout).toBe("180000");
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(execNode(["-e", "process.stdout.write('nope')"], { stdin: "hi", signal: aborted.signal })).rejects.toMatchObject({
+      code: "aborted",
+    });
   });
 });

@@ -92,6 +92,8 @@ const UI_LABELS = [
   "Confirm remove",
   "Enable input",
   "Install",
+  "Update",
+  "Update companion",
   "Pi input companion",
   "Replace file",
   "Replace",
@@ -214,6 +216,9 @@ describe("plugin/OVERVIEW*.md registry and copy alignment", () => {
           `Slash command "${cmd}" referenced in plugin/${filename} was not found in plugin sources`,
         ).toBe(true);
       }
+
+      // "Install companion" is only an accessibilityLabel (never a visible button label).
+      expect(markdown).not.toContain("**Install companion**");
     });
   });
 });
