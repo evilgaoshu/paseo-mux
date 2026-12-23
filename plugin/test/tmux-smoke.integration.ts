@@ -25,7 +25,8 @@ import { launchAgent } from "../server/launch.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground, isShellProcess } from "../server/shell.js";
-import { createTmuxClient, parseTmuxPaneId } from "../server/tmux/client.js";
+import { createTmuxClient, parseTmuxPaneId, parseTmuxWorkspaceId } from "../server/tmux/client.js";
+import { createTmuxProcessInspector } from "../server/tmux/process.js";
 import { readTtyInputMode } from "../server/tmux/launch-settle.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import {
@@ -1395,4 +1396,107 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 25_000);
+
+  it("cleans up the named paste buffer on real tmux when client.dispose() fires between load-buffer and paste-buffer without writing to the pane (#565)", async () => {
+    const tmuxEnv: NodeJS.ProcessEnv = { ...process.env, TMUX_TMPDIR: tmuxTmpDir };
+    delete tmuxEnv.TMUX;
+    const listBuffers = () =>
+      execFileAsync("tmux", ["list-buffers"], { env: tmuxEnv, timeout: 5000 })
+        .then((r) => r.stdout)
+        .catch(() => "");
+
+    const realInspectProcess = createTmuxProcessInspector();
+    let disposeOnSecondInspect = false;
+    let inspectCount = 0;
+    let bufferSeenBeforeDispose = false;
+
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-dispose-buffer"), home: smokeRoot, env: {} },
+      observerPollMs: 100,
+      snapshotCacheTtlMs: 0,
+      inspectProcess: async (seed, opts) => {
+        if (disposeOnSecondInspect) {
+          inspectCount += 1;
+          if (inspectCount === 2) {
+            const buffersNow = await listBuffers();
+            bufferSeenBeforeDispose = buffersNow.includes("p4h-");
+            client.dispose();
+          }
+        }
+        return realInspectProcess(seed, opts);
+      },
+    });
+
+    const recvScript = join(workDir, "dispose-buffer-receiver.mjs");
+    const captureFile = join(workDir, "dispose-buffer-captured.bin");
+    await writeFile(captureFile, "", "utf8");
+    await writeFile(
+      recvScript,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "const outPath = process.argv[2];",
+        "process.stdin.setRawMode(true);",
+        'process.stdout.write("Ready\\n? for shortcuts\\n");',
+        'process.stdin.on("data", (chunk) => appendFileSync(outPath, chunk));',
+        "setInterval(() => {}, 10_000);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const createdWs = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "dispose-buf" }),
+    );
+    const workspaceId = createdWs.workspace.workspace_id;
+    const rawSessionId = parseTmuxWorkspaceId(workspaceId)!;
+    const paneId = createdWs.root_pane.pane_id;
+    const readVisible = async () =>
+      PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
+
+    try {
+      const cmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(recvScript)} ${JSON.stringify(captureFile)}`;
+      await client.sendText(paneId, cmd, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      await waitForOutput(readVisible, "? for shortcuts");
+
+      let fgPid = 0;
+      const pidDeadline = Date.now() + 5000;
+      while (Date.now() < pidDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        const candidate = proc.foreground_process_group_id ?? 0;
+        if (candidate > 0 && candidate !== (proc.shell_pid ?? 0)) {
+          fgPid = candidate;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(fgPid).toBeGreaterThan(0);
+
+      await writeFile(captureFile, "", "utf8");
+      const longPayload = "长文本".repeat(2000);
+      expect(Buffer.byteLength(longPayload, "utf8")).toBe(18000);
+
+      // Intercept verifyBeforePaste (2nd inspectProcess call inside sendText) after real load-buffer
+      // has staged the named buffer in tmux, and dispose the client before paste-buffer runs.
+      disposeOnSecondInspect = true;
+      await expect(
+        client.sendText(paneId, longPayload, { expectedPid: fgPid }, true),
+      ).rejects.toMatchObject({ code: "aborted" });
+
+      expect(inspectCount).toBe(2);
+      expect(bufferSeenBeforeDispose).toBe(true);
+
+      // The named buffer must have been deleted even though the client is already disposed.
+      const buffersAfterDispose = await listBuffers();
+      expect(buffersAfterDispose).not.toContain("p4h-");
+
+      // Nothing was written to the pane.
+      await new Promise((r) => setTimeout(r, 100));
+      expect((await readFile(captureFile)).byteLength).toBe(0);
+    } finally {
+      client.dispose();
+      await execFileAsync("tmux", ["kill-session", "-t", rawSessionId], { env: tmuxEnv, timeout: 5000 }).catch(
+        () => undefined,
+      );
+    }
+  }, 20_000);
 });
