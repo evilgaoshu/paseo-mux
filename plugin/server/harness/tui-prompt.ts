@@ -11,7 +11,7 @@ import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
-import { resolveUnstyledDraft } from "./prompt-guard-observe.js";
+import { normalizeDrawnCursor, resolveUnstyledDraft } from "./prompt-guard-observe.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { verifyPastedInput } from "./prompt-guard-verify.js";
 import {
@@ -290,6 +290,8 @@ export function createTuiPromptSupport(
 ): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
   const pastesText = (text: string): boolean => options.pasteText === true && !isSlashInput(text);
+  // For the pre-send parses: a cursor drawn over the first cell of a grey suggestion is part of the suggestion.
+  const asParsed = (screen: string): string => (options.drawnCursor ? normalizeDrawnCursor(screen) : screen);
 
   return {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
@@ -349,7 +351,7 @@ export function createTuiPromptSupport(
       const parseOptions =
         caps?.ansiScreenRead === false && isSlashInput(text) ? { allowUnstyledSingleLineDraft: true } : undefined;
       const { parsed, unverified } = await resolveUnstyledDraft(
-        screen !== null ? parseInputBox(options.harness, screen, parseOptions) : { kind: "unknown" },
+        screen !== null ? parseInputBox(options.harness, asParsed(screen), parseOptions) : { kind: "unknown" },
         { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
       );
       if (ctx.signal.aborted) {
@@ -527,7 +529,7 @@ export function createTuiPromptSupport(
             ? { allowUnstyledSingleLineDraft: true }
             : undefined;
         const { parsed: preParsed, unverified } = await resolveUnstyledDraft(
-          preScreen !== null ? parseInputBox(options.harness, preScreen, preParseOptions) : { kind: "unknown" },
+          preScreen !== null ? parseInputBox(options.harness, asParsed(preScreen), preParseOptions) : { kind: "unknown" },
           { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
         );
         if (ctx.signal.aborted) {
