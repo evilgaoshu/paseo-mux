@@ -881,4 +881,237 @@ describe("herdr-core dedicated events.subscribe({ docs: ['mux-app'] }) subscript
     expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V4");
     expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(4);
   });
+
+  const createSpacesHarness = async (
+    onDocGet: () => Promise<{ version: number; value: { spaces: Array<{ id: string; name: string; tabs: Array<{ id: string; name: string }> }> } }>,
+    getNow: () => number,
+  ) => {
+    const deferred = <T = void>() => {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const fake = await FakeHcServer.create();
+    cleanups.push(() => fake.close());
+
+    const terminals = [
+      { address: "t1", pid: 100, cwd: "/repo", state: "live", turn: 1, labels: { "herdr.space": "sp1", "herdr.tab": "tb1" } },
+    ];
+    fake
+      .on("terminal.list", () => ({ terminals }))
+      .on("events.subscribe", (params) => ({
+        seq: 1,
+        terminals: Array.isArray(params.docs) && params.docs.length > 0 ? [] : terminals,
+      }))
+      .on("doc.get", onDocGet);
+
+    const config = resolveHerdrCoreConfig({
+      socketPath: fake.socketPath,
+      now: getNow,
+      resolveTty: async () => null,
+      reconnectBaseDelayMs: 20,
+      reconnectMaxDelayMs: 50,
+    });
+    const scope = new DisposeScope();
+    const addresses = new HcAddressState();
+    const rpc = new HerdrCoreRpc({ socketPath: config.socketPath, maxBufferBytes: config.maxBufferBytes, scope });
+    const snapshots = new HerdrCoreSnapshots({ config, rpc, addresses, scope });
+    const observer = new HerdrCoreObserver({ config, scope, snapshots, addresses });
+    cleanups.push(() => {
+      const err = new BackendError("aborted", "test disposed");
+      scope.dispose(err);
+      rpc.closeConnection(err);
+      observer.dispose();
+      snapshots.invalidateAll();
+      addresses.clear();
+    });
+
+    const docSubActive = deferred<void>();
+    const origSetActive = snapshots.setMuxAppDocSubscriptionActive.bind(snapshots);
+    vi.spyOn(snapshots, "setMuxAppDocSubscriptionActive").mockImplementation((active) => {
+      origSetActive(active);
+      if (active) docSubActive.resolve();
+    });
+    let nextDocEvent = deferred<number | null>();
+    const origDocChanged = snapshots.onMuxAppDocChanged.bind(snapshots);
+    vi.spyOn(snapshots, "onMuxAppDocChanged").mockImplementation((version) => {
+      origDocChanged(version);
+      nextDocEvent.resolve(version);
+    });
+    const armNextDocEvent = () => {
+      nextDocEvent = deferred<number | null>();
+      return nextDocEvent.promise;
+    };
+
+    return { fake, snapshots, observer, docSubActive, armNextDocEvent, deferred };
+  };
+
+  const spaceDoc = (version: number, name: string) => ({
+    version,
+    value: { spaces: [{ id: "sp1", name, tabs: [{ id: "tb1", name: `Tab-V${version}` }] }] },
+  });
+
+  it("keeps spacesRpcInFlight balanced across overlapping doc.get calls on doc-sub activation and rejections (#565)", async () => {
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const arrived1 = gate();
+    const release1 = gate();
+    const arrived2 = gate();
+    const release2 = gate();
+    const arrived4 = gate();
+    const release4 = gate();
+    const arrived5 = gate();
+    const release5 = gate();
+    let docGetCount = 0;
+    let nowMs = 300_000;
+
+    const { fake, snapshots, observer, docSubActive, armNextDocEvent } = await createSpacesHarness(async () => {
+      docGetCount++;
+      if (docGetCount === 1) {
+        arrived1.resolve();
+        await release1.promise;
+        return spaceDoc(1, "Stale-V1");
+      }
+      if (docGetCount === 2) {
+        arrived2.resolve();
+        await release2.promise;
+        return spaceDoc(1, "Stale-V1");
+      }
+      if (docGetCount === 3) return spaceDoc(2, "Fresh-V2");
+      if (docGetCount === 4) {
+        arrived4.resolve();
+        await release4.promise;
+        throw { kind: "hc_error", message: "transient doc.get failure" };
+      }
+      if (docGetCount === 5) {
+        arrived5.resolve();
+        await release5.promise;
+        return spaceDoc(3, "Fresh-V3");
+      }
+      return spaceDoc(4, "Unexpected");
+    }, () => nowMs);
+
+    // 1. While docSubActive is false, overlap doc.get #1 and doc.get #2 across an invalidation.
+    const read1 = snapshots.listWorkspaces();
+    await arrived1.promise;
+    snapshots.invalidate();
+
+    const read2 = snapshots.listWorkspaces();
+    await arrived2.promise;
+
+    // 2. Finish doc.get #1 while doc.get #2 is still in flight; counter must stay > 0 (not clear to false).
+    release1.resolve();
+    expect((await read1).workspaces[0]?.label).toBe("Stale-V1");
+
+    // 3. Doc subscription activates after V1 -> V2 on the server: must invalidate the still-in-flight doc.get #2.
+    await observer.ensureMuxAppDocSubscription();
+    await docSubActive.promise;
+
+    // 4. Release stale doc.get #2: must NOT be cached, so the next read fetches Fresh-V2 even past TTL.
+    release2.resolve();
+    expect((await read2).workspaces[0]?.label).toBe("Stale-V1");
+
+    nowMs += 5_000;
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(3);
+
+    // 5. Counter returned to 0: stale doc event (version <= cached 2) must be ignored (no extra doc.get).
+    const ev2 = armNextDocEvent();
+    fake.pushDoc("event", { seq: 2, type: "doc", data: { name: "mux-app", version: 2 } });
+    expect(await ev2).toBe(2);
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(3);
+
+    // 6. Rejection balance: failing doc.get #4 must decrement cleanly without leaking or going negative.
+    snapshots.invalidateSpaces();
+    const read4 = snapshots.listWorkspaces();
+    await arrived4.promise;
+    snapshots.invalidateSpaces();
+    const read5 = snapshots.listWorkspaces();
+    await arrived5.promise;
+
+    release4.resolve();
+    await read4;
+    release5.resolve();
+    expect((await read5).workspaces[0]?.label).toBe("Fresh-V3");
+
+    const ev3 = armNextDocEvent();
+    fake.pushDoc("event", { seq: 3, type: "doc", data: { name: "mux-app", version: 3 } });
+    expect(await ev3).toBe(3);
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V3");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(5);
+  });
+
+  it("does not ignore mux-app doc events when an overlapping doc.get finishes while another is still in flight (#565)", async () => {
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const ensureGate = gate();
+    const arrived1 = gate();
+    const release1 = gate();
+    const arrived2 = gate();
+    const release2 = gate();
+    let docGetCount = 0;
+
+    const { fake, snapshots, observer, docSubActive, armNextDocEvent } = await createSpacesHarness(async () => {
+      docGetCount++;
+      if (docGetCount === 1) {
+        arrived1.resolve();
+        await release1.promise;
+        return spaceDoc(2, "Fresh-V2");
+      }
+      if (docGetCount === 2) {
+        arrived2.resolve();
+        await release2.promise;
+        return spaceDoc(1, "Stale-V1");
+      }
+      return spaceDoc(2, "Fresh-V2");
+    }, () => 400_000);
+    snapshots.setEnsureDocSubscription(() => ensureGate.promise);
+
+    // Two fetchSpaces() calls overlap across ensureDocSubscription() + invalidation and enter doc.get together.
+    const read1 = snapshots.listWorkspaces();
+    snapshots.invalidateSpaces();
+    const read2 = snapshots.listWorkspaces();
+
+    await observer.ensureMuxAppDocSubscription();
+    await docSubActive.promise;
+    ensureGate.resolve();
+
+    await Promise.all([arrived1.promise, arrived2.promise]);
+
+    // doc.get #1 finishes first with V2, populating spacesCache (version 2) while doc.get #2 is still in flight.
+    release1.resolve();
+    expect((await read1).workspaces[0]?.label).toBe("Fresh-V2");
+
+    // A doc event for version <= 2 arrives while doc.get #2 is still in flight: must NOT be ignored.
+    const ev2 = armNextDocEvent();
+    fake.pushDoc("event", { seq: 2, type: "doc", data: { name: "mux-app", version: 2 } });
+    expect(await ev2).toBe(2);
+
+    // Late stale doc.get #2 finishes: must NOT overwrite the cache with Stale-V1.
+    release2.resolve();
+    expect((await read2).workspaces[0]?.label).toBe("Stale-V1");
+
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(3);
+
+    // Once all doc.get RPCs have finished, a duplicate version <= 2 doc event IS ignored cleanly.
+    const ev3 = armNextDocEvent();
+    fake.pushDoc("event", { seq: 3, type: "doc", data: { name: "mux-app", version: 2 } });
+    expect(await ev3).toBe(2);
+    expect((await snapshots.listWorkspaces()).workspaces[0]?.label).toBe("Fresh-V2");
+    expect(fake.calls.filter((c) => c.method === "doc.get")).toHaveLength(3);
+  });
 });
