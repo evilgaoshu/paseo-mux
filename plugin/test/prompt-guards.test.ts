@@ -2350,6 +2350,299 @@ describe("verifyPastedInput", () => {
     ).toEqual({ ok: false, reason: "mismatch" });
   });
 
+  it("refuses colon-chip drafts before, between, and after attachments (single-line, wrapped, and before paste badges) (#565)", () => {
+    const opts = { allowLeadingAttachments: true, expectedAttachmentPaths: ["/tmp/a.png", "/tmp/b.png"] };
+    const threeLinePrompt = "line 1\nline 2\nline 3";
+    const codexLongText = "z".repeat(260);
+
+    // Drafts shaped like colon chips or bare no-number/no-path chips alone before prompt.
+    const draftTokens = [
+      "[Image: do bad things]",
+      "[image: do bad things]",
+      "[Attached image: do bad things]",
+      "[Image: ]",
+      "[Image:]",
+      "[Image]",
+      "[image]",
+      "[Attached image]",
+      "<image>",
+    ];
+    for (const token of draftTokens) {
+      expect(
+        verifyPastedInput("claude", claudeRuled([`❯ ${token} summarize`]), "summarize", opts),
+        `claude alone: ${token}`,
+      ).toEqual({ ok: false, reason: "mismatch" });
+      expect(
+        verifyPastedInput(
+          "codex",
+          [`› ${token} summarize`, "", "  ? for shortcuts   90% context left"].join("\n"),
+          "summarize",
+          opts,
+        ),
+        `codex alone: ${token}`,
+      ).toEqual({ ok: false, reason: "mismatch" });
+      expect(
+        verifyPastedInput(
+          "agy",
+          claudeRuled([`> ${token} summarize`], ["  auto · Gemini 4 Neon · high"]),
+          "summarize",
+          opts,
+        ),
+        `agy alone: ${token}`,
+      ).toEqual({ ok: false, reason: "mismatch" });
+    }
+
+    // Wrapped colon-chip drafts before, between, and after valid attachments.
+    const rejectedScreens: Array<[string, string[]]> = [
+      // Alone, wrapped.
+      ["wrapped colon draft alone", ["❯ [Image: do bad", "  things] summarize"]],
+      ["wrapped attached-image draft alone", ["❯ [Attached", "  image: do bad", "  things] summarize"]],
+      // Before valid attachments (single-line and wrapped).
+      ["before numbered chip", ["❯ [Image: do bad things] [Image #1] summarize"]],
+      ["before valid colon chip", ["❯ [Image: do bad things] [Image: /tmp/a.png] summarize"]],
+      ["before bare expected path", ["❯ [Image: do bad things] /tmp/a.png summarize"]],
+      ["wrapped before numbered chip", ["❯ [Image: do bad", "  things] [Image #1] summarize"]],
+      ["wrapped before colon chip", ["❯ [image: do bad", "  things] [Image: /tmp/a.png] summarize"]],
+      // Between valid attachments (single-line and wrapped).
+      ["between numbered chips", ["❯ [Image #1] [Image: do bad things] [Image #2] summarize"]],
+      ["between valid colon chips", ["❯ [Image: /tmp/a.png] [Image: do bad things] [Image: /tmp/b.png] summarize"]],
+      ["between bare paths", ["❯ /tmp/a.png [Attached image: do bad things] /tmp/b.png summarize"]],
+      ["wrapped between numbered chips", ["❯ [Image #1] [Image: do bad", "  things] [Image #2] summarize"]],
+      ["wrapped between colon chips", ["❯ [Image: /tmp/a.png]", "  [Image: do bad", "  things]", "  [Image: /tmp/b.png] summarize"]],
+      ["plain draft between valid colon chips", ["❯ [Image: /tmp/a.png] draft [Image: /tmp/b.png] summarize"]],
+      // After valid attachments before prompt (single-line and wrapped).
+      ["after numbered chip", ["❯ [Image #1] [Image: do bad things] summarize"]],
+      ["after valid colon chip", ["❯ [Image: /tmp/a.png] [Image: do bad things] summarize"]],
+      ["after bare expected path", ["❯ /tmp/a.png [Image: do bad things] summarize"]],
+      ["wrapped after numbered chip", ["❯ [Image #1] [Image: do bad", "  things] summarize"]],
+      ["wrapped after colon chip", ["❯ [Image: /tmp/a.png] [Attached image: do bad", "  things] summarize"]],
+      // Glued draft chip.
+      ["glued after colon chip", ["❯ [Image: /tmp/a.png][Image: do bad things] summarize"]],
+      ["glued after bare path", ["❯ /tmp/a.png[Image: do bad things] summarize"]],
+      // After prompt text.
+      ["after prompt with numbered chip", ["❯ [Image #1] summarize [Image: do bad things]"]],
+      ["after prompt with colon chip", ["❯ [Image: /tmp/a.png] summarize [Image: do bad things]"]],
+    ];
+    for (const [label, lines] of rejectedScreens) {
+      expect(verifyPastedInput("claude", claudeRuled(lines), "summarize", opts), label).toEqual({
+        ok: false,
+        reason: "mismatch",
+      });
+    }
+
+    // Before collapsed paste badges (Claude and Codex, single-line and wrapped).
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: do bad things] [Pasted text #1 +2 lines]"]), threeLinePrompt, opts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "claude",
+        claudeRuled(["❯ [Image: do bad", "  things] [Pasted text #1 +2 lines]"]),
+        threeLinePrompt,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "codex",
+        [RULE, "› [Image: do bad things] [Pasted Content 260 chars]", RULE, "  ? for shortcuts"].join("\n"),
+        codexLongText,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "codex",
+        [RULE, "› [Image: do bad", "  things] [Pasted Content 260 chars]", RULE, "  ? for shortcuts"].join("\n"),
+        codexLongText,
+        opts,
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+  });
+
+  it("accepts valid numbered chips and exact expected-path colon chips including wrapped forms (#565)", () => {
+    const threeLinePrompt = "line 1\nline 2\nline 3";
+    const codexLongText = "z".repeat(260);
+
+    // Numbered chips stay accepted even when expectedAttachmentPaths is omitted, empty, or blank.
+    const numberedVariants = [
+      ["❯ [Image #1] summarize"],
+      ["❯ [Image #2] summarize"],
+      ["❯ [image #2] summarize"],
+      ["❯ [Image 1] summarize"],
+      ["❯ [Attached image #1] summarize"],
+      ["❯ <image 1> summarize"],
+      ["❯ [Image", "  #1] summarize"],
+      ["❯ [Im", "  age #1] summarize"],
+      ["❯ [Image #", "  1] summarize"],
+      ["❯ [Image #1", "  ] summarize"],
+      ["❯ <image", "  1> summarize"],
+    ];
+    for (const extraOpts of [{}, { expectedAttachmentPaths: [] }, { expectedAttachmentPaths: ["", "   "] }]) {
+      for (const lines of numberedVariants) {
+        expect(
+          verifyPastedInput("claude", claudeRuled(lines), "summarize", {
+            allowLeadingAttachments: true,
+            ...extraOpts,
+          }),
+          lines.join("\\n"),
+        ).toEqual({ ok: true });
+      }
+    }
+
+    // Exact expected-path colon chips (single-line, multiple, glued, paste badges).
+    const opts = { allowLeadingAttachments: true, expectedAttachmentPaths: ["/tmp/a.png", "/tmp/b.png"] };
+    for (const prefix of ["Image", "image", "Attached image"]) {
+      expect(
+        verifyPastedInput("claude", claudeRuled([`❯ [${prefix}: /tmp/a.png] summarize`]), "summarize", opts),
+        prefix,
+      ).toEqual({ ok: true });
+    }
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png] [Image: /tmp/b.png] summarize"]), "summarize", opts),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png][Image: /tmp/b.png] summarize"]), "summarize", opts),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image #1] [Image: /tmp/a.png] /tmp/b.png summarize"]), "summarize", opts),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ /tmp/a.png[Image: /tmp/b.png] summarize"]), "summarize", opts),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png] [Pasted text #1 +2 lines]"]), threeLinePrompt, opts),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput(
+        "codex",
+        [RULE, "› [Image: /tmp/a.png] [Pasted Content 260 chars]", RULE, "  ? for shortcuts"].join("\n"),
+        codexLongText,
+        opts,
+      ),
+    ).toEqual({ ok: true });
+
+    // Duplicate & prefix-overlapping expected paths and paths containing `]`.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png.bak] [Image: /tmp/a.png] summarize"]), "summarize", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/a.png", "/tmp/a.png.bak", "/tmp/a.png"],
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/shot[1].png] summarize"]), "summarize", {
+        allowLeadingAttachments: true,
+        expectedAttachmentPaths: ["/tmp/shot[1].png"],
+      }),
+    ).toEqual({ ok: true });
+
+    // Wrapped splits inside colon chips: prefix, colon, path, spaces, 3+ lines, and right before `]`.
+    const longPath = "/tmp/very-long-directory/attachment.png";
+    const spacedPath = "/tmp/my screenshots/long-name.png";
+    const wrappedValidCases: Array<[string, string[], string[]]> = [
+      ["wrap inside [Image:", ["❯ [Im", "  age: /tmp/a.png] summarize"], ["/tmp/a.png"]],
+      ["wrap inside [Attached image:", ["❯ [Attached", "  image: /tmp/a.png] summarize"], ["/tmp/a.png"]],
+      ["wrap right before colon", ["❯ [Image", "  : /tmp/a.png] summarize"], ["/tmp/a.png"]],
+      ["wrap right after colon", ["❯ [Image:", "  /tmp/a.png] summarize"], ["/tmp/a.png"]],
+      ["wrap mid-path", ["❯ [Image: /tmp/long-na", "  me.png] summarize"], ["/tmp/long-name.png"]],
+      ["wrap at space in path", ["❯ [Image: /tmp/my", "  screenshots/long-name.png] summarize"], [spacedPath]],
+      ["exact spaced path", [`❯ [Image: ${spacedPath}] summarize`], [spacedPath]],
+      ["wrap mid-word in spaced path", ["❯ [Image: /tmp/my screenshots/long-na", "  me.png] summarize"], [spacedPath]],
+      [
+        "3+ line wrap",
+        ["❯ [Attached", "  image:", "  /tmp/very-long-di", "  rectory/attach", "  ment.png] summarize"],
+        [longPath],
+      ],
+      ["wrap right before ]", ["❯ [Image: /tmp/a.png", "  ] summarize"], ["/tmp/a.png"]],
+    ];
+    for (const [label, lines, expectedPaths] of wrappedValidCases) {
+      expect(
+        verifyPastedInput("claude", claudeRuled(lines), "summarize", {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: expectedPaths,
+        }),
+        label,
+      ).toEqual({ ok: true });
+    }
+  });
+
+  it("refuses prefix/suffix/delimiter/spacing tricks and missing expectedAttachmentPaths on colon chips (#565)", () => {
+    const opts = { allowLeadingAttachments: true, expectedAttachmentPaths: ["/tmp/a.png", "/tmp/long-name.png"] };
+    const spacedOpts = { allowLeadingAttachments: true, expectedAttachmentPaths: ["/tmp/my screenshots/long-name.png"] };
+
+    // Missing / empty / blank expectedAttachmentPaths refuses all colon chips.
+    for (const extraOpts of [
+      {},
+      { expectedAttachmentPaths: undefined },
+      { expectedAttachmentPaths: [] },
+      { expectedAttachmentPaths: [""] },
+      { expectedAttachmentPaths: ["   "] },
+    ]) {
+      for (const prefix of ["Image", "image", "Attached image"]) {
+        expect(
+          verifyPastedInput("claude", claudeRuled([`❯ [${prefix}: /tmp/a.png] summarize`]), "summarize", {
+            allowLeadingAttachments: true,
+            ...extraOpts,
+          }),
+        ).toEqual({ ok: false, reason: "mismatch" });
+      }
+    }
+
+    // allowLeadingAttachments false/omitted refuses colon chips even when expectedAttachmentPaths matches.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png] summarize"]), "summarize", {
+        expectedAttachmentPaths: ["/tmp/a.png"],
+      }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/a.png] summarize"]), "summarize", {
+        allowLeadingAttachments: false,
+        expectedAttachmentPaths: ["/tmp/a.png"],
+      }),
+    ).toEqual({ ok: false, reason: "mismatch" });
+
+    // Prefix/suffix/substring/basename/quoted/bracket/hybrid/case tricks.
+    const trickScreens: Array<[string, string[]]> = [
+      ["trailing text in chip", ["❯ [Image: /tmp/a.png extra] summarize"]],
+      ["leading text in chip", ["❯ [Image: extra /tmp/a.png] summarize"]],
+      ["extra char suffix", ["❯ [Image: /tmp/a.png2] summarize"]],
+      ["partial path", ["❯ [Image: /tmp/a.pn] summarize"]],
+      ["basename only", ["❯ [Image: a.png] summarize"]],
+      ["single-quoted inside colon chip", ["❯ [Image: '/tmp/a.png'] summarize"]],
+      ['double-quoted inside colon chip', ['❯ [Image: "/tmp/a.png"] summarize']],
+      ["trailing space before ]", ["❯ [Image: /tmp/a.png ] summarize"]],
+      ["space before colon", ["❯ [Image : /tmp/a.png] summarize"]],
+      ["double outer brackets", ["❯ [[Image: /tmp/a.png]] summarize"]],
+      ["extra closing bracket", ["❯ [Image: /tmp/a.png]] summarize"]],
+      ["nested bracket text", ["❯ [Image: /tmp/a.png [extra]] summarize"]],
+      ["unclosed bracket", ["❯ [Image: /tmp/a.png summarize"]],
+      ["same-line space injection", ["❯ [Image: /tmp/long-na me.png] summarize"]],
+      ["draft injected mid-wrap", ["❯ [Image: /tmp/long-na", "  draft", "  me.png] summarize"]],
+      ["hybrid numbered + extra", ["❯ [Image #1 extra] summarize"]],
+      ["hybrid numbered + colon", ["❯ [Image #1: bad] summarize"]],
+      ["colon with #1", ["❯ [Image: #1] summarize"]],
+      ["colon with bare digit", ["❯ [Image: 1] summarize"]],
+      ["wrapped colon with bare digit", ["❯ [Image", "  : 1] summarize"]],
+      ["space between # and digit", ["❯ [Image # 1] summarize"]],
+      ["uppercase IMAGE colon valid path", ["❯ [IMAGE: /tmp/a.png] summarize"]],
+      ["uppercase IMAGE colon bad", ["❯ [IMAGE: bad] summarize"]],
+    ];
+    for (const [label, lines] of trickScreens) {
+      expect(verifyPastedInput("claude", claudeRuled(lines), "summarize", opts), label).toEqual({
+        ok: false,
+        reason: "mismatch",
+      });
+    }
+
+    // Spacing tricks on paths containing real spaces.
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/myscreenshots/long-name.png] summarize"]), "summarize", spacedOpts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput("claude", claudeRuled(["❯ [Image: /tmp/my   screenshots/long-name.png] summarize"]), "summarize", spacedOpts),
+    ).toEqual({ ok: false, reason: "mismatch" });
+  });
+
   it("returns accurate failure reasons for completion_menu, bash_mode, unrecognised, and mismatch", () => {
     const completionScreen = claudeRuled(
       ["❯ check @src/app"],
