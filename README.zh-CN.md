@@ -106,6 +106,7 @@
 | Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 | 在终端处理 |
 | 提问卡片 | 单选题 | 在终端处理 | 在终端处理 | 在终端处理 | 在终端处理 |
+| 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ | ❌ |
 | 实时切换模型 | ❌ | ✅ 本地 | ❌ | 🧩 本地 | ❌ |
 | 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 | ❌ |
 | 套餐配额 | 🪝 | ✅ | 手动刷新 | ❌ | ❌ |
@@ -134,7 +135,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 适合用内置 Agent | 适合用 Mux |
 |---|---|
 | 任务从头到尾都在 Paseo 里完成 | 平时在 `tmux`、`herdr-core` 或 Rex 里工作，想在手机上继续操作同一个 Agent |
-| 需要逐字输出、对话回退、子 Agent 列表，或让 Agent 使用 Paseo 自带工具 | 想让 Chat **和**真实终端操作同一个进程 |
+| 需要逐字输出、对话回退、可交互子 Agent，或让 Agent 使用 Paseo 自带工具 | 想让 Chat **和**真实终端操作同一个进程 |
 | 经常在对话中途切换模型、思考强度或权限模式 | 想接管通过 SSH、脚本或在打开 Paseo 之前启动的 Agent |
 
 两者可以同时使用。
@@ -157,7 +158,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 斜杠命令与 Stop | ✅ | ✅ | |
 | 运行中 Steer | 🟡 | ✅ | 内置 Antigravity 需等当前回合结束后再发送 |
 | 回退对话 | 🟡 | ❌ | 内置：Claude Code、Codex、Pi；使用 Mux 时在终端里回退 |
-| 子 Agent 列表 | 🟡 | ❌ | 内置：Claude Code、Codex、Antigravity |
+| 子 Agent 列表 | 🟡 | 🟡 | 内置：Claude Code、Codex、Antigravity；Mux：本地 Claude Code 与 Antigravity（只读） |
 | **控制** | | | |
 | 启动时选择模型、思考强度和权限模式 | ✅ | ✅ | Pi 没有权限模式 |
 | 对话中途切换模型 | ✅ | 🟡 | Mux：本地 Codex；本地 Pi 需安装 [Companion](#pi-input-companion) |
@@ -216,7 +217,7 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 | **`tmux`** | 未安装 Hook 时，同一目录下的多个 Agent 可能匹配到错误的会话 | [安装 Hook](#需要-hook-的功能)。[详情](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | 多问题、多选、显示不完整和自由输入的提问在 Paseo 中只读 | 在终端中回答 |
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
-| **Antigravity** | 只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent | `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
+| **Antigravity** | 只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#pi-input-companion)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Generic**（Experimental） | 每回合只采样一次屏幕，仅支持附着 | 打开 **Terminal** 查看完整输出。[详情](docs/USAGE.md#generic-experimental-screen-samples) |
 | **审批** | 弹窗显示不完整、无法识别或没有单次允许选项时，不提供 Allow；如果屏幕先发生变化，则不发送任何按键 | 在终端中处理，或点击 **Deny**。[详情](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |

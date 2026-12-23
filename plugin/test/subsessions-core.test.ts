@@ -153,8 +153,8 @@ function buildFakeSubagentAdapter(opts: {
 describe("subsession core contract, routing, isolation & caps", () => {
   it("advertises session.subsession ONLY for adapters declaring subagents", () => {
     expect(capabilitiesFor(claudeAdapter)).toContain("session.subsession");
+    expect(capabilitiesFor(agyAdapter)).toContain("session.subsession");
     expect(capabilitiesFor(codexAdapter)).not.toContain("session.subsession");
-    expect(capabilitiesFor(agyAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(piAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(genericAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(makeFakeAdapter())).not.toContain("session.subsession");
@@ -1429,6 +1429,376 @@ describe("subsession core contract, routing, isolation & caps", () => {
       for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
     } finally {
       session.close();
+    }
+  });
+
+  it("isolates replay outcomes and omits ambiguous shared-card childSessionId when multiple spawns share one toolCallId", async () => {
+    const sharedToolCallId = "call-multi-replay";
+    const spawns: ParentSubagentSpawn[] = [
+      {
+        toolCallId: sharedToolCallId,
+        timelineItemId: "p:multi",
+        linkedChildId: "child-a",
+        title: "Worker A",
+        parentOutcome: "canceled",
+      },
+      {
+        toolCallId: sharedToolCallId,
+        timelineItemId: "p:multi",
+        linkedChildId: "child-b",
+        title: "Worker B",
+        parentOutcome: null,
+      },
+      // Distinct timelineItemIds sharing one toolCallId should still link 1:1.
+      {
+        toolCallId: "call-per-card",
+        timelineItemId: "p:card-1",
+        linkedChildId: "card-child-1",
+        parentOutcome: "completed",
+      },
+      {
+        toolCallId: "call-per-card",
+        timelineItemId: "p:card-2",
+        linkedChildId: "card-child-2",
+        parentOutcome: "failed",
+      },
+    ];
+    const parentSnapshot = makeSnapshot({
+      items: [
+        { id: "p:multi", type: "tool_call", callId: sharedToolCallId, name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null },
+        { id: "p:card-1", type: "tool_call", callId: "call-per-card", name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null },
+        { id: "p:card-2", type: "tool_call", callId: "call-per-card", name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null },
+      ],
+      chainIds: ["p:multi", "p:card-1", "p:card-2"],
+      chainHead: "p:card-2",
+      subagentSpawns: spawns,
+    });
+    const workingChild = makeSnapshot({
+      items: [{ id: "w:1", type: "user_message", text: "working" }],
+      chainIds: ["w:1"],
+      chainHead: "w:1",
+      turnState: "working",
+    });
+    const adapter = buildFakeSubagentAdapter({
+      parentSnapshot,
+      discover: async () =>
+        spawns.map((s) => ({
+          canonicalId: s.linkedChildId!,
+          parentCanonicalId: null,
+          toolCallId: s.toolCallId,
+          parentTimelineItemId: s.timelineItemId,
+          locator: { path: `memory://${s.linkedChildId}`, nativeSessionKey: s.linkedChildId! },
+          childAgentId: s.linkedChildId,
+        })),
+      childSnapshots: new Map(spawns.map((s) => [`memory://${s.linkedChildId}`, workingChild])),
+      childTurnState: ({ parentSpawn }) => parentSpawn?.parentOutcome ?? "running",
+    });
+
+    const events: ProviderEvent[] = [];
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("multi-replay", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "replay");
+
+      // Both siblings sharing call-multi-replay opened with their own sessionIds and exact per-sibling outcomes.
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "child-a", state: "canceled" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "child-b", state: "started" }));
+      expect(events.some((e) => e.type === "session.turn" && e.sessionId === "child-b" && e.state === "canceled")).toBe(false);
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "card-child-1", state: "completed" }));
+      expect(events).toContainEqual(expect.objectContaining({ type: "session.turn", sessionId: "card-child-2", state: "failed" }));
+
+      // Shared timeline card omits ambiguous childSessionId; distinct cards keep 1:1 links.
+      const parentTool = (id: string) =>
+        events.findLast(
+          (e): e is Extract<ProviderEvent, { type: "timeline.item" }> =>
+            e.type === "timeline.item" && e.sessionId === "multi-replay" && e.item.id === id,
+        );
+      const multiCard = parentTool("p:multi");
+      expect(multiCard?.item.type === "tool_call" && multiCard.item.detail.type === "sub_agent" ? multiCard.item.detail.childSessionId : "bad").toBeUndefined();
+      const card1 = parentTool("p:card-1");
+      expect(card1?.item.type === "tool_call" && card1.item.detail.type === "sub_agent" ? card1.item.detail.childSessionId : null).toBe("card-child-1");
+      const card2 = parentTool("p:card-2");
+      expect(card2?.item.type === "tool_call" && card2.item.detail.type === "sub_agent" ? card2.item.detail.childSessionId : null).toBe("card-child-2");
+      for (const ev of events) expect(() => ProviderEventSchema.parse(ev)).not.toThrow();
+    } finally {
+      session.close();
+    }
+  });
+
+  it("isolates live sibling kills/outcomes and clears shared-card childSessionId once a second sibling is admitted", async () => {
+    const sharedToolCallId = "call-multi-live";
+    const makeParentSnap = (outcomes: Record<"sib-a" | "sib-b", "completed" | "failed" | "canceled" | null>, tick: string): TranscriptSnapshot => {
+      const spawns: ParentSubagentSpawn[] = (["sib-a", "sib-b"] as const).map((childId) => ({
+        toolCallId: sharedToolCallId,
+        timelineItemId: "p:live-multi",
+        linkedChildId: childId,
+        parentOutcome: outcomes[childId],
+      }));
+      return makeSnapshot({
+        items: [
+          { id: "p:live-multi", type: "tool_call", callId: sharedToolCallId, name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null },
+          { id: `p:${tick}`, type: "assistant_message", text: tick },
+        ],
+        chainIds: ["p:live-multi", `p:${tick}`],
+        chainHead: `p:${tick}`,
+        subagentSpawns: spawns,
+      });
+    };
+
+    let currentParent = makeParentSnap({ "sib-a": null, "sib-b": null }, "t0");
+    let visibleChildren: Array<"sib-a" | "sib-b"> = ["sib-a"];
+    const watch = { notify: null as (() => void) | null };
+    const childSnaps = new Map<string, TranscriptSnapshot>([
+      ["sib-a", makeSnapshot({ items: [{ id: "a:1", type: "user_message", text: "go a" }], chainIds: ["a:1"], chainHead: "a:1", turnState: "working" })],
+      ["sib-b", makeSnapshot({ items: [{ id: "b:1", type: "user_message", text: "go b" }], chainIds: ["b:1"], chainHead: "b:1", turnState: "working" })],
+    ]);
+    const childListeners = new Map<string, Set<() => void>>();
+
+    const base = makeFakeAdapter();
+    const adapter = {
+      ...base,
+      openTranscript: (): TranscriptReader => ({
+        async snapshot() { return currentParent; },
+        subscribe: () => () => {},
+        close() {},
+      }),
+      subagents: {
+        supportsNesting: false,
+        discover: async () =>
+          visibleChildren.map((childId) => ({
+            canonicalId: childId,
+            parentCanonicalId: null,
+            toolCallId: sharedToolCallId,
+            parentTimelineItemId: "p:live-multi",
+            locator: { path: `memory://${childId}`, nativeSessionKey: childId },
+            childAgentId: childId,
+          })),
+        openSubagentTranscript: (locator: TranscriptLocator): TranscriptReader => {
+          const childId = locator.nativeSessionKey;
+          return {
+            async snapshot() { return childSnaps.get(childId)!; },
+            subscribe: (cb) => {
+              let set = childListeners.get(childId);
+              if (!set) { set = new Set(); childListeners.set(childId, set); }
+              set.add(cb);
+              return () => { set?.delete(cb); };
+            },
+            close() {},
+          };
+        },
+        childTurnState: ({ childSnapshot, parentSpawn }: { childSnapshot: TranscriptSnapshot; parentSpawn?: ParentSubagentSpawn }) => {
+          if (parentSpawn?.parentOutcome) return parentSpawn.parentOutcome;
+          if (childSnapshot.turnState === "idle" && childSnapshot.lastTurnEnd === "completed") return "completed";
+          return "running" as const;
+        },
+        watchForNewSubagents: ({ onChange }: { onChange: () => void }) => {
+          watch.notify = onChange;
+          return () => { watch.notify = null; };
+        },
+      },
+    };
+
+    const events: ProviderEvent[] = [];
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("multi-live", bindingOf(agent, adapter), {
+      adapter,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "replay");
+      // Only sib-a exists initially -> card links unambiguously to sib-a.
+      const cardAfterA = events.findLast(
+        (e): e is Extract<ProviderEvent, { type: "timeline.item" }> =>
+          e.type === "timeline.item" && e.sessionId === "multi-live" && e.item.id === "p:live-multi",
+      );
+      expect(cardAfterA?.item.type === "tool_call" && cardAfterA.item.detail.type === "sub_agent" ? cardAfterA.item.detail.childSessionId : null).toBe("sib-a");
+
+      // sib-b appears live -> shared card clears ambiguous childSessionId.
+      visibleChildren = ["sib-a", "sib-b"];
+      watch.notify?.();
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "sib-b"));
+      const cardAfterB = events.findLast(
+        (e): e is Extract<ProviderEvent, { type: "timeline.item" }> =>
+          e.type === "timeline.item" && e.sessionId === "multi-live" && e.item.id === "p:live-multi",
+      );
+      expect(cardAfterB?.item.type === "tool_call" && cardAfterB.item.detail.type === "sub_agent" ? cardAfterB.item.detail.childSessionId : "bad").toBeUndefined();
+
+      events.length = 0;
+
+      // Kill ONLY sib-b in parent transcript; sib-a remains running even as sib-a emits new rows!
+      currentParent = makeParentSnap({ "sib-a": null, "sib-b": "canceled" }, "t1");
+      await session.live.reconcile();
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "sib-b" && e.state === "canceled"));
+
+      // Trigger a live read on sib-a: parentSpawnFor(sib-a) MUST resolve sib-a (null), NOT sib-b (canceled).
+      childSnaps.set("sib-a", makeSnapshot({
+        items: [
+          { id: "a:1", type: "user_message", text: "go a" },
+          { id: "a:2", type: "assistant_message", text: "still alive" },
+        ],
+        chainIds: ["a:1", "a:2"],
+        chainHead: "a:2",
+        turnState: "working",
+      }));
+      for (const cb of childListeners.get("sib-a") ?? []) cb();
+      await waitFor(() => events.some((e) => e.type === "timeline.item" && e.sessionId === "sib-a" && e.item.id === "a:2"));
+      expect(events.some((e) => e.type === "session.turn" && e.sessionId === "sib-a" && e.state === "canceled")).toBe(false);
+
+      // Now sib-a completes on its own transcript -> settles as completed without affecting sib-b.
+      childSnaps.set("sib-a", makeSnapshot({
+        items: [
+          { id: "a:1", type: "user_message", text: "go a" },
+          { id: "a:2", type: "assistant_message", text: "still alive" },
+          { id: "a:3", type: "assistant_message", text: "done a" },
+        ],
+        chainIds: ["a:1", "a:2", "a:3"],
+        chainHead: "a:3",
+        turnState: "idle",
+        lastTurnEnd: "completed",
+      }));
+      for (const cb of childListeners.get("sib-a") ?? []) cb();
+      await waitFor(() => events.some((e) => e.type === "session.turn" && e.sessionId === "sib-a" && e.state === "completed"));
+      expect(events.filter((e) => e.type === "session.turn" && e.sessionId === "sib-b")).toHaveLength(1);
+    } finally {
+      session.close();
+    }
+  });
+
+  it("isolates childless and dismissed tracking per sibling when multiple spawns share one toolCallId", async () => {
+    const sharedToolCallId = "call-partial-siblings";
+    const spawns: ParentSubagentSpawn[] = [
+      { toolCallId: sharedToolCallId, timelineItemId: "p:part", linkedChildId: "sib-missing", parentOutcome: "canceled" },
+      { toolCallId: sharedToolCallId, timelineItemId: "p:part", linkedChildId: "sib-late", parentOutcome: null },
+      { toolCallId: sharedToolCallId, timelineItemId: "p:part", linkedChildId: "sib-third", parentOutcome: null },
+    ];
+    let currentParent = makeSnapshot({
+      items: [{ id: "p:part", type: "tool_call", callId: sharedToolCallId, name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null }],
+      chainIds: ["p:part"],
+      chainHead: "p:part",
+      subagentSpawns: spawns.slice(0, 2),
+    });
+    let visibleIds: string[] = [];
+    let watchActive = false;
+    const watch = { notify: null as (() => void) | null };
+    const doneChild = makeSnapshot({
+      items: [{ id: "c:1", type: "assistant_message", text: "ok" }],
+      chainIds: ["c:1"],
+      chainHead: "c:1",
+      turnState: "idle",
+      lastTurnEnd: "completed",
+    });
+
+    const base = makeFakeAdapter();
+    const adapter = {
+      ...base,
+      openTranscript: (): TranscriptReader => ({
+        async snapshot() { return currentParent; },
+        subscribe: () => () => {},
+        close() {},
+      }),
+      subagents: {
+        supportsNesting: false,
+        discover: async () =>
+          visibleIds.map((id) => ({
+            canonicalId: id,
+            parentCanonicalId: null,
+            toolCallId: sharedToolCallId,
+            parentTimelineItemId: "p:part",
+            locator: { path: `memory://${id}`, nativeSessionKey: id },
+            childAgentId: id,
+          })),
+        openSubagentTranscript: () => makeMemoryReader(doneChild),
+        childTurnState: ({ childSnapshot }: { childSnapshot: TranscriptSnapshot }) =>
+          childSnapshot.lastTurnEnd === "completed" ? ("completed" as const) : ("running" as const),
+        watchForNewSubagents: ({ onChange }: { onChange: () => void }) => {
+          watchActive = true;
+          watch.notify = onChange;
+          return () => { watchActive = false; watch.notify = null; };
+        },
+      },
+    };
+
+    const registry = new SubsessionRegistry();
+    const events: ProviderEvent[] = [];
+    const agent = makeAgent();
+    const session = new MuxHarnessSession("main-partial", bindingOf(agent, adapter), {
+      adapter,
+      subsessionRegistry: registry,
+      listAgents: async () => [agent],
+      request: mockBackendRequest(async () => ({
+        type: "pane_process_info",
+        process_info: { pane_id: "pane-1", foreground_process_group_id: 100, tty: "/dev/pts/1", foreground_processes: [{ pid: 100, name: "fake" }] },
+      })),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open(sessionConfig, "replay");
+
+      // Tick 1: trigger live discovery while neither sib-missing nor sib-late is on disk.
+      // sib-missing has parentOutcome: "canceled" -> marked childless; sib-late has parentOutcome: null -> watcher MUST stay active!
+      currentParent = makeSnapshot({
+        ...currentParent,
+        items: [...currentParent.items, { id: "p:tick-1", type: "assistant_message", text: "tick 1" }],
+        chainIds: ["p:part", "p:tick-1"],
+        chainHead: "p:tick-1",
+      });
+      await session.live.reconcile();
+      await waitFor(() => watchActive);
+      watch.notify?.();
+      await new Promise((r) => setTimeout(r, 80));
+      expect(watchActive).toBe(true);
+
+      // Tick 2: sib-late appears on disk -> MUST be discovered despite sib-missing being childless under the same toolCallId!
+      visibleIds = ["sib-late"];
+      watch.notify?.();
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "sib-late"));
+      // Once sib-late is settled and sib-missing is childless, watcher cleanly stops.
+      await waitFor(() => !watchActive);
+
+      // Tick 3: user closes sib-late (dismissed), then parent adds sib-third under the SAME toolCallId.
+      expect(
+        registry.handleInput({ type: "session.close", requestId: "close-late", sessionId: "sib-late" }, (ev) => events.push(ev)),
+      ).toBe(true);
+      events.length = 0;
+
+      visibleIds = ["sib-late", "sib-third"];
+      currentParent = makeSnapshot({
+        items: [
+          { id: "p:part", type: "tool_call", callId: sharedToolCallId, name: "Agent", detail: { type: "sub_agent", log: "" }, status: "completed", error: null },
+          { id: "p:tick-1", type: "assistant_message", text: "tick 1" },
+          { id: "p:tick-2", type: "assistant_message", text: "tick 2" },
+        ],
+        chainIds: ["p:part", "p:tick-1", "p:tick-2"],
+        chainHead: "p:tick-2",
+        subagentSpawns: spawns,
+      });
+      await session.live.reconcile();
+      await waitFor(() => events.some((e) => e.type === "session.ready" && e.sessionId === "sib-third"));
+      // Dismissed sib-late must NOT reopen, while sib-third opens and watcher stops once settled.
+      expect(events.some((e) => e.type === "session.opened" && e.sessionId === "sib-late")).toBe(false);
+      await waitFor(() => !watchActive);
+    } finally {
+      session.close();
+      registry.clear();
     }
   });
 });

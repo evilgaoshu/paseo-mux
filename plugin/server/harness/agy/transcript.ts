@@ -166,10 +166,39 @@ function parseMedia(raw: unknown): AgyMediaRef[] | undefined {
   return media.length > 0 ? media : undefined;
 }
 
-const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/g;
+const SYSTEM_MESSAGE_BLOCK_RE =
+  /(?:^|\r?\n)<SYSTEM_MESSAGE>(?:[ \t]*\r?\n|(?=\[Message\]\s+))([\s\S]*?)(?:\r?\n)?<\/SYSTEM_MESSAGE>(?=[ \t]*(?:\r?\n|$))/g;
+const SUBAGENT_SYSTEM_ENVELOPE_RE =
+  /(?:^|\r?\n)<SYSTEM_MESSAGE>(?:[ \t]*\r?\n|(?=\[Message\]\s+))([\s\S]*)(?:\r?\n)?<\/SYSTEM_MESSAGE>[ \t]*(?:\r?\n|$)/;
 const BG_TASK_RESULT_RE = /^(?:[^\n]*?\bcontent=)?Task id "([^"\r\n]+)" (finished|was canceled) with result:\r?\n?([\s\S]*)$/;
+const SUBAGENT_MSG_BLOCK_RE = /^\[Message\]\s+(?:timestamp=\S+\s+)?sender=(\S+)(?:\s+priority=\S+)?\s+content=([\s\S]*)$/;
 const COMMAND_OUTPUT_SPLIT_RE = /\r?\nCommand output:\r?\n/;
 const COMMAND_EXIT_CODE_RE = /^Command exited with code (\d+)\./m;
+
+export interface AgyParseOptions {
+  /** Parse as a sub-agent transcript: surface ancestor `SYSTEM_MESSAGE` prompts as turn-opening `USER_INPUT` entries. */
+  readonly isSubagent?: boolean;
+  /** Optional ancestor conversation IDs whose `SYSTEM_MESSAGE` payloads open turns in this child transcript. */
+  readonly ancestorIds?: ReadonlySet<string>;
+}
+
+function parseSubagentSystemMessages(
+  content: unknown,
+  ancestorIds?: ReadonlySet<string>,
+): Array<{ sender: string; text: string }> {
+  if (typeof content !== "string" || !content.includes("sender=")) return [];
+  const envelope = SUBAGENT_SYSTEM_ENVELOPE_RE.exec(content);
+  const block = (envelope ? envelope[1]! : content).trim();
+  if (!block) return [];
+  const m = SUBAGENT_MSG_BLOCK_RE.exec(block);
+  if (!m) return [];
+  const sender = m[1]!.trim();
+  const text = m[2]!.trim();
+  if (!sender || !text) return [];
+  if (parseBackgroundTaskResultChunk(text)) return [];
+  if (ancestorIds && ancestorIds.size > 0 && !ancestorIds.has(sender)) return [];
+  return [{ sender, text }];
+}
 
 function parseBackgroundTaskResultChunk(
   chunk: string,
@@ -225,7 +254,12 @@ function parseBackgroundTaskResults(
  *   or disrupt `PLANNER_RESPONSE` <-> `GENERIC` pairing, except terminal background-task results
  *   (`Task id "..." finished/was canceled with result:`) which resolve the matching running tool call.
  */
-export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): AgyEntry[] {
+export function parseAgyEntries(
+  lines: readonly string[],
+  startLineIndex = 0,
+  options?: AgyParseOptions,
+): AgyEntry[] {
+  const isSubagent = options?.isSubagent === true;
   const records = parseJsonlRecords(lines, startLineIndex);
   const entries: AgyEntry[] = [];
 
@@ -243,6 +277,11 @@ export function parseAgyEntries(lines: readonly string[], startLineIndex = 0): A
       case "SYSTEM_MESSAGE": {
         for (const taskResult of parseBackgroundTaskResults(value.content)) {
           entries.push({ ...base, type: "BACKGROUND_TASK_RESULT", ...taskResult });
+        }
+        if (isSubagent) {
+          for (const msg of parseSubagentSystemMessages(value.content, options?.ancestorIds)) {
+            entries.push({ ...base, source: msg.sender, type: "USER_INPUT", content: msg.text });
+          }
         }
         break;
       }
