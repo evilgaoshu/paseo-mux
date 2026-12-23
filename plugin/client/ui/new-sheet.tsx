@@ -15,6 +15,7 @@ import { agentBlockedReason } from "../helpers-row-actions.js";
 import type { FlatAgent } from "../view.js";
 import type { SectionNewTarget } from "../view-sections.js";
 import { useResolveHome } from "./hooks.js";
+import { LaunchConfigSections, useLaunchConfig } from "./new-sheet-launch-config.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
@@ -201,6 +202,8 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   // An agent needs a local folder to start in: a remote workspace, or one reported without a folder, only takes a terminal.
   const blockedReason = agent ? agentBlockedReason(workspace) : null;
   const agentBlocked = blockedReason !== null;
+  const catalogCwd = workspace && workspace.remoteMachines.length === 0 && workspace.cwd?.trim() ? workspace.cwd.trim() : undefined;
+  const launchConfig = useLaunchConfig(paseo, agent && !agentBlocked ? agent.provider : null, catalogCwd);
   const effectiveTargetBackend: BackendKind | null = (() => {
     if (workspace && usesSelectedWorkspace) return workspaceBackend;
     if (showBackendSelector && activeBackend !== "auto") return activeBackend;
@@ -235,11 +238,20 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
+      const launchModel = launchConfig.resolved.activeModel?.id;
+      const launchThinking = launchConfig.resolved.activeThinkingId ?? undefined;
+      const launchMode = launchConfig.resolved.activeMode?.id;
+      const launchSelection = {
+        ...(launchModel ? { model: launchModel } : {}),
+        ...(launchThinking ? { thinkingOptionId: launchThinking } : {}),
+        ...(launchMode ? { modeId: launchMode } : {}),
+      };
       if (workspace && usesSelectedWorkspace) {
         if (agent) {
           return launchMuxAgent(paseo, workspace.cwd!, agent.provider, {
             title: title ?? workspaceText(workspace),
             workspaceId: workspace.id,
+            ...launchSelection,
           });
         }
         return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
@@ -251,6 +263,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           resolve: resolveHome,
           ...(title ? { title } : {}),
           ...(targetBackend ? { backend: targetBackend } : {}),
+          ...launchSelection,
         });
       }
       return createMuxTerminal(paseo, targetCwd, async (cwd) => {
@@ -508,6 +521,25 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           </View>
         ) : null}
       </SheetSection>
+
+      {agent && !agentBlocked ? (
+        <LaunchConfigSections
+          catalogState={launchConfig.catalogState}
+          resolved={launchConfig.resolved}
+          modelPickerOpen={launchConfig.modelPickerOpen}
+          modelFilter={launchConfig.modelFilter}
+          modelFilterFocused={launchConfig.modelFilterFocused}
+          starting={starting}
+          onToggleModelPicker={launchConfig.toggleModelPicker}
+          onChangeModelFilter={launchConfig.setModelFilter}
+          onModelFilterFocusChange={launchConfig.setModelFilterFocused}
+          onSelectModel={launchConfig.selectModel}
+          onSelectThinking={launchConfig.selectThinking}
+          onSelectMode={launchConfig.selectMode}
+          theme={theme}
+          styles={styles}
+        />
+      ) : null}
 
       {showBackendSelector ? (
         <SheetSection label="Backend" styles={styles}>
