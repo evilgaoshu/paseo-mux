@@ -72,6 +72,11 @@ function mapKeyToTmux(key: string): string {
 
 export interface TmuxPaneIoDeps {
   execTmux: TmuxExecFn;
+  /**
+   * Best-effort `delete-buffer` cleanup callback (independent of the client dispose signal, bounded by its own
+   * short timeout). Defaults to running `deleteTmuxBuffer` via `execTmux`.
+   */
+  deleteBuffer?: (bufName: string) => Promise<void>;
   tracker: TmuxStateTracker;
   snapshots: TmuxSnapshotStore;
   layout: TmuxLayout;
@@ -91,10 +96,45 @@ const NEW_PANE_SHELL_MAX_ATTEMPTS = Math.ceil(NEW_PANE_SHELL_READY_TIMEOUT_MS / 
  * command ceiling (`command too long`) or Linux's 128 KiB per-argument `MAX_ARG_STRLEN` (`E2BIG`).
  */
 export const TMUX_ARGV_TEXT_MAX_BYTES = 8 * 1024;
+/** Short bounded timeout for best-effort `delete-buffer` cleanup after a failed, aborted, or disposed paste. */
+export const TMUX_BUFFER_CLEANUP_TIMEOUT_MS = 1_500;
+
+/**
+ * Best-effort `tmux delete-buffer -b <name>` bounded by its own short timeout and fresh `AbortController`
+ * (independent of the client lifecycle signal) so a buffer staged right before `dispose()` is still removed
+ * without hanging or leaving a subprocess behind.
+ */
+export async function deleteTmuxBuffer(
+  execTmux: TmuxExecFn,
+  bufName: string,
+  timeoutMs = TMUX_BUFFER_CLEANUP_TIMEOUT_MS,
+): Promise<void> {
+  const ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      ac.abort();
+      resolve();
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([
+      execTmux(["delete-buffer", "-b", bufName], { signal: ac.signal, timeoutMs }).then(
+        () => undefined,
+        () => undefined,
+      ),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Pane reads and writes: screen capture, keys, text, agent launch, prompt delivery and renaming. */
 export class TmuxPaneIo {
   private readonly execTmux: TmuxExecFn;
+  private readonly deleteBuffer: (bufName: string) => Promise<void>;
   private readonly tracker: TmuxStateTracker;
   private readonly snapshots: TmuxSnapshotStore;
   private readonly layout: TmuxLayout;
@@ -107,6 +147,7 @@ export class TmuxPaneIo {
 
   constructor(deps: TmuxPaneIoDeps) {
     this.execTmux = deps.execTmux;
+    this.deleteBuffer = deps.deleteBuffer ?? ((bufName) => deleteTmuxBuffer(deps.execTmux, bufName));
     this.tracker = deps.tracker;
     this.snapshots = deps.snapshots;
     this.layout = deps.layout;
@@ -253,7 +294,7 @@ export class TmuxPaneIo {
       }
       await this.execTmux(pasteArgs, { signal: options.signal });
     } catch (error) {
-      await this.execTmux(["delete-buffer", "-b", bufName]).catch(() => undefined);
+      await this.deleteBuffer(bufName);
       throw error;
     }
   }
@@ -455,8 +496,9 @@ export class TmuxPaneIo {
    * - With `expectedPid`, rejects (`process_changed`) when the pane's live foreground process group is not that PID, so a
    *   caller can verify its bound occupant in this one call instead of a separate `agent.get` + `pane.process_info`
    * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
-   * - Sends plain single-line text via `send-keys -l -- <text>` and text with CR/LF/Tab, or with `bracketed`, as one paste
-   *   (`paste-buffer -p`), waits settle delay, then presses `Enter` once.
+   * - Sends plain single-line text up to `TMUX_ARGV_TEXT_MAX_BYTES` via `send-keys -l -- <text>`, longer plain text via a
+   *   named buffer (`load-buffer` + `paste-buffer -d -r`), and text with CR/LF/Tab or `bracketed` as one bracketed paste
+   *   (`set-buffer` / `load-buffer` + `paste-buffer -p -d`), waits settle delay, then presses `Enter` once.
    */
   async agentPrompt(
     params: AgentPromptParams & { allowWorking?: boolean },

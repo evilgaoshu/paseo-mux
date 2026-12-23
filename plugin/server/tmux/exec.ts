@@ -17,23 +17,23 @@ function abortErrorForSignal(signal: AbortSignal | undefined): BackendError {
 }
 
 /**
- * The tmux command runner every client operation goes through: `execTmux` (tests) or `execFile(tmuxBin)`, with each
- * call's signal combined by `effectiveSignal` (the client's dispose signal) so a disposed client runs nothing.
+ * Build the unscoped tmux command runner (`execTmux` in tests, or `execFile(tmuxBin)`) without attaching a
+ * client lifecycle signal. Normal client traffic must go through `createTmuxExec`; this exists solely so
+ * `createTmuxExec` can wrap it and `pasteViaNamedBuffer` can run its bounded `delete-buffer` cleanup after
+ * `dispose()`.
  */
-export function createTmuxExec({
+export function createRawTmuxExec({
   tmuxBin,
   execTmux,
-  effectiveSignal,
   abortError,
 }: {
   tmuxBin: string;
   execTmux?: TmuxExecFn;
-  effectiveSignal: (signal?: AbortSignal) => AbortSignal;
   abortError?: (fallbackMessage: string, signal?: AbortSignal) => BackendError;
 }): TmuxExecFn {
   const toAbortError = (signal?: AbortSignal): BackendError =>
     abortError ? abortError(TMUX_ABORT_MESSAGE, signal) : abortErrorForSignal(signal);
-  const baseExec: TmuxExecFn =
+  return (
     execTmux ??
     ((args, execOpts) => {
       if (execOpts?.signal?.aborted) {
@@ -75,7 +75,28 @@ export function createTmuxExec({
           child.stdin?.end();
         }
       });
-    });
+    })
+  );
+}
+
+/**
+ * The tmux command runner every client operation goes through: `execTmux` (tests) or `execFile(tmuxBin)`, with each
+ * call's signal combined by `effectiveSignal` (the client's dispose signal) so a disposed client runs nothing.
+ */
+export function createTmuxExec({
+  tmuxBin,
+  execTmux,
+  effectiveSignal,
+  abortError,
+}: {
+  tmuxBin: string;
+  execTmux?: TmuxExecFn;
+  effectiveSignal: (signal?: AbortSignal) => AbortSignal;
+  abortError?: (fallbackMessage: string, signal?: AbortSignal) => BackendError;
+}): TmuxExecFn {
+  const toAbortError = (signal?: AbortSignal): BackendError =>
+    abortError ? abortError(TMUX_ABORT_MESSAGE, signal) : abortErrorForSignal(signal);
+  const baseExec = createRawTmuxExec({ tmuxBin, execTmux, abortError });
   return (args, execOpts) => {
     const signal = effectiveSignal(execOpts?.signal);
     if (signal.aborted) {
