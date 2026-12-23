@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { AgentStatus } from "../server/backend/protocol.js";
 import { stripAnsi } from "../server/backend/shell-quote.js";
-import { TmuxStateTracker } from "../server/tmux/detect.js";
+import { classifyTmuxScreenStatus, TmuxStateTracker } from "../server/tmux/detect.js";
 
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 const read = async (name: string) => stripAnsi(await readFile(path.join(FIXTURES, `${name}.screen.txt`), "utf8"));
@@ -96,5 +96,156 @@ describe("tmux slash panels and running turns (#534)", () => {
     tracker.observeVisiblePanel("tmux:%1", await read("codex/slash-status-turn-ended-80x24"));
     const { state } = tracker.observe("tmux:%1", "codex", await read("codex/slash-status-midturn-a-80x24"));
     expect(state.status).toBe("working");
+  });
+});
+
+describe("tmux mid-turn slash popups and Codex /status tab switches (#565)", () => {
+  it("keeps a Claude turn working across mid-turn slash popup samples until popup closes or turn goes quiet", async () => {
+    const untilClosed = await replay("claude", [
+      "claude/working",
+      "claude/slash-popup-midturn-waiting-80x24",
+      "claude/slash-popup-midturn-a-80x24",
+      "claude/slash-popup-midturn-b-80x24",
+      "claude/slash-popup-closed-postturn-80x24",
+    ]);
+    expect(untilClosed.statuses).toEqual(["working", "working", "working", "working", "idle"]);
+    expect(untilClosed.completions.slice(0, 4)).toEqual([null, null, null, null]);
+    expect(untilClosed.completions[4]).not.toBeNull();
+
+    // If the turn really ends while the popup stays open, a quiet sample still reaches idle cleanly.
+    const untilQuiet = await replay("claude", [
+      "claude/working",
+      "claude/slash-popup-midturn-a-80x24",
+      "claude/slash-popup-midturn-b-80x24",
+      "claude/slash-popup-midturn-b-80x24",
+    ]);
+    expect(untilQuiet.statuses).toEqual(["working", "working", "working", "idle"]);
+    expect(untilQuiet.completions.slice(0, 3)).toEqual([null, null, null]);
+    expect(untilQuiet.completions[3]).not.toBeNull();
+
+    // Opening /config mid-turn (typing `/` then opening the panel) must not falsely complete in between.
+    const toConfig = await replay("claude", [
+      "claude/working",
+      "claude/slash-popup-midturn-waiting-80x24",
+      "claude/slash-config-midturn-a-80x24",
+      "claude/slash-config-midturn-b-80x24",
+      "claude/slash-config-turn-ended-80x24",
+      "claude/slash-config-turn-ended-80x24",
+    ]);
+    expect(toConfig.statuses).toEqual(["working", "working", "working", "working", "working", "idle"]);
+    expect(toConfig.completions.slice(0, 5)).toEqual([null, null, null, null, null]);
+    expect(toConfig.completions[5]).not.toBeNull();
+  });
+
+  it("keeps an idle Claude pane idle while opening and filtering a slash popup, and detects outside streaming", async () => {
+    const idlePopup = await replay("claude", [
+      "claude/input-placeholder",
+      "claude/input-slash-popup",
+      "claude/input-slash-filtered",
+      "claude/input-cmd-hint",
+      "claude/input-mention-popup",
+    ]);
+    expect(idlePopup).toEqual({
+      statuses: ["idle", "idle", "idle", "idle", "idle"],
+      completions: [null, null, null, null, null],
+    });
+
+    const codexIdlePopup = await replay("codex", [
+      "codex/input-placeholder",
+      "codex/input-slash-popup",
+      "codex/input-slash-filtered",
+    ]);
+    expect(codexIdlePopup).toEqual({ statuses: ["idle", "idle", "idle"], completions: [null, null, null] });
+
+    // First sample after a reload with streaming above the popup still switches to working.
+    const reloadStreaming = await replay("claude", [
+      "claude/slash-popup-midturn-a-80x24",
+      "claude/slash-popup-midturn-b-80x24",
+    ]);
+    expect(reloadStreaming.statuses).toEqual(["idle", "working"]);
+
+    // Standalone changed popup screen fails closed to working unless proven inside an idle pane.
+    const midturnPopup = await read("claude/slash-popup-midturn-a-80x24");
+    expect(classifyTmuxScreenStatus("claude", midturnPopup, { changedSinceLastSample: true })).toEqual({
+      status: "working",
+      rule: "screen_changed",
+    });
+
+    // After Esc closes a `/` popup leaving `❯ /foo` in the composer and restoring `◐ medium · /effort` above
+    // the top rule, indented two-column transcript lines directly above the effort badge must not match as a popup.
+    const closedPopupWithTwoColAbove = [
+      "  default   Use the default model",
+      "  sonnet    Use Sonnet",
+      "                                                            ◐ medium · /effort",
+      "─".repeat(80),
+      "❯ /foo",
+      "─".repeat(80),
+      "  ⏸ manual mode on",
+    ].join("\n");
+    expect(classifyTmuxScreenStatus("claude", closedPopupWithTwoColAbove, { changedSinceLastSample: true })).toEqual({
+      status: "idle",
+      rule: "idle_prompt",
+    });
+  });
+
+  it("keeps Codex and agy turns working when a slash popup pushes the spinner past bottom 12 lines", async () => {
+    const codexStreaming = await replay("codex", [
+      "codex/working",
+      "codex/slash-popup-midturn-waiting-80x24",
+      "codex/slash-popup-midturn-waiting-80x24",
+      "codex/slash-popup-midturn-a-80x24",
+      "codex/slash-popup-midturn-b-80x24",
+      "codex/slash-popup-midturn-b-80x24",
+    ]);
+    expect(codexStreaming.statuses).toEqual(["working", "working", "working", "working", "working", "idle"]);
+    expect(codexStreaming.completions.slice(0, 5)).toEqual([null, null, null, null, null]);
+    expect(codexStreaming.completions[5]).not.toBeNull();
+
+    // Real Codex waiting capture puts `• Working (2s • esc to interrupt)` at line -14 above the `/` popup.
+    const codexWaitingWithPopup = await read("codex/slash-popup-midturn-waiting-80x24");
+    expect(classifyTmuxScreenStatus("codex", codexWaitingWithPopup)).toEqual({
+      status: "working",
+      rule: "working_indicator",
+    });
+
+    // Real agy below-composer `/` popup triggers `isAgyComposerEscHint` and pushes `⡿ Generating...` past line -12.
+    const agyPopup = await read("agy/slash-popup-ansi");
+    const agyWorkingWithPopup = agyPopup.replace(
+      "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "⡿   Generating...\n└ Tip: View and review artifacts with /artifact.\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+    );
+    expect(classifyTmuxScreenStatus("agy", agyWorkingWithPopup)).toEqual({
+      status: "working",
+      rule: "braille_spinner",
+    });
+  });
+
+  it("keeps an idle Codex /status pane idle across tab switches via positive recognition while failing closed otherwise", async () => {
+    const idleTabs = await replay("codex", [
+      "codex/panel-composer-80x24",
+      "codex/slash-status-idle-overview-80x24",
+      "codex/slash-status-idle-config-80x24",
+      "codex/slash-status-idle-session-80x24",
+      "codex/slash-status-idle-overview-80x24",
+    ]);
+    expect(idleTabs).toEqual({
+      statuses: ["idle", "idle", "idle", "idle", "idle"],
+      completions: [null, null, null, null, null],
+    });
+
+    // A stray horizontal rule in scrollback above Codex /status must not hide streaming below that rule.
+    const tracker = new TmuxStateTracker();
+    const midA = `────────────────────────\n${await read("codex/slash-status-midturn-a-80x24")}`;
+    const midB = `────────────────────────\n${await read("codex/slash-status-midturn-b-80x24")}`;
+    expect(tracker.observe("tmux:%1", "codex", midA).state.status).toBe("idle");
+    expect(tracker.observe("tmux:%1", "codex", midB).state.status).toBe("working");
+
+    // Without non-empty context above `>_ Session status`, panel change fails closed to working.
+    const noContextTracker = new TmuxStateTracker();
+    const overview = await read("codex/slash-status-idle-overview-80x24");
+    const config = await read("codex/slash-status-idle-config-80x24");
+    const stripAbove = (s: string) => s.slice(s.indexOf("  >_ Session status"));
+    expect(noContextTracker.observe("tmux:%1", "codex", stripAbove(overview)).state.status).toBe("idle");
+    expect(noContextTracker.observe("tmux:%1", "codex", stripAbove(config)).state.status).toBe("working");
   });
 });

@@ -14,7 +14,8 @@ import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
-import { locatePanelChange, type PanelChange } from "./panel-change.js";
+import type { PanelChange } from "./panel-change.js";
+import { hasOpenCompletionPopup, locateTmuxPanelChange } from "./panel-popup.js";
 
 const statusLog = createLogger("status");
 
@@ -252,18 +253,19 @@ export function classifyTmuxScreenStatus(
   ) {
     return { status: "working", rule: "esc_cancel_footer" };
   }
-  if (bottom12Lines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
+  if ((kind === "agy" ? bottom20Lines : bottom12Lines).some((line) => BRAILLE_SPINNER_RE.test(line))) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (kind === "pi" && hasPiWorkingBorder(bottom20Lines)) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (
-    (kind === "codex" && bottom12Lines.some((line) => CODEX_WORKING_RE.test(line))) ||
+    (kind === "codex" && bottom20Lines.some((line) => CODEX_WORKING_RE.test(line))) ||
     (kind === "claude" && bottom20Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
   ) {
     return { status: "working", rule: "working_indicator" };
   }
+  const hasPopup = hasOpenCompletionPopup(kind, clean);
   const panelChange = options.changedSinceLastSample ? (options.panelChange ?? "inside") : "inside";
   if (isModelPicker && panelChange !== "outside") {
     // Keep interactive `/model` / reasoning-effort pickers `idle_default` even across arrow-key redraws
@@ -271,13 +273,19 @@ export function classifyTmuxScreenStatus(
     return { status: "idle", rule: "idle_default" };
   }
   const looksIdle =
-    bottom2.includes("? for shortcuts") ||
-    /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "") ||
-    (kind === "claude" && hasComposerIdlePrompt(composerFooterLines)) ||
-    (kind === "pi" && hasPiIdlePrompt(clean));
+    !hasPopup &&
+    (bottom2.includes("? for shortcuts") ||
+      /^[❯›>]\s*$/.test(bottom12Lines.at(-1) ?? "") ||
+      (kind === "claude" && hasComposerIdlePrompt(composerFooterLines)) ||
+      (kind === "pi" && hasPiIdlePrompt(clean)));
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
     if (looksIdle) return { status: "idle", rule: "idle_prompt" };
+    // An open autocomplete popup hides the spinner and `esc to interrupt` during a running turn, so it only stays
+    // idle when the caller proved the change stayed strictly inside the popup/composer of an already-idle pane.
+    if (hasPopup && options.panelChange === "inside") {
+      return { status: "idle", rule: "idle_default" };
+    }
     // Positively recognised passive terminal panels (e.g. `/config`, `/status`, `/resume`, `/usage`, `/effort`,
     // Pi `/model`) redraw on search typing, scrolling, and tab switches without being an agent turn; keep them
     // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`. A panel also hides
@@ -473,7 +481,7 @@ export class TmuxStateTracker {
       const panelChange = !changedSinceLastSample
         ? undefined
         : prev?.agent === agent && prev.screenStatus === "idle" && prev.screen !== null
-          ? locatePanelChange(prev.screen, screenText)
+          ? locateTmuxPanelChange(agent, prev.screen, screenText)
           : "outside";
       const classified = classifyTmuxScreenStatus(agent, screenText, {
         changedSinceLastSample,
