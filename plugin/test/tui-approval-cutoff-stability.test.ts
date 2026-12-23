@@ -7,6 +7,7 @@ import {
   CUTOFF_REPLACE_MAX_DEFER_MS,
   CUTOFF_REPLACE_STABLE_POLLS,
   isCutoffReplacementEligible,
+  resetCutoffCandidateStability,
   stepCutoffReplacement,
 } from "../server/harness/tui-approval-cutoff-stability.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
@@ -35,6 +36,8 @@ function makeDirectRig(options: {
   now?: () => number;
 }) {
   let screen = options.initialScreen;
+  let readError: Error | null = null;
+  let readInterceptor: (() => Promise<string | null>) | null = null;
   let status: AgentInfo["agent_status"] = "blocked";
   const sentKeys: string[][] = [];
   const support = createTuiApprovalSupport({
@@ -53,6 +56,13 @@ function makeDirectRig(options: {
   };
   const request = mockBackendRequest(async (method, params) => {
     if (method === "pane.read") {
+      if (readInterceptor) {
+        const intercepted = await readInterceptor();
+        if (intercepted !== null) {
+          return { type: "pane_read", read: { pane_id: "tmux:%1", text: intercepted } };
+        }
+      }
+      if (readError) throw readError;
       return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
     }
     if (method === "pane.process_info") {
@@ -107,7 +117,9 @@ function makeDirectRig(options: {
   });
   return {
     sentKeys,
-    setScreen(next: string) { screen = next; },
+    setScreen(next: string) { screen = next; readError = null; },
+    setReadError(error: Error | null) { readError = error; },
+    setReadInterceptor(fn: (() => Promise<string | null>) | null) { readInterceptor = fn; },
     setStatus(next: AgentInfo["agent_status"]) { status = next; },
     async snap(cursor: number | null = null) {
       const res = await support.snapshotApprovals!(target, cursor, undefined, ctx());
@@ -176,6 +188,21 @@ describe("cut-off approval stability helper", () => {
     expect(
       stepCutoffReplacement(first.action === "defer" ? first.next : null, "k-slow-2", 10_000 + CUTOFF_REPLACE_MAX_DEFER_MS).action,
     ).toBe("promote");
+
+    // 4. Resetting stability clears only stablePolls while preserving deferredPolls and firstDeferredAtMs.
+    expect(resetCutoffCandidateStability(null)).toBeNull();
+    const reset = resetCutoffCandidateStability({
+      key: "k-stable",
+      stablePolls: 2,
+      deferredPolls: 5,
+      firstDeferredAtMs: 12_000,
+    });
+    expect(reset).toEqual({
+      key: "k-stable",
+      stablePolls: 0,
+      deferredPolls: 5,
+      firstDeferredAtMs: 12_000,
+    });
   });
 });
 
@@ -374,7 +401,7 @@ describe("cut-off TUI approval replacement stability (real fixtures)", () => {
     expect(rig.sentKeys).toEqual([["esc"]]);
   });
 
-  it("clears pending candidate on transient unrecognized flicker or leaving blocked, and promotes a genuinely new static cut-off request", async () => {
+  it("resets stability count on transient unrecognized flicker, clears candidate on leaving blocked, and promotes a genuinely new static cut-off request", async () => {
     const rig = makeDirectRig({
       harness: "claude",
       label: "Claude Code",
@@ -524,5 +551,238 @@ describe("cut-off TUI approval replacement stability (real fixtures)", () => {
     expect(
       events.some((event) => event.type === "session.notice" && event.notice.id === "approval-dialog-changed"),
     ).toBe(true);
+  });
+
+  it("enforces wait bounds when a new cut-off request alternates with unrecognised frames or failed reads (#565)", async () => {
+    const nextRequest = CLAUDE_BASH_CUTOFF.replace("rm -rf build-tail", "rm -rf other-dir");
+
+    // 1. Alternating unrecognised frames (`dialog.key === null`) must not defeat the poll bound.
+    let clock = 1_000;
+    const unrecRig = makeDirectRig({
+      harness: "claude",
+      label: "Claude Code",
+      initialScreen: CLAUDE_BASH_CUTOFF,
+      now: () => clock,
+    });
+    const [initialUnrec] = (await unrecRig.snap()).pending as PendingApproval[];
+    let promotedUnrec: PendingApproval | null = null;
+    for (let poll = 1; poll <= 40; poll++) {
+      clock += 100;
+      unrecRig.setScreen(poll % 2 === 1 ? nextRequest : "Working...");
+      const [card] = (await unrecRig.snap()).pending as PendingApproval[];
+      if (card && card.id !== initialUnrec.id) {
+        promotedUnrec = card;
+        break;
+      }
+    }
+    expect(promotedUnrec).not.toBeNull();
+    expect(promotedUnrec?.reason).toContain("rm -rf other-dir");
+
+    // 2. Alternating failed `pane.read` calls must not defeat the wall-clock or poll bound.
+    let readClock = 10_000;
+    const errRig = makeDirectRig({
+      harness: "claude",
+      label: "Claude Code",
+      initialScreen: CLAUDE_BASH_CUTOFF,
+      now: () => readClock,
+    });
+    const [initialErr] = (await errRig.snap()).pending as PendingApproval[];
+    let promotedErr: PendingApproval | null = null;
+    for (let poll = 1; poll <= 40; poll++) {
+      readClock += 1_000;
+      if (poll % 2 === 1) {
+        errRig.setScreen(nextRequest);
+      } else {
+        errRig.setReadError(new Error("transient read failure"));
+      }
+      const [card] = (await errRig.snap()).pending as PendingApproval[];
+      if (card && card.id !== initialErr.id) {
+        promotedErr = card;
+        break;
+      }
+    }
+    expect(promotedErr).not.toBeNull();
+    expect(promotedErr?.reason).toContain("rm -rf other-dir");
+  });
+
+  it("returns current snapshot without creating a ghost card or clearing lastResolvedKey if Deny resolves during a deferred hook lookup (#565)", async () => {
+    const screenB = clipTop(CLAUDE_BASH_CUTOFF, 4);
+    const parsedB = parseDialog(screenB, "Claude Code", "claude");
+    const matchingHookCommandB = `echo line-000 >> out.txt\n${parsedB.commandCandidate!.visibleLines.join("\n")}`;
+
+    for (const lookupResult of [
+      { status: "none" as const, hooksInstalled: false },
+      {
+        status: "matched" as const,
+        detail: { recordId: "deferred-hook-1", toolName: "Bash", command: matchingHookCommandB },
+      },
+    ]) {
+      let releaseHook: (() => void) | null = null;
+      let blockNextHook = false;
+      const rig = makeDirectRig({
+        harness: "claude",
+        label: "Claude Code",
+        initialScreen: CLAUDE_BASH_CUTOFF,
+        hookDetailSource: {
+          readPendingCommand: async () => {
+            if (!blockNextHook) return { status: "none", hooksInstalled: false };
+            blockNextHook = false;
+            return new Promise((resolve) => {
+              releaseHook = () => resolve(lookupResult);
+            });
+          },
+        },
+      });
+
+      const [cardA] = (await rig.snap()).pending as PendingApproval[];
+
+      // Start a deferred cut-off poll for screen B that suspends on the hook lookup.
+      rig.setScreen(screenB);
+      blockNextHook = true;
+      const inflightPoll = rig.snap();
+      await vi.waitFor(() => {
+        expect(releaseHook).not.toBeNull();
+      });
+
+      // While the poll awaits the hook lookup, screen A is denied and resolved.
+      rig.setScreen(CLAUDE_BASH_CUTOFF);
+      expect(await rig.resolve(cardA.id, "deny")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied" },
+      });
+
+      // Finish the suspended poll: it must return the current snapshot (empty pending), NOT emit B or clear lastResolvedKey.
+      releaseHook!();
+      const racedSnap = await inflightPoll;
+      expect(racedSnap.pending).toEqual([]);
+      expect(racedSnap.outcomes.some((o) => o.id === cardA.id && o.outcome === "denied")).toBe(true);
+
+      // lastResolvedKey for A must still be intact so polling A again does not resurrect A.
+      rig.setScreen(CLAUDE_BASH_CUTOFF);
+      expect((await rig.snap()).pending).toEqual([]);
+    }
+  });
+
+  it("does not resurrect a denied card or emit a ghost upgrade if Deny resolves during the late-hook lookup (#565)", async () => {
+    const parsedA = parseDialog(CLAUDE_BASH_CUTOFF, "Claude Code", "claude");
+    const matchingHookCommand = `echo line-000 >> out.txt\n${parsedA.commandCandidate!.visibleLines.join("\n")}`;
+
+    for (const lookupResult of [
+      { status: "none" as const, hooksInstalled: false },
+      {
+        status: "matched" as const,
+        detail: { recordId: "late-hook-1", toolName: "Bash", command: matchingHookCommand },
+      },
+    ]) {
+      let releaseHook: (() => void) | null = null;
+      let blockNextHook = false;
+      const rig = makeDirectRig({
+        harness: "claude",
+        label: "Claude Code",
+        initialScreen: CLAUDE_BASH_CUTOFF,
+        hookDetailSource: {
+          readPendingCommand: async () => {
+            if (!blockNextHook) return { status: "none", hooksInstalled: false };
+            blockNextHook = false;
+            return new Promise((resolve) => {
+              releaseHook = () => resolve(lookupResult);
+            });
+          },
+        },
+      });
+
+      const [cardA] = (await rig.snap()).pending as PendingApproval[];
+
+      // Same cut-off dialog triggers the late-hook upgrade check and suspends on readPendingCommand.
+      blockNextHook = true;
+      const inflightPoll = rig.snap();
+      await vi.waitFor(() => {
+        expect(releaseHook).not.toBeNull();
+      });
+
+      // Deny resolves card A while the late-hook lookup is still awaiting.
+      expect(await rig.resolve(cardA.id, "deny")).toMatchObject({
+        type: "resolved",
+        outcome: { outcome: "denied" },
+      });
+
+      releaseHook!();
+      const racedSnap = await inflightPoll;
+      expect(racedSnap.pending).toEqual([]);
+      expect(racedSnap.outcomes.some((o) => o.id === cardA.id && o.outcome === "denied")).toBe(true);
+
+      // lastResolvedKey for A must still suppress ghost re-emission on the next poll.
+      expect((await rig.snap()).pending).toEqual([]);
+    }
+  });
+
+  it("returns current snapshot if Deny resolves during initial screen read or non-cutoff hook lookup (#565)", async () => {
+    // 1. Race across initial readVisibleScreen: poll captures shifted frame B while Deny resolves A.
+    let releaseRead: ((text: string) => void) | null = null;
+    const screenB = clipTop(CLAUDE_BASH_CUTOFF, 4);
+    const readRig = makeDirectRig({
+      harness: "claude",
+      label: "Claude Code",
+      initialScreen: CLAUDE_BASH_CUTOFF,
+    });
+    const [cardA1] = (await readRig.snap()).pending as PendingApproval[];
+
+    let interceptOnce = true;
+    readRig.setReadInterceptor(() => {
+      if (!interceptOnce) return Promise.resolve(null);
+      interceptOnce = false;
+      return new Promise<string>((resolve) => {
+        releaseRead = resolve;
+      });
+    });
+    const racedReadPoll = readRig.snap();
+    await vi.waitFor(() => {
+      expect(releaseRead).not.toBeNull();
+    });
+    expect(await readRig.resolve(cardA1.id, "deny")).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "denied" },
+    });
+    releaseRead!(screenB);
+    const readSnap = await racedReadPoll;
+    expect(readSnap.pending).toEqual([]);
+    expect(readSnap.outcomes.some((o) => o.id === cardA1.id && o.outcome === "denied")).toBe(true);
+    // lastResolvedKey for A1 must remain intact.
+    expect((await readRig.snap()).pending).toEqual([]);
+
+    // 2. Race across non-cutoff replacement hook lookup (cut-off A -> full Bash dialog).
+    let releaseHook: (() => void) | null = null;
+    let blockNextHook = false;
+    const hookRig = makeDirectRig({
+      harness: "claude",
+      label: "Claude Code",
+      initialScreen: CLAUDE_BASH_CUTOFF,
+      hookDetailSource: {
+        readPendingCommand: async () => {
+          if (!blockNextHook) return { status: "none", hooksInstalled: false };
+          blockNextHook = false;
+          return new Promise((resolve) => {
+            releaseHook = () => resolve({ status: "none", hooksInstalled: false });
+          });
+        },
+      },
+    });
+    const [cardA2] = (await hookRig.snap()).pending as PendingApproval[];
+    hookRig.setScreen(CLAUDE_BASH_FULL);
+    blockNextHook = true;
+    const racedHookPoll = hookRig.snap();
+    await vi.waitFor(() => {
+      expect(releaseHook).not.toBeNull();
+    });
+    hookRig.setScreen(CLAUDE_BASH_CUTOFF);
+    expect(await hookRig.resolve(cardA2.id, "deny")).toMatchObject({
+      type: "resolved",
+      outcome: { outcome: "denied" },
+    });
+    releaseHook!();
+    const hookSnap = await racedHookPoll;
+    expect(hookSnap.pending).toEqual([]);
+    expect(hookSnap.outcomes.some((o) => o.id === cardA2.id && o.outcome === "denied")).toBe(true);
+    expect((await hookRig.snap()).pending).toEqual([]);
   });
 });
