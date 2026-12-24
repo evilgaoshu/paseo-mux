@@ -3582,7 +3582,7 @@ describe("scrolled composer end-to-end delivery guards (#583)", () => {
   });
 
   it("refuses scrolled post-paste verification (written_not_submitted, zero Enter) when NO_COLOR unstyled single-line text preceded paste", async () => {
-    // Plain unstyled single-line box -> parseInputBox returns { kind: "unknown", boxRecognised: true } -> preBoxVerifiedEmpty=false!
+    // Plain unstyled single-line box -> parseInputBox returns { kind: "unknown", boxRecognised: true } -> what the box held is unknown
     const noColorUnstyledPre = ["Claude Code v2.1", "", RULE80, "❯ DRAFT_PREFIX", RULE80, "  ⏸ manual mode on"].join("\n");
     let readCount = 0;
     const calls: string[] = [];
@@ -3616,7 +3616,7 @@ describe("scrolled composer end-to-end delivery guards (#583)", () => {
     const cleanAttachPre = ["Claude Code v2.1", "", RULE80, "❯ [Image #1]", RULE80, "  ⏸ manual mode on"].join("\n");
     const dirtyAttachPre = ["Claude Code v2.1", "", RULE80, "❯ olddraft [Image #1]", RULE80, "  ⏸ manual mode on"].join("\n");
 
-    // 1. Clean `[Image #1]` pre-send -> preBoxVerifiedEmpty=true -> scrolled paste submits
+    // 1. Clean `[Image #1]` pre-send is known -> scrolled paste submits
     let readCount = 0;
     let submitted = false;
     const okRes = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {
@@ -3645,7 +3645,7 @@ describe("scrolled composer end-to-end delivery guards (#583)", () => {
     });
     expect(okRes).toEqual({ type: "accepted" });
 
-    // 2. Dirty `olddraft [Image #1]` pre-send -> preBoxVerifiedEmpty=false -> written_not_submitted, zero Enter
+    // 2. Dirty `olddraft [Image #1]` pre-send is not ours -> written_not_submitted, zero Enter
     let dirtyReadCount = 0;
     const dirtyCalls: string[] = [];
     const badRes = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {

@@ -449,7 +449,7 @@ export function createTuiPromptSupport(
       }
 
       let shouldRunSplitVerify = false;
-      let preBoxVerifiedEmpty = false;
+      let preBoxText: string | undefined;
 
       if (hasAttachments) {
         // Images were already pasted after `checkPromptInput` ran. Without split verification (or on steer),
@@ -500,11 +500,14 @@ export function createTuiPromptSupport(
           // Only enter (b) when the input box is recognisable (`empty` or `draft` with image chips);
           // if `unknown`, fall through to `agent.prompt` instead of guaranteed-failing `verifyPastedInput`.
           shouldRunSplitVerify = preParsed.kind === "empty" || preParsed.kind === "draft";
-          preBoxVerifiedEmpty =
-            preParsed.kind === "empty" ||
-            (preParsed.kind === "draft" &&
-              !preParsed.scrolled &&
-              isOnlyAttachmentPrefix(preParsed.text, ctx.expectedAttachmentPaths));
+          if (preParsed.kind === "empty") preBoxText = "";
+          else if (
+            preParsed.kind === "draft" &&
+            !preParsed.scrolled &&
+            isOnlyAttachmentPrefix(preParsed.text, ctx.expectedAttachmentPaths)
+          ) {
+            preBoxText = preParsed.text;
+          }
         }
       } else {
         // (a) Pre-send draft / mode / popup check across all backends (with ANSI attributes preserved
@@ -597,7 +600,7 @@ export function createTuiPromptSupport(
         // the box chrome was recognised with unstyled single-line text (e.g. NO_COLOR): a placeholder is
         // replaced by the pasted text and passes verification, whereas a real leftover draft concatenates
         // and is caught by post-paste mismatch without sending Enter.
-        preBoxVerifiedEmpty = preParsed.kind === "empty";
+        if (preParsed.kind === "empty") preBoxText = "";
         shouldRunSplitVerify =
           usesSplitVerify &&
           (preParsed.kind === "empty" || (preParsed.kind === "unknown" && preParsed.boxRecognised === true));
@@ -717,7 +720,7 @@ export function createTuiPromptSupport(
           const check = verifyPastedInput(options.harness, postScreen, text, {
             allowLeadingAttachments: hasAttachments,
             ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-            preBoxVerifiedEmpty,
+            ...(preBoxText !== undefined ? { preBoxText } : {}),
           });
           if (!check.ok) {
             log.warn("post_paste_verify_failed", {
@@ -809,7 +812,7 @@ export function createTuiPromptSupport(
           text,
           hasAttachments,
           ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-          preBoxVerifiedEmpty,
+          ...(preBoxText !== undefined ? { preBoxText } : {}),
           drawnCursor: options.drawnCursor,
           detectPanelMarker: options.detectPanelMarker,
           request: ctx.request,

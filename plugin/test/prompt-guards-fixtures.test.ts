@@ -287,7 +287,7 @@ describe("issue #86 questions on real Claude Code screens", () => {
 });
 
 describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures", () => {
-  it("verifies real Claude scrolled inline (~700 chars) and 24 KiB UTF-8 fixtures strictly with preBoxVerifiedEmpty", () => {
+  it("verifies real Claude scrolled inline (~700 chars) and 24 KiB UTF-8 fixtures strictly", () => {
     const inlineFixture = load("claude", "input-scrolled-inline");
     expect(parseInputBox("claude", inlineFixture.screen)).toMatchObject({
       kind: "draft",
@@ -298,7 +298,7 @@ describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures"
       reason: "mismatch",
     });
     expect(
-      verifyPastedInput("claude", inlineFixture.plain, SCROLLED_SINGLE_LINE_TEXT, { preBoxVerifiedEmpty: true }),
+      verifyPastedInput("claude", inlineFixture.plain, SCROLLED_SINGLE_LINE_TEXT, { preBoxText: "" }),
     ).toEqual({ ok: true });
 
     const utf8Fixture = load("claude", "input-scrolled-24k");
@@ -311,11 +311,17 @@ describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures"
       reason: "mismatch",
     });
     expect(
-      verifyPastedInput("claude", utf8Fixture.plain, LONG_SINGLE_LINE_UTF8_TEXT, { preBoxVerifiedEmpty: true }),
+      verifyPastedInput("claude", utf8Fixture.plain, LONG_SINGLE_LINE_UTF8_TEXT, { preBoxText: "" }),
     ).toEqual({ ok: true });
+    // Even in 24 KiB, one hidden row more or less than the text needs means the box holds something else.
+    for (const hidden of ["206", "208"]) {
+      const screen = utf8Fixture.plain.replace("↑ 207 more", `↑ ${hidden} more`);
+      expect(screen).not.toBe(utf8Fixture.plain);
+      expect(verifyPastedInput("claude", screen, LONG_SINGLE_LINE_UTF8_TEXT, { preBoxText: "" }).ok).toBe(false);
+    }
   });
 
-  it("verifies real Codex scrolled inline (~843 chars, right-edge ↑) fixture strictly with preBoxVerifiedEmpty", () => {
+  it("recognises the real Codex scrolled inline fixture (~843 chars, right-edge ↑) but never confirms it", () => {
     const fixture = load("codex", "input-scrolled-inline");
     const parsed = parseInputBox("codex", fixture.screen);
     expect(parsed).toMatchObject({
@@ -329,9 +335,11 @@ describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures"
       ok: false,
       reason: "mismatch",
     });
-    expect(
-      verifyPastedInput("codex", fixture.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxVerifiedEmpty: true }),
-    ).toEqual({ ok: true });
+    // Codex does not say how many rows are hidden above, so text typed before ours would go unnoticed.
+    expect(verifyPastedInput("codex", fixture.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxText: "" })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
   });
 
   it("verifies real Antigravity scrolled inline (`> ↑ N more lines`) and collapsed paste-badge (`[Pasted text #1 N chars]`) fixtures", () => {
@@ -345,7 +353,7 @@ describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures"
       reason: "mismatch",
     });
     expect(
-      verifyPastedInput("agy", scrolled.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxVerifiedEmpty: true }),
+      verifyPastedInput("agy", scrolled.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxText: "" }),
     ).toEqual({ ok: true });
 
     const badge = load("agy", "paste-badge-ansi");

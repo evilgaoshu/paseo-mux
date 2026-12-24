@@ -90,7 +90,7 @@ export interface ExpectedVerifyPastedSpec {
   ok: boolean;
   reason?: PastedInputFailureReason;
   stripAnsi: boolean;
-  preBoxVerifiedEmpty?: boolean;
+  preBoxText?: string;
 }
 
 export interface StaticScenarioEvalSpec {
@@ -410,7 +410,7 @@ export function evaluateStaticFixture(params: {
         spec.agent,
         targetScreen,
         spec.expectedVerifyPasted.text,
-        spec.expectedVerifyPasted.preBoxVerifiedEmpty ? { preBoxVerifiedEmpty: true } : undefined,
+        spec.expectedVerifyPasted.preBoxText !== undefined ? { preBoxText: spec.expectedVerifyPasted.preBoxText } : undefined,
       );
       if (check.ok !== spec.expectedVerifyPasted.ok) {
         failures.push(

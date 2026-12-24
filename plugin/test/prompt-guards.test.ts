@@ -3017,7 +3017,7 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
       text: "",
       scrolled: { topScrolled: true, topHiddenLines: 4, bottomScrolled: false, ruleWidth: 80 },
     });
-    expect(verifyPastedInput("claude", blankVisibleScrolled, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", blankVisibleScrolled, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
@@ -3060,8 +3060,20 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
       expect(parsedCodex.text.startsWith("segment_04_abcdefghijklmnopqrstuvwxyz_0123456789\n")).toBe(true);
       expect(parsedCodex.text).not.toContain("↑");
     }
-    expect(verifyPastedInput("codex", codexScrolledScreen, ASCII_850, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    // No hidden row count: never confirmed, whatever the box held before.
+    expect(verifyPastedInput("codex", codexScrolledScreen, ASCII_850, { preBoxText: "" })).toEqual({ ok: false, reason: "mismatch" });
     expect(verifyPastedInput("codex", codexScrolledScreen, ASCII_850)).toEqual({ ok: false, reason: "mismatch" });
+
+    // A draft scrolled so that only blank rows show is a draft, not an empty box to paste into (also with ANSI styles).
+    const dim = (text: string) => `\x1b[2m${text}\x1b[0m`;
+    for (const style of [(text: string) => text, dim]) {
+      const blankCodex = [RULE80, `›${" ".repeat(78)}${style("↑")}`, "  ", "  ", "  ", RULE80, "  GPT-6 default · /work"].join("\n");
+      expect(parseInputBox("codex", blankCodex)).toMatchObject({ kind: "draft", scrolled: { topScrolled: true } });
+      const blankAgyTop = [RULE80, `> ${style("↑ 3 more lines")}`, "  ", "  ", RULE80, "  auto · Gemini Neon · high"].join("\n");
+      expect(parseInputBox("agy", blankAgyTop)).toMatchObject({ kind: "draft", scrolled: { topHiddenLines: 3 } });
+      const blankAgyBottom = [RULE80, "> ", "  ", `  ${style("↓ 3 more lines")}`, RULE80, "  auto · Gemini Neon · high"].join("\n");
+      expect(parseInputBox("agy", blankAgyBottom)).toMatchObject({ kind: "draft", scrolled: { bottomHiddenLines: 3 } });
+    }
 
     // Negative case: literal user `↑` inside a non-scrolled multi-line prompt (not at col 80) is NEVER stripped!
     const literalUpCodex = [
@@ -3092,7 +3104,7 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
       kind: "draft",
       scrolled: { topScrolled: true, topHiddenLines: 5, bottomScrolled: false, ruleWidth: 80 },
     });
-    expect(verifyPastedInput("agy", agyScrolledScreen, ASCII_850, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", agyScrolledScreen, ASCII_850, { preBoxText: "" })).toEqual({ ok: true });
     expect(verifyPastedInput("agy", agyScrolledScreen, ASCII_850)).toEqual({ ok: false, reason: "mismatch" });
 
     // Agy collapsed paste badge (`[Pasted text #1 N chars]`) with exact char-count verification
@@ -3122,47 +3134,47 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
   it("enforces every scrolled-tail verification safety invariant (accept & refuse matrix, including 120x40 tall composer)", () => {
     const validScreen = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE);
 
-    // 1. Accepts with positive preBoxVerifiedEmpty proof
-    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    // 1. Accepts when the box was empty before the paste
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxText: "" })).toEqual({ ok: true });
 
-    // 2. Refuses when preBoxVerifiedEmpty is omitted or false (e.g. NO_COLOR unstyled single-line box)
+    // 2. Refuses when what the box held is unknown (e.g. NO_COLOR unstyled single-line box)
     expect(verifyPastedInput("claude", validScreen, ASCII_700)).toEqual({ ok: false, reason: "mismatch" });
-    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxVerifiedEmpty: false })).toEqual({
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, {})).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
     // 3. Refuses mid-scroll (`↓ M more` present -> not bottom-anchored)
     const midScreen = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE, bottomOverflow(1));
-    expect(verifyPastedInput("claude", midScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", midScreen, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
     // 4. Refuses partial / truncated paste (`↑ N more` below minimum hidden rows)
     const truncatedCountScreen = claudeScrolled(topOverflow(2), ASCII_700_VISIBLE);
-    expect(verifyPastedInput("claude", truncatedCountScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", truncatedCountScreen, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
     // 5. Refuses inflated `↑ N more` (e.g. large race-window draft pushed off top)
     const inflatedCountScreen = claudeScrolled(topOverflow(25), ASCII_700_VISIBLE);
-    expect(verifyPastedInput("claude", inflatedCountScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", inflatedCountScreen, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
     // 6. Refuses short prompt with empty hiddenPrefix (visible lines consume entire expectedText)
     const shortText = ASCII_700_VISIBLE.map((l) => l.trim()).join(" ");
-    expect(verifyPastedInput("claude", validScreen, shortText, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", validScreen, shortText, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
     // 7. Refuses tiny viewport (< 3 visible lines)
     const twoLineScreen = claudeScrolled(topOverflow(12), ASCII_700_VISIBLE.slice(-2));
-    expect(verifyPastedInput("claude", twoLineScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", twoLineScreen, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
@@ -3172,7 +3184,7 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
       ...ASCII_700_VISIBLE.slice(0, -1),
       "  seg14_abcdefghijklmnopqrstuvwxyz_0123456789_abcd _END701",
     ]);
-    expect(verifyPastedInput("claude", tamperedTail, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", tamperedTail, ASCII_700, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
@@ -3187,21 +3199,73 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
     }
     cjkTail15.push(`  ${visibleSlice.slice(14 * 58)}`);
     const tall120x40 = claudeScrolled(topOverflow(125, 120), cjkTail15, RULE120);
-    expect(verifyPastedInput("claude", tall120x40, utf824k, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
-    expect(verifyPastedInput("claude", claudeScrolled(topOverflow(60, 120), cjkTail15, RULE120), utf824k, { preBoxVerifiedEmpty: true })).toEqual({
+    expect(verifyPastedInput("claude", tall120x40, utf824k, { preBoxText: "" })).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", claudeScrolled(topOverflow(60, 120), cjkTail15, RULE120), utf824k, { preBoxText: "" })).toEqual({
       ok: false,
       reason: "mismatch",
     });
 
-    // 10. Multi-row whitespace runs inside hiddenPrefix must not invert [minRows, maxRows]
-    const internalSpacesPrompt = `prefix${" ".repeat(300)}middle ${ASCII_700_VISIBLE.map((l) => l.trim()).join(" ")}`;
-    const trailingSpacesPrompt = `prefix${" ".repeat(300)}${ASCII_700_VISIBLE.map((l) => l.trim()).join(" ")}`;
-    const wideSpacesScreen = claudeScrolled(topOverflow(5), ASCII_700_VISIBLE);
-    expect(verifyPastedInput("claude", wideSpacesScreen, internalSpacesPrompt, { preBoxVerifiedEmpty: true })).toEqual({
-      ok: true,
-    });
-    expect(verifyPastedInput("claude", wideSpacesScreen, trailingSpacesPrompt, { preBoxVerifiedEmpty: true })).toEqual({
-      ok: true,
-    });
+    // 10. Images pasted before are part of the expected text; anything else in front is not.
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxText: "[Image #1]" })).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxText: `[Image #1] ${"x".repeat(80)}` }).ok).toBe(false);
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxText: "two\nrows" }).ok).toBe(false);
+  });
+
+  // Rows as real Claude Code 2.1.353 drew them at 80x24 (pasted, never submitted).
+  it.each([
+    [
+      "sentences without spaces",
+      "请检查这个函数在并发情况下是否会丢失消息，如果会，请给出修复方案，并说明为什么之前的测试没有发现。 ".repeat(20).slice(0, 760),
+      14,
+      [
+        "给出修复方案，并说明为什么之前的测试没有发现。 请检查这个函数在并发情况下是",
+        "否会丢失消息，如果会，请给出修复方案，并说明为什么之前的测试没有发现。",
+        "请检查这个函数在并发情况下是否会丢失消息，如果会，请给出修复方案，并说明为什",
+        "么之前的测试没有发现。 请检查这个函数在并发情况下是否会丢失消息，如果会，请",
+        "给出修复方案，并说明为什么之前的测试没有发现。 请检查这个函数在并发情况下是",
+        "否会丢失消息，如果会，请给出修复方案，并说明为什么之前的测试没有发现。",
+        "请检查这个函数在并发",
+      ],
+    ],
+    [
+      "long paths",
+      `see /very/long/path/${"directory-name/".repeat(9)}file.ts and then `.repeat(6).slice(0, 760),
+      4,
+      [
+        "ry-name/directory-name/file.ts and then see /very/long/path/directory-name/d",
+        "irectory-name/directory-name/directory-name/directory-name/directory-name/di",
+        "rectory-name/directory-name/directory-name/file.ts and then see /very/long/p",
+        "ath/directory-name/directory-name/directory-name/directory-name/directory-na",
+        "me/directory-name/directory-name/directory-name/directory-name/file.ts and",
+        "then see",
+        "/very/long/path/directory-name/directory-name/directory-name/directo",
+      ],
+    ],
+    [
+      "emoji (tmux drops the skin tone)",
+      Array.from({ length: 9 }, () => "Deploy ✅ done 🟢 stars ⭐ and family 👩\u200d💻 heart ❤️ flag 🇨🇳 thumbs 👍🏽 ok").join(" "),
+      2,
+      Array.from({ length: 7 }, () => "Deploy ✅ done 🟢 stars ⭐ and family 👩\u200d💻 heart ❤️ flag 🇨🇳 thumbs 👍 ok"),
+    ],
+    [
+      "a long run of spaces",
+      `prefix${" ".repeat(300)}middle ${Array.from({ length: 56 }, (_, i) => `word${String(i).padStart(3, "0")}`).join(" ")}`,
+      4,
+      [
+        "middle word000 word001 word002 word003 word004 word005 word006 word007",
+        "word008 word009 word010 word011 word012 word013 word014 word015 word016",
+        "word017 word018 word019 word020 word021 word022 word023 word024 word025",
+        "word026 word027 word028 word029 word030 word031 word032 word033 word034",
+        "word035 word036 word037 word038 word039 word040 word041 word042 word043",
+        "word044 word045 word046 word047 word048 word049 word050 word051 word052",
+        "word053 word054 word055",
+      ],
+    ],
+  ])("matches %s row by row, with the exact number of hidden rows", (_name, text, hidden, rows) => {
+    const body = rows.map((row) => `  ${row}`);
+    const verify = (n: number, lines = body) => verifyPastedInput("claude", claudeScrolled(topOverflow(n), lines), text, { preBoxText: "" }).ok;
+    expect(verify(hidden)).toBe(true);
+    expect(verify(hidden + 1)).toBe(false);
+    expect(verify(hidden, [...body.slice(0, -1), `${body.at(-1)}x`])).toBe(false);
   });
 });

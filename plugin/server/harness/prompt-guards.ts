@@ -59,11 +59,10 @@ export interface VerifyPastedInputOptions {
   /** Exact attachment file paths pasted before follow-up text; strictly allowlisted in leading prefixes. */
   expectedAttachmentPaths?: readonly string[];
   /**
-   * True ONLY when the pre-paste screen was positively proven to have no pre-existing user draft
-   * (either `empty`, or on the attachments path a non-scrolled box holding solely the expected attachment prefix).
-   * Required before accepting a scrolled composer tail; omitted/false fails closed.
+   * What the input box held right before the paste: `""` when it was empty, or only the chips of images pasted before.
+   * Omitted when that is not known. Required to accept a composer that has scrolled.
    */
-  preBoxVerifiedEmpty?: boolean;
+  preBoxText?: string;
 }
 
 export type LexicalHazard =

@@ -25,7 +25,7 @@ const AGY_TOP_SCROLL_LINE_RE = /^↑\s*(\d+)\s+more\s+lines?$/;
 const AGY_BOTTOM_SCROLL_LINE_RE = /^↓\s*(\d+)\s+more\s+lines?$/;
 
 const MIN_SCROLLED_VISIBLE_LINES = 3;
-const DEFAULT_ATTACHMENT_EXTRA_ROWS = 4;
+const MIN_COMPOSER_COLS = 8;
 const COMBINING_OR_ZERO_WIDTH_RE = /\p{Mn}|\p{Me}|\p{Cf}/u;
 
 const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
@@ -44,84 +44,66 @@ export function charDisplayWidth(ch: string): number {
   return 1;
 }
 
-export function stringDisplayWidth(text: string): number {
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+/** Drawn two columns wide as a whole, however many code points it has (`✅`, `👩‍💻`, `❤️`). */
+const EMOJI_GRAPHEME_RE = /\p{Emoji_Presentation}|\ufe0f/u;
+
+function graphemeWidth(grapheme: string): number {
+  if (grapheme.length === 1) return charDisplayWidth(grapheme);
+  if (EMOJI_GRAPHEME_RE.test(grapheme)) return 2;
   let width = 0;
-  for (const ch of text) width += charDisplayWidth(ch);
+  for (const ch of grapheme) width += charDisplayWidth(ch);
   return width;
 }
 
-function estimateCharWrapRows(text: string, maxCols: number): number {
-  const width = Math.max(8, maxCols);
-  let rows = 0;
-  for (const para of text.split("\n")) {
-    rows += Math.max(1, Math.ceil(stringDisplayWidth(para) / width));
-  }
-  return rows;
+export function stringDisplayWidth(text: string): number {
+  let width = 0;
+  for (const { segment } of graphemes.segment(text)) width += graphemeWidth(segment);
+  return width;
 }
 
-function wrapLongToken(token: string, maxCols: number): { rows: number; col: number } {
-  let rows = 0;
-  let col = 0;
-  for (const ch of token) {
-    const w = charDisplayWidth(ch);
-    if (w === 0) continue;
-    if (col > 0 && col + w > maxCols) {
-      rows += 1;
-      col = w;
-    } else {
-      col += w;
-    }
-  }
-  return { rows, col };
+type WrapWord = { readonly space: boolean; readonly width: number; readonly cells: ReadonlyArray<readonly [string, number]> };
+
+function splitWrapWords(line: string): WrapWord[] {
+  return (line.match(/\s+|\S+/g) ?? []).map((part) => {
+    const cells = Array.from(graphemes.segment(part), ({ segment }) => [segment, graphemeWidth(segment)] as const);
+    return { space: /^\s/.test(part), width: cells.reduce((sum, [, w]) => sum + w, 0), cells };
+  });
 }
 
-function estimateWordWrapRows(text: string, minCols: number): number {
-  const width = Math.max(8, minCols);
-  let totalRows = 0;
-  for (const para of text.split("\n")) {
-    if (para.length === 0) {
-      totalRows += 1;
-      continue;
-    }
-    let rows = 1;
+/**
+ * Word-wrap `paragraphs` to `cols` columns. A word longer than a row starts on a row of its own or, with `fillRow`, on
+ * the current row unless that takes an extra row (Claude Code). TUIs differ in this.
+ */
+function wrapRows(paragraphs: readonly WrapWord[][], cols: number, fillRow: boolean): string[] {
+  const rows: string[] = [];
+  for (const words of paragraphs) {
+    let row = "";
     let col = 0;
-    for (const part of para.match(/\S+|\s+/g) ?? []) {
-      const pw = stringDisplayWidth(part);
-      if (/^\s+$/.test(part)) {
-        const total = col + pw;
-        if (total <= width) {
-          col = total;
-        } else {
-          rows += Math.ceil(total / width) - 1;
-          col = pw === 1 ? 0 : total % width || width;
-        }
-        continue;
+    const newRow = () => {
+      rows.push(row);
+      row = "";
+      col = 0;
+    };
+    for (const word of words) {
+      if (!word.space && col > 0 && col + word.width > cols) {
+        const breaksHere = 1 + Math.floor((word.width - (cols - col) - 1) / cols);
+        const breaksOnNewRow = Math.floor((word.width - 1) / cols);
+        if (word.width <= cols || !fillRow || breaksOnNewRow < breaksHere) newRow();
       }
-      if (col > 0 && col + pw <= width) {
-        col += pw;
-      } else if (pw <= width) {
-        if (col > 0) rows += 1;
-        col = pw;
-      } else {
-        if (col > 0) rows += 1;
-        const wrapped = wrapLongToken(part, width);
-        rows += wrapped.rows;
-        col = wrapped.col;
+      for (const [text, width] of word.cells) {
+        if (col + width > cols) {
+          newRow();
+          // The space at which a row breaks is not drawn on the next one.
+          if (word.space) continue;
+        }
+        row += text;
+        col += width;
       }
     }
-    totalRows += rows;
+    rows.push(row);
   }
-  return totalRows;
-}
-
-function estimateAttachmentExtraRows(expectedAttachmentPaths: readonly string[] | undefined, minCols: number): number {
-  if (!expectedAttachmentPaths?.length) return DEFAULT_ATTACHMENT_EXTRA_ROWS;
-  let rows = 0;
-  for (const rawPath of expectedAttachmentPaths) {
-    const trimmed = rawPath.trim();
-    if (trimmed) rows += estimateWordWrapRows(`"${trimmed}"`, minCols) + 1;
-  }
-  return Math.max(DEFAULT_ATTACHMENT_EXTRA_ROWS, rows);
+  return rows.map(normalizeComparisonText);
 }
 
 interface RuleCandidate {
@@ -274,14 +256,16 @@ export function detectAgyScrolledComposer(
   const nonEmptySubsequent = prompt.subsequentLines.filter((l) => l.length > 0);
   const topMatch = prompt.firstLineText.trim().match(AGY_TOP_SCROLL_LINE_RE);
   const topHiddenLines = topMatch ? Number.parseInt(topMatch[1]!, 10) : undefined;
-  const topScrolled = topHiddenLines !== undefined && topHiddenLines > 0 && nonEmptySubsequent.length >= 1;
+  // The visible rows may all be blank; that is still a draft, never an empty box.
+  const hasRows = nonEmptySubsequent.length >= 1 || prompt.subsequentLines.length >= 2;
+  const topScrolled = topHiddenLines !== undefined && topHiddenLines > 0 && hasRows;
 
   const bottomMatch = nonEmptySubsequent.at(-1)?.match(AGY_BOTTOM_SCROLL_LINE_RE);
   const bottomHiddenLines = bottomMatch ? Number.parseInt(bottomMatch[1]!, 10) : undefined;
   const bottomScrolled =
     bottomHiddenLines !== undefined &&
     bottomHiddenLines > 0 &&
-    (topScrolled ? nonEmptySubsequent.length >= 2 : prompt.firstLineText.trim().length > 0 || nonEmptySubsequent.length >= 2);
+    (topScrolled || prompt.firstLineText.trim().length > 0 || prompt.subsequentLines.length >= 2);
   if (!topScrolled && !bottomScrolled) return null;
 
   const ruleWidth = Math.max(
@@ -294,8 +278,6 @@ export function detectAgyScrolledComposer(
   if (!topScrolled && prompt.firstLineText.trim().length > 0) bodyLines.push(prompt.firstLineText.trim());
   const endSub = bottomScrolled ? nonEmptySubsequent.length - 1 : nonEmptySubsequent.length;
   for (let i = 0; i < endSub; i++) bodyLines.push(nonEmptySubsequent[i]!);
-  if (bodyLines.length === 0) return null;
-
   return {
     scrolled: {
       topScrolled,
@@ -308,48 +290,30 @@ export function detectAgyScrolledComposer(
   };
 }
 
-/** Match visible scrolled lines as a strict O(N) wrapped-segment suffix of `expectedText`, returning `hiddenPrefix`. */
-function matchScrolledTailSuffix(visibleLines: readonly string[], expectedText: string): string | null {
-  const rawExpected = expectedText.replace(/\r\n?/g, "\n");
-  let pos = rawExpected.length;
-  while (pos > 0 && /\s/.test(rawExpected[pos - 1]!)) pos--;
-  if (pos === 0) return null;
+/** How many columns narrower than its frame a composer's text can be (prompt glyph, padding, cursor column). */
+const MAX_COMPOSER_INSET = 6;
 
-  for (let i = visibleLines.length - 1; i >= 0; i--) {
-    const seg = normalizeComparisonText(visibleLines[i]!);
-    if (seg.length === 0) return null;
-    if (i < visibleLines.length - 1) {
-      while (pos > 0 && /\s/.test(rawExpected[pos - 1]!)) pos--;
-    }
-    let segIdx = seg.length;
-    while (segIdx > 0) {
-      if (pos <= 0) return null;
-      const targetChar = seg[segIdx - 1]!;
-      if (targetChar === " ") {
-        if (!/[ \t]/.test(rawExpected[pos - 1]!)) return null;
-        while (pos > 0 && /[ \t]/.test(rawExpected[pos - 1]!)) pos--;
-      } else {
-        if (rawExpected[pos - 1] !== targetChar) return null;
-        pos--;
-      }
-      segIdx--;
-    }
-  }
+/** Claude Code draws composed characters (NFC), and tmux leaves out the skin tone of an emoji. */
+const toDrawnForm = (text: string): string => text.normalize("NFC").replace(/\p{Emoji_Modifier}/gu, "");
 
-  // Strip the single wrap separator (one `\n`, or one horizontal space/tab) before the first visible line.
-  if (pos > 0 && (rawExpected[pos - 1] === "\n" || rawExpected[pos - 1] === " " || rawExpected[pos - 1] === "\t")) {
-    pos--;
+/** Whether the last non-empty `rows` are exactly `visible`, with `hidden` rows before them. */
+function endsWithVisibleRows(rows: readonly string[], visible: readonly string[], hidden: number): boolean {
+  let i = rows.length;
+  for (let v = visible.length - 1; v >= 0; v--) {
+    do i--;
+    while (i >= 0 && rows[i] === "");
+    if (i < 0 || rows[i] !== visible[v]) return false;
   }
-  return rawExpected.slice(0, pos);
+  if (hidden === i) return true;
+  // Empty rows at the top of the viewport are not part of `visible`.
+  return hidden < i && rows.slice(hidden, i).every((row) => row === "");
 }
 
 /**
- * Verify a scrolled composer's visible tail against `expectedText` (fail-closed on any violation):
- * 1. Positive pre-paste empty-box proof (`options?.preBoxVerifiedEmpty === true`).
- * 2. Bottom-anchored only (`topScrolled === true && bottomScrolled === false`).
- * 3. Visible viewport sanity (`>= 3` visible lines).
- * 4. Strict exact wrapped-segment suffix match leaving a non-empty `hiddenPrefix`.
- * 5. Display-width-aware hidden-row bounds whenever `topHiddenLines` is reported.
+ * Whether a scrolled composer holds exactly what was in it before the paste plus `expectedText`. Only its last rows are
+ * visible, so the text is wrapped again: at some width both every visible row and the number of hidden rows must match.
+ * Refused when the earlier content is unknown, when rows are hidden below, and when the TUI does not say how many rows
+ * are hidden (Codex): then nothing tells our text from our text plus something typed before it.
  */
 export function verifyScrolledComposerMatch(
   visibleText: string,
@@ -357,27 +321,23 @@ export function verifyScrolledComposerMatch(
   scrolled: ScrolledComposerInfo,
   options?: VerifyPastedInputOptions,
 ): boolean {
-  if (options?.preBoxVerifiedEmpty !== true) return false;
-  if (!scrolled.topScrolled || scrolled.bottomScrolled) return false;
+  const before = options?.preBoxText;
+  if (before === undefined || before.includes("\n")) return false;
+  if (!scrolled.topScrolled || scrolled.bottomScrolled || !scrolled.topHiddenLines) return false;
 
-  const visibleLines = visibleText.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
-  if (visibleLines.length < MIN_SCROLLED_VISIBLE_LINES) return false;
+  const visible = toDrawnForm(visibleText).split("\n").map(normalizeComparisonText).filter((line) => line.length > 0);
+  if (visible.length < MIN_SCROLLED_VISIBLE_LINES) return false;
 
-  const hiddenPrefix = matchScrolledTailSuffix(visibleLines, expectedText);
-  if (hiddenPrefix === null || hiddenPrefix.trim().length === 0) return false;
-
-  if (scrolled.topHiddenLines !== undefined) {
-    if (!Number.isInteger(scrolled.topHiddenLines) || scrolled.topHiddenLines <= 0) return false;
-    const minContentWidth = Math.max(8, scrolled.ruleWidth - 6);
-    const minRows = estimateCharWrapRows(hiddenPrefix, Math.max(8, scrolled.ruleWidth));
-    const wordWrapMax = estimateWordWrapRows(hiddenPrefix, minContentWidth);
-    const attachmentExtra =
-      options.allowLeadingAttachments === true
-        ? estimateAttachmentExtraRows(options.expectedAttachmentPaths, minContentWidth)
-        : 0;
-    const maxRows = wordWrapMax + Math.max(2, Math.ceil(wordWrapMax * 0.05)) + attachmentExtra;
-    if (scrolled.topHiddenLines < minRows || scrolled.topHiddenLines > maxRows) return false;
+  const text = toDrawnForm(expectedText.replace(/\r\n?/g, "\n"));
+  for (const full of before === "" ? [text] : [`${before} ${text}`, before + text]) {
+    const paragraphs = full.split("\n").map(splitWrapWords);
+    for (let inset = 0; inset <= MAX_COMPOSER_INSET; inset++) {
+      const cols = scrolled.ruleWidth - inset;
+      if (cols < MIN_COMPOSER_COLS) break;
+      for (const fillRow of [false, true]) {
+        if (endsWithVisibleRows(wrapRows(paragraphs, cols, fillRow), visible, scrolled.topHiddenLines)) return true;
+      }
+    }
   }
-
-  return true;
+  return false;
 }

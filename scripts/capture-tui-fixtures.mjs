@@ -58,7 +58,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   ok: boolean;
  *   reason?: "completion_menu" | "bash_mode" | "mismatch" | "unrecognised";
  *   stripAnsi: boolean;
- *   preBoxVerifiedEmpty?: boolean;
+ *   preBoxText?: string;
  * }} ExpectedVerifyPastedSpec
  *
  * @typedef {{
@@ -1689,7 +1689,7 @@ function inputBoxSteps(agent, readyPattern) {
           text: SCROLLED_SINGLE_LINE_TEXT,
           ok: true,
           stripAnsi: true,
-          preBoxVerifiedEmpty: true,
+          preBoxText: "",
         },
         run: typed(SCROLLED_SINGLE_LINE_TEXT, /↑\s*\d+\s+more.*[\s\S]*_END700/),
       },
@@ -1704,7 +1704,7 @@ function inputBoxSteps(agent, readyPattern) {
           text: LONG_SINGLE_LINE_UTF8_TEXT,
           ok: true,
           stripAnsi: true,
-          preBoxVerifiedEmpty: true,
+          preBoxText: "",
         },
         run: async (ctx) => {
           if (!(await ready(ctx))) return null;
@@ -1724,9 +1724,11 @@ function inputBoxSteps(agent, readyPattern) {
       expectedInputBox: { kind: "draft" },
       expectedVerifyPasted: {
         text: SCROLLED_CODEX_AGY_TEXT,
-        ok: true,
+        // Codex does not say how many rows are hidden, so Enter is withheld.
+        ok: false,
+        reason: "mismatch",
         stripAnsi: true,
-        preBoxVerifiedEmpty: true,
+        preBoxText: "",
       },
       run: pasted(SCROLLED_CODEX_AGY_TEXT, /↑[\s\S]*_END_ASCII/),
     });
@@ -3608,7 +3610,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
               text: SCROLLED_CODEX_AGY_TEXT,
               ok: true,
               stripAnsi: true,
-              preBoxVerifiedEmpty: true,
+              preBoxText: "",
             },
             interact: async ({ pasteText, sendKeys, capture }) => {
               if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;

@@ -461,15 +461,10 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
           (text) => CODEX_PLACEHOLDER_RE.test(text),
           options,
         );
-    const scrolledDetection =
-      classified.kind === "draft" ? detectCodexScrollbar(screen, box, classified.text) : null;
-    const effectiveText = scrolledDetection
-      ? scrolledDetection.text
-      : classified.kind === "draft"
-        ? classified.text
-        : classified.kind === "unknown"
-          ? prompt.text
-          : "";
+    // Also when no text is visible: a draft scrolled to its blank rows is not an empty box.
+    const visibleText = classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? prompt.text : "";
+    const scrolledDetection = detectCodexScrollbar(screen, box, visibleText);
+    const effectiveText = scrolledDetection ? scrolledDetection.text : visibleText;
 
     const belowLines = screen.lines.slice(box.bottomIdx + 1);
     const overlay =

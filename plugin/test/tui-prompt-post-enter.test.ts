@@ -1404,7 +1404,7 @@ describe("real shipped adapters wire post-Enter verification", () => {
       classifyPostEnterScreen(scrolledScreen, {
         harness: "claude",
         text: ascii700,
-        preBoxVerifiedEmpty: true,
+        preBoxText: "",
         drawnCursor: true,
         detectPanelMarker: hasClaudePanelMarker,
       }),
