@@ -54,6 +54,7 @@ import {
 } from "./support/e2e-log-gate.js";
 import { collectRestartFailureDiagnostics } from "./support/e2e-restart-diagnostics.js";
 import {
+  prepareIsolatedRexShellEnv,
   writeIsolatedDaemonConfig,
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
@@ -1525,13 +1526,15 @@ async function listRexBlocks(ctx: SandboxContext): Promise<RexListedBlock[]> {
 /** Start the sandbox Rex server. It restores the sessions saved by a previous run (Rex's default). */
 async function startRexServer(ctx: SandboxContext): Promise<void> {
   const sandboxSocket = join(ctx.root, "r", "server.sock");
-  const rcDir = join(ctx.root, "h");
-  const serverEnv: NodeJS.ProcessEnv = {
-    ...ctx.env,
-    PATH: `${ctx.binDir}${delimiter}${ctx.env.PATH ?? ""}`,
-    ZDOTDIR: rcDir,
-    ENV: join(rcDir, ".shrc"),
-  };
+  // Every block shell inherits the server's env (FAKE_CLAUDE_*, HOME, PATH), so `+ New` finds the fake `claude` there
+  // while `binDir` stays off the daemon's own PATH. On macOS `/usr/bin/login` resets HOME and `/etc/zprofile`
+  // (`path_helper`) reorders PATH in both interactive (`rex new`) and non-interactive (`rex run`) login shells.
+  const serverEnv = await prepareIsolatedRexShellEnv({
+    baseEnv: ctx.env,
+    homeDir: join(ctx.root, "h"),
+    zdotDir: join(ctx.root, "zdot"),
+    pathPrefixDirs: [ctx.binDir],
+  });
   const out = openSync(join(ctx.root, "rex-server.out"), "a");
   const server = spawn(
     REX_BIN,
@@ -1573,12 +1576,6 @@ registerBackendLifecycleSuite({
     if (probe.status === 0 || !`${probe.stderr}`.includes(sandboxSocket)) {
       throw new Error(`rex does not resolve to the sandbox socket ${sandboxSocket}: ${probe.stdout}${probe.stderr}`);
     }
-    // Every block shell inherits the server's env (FAKE_CLAUDE_*, HOME, PATH), so `+ New` finds the fake `claude` there
-    // while `binDir` stays off the daemon's own PATH. On macOS `/usr/bin/login` resets HOME and `path_helper` reorders
-    // PATH, so the rc file named by `ZDOTDIR` (zsh) or `ENV` (sh) puts `binDir` first again after the host profiles ran.
-    const rcDir = join(ctx.root, "h");
-    const rcLine = `export PATH=${JSON.stringify(ctx.binDir)}:"$PATH"\n`;
-    for (const rc of [".zshrc", ".shrc"]) await writeFile(join(rcDir, rc), rcLine, "utf8");
     await startRexServer(ctx);
   },
   async stopBackend(ctx) {
@@ -1627,6 +1624,28 @@ registerBackendLifecycleSuite({
         return lines.includes("done") ? lines[0] : undefined;
       });
       expect(resolved, "a new Rex block must run the sandbox fake claude, not a host CLI").toBe(join(ctx.binDir, "claude"));
+
+      const runOutFile = join(ctx.root, "claude-run-path");
+      await ctx.rex([
+        "run",
+        "-s",
+        sessionId,
+        "--cwd",
+        ctx.workDir,
+        "--focus=false",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        `{ command -v claude; echo done; } > ${JSON.stringify(runOutFile)}`,
+      ]);
+      const runResolved = await waitFor("claude path in a rex-run command block", async () => {
+        const lines = (await readFile(runOutFile, "utf8")).split("\n");
+        return lines.includes("done") ? lines[0] : undefined;
+      });
+      expect(runResolved, "a `rex run` command block must also run the sandbox fake claude after path_helper (#584)").toBe(
+        join(ctx.binDir, "claude"),
+      );
     } finally {
       await ctx.rex(["kill", sessionId]);
     }
