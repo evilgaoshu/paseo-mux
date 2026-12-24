@@ -1,0 +1,23 @@
+› stream-now
+  streamed line 5 of the answer
+
+  streamed line 6 of the answer
+
+  streamed line 7 of the answer
+
+  streamed line 8 of the answer
+
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+› /status      show current session configuration and token usage
+  /statusline  configure which items appear in the status line
+────────────────────────────────────────────────────────────────────────────────
+› /status
+────────────────────────────────────────────────────────────────────────────────
+  gpt-fixture default · /tmp/pmx-workspace · stream-now

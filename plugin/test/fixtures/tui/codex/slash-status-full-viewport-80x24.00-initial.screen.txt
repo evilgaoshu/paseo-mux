@@ -1,0 +1,24 @@
+› stream-now
+  streamed line 5 of the answer
+
+  streamed line 6 of the answer
+
+  streamed line 7 of the answer
+
+  streamed line 8 of the answer
+
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+  Worked for 6s • 11:38
+
+────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+────────────────────────────────────────────────────────────────────────────────
+  gpt-fixture default · /tmp/pmx-workspace · stream-now
+  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view

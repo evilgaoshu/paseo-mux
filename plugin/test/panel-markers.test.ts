@@ -103,11 +103,15 @@ const EXTERNAL_EDITOR_FIXTURES: ReadonlySet<string> = new Set([
   "agy/slash-keybindings-1.5s",
 ]);
 
-/** Sequence steps where Codex's `/new` worktree picker panel is open. */
-const CODEX_OPEN_PICKER_STEPS: ReadonlySet<string> = new Set([
+/** Sequence steps where a Codex panel (`/new` worktree picker, `/status`) is open. */
+const CODEX_OPEN_PANEL_STEPS: ReadonlySet<string> = new Set([
   "codex/new-worktree-picker-keep.02-after-enter.screen.txt",
   "codex/new-worktree-picker-nav-back.02-after-enter.screen.txt",
   "codex/new-worktree-picker-nav-back.03-after-down.screen.txt",
+  "codex/slash-status-full-viewport-80x24.03-after-enter.screen.txt",
+  "codex/slash-status-full-viewport-80x24.04-after-right.screen.txt",
+  "codex/slash-status-full-viewport-80x24.05-after-right-2.screen.txt",
+  "codex/slash-status-full-viewport-80x24.06-after-left.screen.txt",
 ]);
 
 async function loadManifest(): Promise<FixtureManifest> {
@@ -179,7 +183,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       for (const step of meta.steps) {
         const screen = await readFixtureScreen(step.screenFile);
         const plain = stripAnsi(screen);
-        const expected = CODEX_OPEN_PICKER_STEPS.has(step.screenFile);
+        const expected = CODEX_OPEN_PANEL_STEPS.has(step.screenFile);
         expect(adapter.detectTerminalPanelMarker!(screen), `${step.screenFile} (raw)`).toBe(expected);
         expect(adapter.detectTerminalPanelMarker!(plain), `${step.screenFile} (plain)`).toBe(expected);
       }
@@ -220,7 +224,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
     expect(checkedSlashPanels).toBe(40);
 
-    for (const stepFile of CODEX_OPEN_PICKER_STEPS) {
+    for (const stepFile of CODEX_OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);
       expect(await inspectOverlayOnScreen(codexAdapter, screen), `${stepFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(codexAdapter, stripAnsi(screen)), `${stepFile} (plain)`).toBe("open");

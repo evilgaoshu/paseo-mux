@@ -1091,6 +1091,32 @@ async function startStreamingModelServer(lines, opts = {}) {
 }
 
 /**
+ * Point an isolated `CODEX_HOME` at {@link startStreamingModelServer} and trust `cwd`.
+ * @param {string} configDir
+ * @param {string} cwd
+ * @param {string} baseUrl
+ */
+async function writeCodexLoopbackConfig(configDir, cwd, baseUrl) {
+  await fsp.writeFile(
+    path.join(configDir, "config.toml"),
+    [
+      'model_provider = "fixture"',
+      'model = "gpt-fixture"',
+      "check_for_update_on_startup = false",
+      "[model_providers.fixture]",
+      'name = "fixture"',
+      `base_url = "${baseUrl}/v1"`,
+      'wire_api = "responses"',
+      "requires_openai_auth = false",
+      "supports_websockets = false",
+      `[projects.${JSON.stringify(cwd)}]`,
+      'trust_level = "trusted"',
+      "",
+    ].join("\n"),
+  );
+}
+
+/**
  * Screens around a slash panel or slash popup opened while idle and while a reply is streaming (#534, #565).
  * Each scenario replays the flow in a fresh session up to its own frame.
  * @param {"claude" | "codex"} agent
@@ -1144,23 +1170,7 @@ function panelTurnScenarios(agent) {
         );
         return { extraEnv: { ANTHROPIC_BASE_URL: server.baseUrl } };
       }
-      await fsp.writeFile(
-        path.join(configDir, "config.toml"),
-        [
-          'model_provider = "fixture"',
-          'model = "gpt-fixture"',
-          "check_for_update_on_startup = false",
-          "[model_providers.fixture]",
-          'name = "fixture"',
-          `base_url = "${server.baseUrl}/v1"`,
-          'wire_api = "responses"',
-          "requires_openai_auth = false",
-          "supports_websockets = false",
-          `[projects.${JSON.stringify(cwd)}]`,
-          'trust_level = "trusted"',
-          "",
-        ].join("\n"),
-      );
+      await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
     },
     teardown: async ({ configDir }) => {
       const entry = servers.get(configDir);
@@ -4465,6 +4475,61 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           },
         ),
       );
+
+      /** @type {Map<string, () => Promise<void>>} */
+      const statusServers = new Map();
+      /**
+       * @param {string} label
+       * @param {string[]} keys
+       * @param {RegExp} waitFor
+       * @returns {SequenceActionSpec}
+       */
+      const statusStep = (label, keys, waitFor) => ({
+        label,
+        keys,
+        expectedStatus: "idle",
+        expectedDialog: false,
+        waitFor,
+        settleMs: 1000,
+      });
+      specs.push({
+        agent: "codex",
+        scenario: "slash-status-full-viewport-80x24",
+        description:
+          "Idle `/status` after a reply that fills 80x24 (prompt pinned to the first row): initial -> `/` -> `status` -> Enter (Overview) -> Right (Configuration) -> Right (Session) -> Left (Configuration) (isolated CODEX_HOME + loopback fake API, zero tokens)",
+        captureMode: "safe",
+        isolatedConfig: true,
+        cols: 80,
+        rows: 24,
+        argv: ["codex", "--no-daemon"],
+        extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+        setup: async ({ cwd, configDir }) => {
+          const server = await startStreamingModelServer(12);
+          statusServers.set(configDir, server.close);
+          await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
+        },
+        teardown: async ({ configDir }) => {
+          await statusServers.get(configDir)?.();
+          statusServers.delete(configDir);
+        },
+        prepareInitial: async (ctx) => {
+          if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+          await ctx.sendText("stream-now");
+          await ctx.sleep(700);
+          await ctx.sendKeys(["Enter"]);
+          return ctx.waitFor(/^› stream-now\n[\s\S]*Worked for \d+s[\s\S]*\? for shortcuts/, 30_000);
+        },
+        initialExpectedStatus: "idle",
+        initialExpectedDialog: false,
+        actions: [
+          statusStep("after-type-slash", ["/"], /^› \/model\b/m),
+          statusStep("after-type-status", ["status"], /^› \/status\s+show\b/m),
+          statusStep("after-enter", ["enter"], /Token usage:/),
+          statusStep("after-right", ["right"], /Model provider:/),
+          statusStep("after-right-2", ["right"], /Collaboration mode:/),
+          statusStep("after-left", ["left"], /Model provider:/),
+        ],
+      });
 
       /**
        * `/new` in a git checkout opens "Where should the new conversation run?" before starting the new

@@ -10,6 +10,8 @@ const MAX_POPUP_SCAN_LINES = 18;
 const CODEX_STATUS_HEADER_RE = /^\s*>_\s+Session status(?:\s+v\d+\.\d+\.\d+.*)?$/;
 const CODEX_STATUS_TABS_RE = /^\s*Overview\s+Configuration\s+Session\s*$/;
 const CODEX_STATUS_FOOTER_RE = /^\s*←\/→\s+tabs\s*·.*\besc\s+close\b/i;
+/** A submitted prompt in Codex history. Codex pins it to the first screen row while its reply scrolls below. */
+const CODEX_PROMPT_ROW_RE = /^›\s+\S/;
 
 /** Claude Code composer slash/mention triggers (NBSP normalized to space). */
 const CLAUDE_SLASH_TRIGGER_RE = /^\s*❯\s+\//;
@@ -59,6 +61,34 @@ function wasAboveVisible(before: readonly string[], above: readonly string[]): P
   if (!trimmed.some((line) => line !== "")) return "unknown";
   const visible = before.some((_, start) => trimmed.every((line, offset) => before[start + offset] === line));
   return visible ? "inside" : "outside";
+}
+
+/** True when `pinned` is the prompt starting at `before[at]`, possibly unwrapped and cut with `…` as Codex pins it. */
+function isSameCodexPrompt(pinned: string, before: readonly string[], at: number): boolean {
+  let prompt = before[at]!;
+  if (prompt === pinned) return true;
+  if (!pinned.endsWith("…")) return false;
+  const stem = pinned.slice(0, -1);
+  for (let i = at + 1; prompt.length < stem.length && /^ {2}\S/.test(before[i] ?? ""); i++) {
+    prompt += ` ${before[i]!.trim()}`;
+  }
+  return prompt.startsWith(stem);
+}
+
+/**
+ * Codex pins a prompt to the first row once the rows under it scroll, so opening `/status` on a full viewport moves
+ * every row above the panel except that one (#603). Those rows are unchanged only when the rows below the pin are one
+ * slice of the previous screen and the pin is the nearest prompt above that slice.
+ */
+function wasAboveVisibleUnderPinnedPrompt(before: readonly string[], above: readonly string[]): boolean {
+  const [pinned = "", ...rest] = trimTrailingBlankLines(above);
+  if (!CODEX_PROMPT_ROW_RE.test(pinned) || !rest.some((line) => line !== "")) return false;
+  return before.some((_, start) => {
+    if (!rest.every((line, offset) => before[start + offset] === line)) return false;
+    let at = start - 1;
+    while (at >= 0 && !CODEX_PROMPT_ROW_RE.test(before[at]!)) at--;
+    return at >= 0 && isSameCodexPrompt(pinned, before, at);
+  });
 }
 
 /**
@@ -224,27 +254,59 @@ export function hasOpenCompletionPopup(kind: string, plainScreen: string): boole
 }
 
 /**
+ * The screen to remember while a Codex completion popup covers part of an idle pane: the last one without a popup.
+ * The popup is drawn over the bottom history rows, so rows that reappear when it shrinks or turns into `/status` are
+ * missing from the previous sample. Returns `null` when no popup is open or the pane was not idle before it.
+ */
+export function screenBehindCodexPopup(
+  kind: string,
+  previousIdle: { screen: string | null; screenBehindPopup: string | null } | null,
+  current: string,
+): string | null {
+  if (kind !== "codex" || previousIdle === null || !hasOpenCompletionPopup(kind, current)) return null;
+  if (previousIdle.screenBehindPopup !== null) return previousIdle.screenBehindPopup;
+  const { screen } = previousIdle;
+  return screen !== null && !hasOpenCompletionPopup(kind, screen) ? screen : null;
+}
+
+/**
  * Locate whether a screen change stayed inside a recognised panel or completion popup on an idle pane.
  * Extends {@link locatePanelChange} with positive recognition for:
  * - Codex's ruleless `/status` panel (`>_ Session status` + tab bar + `←/→ tabs · … esc close`),
  *   checked before generic rule matching so stray scrollback rules cannot mask streaming above `/status`.
  * - Open Claude/Codex completion popups so typing `/` on an idle pane stays `idle` without hiding
  *   outside streaming.
+ *
+ * `behindPopup` is the {@link screenBehindCodexPopup} of the previous sample; rows found on it are not new either.
  */
-export function locateTmuxPanelChange(kind: string, previous: string, current: string): PanelChange {
+export function locateTmuxPanelChange(
+  kind: string,
+  previous: string,
+  current: string,
+  behindPopup: string | null = null,
+): PanelChange {
   const before = normalizedLines(previous);
   const lines = normalizedLines(current);
+  const hidden = kind === "codex" && behindPopup !== null ? normalizedLines(behindPopup) : null;
 
   if (kind === "codex") {
     const statusTop = findCodexStatusPanelTop(lines);
     if (statusTop !== null) {
-      return wasAboveVisible(before, lines.slice(0, statusTop));
+      const above = lines.slice(0, statusTop);
+      const change = wasAboveVisible(before, above);
+      if (change !== "outside") return change;
+      const wasVisible = (hidden ? [before, hidden] : [before]).some(
+        (screen) => wasAboveVisible(screen, above) === "inside" || wasAboveVisibleUnderPinnedPrompt(screen, above),
+      );
+      return wasVisible ? "inside" : "outside";
     }
   }
 
   const popupTop = findCompletionPopupTop(kind, lines);
   if (popupTop !== null) {
-    return wasAboveVisible(before, lines.slice(0, popupTop));
+    const above = lines.slice(0, popupTop);
+    const change = wasAboveVisible(before, above);
+    return change === "outside" && hidden ? wasAboveVisible(hidden, above) : change;
   }
 
   return locatePanelChange(previous, current);

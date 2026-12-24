@@ -1,0 +1,23 @@
+› stream-now
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+  Worked for 6s • 11:38
+
+
+  >_ Session status                                                   v0.180.0
+
+   Overview   Configuration   Session
+
+  Model:               gpt-fixture (reasoning none, summaries auto)
+  Token usage:         2 total  (1 input + 1 output)
+  Context window:      [████████████████████] 100% left (2 used / 258K)
+  Limits:              not available for this account
+
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close
