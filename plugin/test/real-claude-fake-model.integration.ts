@@ -82,8 +82,7 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           ANTHROPIC_BASE_URL: api.baseUrl,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
-          // Only herdr-core has the plain-text screen read that the grey-suggestion check is for.
-          ...(backend === "herdr-core" ? { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" } : {}),
+          CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true",
         }),
       });
       workDir = join(sandbox.root, "w");
@@ -157,18 +156,26 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       }
     }, 90_000);
 
-    // Claude Code's grey suggestion reads like a typed draft in herdr-core's plain text (#140).
-    it.runIf(backend === "herdr-core")("/clear goes through while Claude Code shows a grey suggestion", async () => {
+    // Claude Code's grey suggestion reads like a typed draft: in herdr-core's plain text (#140), and on tmux and Rex
+    // when its drawn cursor over the first letter is taken for one (#581).
+    it("a message and /clear go through while Claude Code shows a grey suggestion", async () => {
       const terminalId = (await overviewRow())!.terminalId!;
-      await waitFor("the grey suggestion", async () =>
-        (await sandbox.readScreen(terminalId)).includes(PROMPT_SUGGESTION) ? true : undefined,
-      );
+      const suggestionShown = () =>
+        waitFor("the grey suggestion", async () =>
+          (await sandbox.readScreen(terminalId)).includes(PROMPT_SUGGESTION) ? true : undefined,
+        );
+      await suggestionShown();
+      await send("over the suggestion");
+      await waitForReply("reply: over the suggestion");
+      expect(api.userTexts().filter((text) => text === "over the suggestion")).toHaveLength(1);
+
+      await suggestionShown();
       await send("/clear");
       await waitFor("the cleared screen", async () =>
-        (await sandbox.readScreen(terminalId)).includes("reply: after stop") ? undefined : true,
+        (await sandbox.readScreen(terminalId)).includes("reply: over the suggestion") ? undefined : true,
       );
       expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
-    }, 60_000);
+    }, 90_000);
 
     // `/restart` (only offered with a login, so not here) leaves Claude alive without its session file for a second or two.
     it("the chat pauses while Claude Code's session file is missing, and goes on once it is back", async () => {
