@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  codexSessionCreatedAtMs,
   codexHome,
   codexSessionRoots,
   extractCodexSessionIdFromRolloutFilename,
@@ -28,6 +29,16 @@ afterEach(async () => {
 });
 
 describe("codex paths", () => {
+  it("reads a session's creation time from its UUIDv7 id only", () => {
+    const at = Date.parse("2026-12-24T10:01:00.123Z");
+    const hex = at.toString(16).padStart(12, "0");
+    const id = `${hex.slice(0, 8)}-${hex.slice(8)}-7bf0-b36a-ade484d467df`;
+    expect(codexSessionCreatedAtMs({ kind: "id", value: id })).toBe(at);
+    expect(codexSessionCreatedAtMs({ kind: "path", value: `/h/.codex/sessions/2026/12/24/rollout-2026-12-24T10-01-00-${id}.jsonl` })).toBe(at);
+    expect(codexSessionCreatedAtMs({ kind: "id", value: id.replace("-7bf0-", "-4bf0-") })).toBeNull();
+    expect(codexSessionCreatedAtMs({ kind: "path", value: "/h/other.jsonl" })).toBeNull();
+  });
+
   it("resolves CODEX_HOME from env or falls back to ~/.codex", () => {
     expect(codexHome({ home: "/home/alice", env: {} })).toBe("/home/alice/.codex");
     expect(codexHome({ home: "/home/alice", env: { CODEX_HOME: "/custom/codex" } })).toBe("/custom/codex");

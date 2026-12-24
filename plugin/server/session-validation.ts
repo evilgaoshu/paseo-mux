@@ -11,6 +11,11 @@ import {
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
 import { sameRef, sessionRefOf, type Binding } from "./binding.js";
+import {
+  applyDeferredSessionRebind,
+  canConsumeDeferredSessionSwitch,
+  matchesPendingSessionSwitchOccupant,
+} from "./deferred-session-rebind.js";
 import { MUX_ORIGIN_OPTION } from "../shared/model.js";
 import { messageOf, type MuxOriginOptionValue } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -110,7 +115,9 @@ export class SessionValidator {
     const refDiffers = Boolean(agent) && nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
     // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session.
     const refUnknown = refDiffers && binding.sessionRef !== null && agent?.agent_session_unreadable === true;
-    if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown))) {
+    const deferredSwitch =
+      agent && refDiffers && !refUnknown ? canConsumeDeferredSessionSwitch(session, reportedRef) : null;
+    if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown && !deferredSwitch))) {
       if (stale()) return this.committed;
       const changedSession = adapterAcceptsKind(session.adapter, agent.agent);
       session.freeze(
@@ -272,7 +279,9 @@ export class SessionValidator {
       );
       throw new BackendError("unavailable", `Could not read which session ${session.adapter.label} is running`);
     }
-    let effectiveRef = binding.sessionRef ?? (awaitingLazyRef ? reportedRef : null);
+    let effectiveRef = deferredSwitch
+      ? reportedRef
+      : (binding.sessionRef ?? (awaitingLazyRef ? reportedRef : null));
     if (awaitingLazyRef && effectiveRef === null && !isRemote && typeof session.adapter.readPidSessionRef === "function") {
       // If a local PID-bound session source (e.g. an input companion) finished starting between `listAgents` and
       // `pane.process_info`, resolve it once here before `inspectInput` so a startup race never freezes the chat.
@@ -347,6 +356,22 @@ export class SessionValidator {
       return null;
     }
     const resolvedTty = nextTty ?? previous?.tty ?? null;
+    if (
+      deferredSwitch &&
+      !matchesPendingSessionSwitchOccupant(deferredSwitch, {
+        pid,
+        tty: resolvedTty,
+        instanceId: identity.instanceId,
+      })
+    ) {
+      if (stale()) return this.committed;
+      session.freeze(
+        "The native session changed",
+        "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process.",
+        { reason: "session_changed", paneId: agent.pane_id, refChanged: true },
+      );
+      return null;
+    }
     const committed = this.commitValidated(
       agent,
       process,
@@ -354,6 +379,7 @@ export class SessionValidator {
       seq,
       effectiveRef,
       Boolean(identity.degraded),
+      Boolean(deferredSwitch),
     );
     if (committed && identity.degraded && !this.degradedNoticeEmitted) {
       this.degradedNoticeEmitted = true;
@@ -438,6 +464,7 @@ export class SessionValidator {
     seq: number,
     discoveredRef?: Binding["sessionRef"],
     degraded = false,
+    deferredSwitch = false,
   ): AgentInfo | null {
     const session = this.session;
     const binding = session.state.binding;
@@ -453,26 +480,32 @@ export class SessionValidator {
       return null;
     }
     const moved = binding.terminalId !== agent.terminal_id || session.state.paneId !== agent.pane_id;
-    const candidateRef = sessionRefOf(agent) ?? discoveredRef ?? null;
-    const adoptedRef = session.lazySessionRef && binding.sessionRef === null && candidateRef !== null;
+    const reportedRef = sessionRefOf(agent);
+    let deferredRebound = false;
+    if (deferredSwitch && reportedRef !== null && canConsumeDeferredSessionSwitch(session, reportedRef)) {
+      applyDeferredSessionRebind(session, reportedRef);
+      deferredRebound = true;
+    }
+    const candidateRef = reportedRef ?? discoveredRef ?? null;
+    const adoptedRef = !deferredRebound && session.lazySessionRef && binding.sessionRef === null && candidateRef !== null;
     if (adoptedRef) {
       binding.sessionRef = candidateRef;
-      if (this.unresolvedSessionNoticeEmitted) {
-        const dismissTitle = this.unresolvedSessionNoticeTitle ?? session.adapter.unresolvedSessionNotice?.title;
-        this.unresolvedSessionNoticeEmitted = false;
-        this.unresolvedSessionNoticeTitle = null;
-        if (dismissTitle) {
-          session.emit({
-            type: "session.notice",
-            sessionId: session.sessionId,
-            notice: {
-              id: "unresolved-session-ref",
-              severity: "warning",
-              title: dismissTitle,
-              dismissed: true,
-            },
-          });
-        }
+    }
+    if ((adoptedRef || deferredRebound) && this.unresolvedSessionNoticeEmitted) {
+      const dismissTitle = this.unresolvedSessionNoticeTitle ?? session.adapter.unresolvedSessionNotice?.title;
+      this.unresolvedSessionNoticeEmitted = false;
+      this.unresolvedSessionNoticeTitle = null;
+      if (dismissTitle) {
+        session.emit({
+          type: "session.notice",
+          sessionId: session.sessionId,
+          notice: {
+            id: "unresolved-session-ref",
+            severity: "warning",
+            title: dismissTitle,
+            dismissed: true,
+          },
+        });
       }
     }
     binding.occupant = occupant;
@@ -482,7 +515,7 @@ export class SessionValidator {
     session.state.process = process;
     session.state.status = agent.agent_status;
     session.state.statusChangedMs = agent.status_changed_ms ?? null;
-    if (!previous || moved || adoptedRef) session.persist();
+    if (!previous || moved || adoptedRef || deferredRebound) session.persist();
     if (moved) {
       session.live.paneChanged();
       if (session.state.connected) {
