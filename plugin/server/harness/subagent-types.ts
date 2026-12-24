@@ -14,6 +14,11 @@ export interface ParentSubagentSpawn {
   readonly parentOutcome: SubagentTerminalStatus | null;
   /** When `parentOutcome` was recorded (ISO timestamp), so a resumed child can tell it from an earlier turn's. */
   readonly parentOutcomeAt?: string;
+  /**
+   * Per-child identifier when known.
+   * When multiple spawns share one `toolCallId`, each MUST set a unique `linkedChildId`
+   * matching the corresponding `DiscoveredSubagent`'s `canonicalId` (or `childAgentId`).
+   */
   readonly linkedChildId?: string;
 }
 
@@ -64,4 +69,57 @@ export interface SubagentSupport {
     parentSpawn?: ParentSubagentSpawn;
   }): SubagentTurnState;
   watchForNewSubagents?(ctx: SubagentWatchContext): (() => void) | null;
+}
+
+/**
+ * Stable per-spawn identity key within one parent transcript.
+ * Multiple spawns that share a `toolCallId` are distinguished by `linkedChildId`.
+ */
+export function subagentSpawnKey(spawn: Pick<ParentSubagentSpawn, "toolCallId" | "linkedChildId">): string {
+  return spawn.linkedChildId ? `${spawn.toolCallId}\0${spawn.linkedChildId}` : spawn.toolCallId;
+}
+
+/** Group parent spawns by `toolCallId`, preserving chronological order within each group. */
+export function groupParentSpawnsByToolCallId(
+  spawns: readonly ParentSubagentSpawn[] | undefined,
+): Map<string, ParentSubagentSpawn[]> {
+  const byTool = new Map<string, ParentSubagentSpawn[]>();
+  for (const spawn of spawns ?? []) {
+    const group = byTool.get(spawn.toolCallId);
+    if (group) group.push(spawn);
+    else byTool.set(spawn.toolCallId, [spawn]);
+  }
+  return byTool;
+}
+
+/**
+ * Resolve the exact `ParentSubagentSpawn` matching `discovered`.
+ * Fails closed (`undefined`) when multiple spawns share `toolCallId` without an exact child-id match
+ * or when a single spawn's `linkedChildId` conflicts with `discovered`.
+ */
+export function findParentSpawnForDiscovered(
+  spawns: readonly ParentSubagentSpawn[] | undefined,
+  discovered: Pick<DiscoveredSubagent, "toolCallId" | "canonicalId" | "childAgentId">,
+): ParentSubagentSpawn | undefined {
+  if (!spawns?.length) return undefined;
+  let singleCandidate: ParentSubagentSpawn | undefined;
+  let candidateCount = 0;
+  for (const spawn of spawns) {
+    if (spawn.toolCallId !== discovered.toolCallId) continue;
+    if (
+      spawn.linkedChildId !== undefined &&
+      (spawn.linkedChildId === discovered.canonicalId ||
+        (discovered.childAgentId !== undefined && spawn.linkedChildId === discovered.childAgentId))
+    ) {
+      return spawn;
+    }
+    candidateCount++;
+    singleCandidate = spawn;
+  }
+  if (candidateCount !== 1 || !singleCandidate) return undefined;
+  if (singleCandidate.linkedChildId === undefined) return singleCandidate;
+  if (discovered.childAgentId === undefined && discovered.canonicalId === singleCandidate.toolCallId) {
+    return singleCandidate;
+  }
+  return undefined;
 }

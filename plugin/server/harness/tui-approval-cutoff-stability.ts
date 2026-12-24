@@ -28,7 +28,7 @@ export interface CutoffReplacementCandidate {
   readonly key: string;
   /** Consecutive polls observing `key`. */
   readonly stablePolls: number;
-  /** Total consecutive deferred polls since the screen first diverged from `active.key`. */
+  /** Total deferred polls since the screen first diverged from `active.key`. */
   readonly deferredPolls: number;
   /** Timestamp (ms) when deferral began for the current divergence episode. */
   readonly firstDeferredAtMs: number;
@@ -124,4 +124,15 @@ export function stepCutoffReplacement(
       firstDeferredAtMs,
     },
   };
+}
+
+/**
+ * Reset only `stablePolls` when an unrecognised frame (`dialog.key === null`) or failed screen
+ * read interrupts deferral. Preserves `deferredPolls` and `firstDeferredAtMs` so alternating
+ * unrecognised/failed frames cannot reset or defeat the poll and wall-clock upper bounds.
+ */
+export function resetCutoffCandidateStability(
+  prev: CutoffReplacementCandidate | null,
+): CutoffReplacementCandidate | null {
+  return prev ? { ...prev, stablePolls: 0 } : null;
 }

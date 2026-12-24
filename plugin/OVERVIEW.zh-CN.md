@@ -35,7 +35,7 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 ## 核心能力与设置
 
 - **Mux 总览界面**：汇总所有活跃后端与主机上的实时面板，支持按项目、状态、主机、Agent、后端或活跃度分组与排序，提供行内状态筛选（**Needs you**、**Finished**、**Working**、**Idle**、**Terminals**）、搜索、主机与后端过滤、面向阻塞 Agent 的 **Needs you** 提示横幅、跨设备同步的 **Finished** 未读标记，以及用于启动本地 Agent 或终端的 **+ New**。点击任意行可打开 **Chat**，或在 `herdr-core` 和 `tmux` 上打开 **Terminal**。
-- **专用提供方**：**Claude Code (Mux)**、**Codex (Mux)** 和 **Antigravity (Mux)** 支持原生时间线、工具调用、图片与文件附件、运行中 Steer、停止（Stop）、斜杠命令、上下文与配额遥测、标注授权范围的审批卡片以及在启动会话时选择权限模式（运行中会话的权限模式变更仍在终端内完成）；**Claude Code (Mux)** 和 **Codex (Mux)** 还可从会话记录实时显示当前权限模式变化，**Codex (Mux)** 另支持在本地面板空闲时进行会话级实时切换模型（思考级别仍在终端内调整）。**Pi (Mux)** 可读取 Pi 会话文件，并在加载 Pi Input Companion 后额外提供实时模型与思考控制以及原生中止。
+- **专用提供方**：**Claude Code (Mux)**、**Codex (Mux)** 和 **Antigravity (Mux)** 支持原生时间线、工具调用、图片与文件附件、运行中 Steer、停止（Stop）、斜杠命令、上下文与配额遥测、标注授权范围的审批卡片以及在启动会话时选择权限模式（运行中会话的权限模式变更仍在终端内完成）；**Claude Code (Mux)** 和 **Antigravity (Mux)** 还在本地面板上提供关联的只读子 Agent 时间线（支持历史回放、实时流式更新、并行与嵌套子 Agent 及多轮恢复）；**Claude Code (Mux)** 和 **Codex (Mux)** 还可从会话记录实时显示当前权限模式变化，**Codex (Mux)** 另支持在本地面板空闲时进行会话级实时切换模型（思考级别仍在终端内调整）。**Pi (Mux)** 可读取 Pi 会话文件，并在加载 Pi Input Companion 后额外提供实时模型与思考控制以及原生中止。
 - **Generic (Mux · Experimental)**：为四个白名单 CLI（`omp`、`opencode`、`gemini`、`aider`）提供仅附着模式的屏幕采样支持。
 - **设置项**：在 **Settings → Plugins → Mux** 中，可配置 **Backends**（**Backend mode**、**Default launch backend**、自定义 `herdr-core` Socket 路径和 Rex 可执行文件路径）、**Remote host aliases**（远程主机别名）、已启用的 **Agents**、**Timeline**（**Compact tool & thinking activity**）、**Notifications**（**Native notifications**）、**Approvals**（**Hook approval wait (seconds)**）、**Experimental**（**Hook-first status detection (Experimental)**，默认关闭）、**Session hooks**、**Pi input companion**，以及 **Diagnostics**（**Health check** / **Run check** 以及脱敏报告 **Bug report info** / **Copy diagnostics**）。
 
@@ -44,7 +44,7 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 由于 Mux 会向实时终端输入内容，它在每次写入前都会重新校验实时前台进程身份，并拒绝向普通 Shell 输入提示词。
 
 - **标注授权范围的终端审批卡片**：阻塞中的终端确认弹窗会以 Paseo 审批卡片的形式呈现，并标明精确的授权范围（单次授权以 **Allow once** 为主按钮；当屏幕弹窗完整可见、未截断且可安全导航时，还会为已识别的会话级与持久级选项提供明确的次级按钮；持久化工作区信任弹窗保持 **Trust folder**，拒绝为 **Deny**）。如果终端弹窗无法识别、被截断、内容不完整，或未提供单次允许或工作区信任选项，卡片将隐藏 Allow 按钮（只要任何可操作选项或命令会被截短，就会抑制全部非单次按钮）。在屏幕按键路径上确认审批时，会在按下回车前通过逐键受保护的方向键导航再次校验实时弹窗、选项列表、精确高亮选项以及实时前台进程身份。
-- **Claude Code 提问卡片**：`AskUserQuestion` 提问会以 Paseo 提问卡片呈现，并对总览摘要与时间线记录进行文本脱敏。当单问题单选提问完整可见、可安全导航并与本地活跃会话记录唯一匹配时，可直接从 Paseo 通过同样的实时校验、逐键受保护方向键导航与回车确认作答；多问题、多选、被截断及自由输入类提问保持只读，请在终端内作答。
+- **Claude Code 提问卡片**：`AskUserQuestion` 提问会以 Paseo 提问卡片呈现，并对总览摘要与时间线记录进行文本脱敏。当单问题单选提问完整可见、可安全导航并与本地活跃会话记录唯一匹配时，可直接从 Paseo 通过同样的实时校验、逐键受保护方向键导航与回车确认作答。本地面板的多问题提问可逐题作答，最后由单独的卡片提交或取消；多选、被截断及自由输入类提问保持只读，请在终端内作答。
 - **同步 Hook 审批（Claude Code `>= 2.1.332`）**：安装可选 Hook 后，本地面板默认启用同步 `PermissionRequest` Hook 决策，且仅限 `Bash`、`Edit`、`Write` 和 `NotebookEdit` 工具。Hook 响应本身仅发出单次允许（绝不修改持久权限配置，也不改写工具输入）；当主线程 Hook 卡片匹配到实时可见、未截断且可安全导航的终端弹窗时，已识别的会话级与持久级次级操作会先释放 Hook 再经由经校验的屏幕按键路径完成（子 Agent 及未匹配弹窗的 Hook 卡片保持仅单次允许）。Hook 仅在有人正在查看绑定对话时等待（可通过 **Settings → Plugins → Mux → Approvals → Hook approval wait (seconds)** 配置，默认 30 秒，范围 5 至 120 秒，设为 0 可关闭；子 Agent 上限为 10 秒），并在发生任何错误、超时、连接断开、工具输入过大（超过 8 KiB）或遇到不支持的工具（如 `AskUserQuestion`、`ExitPlanMode` 或 MCP 与技能工具）时失效关闭并回退到终端弹窗。当 Hook 审批正在等待时，点击停止会发送带中断标志的 Hook 拒绝，一旦写入便不再向终端发送任何按键。已完成决策的时间线记录会显示投递通道（**via hook** 或 **via screen**）与确认状态（**Awaiting confirmation**、**Confirmed**、**Unconfirmed** 或 **Not applied**）。
 
 ## 数据、权限与本地访问
@@ -73,3 +73,4 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 - **未安装 Companion 时的 Pi**：回退到降级后端投递模式，不具备精确草稿与弹窗防护、原生中止以及实时模型与思考控制。在 `tmux` 和 Rex 中若未安装 Companion 或可选会话 Hook，Pi 无法上报会话文件，对话会显示提示并隐藏历史与回复，直到安装 Companion、执行 `/reload`（或重启 Pi）并从 **Mux** 重新打开。带 `--no-session` 启动的 Pi 不会保存任何会话，请不带该参数重启。
 - **Generic (Mux · Experimental)**：仅支持附着模式的屏幕采样，不支持原生时间线、**+ New** 启动、附件、运行中 Steer 或审批卡片。
 - **附件**：仅支持本地面板，涵盖图片（PNG、JPEG、WEBP、GIF，单张上限 10 MiB，每次提示词最多 8 张）、上传文件以及结构化文本附件（单个上限 128 KiB）。
+- **子 Agent 时间线**：仅支持本地 **Claude Code (Mux)** 与 **Antigravity (Mux)** 面板；子会话严格只读（零终端写入），且设有每父会话最多 32 个子 Agent、每个子 Agent 最多 200 条时间线项或 2 MiB 的上限。

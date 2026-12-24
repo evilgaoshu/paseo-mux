@@ -137,6 +137,11 @@ function isExplicitRoot(entry: ClaudeEntry): boolean {
  * Links ONLY with positive evidence: main chain (not sidechain), `parentUuid === null`, explicit
  * `compactMetadata.trigger === "manual"`, strict file order, and the exact same non-empty `sessionId`
  * on both the boundary and its immediately preceding entry. Never overrides a real parent in `byUuid`.
+ *
+ * Known synthetic-only limitation: Claude Code writes no conversational row for `/rewind` itself, so
+ * a `/rewind` followed immediately by a manual `/compact` whose `logicalParentUuid` is missing produces
+ * the exact same JSONL rows as a normal linear `/compact` with a missing `logicalParentUuid` and cannot
+ * be distinguished from the rows alone.
  */
 function resolveManualCompactFallbackParent(
   node: ClaudeEntry,

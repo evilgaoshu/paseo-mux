@@ -66,6 +66,7 @@ import {
 import { createPollObserver, DEFAULT_POLL_MS, type PollObserverSnapshot } from "../backend/poll-observer.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxProcessInspector } from "./process.js";
 import {
+  createRawTmuxExec,
   createTmuxExec,
   isEnoentBinaryError,
   isNoServerError,
@@ -78,7 +79,7 @@ import {
 import { DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS, TmuxSnapshotStore } from "./snapshot.js";
 import { TmuxPaneProcesses } from "./pane-process.js";
 import { TmuxLayout } from "./layout.js";
-import { TmuxPaneIo } from "./pane-io.js";
+import { deleteTmuxBuffer, TmuxPaneIo } from "./pane-io.js";
 
 export {
   isTmuxId,
@@ -169,9 +170,14 @@ export class TmuxClient implements PaneBackend {
   private readonly paneIo: TmuxPaneIo;
 
   constructor(options: TmuxClientOptions = {}) {
-    this.execTmux = createTmuxExec({
-      tmuxBin: options.tmuxBin ?? "tmux",
+    const tmuxBin = options.tmuxBin ?? "tmux";
+    const rawExecTmux = createRawTmuxExec({
+      tmuxBin,
       execTmux: options.execTmux,
+    });
+    this.execTmux = createTmuxExec({
+      tmuxBin,
+      execTmux: rawExecTmux,
       effectiveSignal: (signal) => this.scope.effectiveSignal(signal),
       abortError: (fallbackMessage, signal) => this.scope.abortError(fallbackMessage, signal),
     });
@@ -214,6 +220,7 @@ export class TmuxClient implements PaneBackend {
     });
     this.paneIo = new TmuxPaneIo({
       execTmux: this.execTmux,
+      deleteBuffer: (bufName) => deleteTmuxBuffer(rawExecTmux, bufName),
       tracker: this.tracker,
       snapshots: this.snapshots,
       layout: this.layout,
@@ -436,8 +443,7 @@ export class TmuxClient implements PaneBackend {
         const nsTarget = toTmuxPaneId(rawTarget);
         const targetProc = snap.processByPaneId.get(nsTarget);
         const targetState = snap.paneStateByPaneId.get(nsTarget);
-        const targetAgent = snap.agents.find((a) => a.pane_id === nsTarget);
-        if (targetProc?.foreground_unknown && !targetState?.paneDead && (!targetAgent || targetAgent.stale)) {
+        if (targetProc?.foreground_unknown && !targetState?.paneDead) {
           throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${nsTarget}`);
         }
       }

@@ -81,7 +81,7 @@ export class HerdrCoreSnapshots {
   private spacesCache: { spaces: HcSpaceDoc[]; version: number | null; fetchedAt: number } | null = null;
   private spacesGeneration = 0;
   private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
-  private spacesRpcInFlight = false;
+  private spacesRpcInFlight = 0;
   private docSubActive = false;
   private ensureDocSubscription: (() => Promise<void>) | null = null;
 
@@ -143,7 +143,7 @@ export class HerdrCoreSnapshots {
     }
     // If spaces were fetched (or a `doc.get` RPC was already in flight) before the doc subscription became
     // active (e.g. initial handshake lag or reconnect), invalidate once so missed updates cannot stay cached.
-    if (this.spacesCache !== null || this.spacesRpcInFlight) {
+    if (this.spacesCache !== null || this.spacesRpcInFlight > 0) {
       this.invalidateSpaces();
     }
   }
@@ -155,7 +155,7 @@ export class HerdrCoreSnapshots {
       this.spacesCache &&
       this.spacesCache.version !== null &&
       version <= this.spacesCache.version &&
-      !this.spacesRpcInFlight
+      this.spacesRpcInFlight === 0
     ) {
       return;
     }
@@ -584,7 +584,7 @@ export class HerdrCoreSnapshots {
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
-    let sessionUnreadable = false;
+    let sessionUnreadable = !isRemote && Boolean(proc.foreground_unknown);
     const agentSession = agentKind
       ? await resolveHcSessionRef(
           {
@@ -824,7 +824,7 @@ export class HerdrCoreSnapshots {
           await this.ensureDocSubscription();
         }
         const generation = this.spacesGeneration;
-        this.spacesRpcInFlight = true;
+        this.spacesRpcInFlight++;
         let res: { value?: { spaces?: HcSpaceDoc[] } | null; version?: unknown };
         try {
           res = (await this.rpc.rpcCall(
@@ -833,7 +833,7 @@ export class HerdrCoreSnapshots {
             DEFAULT_REQUEST_TIMEOUT_MS,
           )) as { value?: { spaces?: HcSpaceDoc[] } | null; version?: unknown };
         } finally {
-          this.spacesRpcInFlight = false;
+          this.spacesRpcInFlight = Math.max(0, this.spacesRpcInFlight - 1);
         }
         const spaces = Array.isArray(res?.value?.spaces) ? res.value.spaces : [];
         const version =

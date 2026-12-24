@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -19,7 +19,8 @@ import {
 } from "../server/backend/protocol.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
-import { createTmuxExec, safeRawListPanes } from "../server/tmux/exec.js";
+import { createRawTmuxExec, createTmuxExec, safeRawListPanes } from "../server/tmux/exec.js";
+import { deleteTmuxBuffer, TMUX_BUFFER_CLEANUP_TIMEOUT_MS } from "../server/tmux/pane-io.js";
 import { TmuxPaneProcesses } from "../server/tmux/pane-process.js";
 import { TmuxSnapshotStore } from "../server/tmux/snapshot.js";
 import { TmuxStateTracker } from "../server/tmux/detect.js";
@@ -2180,5 +2181,110 @@ describe("TmuxClient (mocked tmux runner)", () => {
     await expect(execNode(["-e", "process.stdout.write('nope')"], { stdin: "hi", signal: aborted.signal })).rejects.toMatchObject({
       code: "aborted",
     });
+  });
+
+  it("runs delete-buffer cleanup with its own short timeout even after client.dispose() between load-buffer/set-buffer and paste-buffer (#565)", async () => {
+    const calls: Array<{ args: string[]; signal?: AbortSignal; timeoutMs?: number }> = [];
+    const makeClient = (disposeOn: "load-buffer" | "set-buffer") => {
+      const client = createTmuxClient({
+        hookStore: { stateDir: join(dir, `dispose-${disposeOn}-hooks`), home: dir, env: {} },
+        execTmux: async (args, opts) => {
+          calls.push({ args: [...args], signal: opts?.signal, timeoutMs: opts?.timeoutMs });
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%2", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/2", "claude", "0", "0", "0", "120", "40", "claude"].join(
+                  SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === disposeOn) {
+            client.dispose();
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async (seed) => ({
+          pane_id: seed.paneId,
+          shell_pid: 100,
+          foreground_process_group_id: 5050,
+          tty: seed.paneTty,
+          foreground_processes: [
+            { pid: 5050, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" },
+          ],
+        }),
+      });
+      return client;
+    };
+
+    // 1. Long payload (`load-buffer` -> client.dispose() -> no `paste-buffer`, `delete-buffer` still runs).
+    const longClient = makeClient("load-buffer");
+    const longPayload = "长文本".repeat(2000);
+    await expect(
+      longClient.sendText("tmux:%2", longPayload, { expectedPid: 5050 }, true),
+    ).rejects.toMatchObject({ code: "aborted" });
+    const longOps = calls.filter(
+      (c) => c.args[0] === "load-buffer" || c.args[0] === "paste-buffer" || c.args[0] === "delete-buffer",
+    );
+    expect(longOps.map((c) => c.args[0])).toEqual(["load-buffer", "delete-buffer"]);
+    expect(longOps[1]!.args).toEqual(["delete-buffer", "-b", longOps[0]!.args[2]]);
+    expect(longOps[1]!.signal?.aborted).toBe(false);
+    expect(longOps[1]!.timeoutMs).toBe(TMUX_BUFFER_CLEANUP_TIMEOUT_MS);
+
+    // Disposed client still refuses any normal operation.
+    calls.length = 0;
+    await expect(longClient.paneSendKeys("tmux:%2", ["Enter"])).rejects.toMatchObject({ code: "aborted" });
+    expect(calls).toEqual([]);
+
+    // 2. Short bracketed payload (`set-buffer` -> client.dispose() -> no `paste-buffer`, `delete-buffer` still runs).
+    const shortClient = makeClient("set-buffer");
+    await expect(
+      shortClient.sendText("tmux:%2", "short bracketed", { expectedPid: 5050 }, true),
+    ).rejects.toMatchObject({ code: "aborted" });
+    const shortOps = calls.filter(
+      (c) => c.args[0] === "set-buffer" || c.args[0] === "paste-buffer" || c.args[0] === "delete-buffer",
+    );
+    expect(shortOps.map((c) => c.args[0])).toEqual(["set-buffer", "delete-buffer"]);
+    expect(shortOps[1]!.args).toEqual(["delete-buffer", "-b", shortOps[0]!.args[2]]);
+    expect(shortOps[1]!.signal?.aborted).toBe(false);
+    expect(shortOps[1]!.timeoutMs).toBe(TMUX_BUFFER_CLEANUP_TIMEOUT_MS);
+  });
+
+  it("deleteTmuxBuffer bounds hanging delete-buffer subprocesses and leaves no child process behind (#565)", async () => {
+    const pidFile = join(dir, "hang-delete-buffer.pid");
+    const hangScript = join(dir, "hang-tmux.sh");
+    await writeFile(
+      hangScript,
+      `#!/bin/sh\nprintf '%s' "$$" > ${JSON.stringify(pidFile)}\nexec sleep 60\n`,
+      "utf8",
+    );
+    await chmod(hangScript, 0o755);
+
+    const rawExec = createRawTmuxExec({ tmuxBin: hangScript });
+    const startedAt = Date.now();
+    await deleteTmuxBuffer(rawExec, "p4h-hang-1", 1_000);
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(3_000);
+
+    const pidText = (await readFile(pidFile, "utf8")).trim();
+    const childPid = Number.parseInt(pidText, 10);
+    expect(childPid).toBeGreaterThan(0);
+
+    // Wait briefly for the OS to reap the SIGTERM'd child; it must not linger.
+    const deadline = Date.now() + 2_000;
+    let alive = true;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
+          alive = false;
+          break;
+        }
+        throw err;
+      }
+    }
+    expect(alive).toBe(false);
   });
 });

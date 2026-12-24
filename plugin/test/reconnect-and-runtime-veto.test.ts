@@ -172,6 +172,9 @@ describe("mux.chat.reconnect", () => {
     paseoEntries: Array<{ agent: Record<string, unknown> }>;
     openAgentIds?: string[];
     reloadImpl?: (id: string) => Promise<void>;
+    refreshImpl?: (id: string) => Promise<unknown>;
+    backendRequestImpl?: (method: string) => Promise<unknown>;
+    subscribeAgentArchived?: (listener: (agentId: string) => void) => () => void;
     now?: () => number;
     reconnectCooldownMs?: number;
   }) {
@@ -182,6 +185,7 @@ describe("mux.chat.reconnect", () => {
       openSessions.add({ isAborted: false, paseoAgentId: id, state: { outcome: "active" } } as never);
     }
     const reloadCalls: string[] = [];
+    const refreshCalls: string[] = [];
     const paseo = {
       agents: {
         list: vi.fn(async () => ({
@@ -189,6 +193,14 @@ describe("mux.chat.reconnect", () => {
           pageInfo: { hasMore: false, nextCursor: null },
         })),
         ref: vi.fn((id: string) => ({
+          ...(options.refreshImpl
+            ? {
+                refresh: async () => {
+                  refreshCalls.push(id);
+                  return options.refreshImpl!(id);
+                },
+              }
+            : {}),
           reload: async () => {
             reloadCalls.push(id);
             if (options.reloadImpl) await options.reloadImpl(id);
@@ -199,6 +211,10 @@ describe("mux.chat.reconnect", () => {
     const readSettings = vi.fn(async () => ({ piEnabled: true }));
     const connect = vi.fn(async () => ({ version: "0.9.5" }));
     const backendRequest = vi.fn(async (method: string) => {
+      if (options.backendRequestImpl) {
+        const custom = await options.backendRequestImpl(method);
+        if (custom !== undefined) return custom;
+      }
       if (method === "ping") return { type: "pong", version: "0.9.5", protocol: 1 };
       if (method === "agent.list") return { type: "agent_list", agents: options.liveAgents };
       if (method === "pane.list") return { type: "pane_list", panes: [] };
@@ -219,12 +235,13 @@ describe("mux.chat.reconnect", () => {
         request: mockBackendRequest(backendRequest),
         harnesses: [adapter],
         openSessions,
+        subscribeAgentArchived: options.subscribeAgentArchived,
         now: options.now,
         reconnectCooldownMs: options.reconnectCooldownMs,
       },
     );
     const call = <T>(name: string, input: unknown) => handlers.get(name)!(input, { paseo }) as Promise<T>;
-    return { adapter, call, reloadCalls, openSessions, stop, spies: { readSettings, connect, backendRequest, listAgents: paseo.agents.list } };
+    return { adapter, call, reloadCalls, refreshCalls, openSessions, stop, spies: { readSettings, connect, backendRequest, listAgents: paseo.agents.list } };
   }
 
   function makePaseoEntry(id: string, adapter: ReturnType<typeof makeFakeAdapter>, agent: AgentInfo, overrides: Record<string, unknown> = {}) {
@@ -496,6 +513,204 @@ describe("mux.chat.reconnect", () => {
         reconnected: [],
         skipped: ["chat-down"],
       });
+    } finally {
+      harness.stop();
+    }
+  });
+
+  it("never resurrects a chat archived mid-overview via ref.reload() TOCTOU race (#565)", async () => {
+    const adapter = makeFakeAdapter(new FakeTranscript());
+    const live = makeAgent({
+      terminal_id: "t-race",
+      pane_id: "p-race",
+      agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-race" },
+    });
+    let archivedAt: string | null = null;
+    let releaseAgentList!: () => void;
+    let enteredAgentList!: () => void;
+    const agentListReached = new Promise<void>((resolve) => { enteredAgentList = resolve; });
+
+    const harness = setupRpcHarness({
+      liveAgents: [live],
+      openAgentIds: ["chat-race"],
+      paseoEntries: [makePaseoEntry("chat-race", adapter, live)],
+      refreshImpl: async (id) => ({ agent: { id, archivedAt } }),
+      backendRequestImpl: async (method) => {
+        if (method === "agent.list") {
+          enteredAgentList();
+          await new Promise<void>((resolve) => { releaseAgentList = resolve; });
+          return { type: "agent_list", agents: [live] };
+        }
+        return undefined;
+      },
+    });
+    try {
+      // T0: overview starts while `chat-race` is unarchived and open in `openSessions`.
+      const overviewPromise = harness.call(muxOverviewRpc.name, {});
+      await agentListReached;
+
+      // T1: while overview awaits backend I/O, Paseo archives `chat-race` and closes its open session.
+      archivedAt = "2026-12-23T00:00:00.000Z";
+      for (const session of harness.openSessions.byAgentId("chat-race")) {
+        harness.openSessions.delete(session);
+      }
+
+      // T2: overview resumes with the stale pre-archive chat list and empty `openSessions`.
+      releaseAgentList();
+      await overviewPromise;
+
+      // Live `ref.refresh()` observes `archivedAt` before `ref.reload()` is ever called.
+      await vi.waitFor(() => expect(harness.refreshCalls).toEqual(["chat-race"]));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(harness.reloadCalls).toEqual([]);
+    } finally {
+      harness.stop();
+    }
+  });
+
+  it("refuses mux.chat.reconnect on mid-flight archive, refresh failure, or concurrent reopen, and allows reconnect after intentional unarchive (#565)", async () => {
+    const adapter = makeFakeAdapter(new FakeTranscript());
+    const live = makeAgent({
+      terminal_id: "t-rec-race",
+      pane_id: "p-rec-race",
+      agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-rec-race" },
+    });
+    let refreshMode: "archived" | "running" | "error" | "reopen" | "live" = "archived";
+    const harness = setupRpcHarness({
+      liveAgents: [live],
+      paseoEntries: [makePaseoEntry("chat-rec", adapter, live)],
+      refreshImpl: async (id) => {
+        if (refreshMode === "error") throw new Error("daemon refresh failed");
+        if (refreshMode === "running") {
+          return { agent: { id, archivedAt: null, status: "running", activeTurn: { id: "turn-1" } } };
+        }
+        if (refreshMode === "reopen") {
+          harness.openSessions.add({ isAborted: false, paseoAgentId: id, state: { outcome: "active" } } as never);
+          return { agent: { id, archivedAt: null } };
+        }
+        return { agent: { id, archivedAt: refreshMode === "archived" ? "2026-12-23T00:00:00.000Z" : null } };
+      },
+    });
+    try {
+      // 1. Archived between `muxChats` and `ref.reload()` -> skip with `pane_unavailable`, zero reloads.
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-rec"],
+        skipReasons: { "chat-rec": "pane_unavailable" },
+      });
+      expect(harness.reloadCalls).toEqual([]);
+
+      // 1b. Non-forced reconnect refuses to interrupt a running turn (`status: "running"` / `activeTurn`).
+      refreshMode = "running";
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec" })).toEqual({
+        reconnected: [],
+        skipped: ["chat-rec"],
+        skipReasons: { "chat-rec": "already_connected" },
+      });
+      expect(harness.reloadCalls).toEqual([]);
+
+      // 2. Refresh read fails -> fail closed (`reload_failed`), zero reloads.
+      refreshMode = "error";
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec", force: true })).toEqual({
+        reconnected: [],
+        skipped: ["chat-rec"],
+        skipReasons: { "chat-rec": "reload_failed" },
+      });
+      expect(harness.reloadCalls).toEqual([]);
+
+      // 3. Another session opens concurrently during `ref.refresh()` -> skip with `already_connected`, zero reloads.
+      refreshMode = "reopen";
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec", force: true })).toEqual({
+        reconnected: [],
+        skipped: ["chat-rec"],
+        skipReasons: { "chat-rec": "already_connected" },
+      });
+      expect(harness.reloadCalls).toEqual([]);
+      for (const session of harness.openSessions.byAgentId("chat-rec")) {
+        harness.openSessions.delete(session);
+      }
+
+      // 4. User intentionally unarchives `chat-rec` (`archivedAt: null`) -> reconnect succeeds cleanly.
+      refreshMode = "live";
+      expect(await harness.call(muxChatReconnectRpc.name, { agentId: "chat-rec", force: true })).toEqual({
+        reconnected: ["chat-rec"],
+        skipped: [],
+      });
+      expect(harness.reloadCalls).toEqual(["chat-rec"]);
+    } finally {
+      harness.stop();
+    }
+  });
+
+  it("drops stale pre-archive owner in an in-flight overview snapshot via subscribeAgentArchived without blocking later unarchive (#565)", async () => {
+    const adapter = makeFakeAdapter(new FakeTranscript());
+    const live = makeAgent({
+      terminal_id: "t-arch-hook",
+      pane_id: "p-arch-hook",
+      agent_session: { source: "herdr:fake", agent: FAKE_HARNESS_ID, kind: "id", value: "s-arch-hook" },
+    });
+    const archiveListeners = new Set<(agentId: string) => void>();
+    let pauseFirst = true;
+    let releaseFirst!: () => void;
+    let enteredFirst!: () => void;
+    const firstReached = new Promise<void>((resolve) => { enteredFirst = resolve; });
+
+    const harness = setupRpcHarness({
+      liveAgents: [live],
+      openAgentIds: ["chat-hook"],
+      paseoEntries: [makePaseoEntry("chat-hook", adapter, live)],
+      refreshImpl: async (id) => ({ agent: { id, archivedAt: null } }),
+      subscribeAgentArchived: (listener) => {
+        archiveListeners.add(listener);
+        return () => { archiveListeners.delete(listener); };
+      },
+      backendRequestImpl: async (method) => {
+        if (method === "workspace.list") {
+          return {
+            type: "workspace_list",
+            workspaces: [{ workspace_id: "w1", number: 1, label: "work", focused: true, agent_status: "idle" }],
+          };
+        }
+        if (method === "tab.list") {
+          return {
+            type: "tab_list",
+            tabs: [{ tab_id: "t1", workspace_id: "w1", number: 1, label: "main", focused: true, agent_status: "idle" }],
+          };
+        }
+        if (method === "agent.list" && pauseFirst) {
+          pauseFirst = false;
+          enteredFirst();
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+          return { type: "agent_list", agents: [live] };
+        }
+        return undefined;
+      },
+    });
+    try {
+      // Snapshot 1 starts while `chat-hook` is unarchived; `agent.archive.after` fires mid-snapshot.
+      const snap1Promise = harness.call<{ workspaces: Array<{ tabs: Array<{ agents: Array<{ terminalId: string; paseoAgentId: string | null }> }> }> }>(
+        muxOverviewRpc.name,
+        {},
+      );
+      await firstReached;
+      for (const session of harness.openSessions.byAgentId("chat-hook")) {
+        harness.openSessions.delete(session);
+      }
+      for (const listener of archiveListeners) listener("chat-hook");
+      releaseFirst();
+      const snap1 = await snap1Promise;
+      const row1 = snap1.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === "t-arch-hook");
+      expect(row1?.paseoAgentId).toBeNull();
+      expect(harness.reloadCalls).toEqual([]);
+
+      // Snapshot 2 runs after user intentionally unarchives `chat-hook`: must NOT be blocked!
+      const snap2 = await harness.call<{ workspaces: Array<{ tabs: Array<{ agents: Array<{ terminalId: string; paseoAgentId: string | null }> }> }> }>(
+        muxOverviewRpc.name,
+        {},
+      );
+      const row2 = snap2.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === "t-arch-hook");
+      expect(row2?.paseoAgentId).toBe("chat-hook");
+      await vi.waitFor(() => expect(harness.reloadCalls).toEqual(["chat-hook"]));
     } finally {
       harness.stop();
     }

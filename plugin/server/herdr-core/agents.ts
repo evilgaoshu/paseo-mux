@@ -470,11 +470,11 @@ export class HerdrCoreAgents {
     if (addr) {
       const liveTerm = await this.fetchLiveTerminal(addr, options);
       if (liveTerm) {
-        const mapped = await this.snapshots.mapTerminal(liveTerm);
-        if (mapped.agent !== null) return { type: "agent_list", agents: [mapped.agent] };
         if (!liveTerm.foreground) {
           throw new BackendError("unavailable", `Could not inspect foreground process for herdr-core terminal ${terminalId}`);
         }
+        const mapped = await this.snapshots.mapTerminal(liveTerm);
+        if (mapped.agent !== null) return { type: "agent_list", agents: [mapped.agent] };
       }
       if (paneOnly) return { type: "agent_list", agents: [] };
     }

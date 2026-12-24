@@ -64,12 +64,58 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
     }
   };
 
-  const reloadPaseoAgent = async (paseo: PaseoApi, agentId: string): Promise<boolean> => {
-    if (typeof paseo.agents?.ref !== "function") return false;
-    const ref = paseo.agents.ref(agentId) as unknown as { reload?: () => Promise<unknown> };
-    if (typeof ref?.reload !== "function") return false;
+  const parseRefreshedAgent = (snap: unknown): { archived: boolean; running: boolean } | null => {
+    if (!snap || typeof snap !== "object") return null;
+    const rec = snap as {
+      agent?: { archivedAt?: unknown; status?: unknown; activeTurn?: unknown } | null;
+      archivedAt?: unknown;
+      status?: unknown;
+      activeTurn?: unknown;
+    };
+    const agent = "agent" in rec ? rec.agent : rec;
+    if (!agent || typeof agent !== "object") return null;
+    return {
+      archived: Boolean(agent.archivedAt),
+      running: agent.status === "running" || Boolean(agent.activeTurn),
+    };
+  };
+
+  const reloadPaseoAgent = async (
+    paseo: PaseoApi,
+    agentId: string,
+    options: { force?: boolean } = {},
+  ): Promise<"reconnected" | ReconnectSkipReason> => {
+    if (typeof paseo.agents?.ref !== "function") return "reload_failed";
+    const ref = paseo.agents.ref(agentId) as unknown as {
+      refresh?: () => Promise<unknown>;
+      reload?: () => Promise<unknown>;
+    };
+    if (typeof ref?.reload !== "function") return "reload_failed";
+    // `ref.reload()` sends `refresh_agent_request`, which unarchives an archived agent and interrupts
+    // any running turn on Paseo. Re-verify live state via read-only `ref.refresh()` right before
+    // reloading so a concurrent archive is never resurrected and background auto-reconnect never
+    // cancels an in-flight user prompt.
+    if (typeof ref.refresh === "function") {
+      let snap: unknown;
+      try {
+        snap = await ref.refresh();
+      } catch {
+        return "reload_failed";
+      }
+      const parsed = parseRefreshedAgent(snap);
+      if (!parsed || parsed.archived) return "pane_unavailable";
+      if (!options.force && parsed.running) return "already_connected";
+      if (isStopped()) return "stopped";
+      const sessionsAfterRefresh = deps.openSessions?.byAgentId(agentId) ?? [];
+      if (sessionsAfterRefresh.some((session) => session.state?.outcome !== "readonly")) {
+        return "already_connected";
+      }
+      if (sessionsAfterRefresh.length > 0) {
+        return options.force ? "pane_unavailable" : "already_connected";
+      }
+    }
     await ref.reload();
-    return true;
+    return "reconnected";
   };
 
   const skipReasonFor = (id: string, options: { force?: boolean } = {}): ReconnectSkipReason | null => {
@@ -108,13 +154,17 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
         continue;
       }
       reconnectInFlight.add(id);
-      reconnectLastAttempt.set(id, now());
+      const attemptAt = now();
+      reconnectLastAttempt.set(id, attemptAt);
       try {
-        const ok = await reloadPaseoAgent(paseo, id);
-        if (ok) reconnected.push(id);
+        const outcome = await reloadPaseoAgent(paseo, id, options);
+        if (outcome === "reconnected") reconnected.push(id);
         else {
+          if (outcome === "pane_unavailable" || outcome === "already_connected" || outcome === "stopped") {
+            if (reconnectLastAttempt.get(id) === attemptAt) reconnectLastAttempt.delete(id);
+          }
           skipped.push(id);
-          skipReasons[id] = "reload_failed";
+          skipReasons[id] = outcome;
         }
       } catch {
         skipped.push(id);

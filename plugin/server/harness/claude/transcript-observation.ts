@@ -3,6 +3,7 @@ import { claudeEffectiveContextWindow, type ClaudeWindowSettings } from "./conte
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
+  classifyClaudeNonSuccessCompactReceipt,
   extractUserPromptText,
   hasToolResultBlocks,
   isClaudeManualCompactCommandEntry,
@@ -55,7 +56,7 @@ export interface ClaudeObservationState {
   lastTurnEndId?: string;
   lastSystemTurnStartId?: string;
   pendingToolIds: Set<string>;
-  /** UUIDs of observed `/compact` command entries whose direct `<local-command-stdout>` child ends the turn. */
+  /** UUIDs of observed `/compact` command entries whose direct local-command receipt child ends the turn. */
   compactCommandUuids: Set<string>;
   lastEntryWasRejectedToolResult: boolean;
   totalInput: number;
@@ -95,6 +96,28 @@ function contextUsedAfterCompaction(state: ClaudeObservationState, entry: Claude
   const postTokens = count(meta?.postTokens ?? meta?.post_tokens);
   if (!postTokens || state.firstContextUsed === undefined || state.latestContextUsed === undefined) return undefined;
   return Math.min(postTokens + state.firstContextUsed, state.latestContextUsed);
+}
+
+function resolveClaudeCompactReceiptEnd(entry: ClaudeEntry): "completed" | "error" | null {
+  if (isClaudeSuccessfulCompactStdoutEntry(entry)) return "completed";
+  const nonSuccess = classifyClaudeNonSuccessCompactReceipt(entry);
+  if (nonSuccess === "noop") return "completed";
+  if (nonSuccess === "failed") return "error";
+  return null;
+}
+
+function applyClaudeCompactReceiptEnd(
+  state: ClaudeObservationState,
+  entry: ClaudeEntry,
+  end: "completed" | "error",
+): void {
+  if (typeof entry.parentUuid !== "string" || !state.compactCommandUuids.has(entry.parentUuid)) return;
+  state.compactCommandUuids.delete(entry.parentUuid);
+  state.pendingToolIds.clear();
+  state.turnState = "idle";
+  state.lastTurnEnd = end;
+  state.lastTurnEndId = entry.id;
+  state.lastEntryWasRejectedToolResult = false;
 }
 
 export function foldClaudeObservation(state: ClaudeObservationState, entries: readonly ClaudeEntry[]): void {
@@ -145,16 +168,12 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         if (entry.uuid) state.compactCommandUuids.add(entry.uuid);
         continue;
       }
-      if (!sawToolResult && isClaudeSuccessfulCompactStdoutEntry(entry)) {
-        if (typeof entry.parentUuid === "string" && state.compactCommandUuids.has(entry.parentUuid)) {
-          state.compactCommandUuids.delete(entry.parentUuid);
-          state.pendingToolIds.clear();
-          state.turnState = "idle";
-          state.lastTurnEnd = "completed";
-          state.lastTurnEndId = entry.id;
-          state.lastEntryWasRejectedToolResult = false;
+      if (!sawToolResult) {
+        const compactEnd = resolveClaudeCompactReceiptEnd(entry);
+        if (compactEnd !== null) {
+          applyClaudeCompactReceiptEnd(state, entry, compactEnd);
+          continue;
         }
-        continue;
       }
       if (sawToolResult) {
         state.turnState = "working";
@@ -260,17 +279,11 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
       } else if (subtype === "local_command") {
         if (isClaudeManualCompactCommandEntry(entry)) {
           if (entry.uuid) state.compactCommandUuids.add(entry.uuid);
-        } else if (
-          isClaudeSuccessfulCompactStdoutEntry(entry) &&
-          typeof entry.parentUuid === "string" &&
-          state.compactCommandUuids.has(entry.parentUuid)
-        ) {
-          state.compactCommandUuids.delete(entry.parentUuid);
-          state.pendingToolIds.clear();
-          state.turnState = "idle";
-          state.lastTurnEnd = "completed";
-          state.lastTurnEndId = entry.id;
-          state.lastEntryWasRejectedToolResult = false;
+        } else {
+          const compactEnd = resolveClaudeCompactReceiptEnd(entry);
+          if (compactEnd !== null) {
+            applyClaudeCompactReceiptEnd(state, entry, compactEnd);
+          }
         }
       } else if (subtype === "api_error") {
         const isTransientRetry =

@@ -202,6 +202,56 @@ describe("the agent's own drawn cursor", () => {
   });
 });
 
+describe("the drawn cursor on a styled read (tmux, Rex)", () => {
+  // The pre-send read itself carries the styling here, so no second observation is involved (#581).
+  const STYLED: BackendCapabilities = { ...HC, ansiScreenRead: true, styledObservation: false };
+  const styledPane = (content: string, harness: Harness = "claude") => pane(harness, screen(harness, content), null);
+  const precheck = (backend: ReturnType<typeof pane>, harness: Harness = "claude") =>
+    ADAPTERS[harness].checkPromptInput!(target, "hello", context(backend.request, STYLED));
+  const submit = (backend: ReturnType<typeof pane>, harness: Harness = "claude") =>
+    ADAPTERS[harness].submitPrompt(target, "hello", context(backend.request, STYLED));
+
+  const SUGGESTIONS = [
+    ["a reply suggestion", cursorOnDim(SUGGESTION)],
+    ["the startup placeholder", cursorOnDim('Try "fix lint"')],
+    ["a suggestion behind one combined SGR", `\x1b[7mr\x1b[0;2m${SUGGESTION.slice(1)}\x1b[0m`],
+  ];
+
+  it.each(SUGGESTIONS)("the pre-check takes %s under the cursor for an empty box", async (_name, content) => {
+    const backend = styledPane(content);
+    expect(await precheck(backend)).toBeNull();
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it.each(SUGGESTIONS)("a message goes out over %s under the cursor", async (_name, content) => {
+    const backend = styledPane(content);
+    expect(await submit(backend)).toEqual({ type: "accepted" });
+    expect(backend.writes()).toEqual(["pane.send_text", "pane.guarded_send_keys"]);
+  });
+
+  it.each([
+    ["a typed draft with the cursor at its start", `\x1b[7mr\x1b[0m${SUGGESTION.slice(1)}`],
+    ["a draft with the cursor in the middle", "run \x1b[7mt\x1b[0m\x1b[2mhe sample tests\x1b[0m"],
+    ["a one-character draft under the cursor", "\x1b[7ms\x1b[0m"],
+    ["non-dim text after dim text", "\x1b[7mr\x1b[0m\x1b[2mun the\x1b[0m sample tests"],
+    ["a multi-line draft", "\x1b[7mf\x1b[0mirst line\n  second line"],
+    ["typed lines under a dim first line", `${cursorOnDim(SUGGESTION)}\n  second line`],
+  ])("still refuses %s, in the pre-check and in the send, with zero writes", async (_name, content) => {
+    const backend = styledPane(content);
+    const refusal = { type: "rejected", message: expect.stringContaining("already has a draft") };
+    expect(await precheck(backend)).toEqual(refusal);
+    expect(await submit(backend)).toEqual(refusal);
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it("leaves the agents that draw no cursor of their own as they were", async () => {
+    const backend = styledPane(cursorOnDim(SUGGESTION), "codex");
+    expect((await precheck(backend, "codex"))?.type).toBe("rejected");
+    expect((await submit(backend, "codex")).type).toBe("rejected");
+    expect(backend.writes()).toEqual([]);
+  });
+});
+
 describe("the /clear reset before a new chat's first message", () => {
   async function reset(styled: string | null) {
     const backend = pane("claude", screen("claude", SUGGESTION), styled);

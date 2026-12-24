@@ -106,6 +106,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Approval cards | ✅ | ✅ | ✅ | In terminal | In terminal |
 | Question cards | Single-choice | In terminal | In terminal | In terminal | In terminal |
+| Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ | ❌ |
 | Switch model live | ❌ | ✅ local | ❌ | 🧩 local | ❌ |
 | Switch thinking live | ❌ | ❌ | ❌ | 🧩 local | ❌ |
 | Plan quota | 🪝 | ✅ | On request | ❌ | ❌ |
@@ -134,7 +135,7 @@ Paseo can already run Claude Code, Codex, Antigravity and Pi itself, as processe
 | Choose built-in agents when… | Choose Mux when… |
 |---|---|
 | Work starts and stays in Paseo | You work in `tmux`, `herdr-core` or Rex and want the same agent on your phone |
-| You want token-by-token replies, rewind, a subagents track, or Paseo's own tools inside the agent | You want Chat **and** the real terminal on one process |
+| You want token-by-token replies, rewind, interactive sub-agents, or Paseo's own tools inside the agent | You want Chat **and** the real terminal on one process |
 | You change model, thinking or permission mode mid-chat | You want to pick up agents started over SSH, by scripts, or before you opened Paseo |
 
 You can use both side by side.
@@ -157,7 +158,7 @@ You can use both side by side.
 | Slash commands and Stop | ✅ | ✅ | |
 | Steer a running turn | 🟡 | ✅ | Built-in Antigravity takes follow-ups after the turn ends |
 | Rewind the conversation | 🟡 | ❌ | Built-in: Claude Code, Codex, Pi. With Mux, rewind in the terminal |
-| Subagents track | 🟡 | ❌ | Built-in: Claude Code, Codex, Antigravity |
+| Subagents track | 🟡 | 🟡 | Built-in: Claude Code, Codex, Antigravity. Mux: local Claude Code and Antigravity (read-only) |
 | **Control** | | | |
 | Pick model, thinking and permission mode at launch | ✅ | ✅ | Pi has no permission modes |
 | Change model mid-chat | ✅ | 🟡 | Mux: local Codex; local Pi with its [companion](#pi-input-companion) |
@@ -214,9 +215,9 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 | **`herdr-core`** | One-line drafts left in the terminal are not caught before sending, and typing mid-send can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#what-needs-hooks). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | Multi-question, multi-select, cut-off and free-text questions are read-only in Paseo | Answer them in the terminal |
+| **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
 | **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
-| **Antigravity** | Quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents | `/refresh-quota` or `Mod+Shift+U`. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
+| **Antigravity** | Quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | `/refresh-quota` or `Mod+Shift+U`. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#pi-input-companion), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Generic** (Experimental) | One screen sample per turn, attach only | Open **Terminal** for the full output. [More](docs/USAGE.md#generic-experimental-screen-samples) |
 | **Approvals** | Allow is left out when the dialog is cut off, unrecognised, or has no one-time option. If the screen changes first, nothing is sent | Answer in the terminal, or tap **Deny**. [More](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
@@ -247,7 +248,7 @@ paseo plugin install evilgaoshu/paseo-mux
 This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag with `--ref`; without it, Paseo installs whatever is on `main` right now:
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.0
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
 ```
 
 ### 2. Disable Paseo's built-in usage polling
@@ -288,7 +289,7 @@ Neither is ever installed automatically. Direct approvals wait up to 30 s, and o
 # Review and apply available updates (a registry install moves to the newest reviewed release)
 paseo plugin update paseo-mux
 # Move a git install to another release tag (registry installs do not take --ref)
-paseo plugin update paseo-mux --ref v0.6.0
+paseo plugin update paseo-mux --ref v0.6.1
 
 # Remove plugin + all hooks, caches, and Pi companion it installed
 paseo plugin remove paseo-mux
@@ -354,3 +355,5 @@ Linux CI runs all of these except the fixture scripts. macOS CI (`ci-macos.yml`,
 ## Credits
 
 Started as a fork of [frdminc/paseo4herdr](https://github.com/frdminc/paseo4herdr), itself a fork of [sdananjay/paseo-herdr](https://github.com/sdananjay/paseo-herdr), which first brought OMP agents running in Herdr into Paseo chats. MIT licensed; the original copyright notice is kept in [LICENSE](LICENSE).
+
+Thanks to everyone whose issues and PRs have improved this project: [@spellyaohui](https://github.com/spellyaohui).

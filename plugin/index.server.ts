@@ -121,6 +121,7 @@ export default function contribute(server: PluginServerContext) {
   // open before a capture keep their `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
   const host = new PaseoHost();
   const overviewDirtyListeners = new Set<() => void>();
+  const archiveListeners = new Set<(agentId: string) => void>();
   const notifyOverviewDirty = () => {
     for (const listener of [...overviewDirtyListeners]) {
       try {
@@ -140,6 +141,13 @@ export default function contribute(server: PluginServerContext) {
     if (typeof event?.agent?.id === "string" && event.agent.id) {
       host.noteArchived(event.agent.id);
       pendingSteers.clear(event.agent.id);
+      for (const listener of [...archiveListeners]) {
+        try {
+          listener(event.agent.id);
+        } catch {
+          // Ignore archive listener failures inside Paseo hooks.
+        }
+      }
     }
     notifyOverviewDirty();
   };
@@ -223,6 +231,12 @@ export default function contribute(server: PluginServerContext) {
         overviewDirtyListeners.delete(listener);
       };
     },
+    subscribeAgentArchived: (listener) => {
+      archiveListeners.add(listener);
+      return () => {
+        archiveListeners.delete(listener);
+      };
+    },
     harnesses: runtimeHarnesses,
     boundSessions,
     openSessions,
@@ -233,6 +247,7 @@ export default function contribute(server: PluginServerContext) {
   });
   return () => {
     disposed = true;
+    host.dispose();
     clearCachedRexBin();
     stopRpcs();
     for (const runtime of hookRuntimes.values()) {

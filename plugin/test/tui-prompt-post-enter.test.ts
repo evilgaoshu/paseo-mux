@@ -20,6 +20,7 @@ import {
 import { createTuiPromptSupport } from "../server/harness/tui-prompt.js";
 import type { GuardedPromptHarnessId } from "../server/harness/prompt-guards.js";
 import type { HarnessAdapter, PromptDeliveryContext } from "../server/harness/types.js";
+import { observability } from "../server/observability.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -1050,9 +1051,11 @@ describe("MuxHarnessSession integration: swallowed Enter emits prompt-uncertain 
     const firstPostGate = new Promise<void>((resolve) => {
       resumeFirstPostRead = resolve;
     });
+    let sendTextCount = 0;
+    let enterCount = 0;
     let postReads = 0;
 
-    const request = mockBackendRequest(async (method) => {
+    const request = mockBackendRequest(async (method, params) => {
       if (method === "agent.get") return { type: "agent_info", agent: sessionAgent };
       if (method === "pane.process_info") {
         return {
@@ -1066,10 +1069,13 @@ describe("MuxHarnessSession integration: swallowed Enter emits prompt-uncertain 
         };
       }
       if (method === "pane.send_text") {
+        sendTextCount += 1;
         pasted = true;
         return { type: "ok" };
       }
       if (method === "pane.guarded_send_keys") {
+        const keys = (params as { keys?: readonly string[] } | undefined)?.keys ?? [];
+        if (keys.includes("enter")) enterCount += 1;
         entered = true;
         return { type: "ok", mode: "best-effort" };
       }
@@ -1113,6 +1119,7 @@ describe("MuxHarnessSession integration: swallowed Enter emits prompt-uncertain 
     try {
       await session.open(config, "skip");
 
+      const beforeUncertain = observability.snapshot()?.delivery?.deliveryUncertain ?? 0;
       const promptPromise = session.prompt({
         clientMessageId: "msg-late-1",
         delivery: "auto",
@@ -1129,11 +1136,219 @@ describe("MuxHarnessSession integration: swallowed Enter emits prompt-uncertain 
 
       resumeFirstPostRead();
       await promptPromise;
-      await session.live.reconcile();
 
-      // Even though post-Enter check returned uncertain, the linked transcript row settles the turn to active!
+      // Because the transcript already linked this prompt during admitting, acceptPending() runs directly
+      // without emitting a false "still in the terminal input" prompt-uncertain warning or metric.
+      expect(session.state.admitting).toBe(false);
       expect(session.state.tracker.isUncertain).toBe(false);
       expect(session.state.tracker.isActive).toBe(true);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-late-1"),
+      ).toMatchObject({ result: { type: "turn" } });
+      expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain")).toEqual([]);
+      expect(
+        events.some(
+          (e) => e.type === "session.notice" && /still in the terminal input/i.test(e.notice.description ?? ""),
+        ),
+      ).toBe(false);
+      expect(observability.snapshot()?.delivery?.deliveryUncertain ?? 0).toBe(beforeUncertain);
+
+      // Replaying the same clientMessageId still never resends.
+      await session.prompt({
+        clientMessageId: "msg-late-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "late-render prompt" }] },
+      });
+      expect(sendTextCount).toBe(1);
+      expect(enterCount).toBe(1);
+
+      await session.live.reconcile();
+      expect(session.state.tracker.isUncertain).toBe(false);
+      expect(session.state.tracker.isActive).toBe(true);
+    } finally {
+      resumeFirstPostRead();
+      session.close();
+    }
+  });
+
+  it("keeps uncertain warning when only backend working status arrives (no transcript link), and allows immediate steer when linked", async () => {
+    const transcript = new FakeTranscript();
+    transcript.set([{ id: "a0", kind: "assistant", text: "Ready" }]);
+    const base = makeFakeAdapter(transcript);
+    const tui = createTuiPromptSupport({
+      harness: "claude",
+      label: "Claude Code",
+      nativeKind: base.nativeKinds[0]!,
+      drawnCursor: true,
+      detectPanelMarker: hasClaudePanelMarker,
+      postEnterCheck: FAST_TIMING,
+    });
+    const adapter: HarnessAdapter = {
+      ...base,
+      supportsSteer: true,
+      checkPromptInput: tui.checkPromptInput,
+      submitPrompt: tui.submitPrompt,
+    };
+
+    const paneId = "tmux:%12";
+    let agentStatus: AgentInfo["agent_status"] = "idle";
+    const makeLiveAgent = (): AgentInfo => ({
+      ...makeAgent("claude", paneId),
+      agent: base.nativeKinds[0]!,
+      agent_status: agentStatus,
+      agent_session: { source: `mux:${base.id}`, agent: base.nativeKinds[0]!, kind: "id", value: "fake-session-1" },
+    });
+
+    let pasted = false;
+    let entered = false;
+    let steerPromptCount = 0;
+    let currentText = "";
+    let releaseFirstPostRead!: () => void;
+    let firstPostRead = new Promise<void>((resolve) => {
+      releaseFirstPostRead = resolve;
+    });
+    let resumeFirstPostRead!: () => void;
+    let firstPostGate = new Promise<void>((resolve) => {
+      resumeFirstPostRead = resolve;
+    });
+    let postReads = 0;
+
+    const resetGate = () => {
+      pasted = false;
+      entered = false;
+      postReads = 0;
+      firstPostRead = new Promise<void>((resolve) => {
+        releaseFirstPostRead = resolve;
+      });
+      firstPostGate = new Promise<void>((resolve) => {
+        resumeFirstPostRead = resolve;
+      });
+    };
+
+    const request = mockBackendRequest(async (method, params) => {
+      if (method === "agent.get") return { type: "agent_info", agent: makeLiveAgent() };
+      if (method === "pane.process_info") {
+        return {
+          type: "pane_process_info",
+          process_info: {
+            pane_id: paneId,
+            foreground_process_group_id: 77,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 77, name: "fake" }],
+          },
+        };
+      }
+      if (method === "pane.send_text") {
+        currentText = String((params as { text?: unknown } | undefined)?.text ?? "");
+        pasted = true;
+        return { type: "ok" };
+      }
+      if (method === "pane.guarded_send_keys") {
+        entered = true;
+        agentStatus = "working";
+        return { type: "ok", mode: "best-effort" };
+      }
+      if (method === "pane.read") {
+        if (entered) {
+          postReads += 1;
+          if (postReads === 1) {
+            releaseFirstPostRead();
+            await firstPostGate;
+          }
+          return { type: "pane_read", read: { pane_id: paneId, text: claudeScreen(`❯ ${currentText}`) } };
+        }
+        return {
+          type: "pane_read",
+          read: { pane_id: paneId, text: pasted ? claudeScreen(`❯ ${currentText}`) : claudeScreen("❯ ") },
+        };
+      }
+      if (method === "agent.prompt") {
+        steerPromptCount += 1;
+        return { type: "agent_prompted", agent: makeLiveAgent() };
+      }
+      return { type: "ok" };
+    });
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("sess-post-enter-status-vs-transcript", bindingOf(makeLiveAgent(), adapter), {
+      adapter,
+      listAgents: async () => [makeLiveAgent()],
+      request,
+      capabilities: () => ANSI_GUARDED_CAPS,
+      promptSettleMs: 0,
+      subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+
+    const config: ProviderSessionConfig = {
+      cwd: "/work",
+      env: { PASEO_AGENT_ID: "agent-status-vs-transcript" },
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+
+    try {
+      await session.open(config, "skip");
+
+      // Case 1: Backend reports `working` during post-Enter check, but transcript has NOT linked the prompt.
+      // Status alone must NEVER prove an uncertain prompt arrived.
+      const unlinkedPromise = session.prompt({
+        clientMessageId: "msg-status-only",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "status only prompt" }] },
+      });
+      await firstPostRead;
+      await session.live.reconcile();
+      resumeFirstPostRead();
+      await unlinkedPromise;
+
+      expect(session.state.tracker.isUncertain).toBe(true);
+      expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain")).toHaveLength(1);
+
+      // Finish turn 1 via transcript so turn 2 can start cleanly.
+      transcript.set([
+        { id: "a0", kind: "assistant", text: "Ready" },
+        { id: "u1", kind: "user", text: "status only prompt" },
+        { id: "a1", kind: "assistant", text: "Done", end: "completed" },
+      ]);
+      agentStatus = "idle";
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+
+      // Case 2: Transcript links turn 2 during admitting while post-Enter ends uncertain ->
+      // accepts with no second prompt-uncertain warning and an immediate steer succeeds (no already_admitting).
+      resetGate();
+      const linkedPromise = session.prompt({
+        clientMessageId: "msg-linked-steer",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "linked prompt" }] },
+      });
+      await firstPostRead;
+      transcript.set([
+        { id: "a0", kind: "assistant", text: "Ready" },
+        { id: "u1", kind: "user", text: "status only prompt" },
+        { id: "a1", kind: "assistant", text: "Done", end: "completed" },
+        { id: "u2", kind: "user", text: "linked prompt" },
+      ]);
+      await session.live.reconcile();
+      resumeFirstPostRead();
+      await linkedPromise;
+
+      expect(session.state.admitting).toBe(false);
+      expect(session.state.tracker.isUncertain).toBe(false);
+      expect(session.state.tracker.isActive).toBe(true);
+      expect(events.filter((e) => e.type === "session.notice" && e.notice.id === "prompt-uncertain")).toHaveLength(1);
+
+      await session.prompt({
+        clientMessageId: "msg-steer-after-linked",
+        delivery: "steer",
+        input: { type: "message", content: [{ type: "text", text: "immediate steer" }] },
+      });
+      expect(steerPromptCount).toBe(1);
+      expect(
+        events.find((e) => e.type === "session.prompt_result" && e.clientMessageId === "msg-steer-after-linked"),
+      ).toMatchObject({ result: { type: "steer" } });
     } finally {
       resumeFirstPostRead();
       session.close();

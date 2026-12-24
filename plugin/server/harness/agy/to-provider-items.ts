@@ -1,5 +1,15 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import {
+  applyManageSubagentsResult,
+  mapAgyInvokeSubagentDetail,
+  parseCreatedAgySubagentId,
+  parseCreatedAgySubagentIds,
+  recordAgyInvokeSubagentSpawns,
+  serializeAgySubagentSpawns,
+  type AgyParentSubagentSpawn,
+  type MutableAgySubagentSpawn,
+} from "./subagent-spawns.js";
+import {
   asCount,
   asNonEmptyString,
   asRecord,
@@ -10,6 +20,13 @@ import {
   type AgyEntry,
   type AgyToolCall,
 } from "./transcript.js";
+
+export {
+  parseCreatedAgySubagentId,
+  parseCreatedAgySubagentIds,
+  serializeAgySubagentSpawns,
+  type AgyParentSubagentSpawn,
+};
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
 type TodoItem = Extract<ProviderTimelineItem, { type: "todo" }>;
@@ -329,6 +346,8 @@ export function mapAgyToolDetail(
       }
       break;
     }
+    case "invoke_subagent":
+      return mapAgyInvokeSubagentDetail(args, output);
   }
 
   return {
@@ -384,6 +403,7 @@ export interface AgyTimelineState {
   timestamps: Record<string, string>;
   readonly pendingQueue: PendingAgyToolQueue<PendingAgyTool>;
   readonly backgroundTasks: Map<string, PendingAgyToolCall>;
+  readonly subagentSpawns: Map<string, MutableAgySubagentSpawn>;
   readonly stepOccurrences: Map<number, number>;
 }
 
@@ -394,6 +414,7 @@ export function createAgyTimelineState(namespace: string): AgyTimelineState {
     timestamps: {},
     pendingQueue: new PendingAgyToolQueue<PendingAgyTool>(),
     backgroundTasks: new Map<string, PendingAgyToolCall>(),
+    subagentSpawns: new Map(),
     stepOccurrences: new Map(),
   };
 }
@@ -569,6 +590,17 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
           if (isRunning) {
             const taskId = extractBackgroundTaskId(entry.content);
             if (taskId) backgroundTasks.set(taskId, pending);
+          } else if (!isFailed && !isCanceled) {
+            if (pending.call.name === "invoke_subagent") {
+              recordAgyInvokeSubagentSpawns(state.subagentSpawns, {
+                itemId: pending.itemId,
+                args: pending.call.args,
+                content: entry.content,
+                stepIndex: entry.stepIndex,
+              });
+            } else if (pending.call.name === "manage_subagents") {
+              applyManageSubagentsResult(state.subagentSpawns, pending.call.args, entry.createdAt);
+            }
           }
         } else {
           // Orphan GENERIC result (e.g. truncated head): preserve defensively without crashing.
@@ -618,8 +650,9 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
 export function mapAgyEntriesToProviderItems(
   entries: readonly AgyEntry[],
   namespace: string,
-): { items: ProviderTimelineItem[]; timestamps: Record<string, string> } {
+): { items: ProviderTimelineItem[]; timestamps: Record<string, string>; subagentSpawns?: AgyParentSubagentSpawn[] } {
   const state = createAgyTimelineState(namespace);
   foldAgyTimeline(state, entries);
-  return { items: state.items, timestamps: state.timestamps };
+  const subagentSpawns = serializeAgySubagentSpawns(state.subagentSpawns);
+  return { items: state.items, timestamps: state.timestamps, ...(subagentSpawns ? { subagentSpawns } : {}) };
 }
