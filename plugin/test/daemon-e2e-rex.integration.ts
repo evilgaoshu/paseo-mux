@@ -42,6 +42,7 @@ import {
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
 import {
+  prepareIsolatedRexShellEnv,
   writeIsolatedDaemonConfig,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
@@ -387,11 +388,17 @@ describe.skipIf(!runnable)("paseo daemon + real Rex, herdr-core & tmux end-to-en
     if (probe.status === 0 || !`${probe.stderr}`.includes(rexSocket)) {
       throw new Error(`rex does not resolve to the sandbox socket ${rexSocket}: ${probe.stdout}${probe.stderr}`);
     }
+    const rexServerEnv = await prepareIsolatedRexShellEnv({
+      baseEnv: env,
+      homeDir: join(root, "h"),
+      zdotDir: join(root, "zdot"),
+      pathPrefixDirs: [binDir, dirname(process.execPath)],
+    });
     const rexOut = openSync(join(root, "rex-server.out"), "a");
     const rexServer = spawn(
       REX_BIN,
       ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(root, "s", "rex-server")],
-      { env, cwd: root, stdio: ["ignore", rexOut, rexOut] },
+      { env: rexServerEnv, cwd: root, stdio: ["ignore", rexOut, rexOut] },
     );
     closeSync(rexOut);
     if (rexServer.pid) trackedRexPids.add(rexServer.pid);

@@ -9,7 +9,13 @@ import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
 import { parseRexVersionJson } from "../../server/rex/parse.js";
 import { auditDaemonLogFiles, formatLogViolations } from "./e2e-log-gate.js";
-import { type SandboxAgentCliName, writeIsolatedDaemonConfig, writeRexUnreachableStub, writeUnavailableAgentCliStubs } from "./e2e-sandbox.js";
+import {
+  prepareIsolatedRexShellEnv,
+  type SandboxAgentCliName,
+  writeIsolatedDaemonConfig,
+  writeRexUnreachableStub,
+  writeUnavailableAgentCliStubs,
+} from "./e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const PLUGIN_ID = "paseo-mux";
@@ -168,7 +174,19 @@ export async function startRealCliSandbox(options: {
         for (const p of [pid, ...holders.map((h) => h.pid)]) if (p) await terminate("herdr-core", p);
       });
     } else {
-      const server = start("rex", ["server", "run", "--restore=false", "--no-fs", "--state-dir", dir("s/rex-server")], dir("rex.out"));
+      const rexServerEnv = await prepareIsolatedRexShellEnv({
+        baseEnv: env,
+        homeDir: home,
+        zdotDir: dir("zdot"),
+        pathPrefixDirs: [dir("bin")],
+      });
+      const rexOut = openSync(dir("rex.out"), "a");
+      const server = spawn("rex", ["server", "run", "--restore=false", "--no-fs", "--state-dir", dir("s/rex-server")], {
+        env: rexServerEnv,
+        cwd: root,
+        stdio: ["ignore", rexOut, rexOut],
+      });
+      closeSync(rexOut);
       cleanups.push(async () => {
         await run("rex", ["--autostart=false", "server", "stop"]).catch(() => {});
         if (server.pid) await terminate("rex server", server.pid);

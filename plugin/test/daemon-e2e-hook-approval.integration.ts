@@ -45,6 +45,7 @@ import {
   formatLogViolations,
 } from "./support/e2e-log-gate.js";
 import {
+  prepareIsolatedRexShellEnv,
   writeIsolatedDaemonConfig,
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
@@ -1920,11 +1921,20 @@ registerHookApprovalSuite({
     if (probe.status === 0 || !`${probe.stderr}`.includes(sandboxSocket)) {
       throw new Error(`rex does not resolve to the sandbox socket ${sandboxSocket}: ${probe.stdout}${probe.stderr}`);
     }
+    const rexServerEnv = await prepareIsolatedRexShellEnv({
+      baseEnv: ctx.env,
+      homeDir: join(ctx.root, "h"),
+      zdotDir: join(ctx.root, "zdot"),
+      pathPrefixDirs: [ctx.binDir, dirname(process.execPath)],
+      extraExports: {
+        CLAUDE_CONFIG_DIR: ctx.claudeConfigDir,
+      },
+    });
     const out = openSync(join(ctx.root, "rex-server.out"), "a");
     const server = spawn(
       REX_BIN,
       ["server", "run", "--restore=false", "--no-fs", "--state-dir", join(ctx.root, "s", "rex-server")],
-      { env: ctx.env, cwd: ctx.workDir, stdio: ["ignore", out, out] },
+      { env: rexServerEnv, cwd: ctx.workDir, stdio: ["ignore", out, out] },
     );
     closeSync(out);
     if (server.pid) ctx.trackedRexPids.add(server.pid);

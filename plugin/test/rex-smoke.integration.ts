@@ -1,7 +1,7 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { closeSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -26,6 +26,7 @@ import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { createRexClient, type RexClient } from "../server/rex/client.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { prepareIsolatedRexShellEnv } from "./support/e2e-sandbox.js";
 import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
 import { parseRexModesPayload, parseRexVersionJson } from "../server/rex/parse.js";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
@@ -139,6 +140,8 @@ const ARGV_MARKER = "PASEO_REX_ARGV_MARKER";
 
 describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
   let rexRoot: string;
+  let homeDir: string;
+  let binDir: string;
   let workDir: string;
   let rexEnv: NodeJS.ProcessEnv;
   let serverProc: ChildProcess | null = null;
@@ -167,7 +170,8 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
   beforeAll(async () => {
     // Keep the root short: Unix socket paths are capped at 104 bytes on macOS (`sun_path`).
     rexRoot = await realpath(await mkdtemp("/tmp/pmx-rx-"));
-    const homeDir = join(rexRoot, "h");
+    homeDir = join(rexRoot, "h");
+    binDir = join(rexRoot, "bin");
     const configDir = join(rexRoot, "c");
     const stateDir = join(rexRoot, "s");
     const runtimeDir = join(rexRoot, "r");
@@ -175,28 +179,37 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     const cacheDir = join(rexRoot, "k");
     workDir = join(rexRoot, "w");
     await Promise.all(
-      [homeDir, configDir, stateDir, runtimeDir, dataDir, cacheDir, workDir].map((dir) => mkdir(dir, { recursive: true })),
+      [homeDir, binDir, configDir, stateDir, runtimeDir, dataDir, cacheDir, workDir].map((dir) =>
+        mkdir(dir, { recursive: true }),
+      ),
     );
     await symlink(process.execPath, join(workDir, "node-bin"));
     await writeFile(join(workDir, "recv-paste.mjs"), RECV_PASTE_SCRIPT, "utf8");
     await writeFile(join(workDir, "hold.mjs"), HOLD_SCRIPT, "utf8");
+    const probeBin = join(binDir, "paseo-rex-path-probe");
+    await writeFile(probeBin, "#!/bin/sh\nprintf 'SANDBOX_PROBE_OK\\n'\n", "utf8");
+    await chmod(probeBin, 0o755);
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     for (const key of Object.keys(env)) {
       if (LEAKY_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) delete env[key];
     }
-    rexEnv = {
-      ...env,
-      HOME: homeDir,
-      XDG_CONFIG_HOME: configDir,
-      XDG_STATE_HOME: stateDir,
-      XDG_RUNTIME_DIR: runtimeDir,
-      XDG_DATA_HOME: dataDir,
-      XDG_CACHE_HOME: cacheDir,
-      REX_RUNTIME_DIR: runtimeDir,
-      REX_AUTOSTART: "0",
-      SHELL: "/bin/sh",
-    };
+    rexEnv = await prepareIsolatedRexShellEnv({
+      baseEnv: {
+        ...env,
+        XDG_CONFIG_HOME: configDir,
+        XDG_STATE_HOME: stateDir,
+        XDG_RUNTIME_DIR: runtimeDir,
+        XDG_DATA_HOME: dataDir,
+        XDG_CACHE_HOME: cacheDir,
+        REX_RUNTIME_DIR: runtimeDir,
+        REX_AUTOSTART: "0",
+        SHELL: "/bin/sh",
+      },
+      homeDir,
+      zdotDir: join(rexRoot, "zdot"),
+      pathPrefixDirs: [binDir],
+    });
 
     // Refuse to start unless the client resolves to the sandbox socket: a server on the default
     // `/run/user/<uid>/rex` endpoint would be the user's own (or would land there and leak).
@@ -864,4 +877,74 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       await client.closeWorkspace(created.workspace.workspace_id).catch(() => undefined);
     }
   }, 60_000);
+
+  it("isolates HOME and keeps sandbox binDir first on PATH in both interactive and rex-run command blocks (#584)", async () => {
+    const created = WorkspaceCreatedResultSchema.parse(
+      await client.createWorkspace({ cwd: workDir, label: "shell-isolation" }),
+    );
+    const workspaceId = created.workspace.workspace_id;
+    const sessionId = parseRexWorkspaceId(workspaceId);
+    if (!sessionId) throw new Error(`unexpected Rex workspace id: ${workspaceId}`);
+    const interactiveOut = join(workDir, "interactive-env.txt");
+    const runOut = join(workDir, "run-env.txt");
+
+    try {
+      await runInPane(
+        created.root_pane.pane_id,
+        `printf 'HOME=%s\\nPATH=%s\\nPROBE=%s\\nDONE=1\\n' "$HOME" "$PATH" "$(command -v paseo-rex-path-probe)" > ${JSON.stringify(interactiveOut)}`,
+      );
+      const interactiveRaw = await waitFor(
+        () => readFile(interactiveOut, "utf8").catch(() => ""),
+        (text) => text.includes("DONE=1"),
+        10_000,
+      );
+      const interactiveMap = Object.fromEntries(
+        interactiveRaw
+          .trim()
+          .split("\n")
+          .map((line) => {
+            const eq = line.indexOf("=");
+            return [line.slice(0, eq), line.slice(eq + 1)];
+          }),
+      );
+      expect(interactiveMap.HOME).toBe(homeDir);
+      expect(interactiveMap.PATH?.split(delimiter)[0]).toBe(binDir);
+      expect(interactiveMap.PROBE).toBe(join(binDir, "paseo-rex-path-probe"));
+
+      // Command blocks (`rex run -- ...`, used by `+ New`) execute via the non-interactive login shell
+      // (`.zprofile` without `.zshrc`), which on macOS still runs `/etc/zprofile` (`path_helper`).
+      await rexJson([
+        "run",
+        "-s",
+        sessionId,
+        "--cwd",
+        workDir,
+        "--focus=false",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        `printf 'HOME=%s\\nPATH=%s\\nPROBE=%s\\nDONE=1\\n' "$HOME" "$PATH" "$(command -v paseo-rex-path-probe)" > ${JSON.stringify(runOut)}`,
+      ]);
+      const runRaw = await waitFor(
+        () => readFile(runOut, "utf8").catch(() => ""),
+        (text) => text.includes("DONE=1"),
+        10_000,
+      );
+      const runMap = Object.fromEntries(
+        runRaw
+          .trim()
+          .split("\n")
+          .map((line) => {
+            const eq = line.indexOf("=");
+            return [line.slice(0, eq), line.slice(eq + 1)];
+          }),
+      );
+      expect(runMap.HOME).toBe(homeDir);
+      expect(runMap.PATH?.split(delimiter)[0]).toBe(binDir);
+      expect(runMap.PROBE).toBe(join(binDir, "paseo-rex-path-probe"));
+    } finally {
+      await client.closeWorkspace(workspaceId).catch(() => undefined);
+    }
+  }, 30_000);
 });
