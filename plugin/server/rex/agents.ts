@@ -6,7 +6,14 @@ import type {
   SendTextOptions,
   StartAgentParams,
 } from "../backend/pane-backend.js";
-import { BackendError, isAbortedOrRetiredError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import {
+  BackendError,
+  isAbortError,
+  isAbortedOrRetiredError,
+  toPreWriteBackendError,
+  type AgentPromptParams,
+  type RequestOptions,
+} from "../backend/types.js";
 import type {
   AgentInfo,
   AgentInfoResult,
@@ -261,23 +268,34 @@ export class RexAgents {
 
   async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     const guarded = Boolean(options.checkWritable || options.expectedPid !== undefined);
-    const block = await this.inspector.resolveBlockTarget(paneId, options, guarded);
-    if (guarded) {
-      const nsPaneId = toRexPaneId(block.id);
-      const [inputMode, live] = await Promise.all([
-        options.checkWritable ? this.inspector.inspectInputMode(block, options) : null,
-        options.expectedPid !== undefined ? this.inspector.inspectLiveForeground(block, options) : null,
-      ]);
-      const blockReason = options.checkWritable ? rexPaneWriteBlockReason(nsPaneId, inputMode) : null;
-      if (blockReason) {
-        throw new BackendError("agent_not_ready", blockReason);
+    let block: Awaited<ReturnType<RexInspector["resolveBlockTarget"]>>;
+    try {
+      block = await this.inspector.resolveBlockTarget(paneId, options, guarded);
+      if (guarded) {
+        const nsPaneId = toRexPaneId(block.id);
+        const [inputMode, liveProc] = await Promise.all([
+          options.checkWritable ? this.inspector.inspectInputMode(block, options) : null,
+          options.expectedPid !== undefined ? this.inspector.inspectLiveForegroundProcess(block, options) : null,
+        ]);
+        const blockReason = options.checkWritable ? rexPaneWriteBlockReason(nsPaneId, inputMode) : null;
+        if (blockReason) {
+          throw new BackendError("agent_not_ready", blockReason, { preWrite: true });
+        }
+        if (liveProc?.foreground_unknown) {
+          throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`, {
+            preWrite: true,
+          });
+        }
+        if (liveProc && liveProc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed", {
+            preWrite: true,
+          });
+        }
       }
-      if (live?.proc.foreground_unknown) {
-        throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
-      }
-      if (live && live.proc.foreground_process_group_id !== options.expectedPid) {
-        throw new BackendError("process_changed", "The foreground process in the terminal changed");
-      }
+      await options.confirmBeforeWrite?.();
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw toPreWriteBackendError(error, "Could not verify Rex block before sending keys");
     }
     if (!keys.length) return { type: "ok" };
     const mapped = keys.map(mapRexKeyName).filter(Boolean);
