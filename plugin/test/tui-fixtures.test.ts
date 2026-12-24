@@ -1753,6 +1753,7 @@ describe("capture-tui-fixtures script helpers", () => {
       cwd: "/tmp/pmx-workspace",
       configDir: "/tmp/pmx-config",
       sendKeys: async () => undefined,
+      resizeWindow: async () => undefined,
       sendText: async () => undefined,
       pasteText: async () => undefined,
       sleep: async () => undefined,
