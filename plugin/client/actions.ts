@@ -222,6 +222,12 @@ export async function launchMuxAgent(
     workspaceId?: string;
     /** Target backend for launching in a new folder (`"auto"` overrides `defaultLaunchBackend` with automatic priority). */
     backend?: LaunchBackendWire;
+    /** Model the user picked; omitted means `native-default`, the agent's own configuration. */
+    model?: string;
+    /** Thinking level the user picked; omitted means none is sent. */
+    thinkingOptionId?: string;
+    /** Permission mode the user picked; omitted means none is sent, so the agent's configured mode applies. */
+    modeId?: string;
   } = {},
 ): Promise<NewAgentResult> {
   const invalid = validateFolder(folder);
@@ -237,10 +243,15 @@ export async function launchMuxAgent(
   const providerOptions: Record<string, unknown> = {};
   if (options.workspaceId) providerOptions[MUX_WORKSPACE_OPTION] = options.workspaceId;
   else if (options.backend) providerOptions[MUX_BACKEND_OPTION] = options.backend;
+  const model = options.model?.trim() || NATIVE_DEFAULT_MODEL;
+  const thinkingOptionId = options.thinkingOptionId?.trim() || undefined;
+  const modeId = options.modeId?.trim() || undefined;
   const chat = await workspace.agents.create({
     title: options.title?.trim() || baseName,
     config: {
-      provider: `${provider}/${NATIVE_DEFAULT_MODEL}`,
+      provider: `${provider}/${model}`,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+      ...(modeId ? { modeId } : {}),
       ...(Object.keys(providerOptions).length > 0 ? { options: providerOptions } : {}),
     },
   });
