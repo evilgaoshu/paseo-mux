@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.1 (unreleased)
+## 0.6.1 (2026-12-24)
 
 ### Features
 
@@ -17,7 +17,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - A chat that had just been archived (for example the old one after `/clear`) could come back when the Mux overview refreshed or reconnected at the same moment, leaving the pane bound to the old chat. An automatic reconnect could also interrupt a turn that was starting. Mux now checks the chat's current state right before reconnecting it (#565, #574).
 - Claude Code chats no longer stay shown as running after the turn has ended: on `herdr-core` and Rex while only background shells are left running (messages were refused too), and on tmux when a custom status line of three or more rows redraws (#543, #563).
 - A message is no longer reported as sent when the agent's terminal ignored the Enter. On tmux and Rex, and for slash commands on `herdr-core`, Mux now looks at the input box again after pressing Enter. If your exact text is still there, it asks you to check the terminal; it never presses Enter or sends the text a second time. No warning is shown when the agent's session file already has the message (#546, #561, #565, #573, thanks @spellyaohui).
-- Claude Code: a manual `/compact` now ends its turn, so the chat no longer keeps showing it as running, also when the output of a `PreCompact` hook contains `failed` or `error`. The chat also stays usable when the compaction record points to an earlier entry that is missing from the session file (#546, #557, #565, #569, thanks @spellyaohui).
+- Claude Code: a manual `/compact` now ends its turn, so the chat no longer keeps showing it as running, also when the output of a `PreCompact` hook contains `failed` or `error`. The chat also stays usable when the compaction record points to an earlier entry that is missing from the session file. A `/compact` that finds nothing to compact, such as a second one right after the first, can still leave the chat shown as running (#546, #557, #565, #569, #593, thanks @spellyaohui).
 - A message sent while **Stop** is still finishing is now refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.` instead of `Agent is already working`. This also covers a **Stop** pressed while your previous message is still being delivered. Once Mux warns that the interrupt has not ended the turn, the refusal goes back to `Agent is already working`. Nothing is written in either case (#528, #559, #565, #573).
 - tmux: long messages (over 8 KiB) no longer fail with `command too long` or `E2BIG`. Mux now passes them to tmux through a paste buffer instead of a command-line argument (#546, #556, thanks @spellyaohui).
 - tmux: closing or reloading the plugin while a message was being pasted could leave a copy of the message in a tmux paste buffer. The buffer is now deleted (#565, #568).
