@@ -3487,3 +3487,189 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
     expect(attachCalls).toEqual(["pane.read"]);
   });
 });
+
+describe("scrolled composer end-to-end delivery guards (#583)", () => {
+  const RULE80 = "─".repeat(80);
+  const TOP_OVERFLOW_7 = `─── ↑ 7 more ${"─".repeat(80 - "─── ↑ 7 more ".length)}`;
+  const ASCII_700 = `${Array.from(
+    { length: 14 },
+    (_, i) => `seg${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789_abcd`,
+  ).join(" ")} _END700`;
+  const SCROLLED_POST_SCREEN = [
+    "Claude Code v2.1",
+    "",
+    TOP_OVERFLOW_7,
+    "  seg08_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg09_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg10_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg11_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg12_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg13_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg14_abcdefghijklmnopqrstuvwxyz_0123456789_abcd _END700",
+    RULE80,
+    "  ⏸ manual mode on",
+  ].join("\n");
+
+  it("refuses a pre-existing scrolled draft with zero writes on tmux (no fallback to agent.prompt) and as draft on herdr-core (not terminal_screen_unrecognised)", async () => {
+    const blankVisibleScrolled = [
+      "Claude Code v2.1",
+      "",
+      TOP_OVERFLOW_7,
+      "  ",
+      "  ",
+      "  ",
+      RULE80,
+      "  ⏸ manual mode on",
+    ].join("\n");
+    for (const [screenLabel, screen] of [
+      ["scrolled draft", SCROLLED_POST_SCREEN],
+      ["blank-visible scrolled draft", blankVisibleScrolled],
+    ] as const) {
+      for (const [label, caps] of [
+        ["tmux", TMUX_CAPABILITIES],
+        ["herdr-core", { ...HC_CAPABILITIES, requireRecognisedInputBox: true }],
+      ] as const) {
+        const calls: string[] = [];
+        const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
+          signal: new AbortController().signal,
+          capabilities: () => caps,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method) => {
+            calls.push(method);
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen } };
+            throw new Error(`${label} (${screenLabel}) must not write when scrolled draft exists: ${method}`);
+          }),
+        });
+        expect(result.type, `${label}/${screenLabel}`).toBe("rejected");
+        if (result.type === "rejected") {
+          expect(result.reason, `${label}/${screenLabel}`).toBeUndefined();
+          expect(result.message, `${label}/${screenLabel}`).toContain("Terminal input already has a draft");
+        }
+        expect(calls, `${label}/${screenLabel}`).toEqual(["pane.read"]);
+      }
+    }
+  });
+
+  it("accepts a scrolled post-paste composer when pre-send verified the box empty", async () => {
+    let readCount = 0;
+    let submitted = false;
+    const calls: string[] = [];
+    const result = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 || submitted ? CLAUDE_EMPTY_SCREEN : SCROLLED_POST_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(result).toEqual({ type: "accepted" });
+    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read", "pane.guarded_send_keys", "pane.read"]);
+  });
+
+  it("refuses scrolled post-paste verification (written_not_submitted, zero Enter) when NO_COLOR unstyled single-line text preceded paste", async () => {
+    // Plain unstyled single-line box -> parseInputBox returns { kind: "unknown", boxRecognised: true } -> preBoxVerifiedEmpty=false!
+    const noColorUnstyledPre = ["Claude Code v2.1", "", RULE80, "❯ DRAFT_PREFIX", RULE80, "  ⏸ manual mode on"].join("\n");
+    let readCount = 0;
+    const calls: string[] = [];
+    const result = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      request: mockBackendRequest(async (method) => {
+        calls.push(method);
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? noColorUnstyledPre : SCROLLED_POST_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent when pre-box was not proven empty: ${method}`);
+      }),
+    });
+    expect(result).toEqual({
+      type: "written_not_submitted",
+      message: "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
+    });
+    expect(calls).not.toContain("pane.guarded_send_keys");
+  });
+
+  it("allows attachments + scrolled paste ONLY when pre-send box held solely the attachment prefix (refusing `olddraft [Image #1]`)", async () => {
+    const cleanAttachPre = ["Claude Code v2.1", "", RULE80, "❯ [Image #1]", RULE80, "  ⏸ manual mode on"].join("\n");
+    const dirtyAttachPre = ["Claude Code v2.1", "", RULE80, "❯ olddraft [Image #1]", RULE80, "  ⏸ manual mode on"].join("\n");
+
+    // 1. Clean `[Image #1]` pre-send -> preBoxVerifiedEmpty=true -> scrolled paste submits
+    let readCount = 0;
+    let submitted = false;
+    const okRes = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          readCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: readCount === 1 ? cleanAttachPre : submitted ? CLAUDE_EMPTY_SCREEN : SCROLLED_POST_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        if (method === "pane.guarded_send_keys") {
+          submitted = true;
+          return { type: "ok", mode: "best-effort" };
+        }
+        throw new Error(`unexpected call: ${method}`);
+      }),
+    });
+    expect(okRes).toEqual({ type: "accepted" });
+
+    // 2. Dirty `olddraft [Image #1]` pre-send -> preBoxVerifiedEmpty=false -> written_not_submitted, zero Enter
+    let dirtyReadCount = 0;
+    const dirtyCalls: string[] = [];
+    const badRes = await claudeAdapter.submitPrompt(makeTarget(), ASCII_700, {
+      signal: new AbortController().signal,
+      capabilities: tmuxCaps,
+      promptSettleMs: 0,
+      hasPastedAttachments: true,
+      expectedAttachmentPaths: ["/tmp/img.png"],
+      request: mockBackendRequest(async (method) => {
+        dirtyCalls.push(method);
+        const occupant = occupantReply(method);
+        if (occupant !== undefined) return occupant;
+        if (method === "pane.read") {
+          dirtyReadCount += 1;
+          return {
+            type: "pane_read",
+            read: { pane_id: "tmux:%1", text: dirtyReadCount === 1 ? dirtyAttachPre : SCROLLED_POST_SCREEN },
+          };
+        }
+        if (method === "pane.send_text") return { type: "ok" };
+        throw new Error(`Enter must not be sent after dirty attachment prefix: ${method}`);
+      }),
+    });
+    expect(badRes.type).toBe("written_not_submitted");
+    expect(dirtyCalls).not.toContain("pane.guarded_send_keys");
+  });
+});

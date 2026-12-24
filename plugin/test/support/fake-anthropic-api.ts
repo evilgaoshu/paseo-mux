@@ -33,12 +33,20 @@ export interface FakeAnthropicApi {
 const blocksOf = (content: string | ContentBlock[] | undefined): ContentBlock[] =>
   typeof content === "string" ? [{ type: "text", text: content }] : (content ?? []);
 
+/** Claude Code wraps long bracketed pastes in `<pasted_content id="…">\n…\n</pasted_content id="…">`. */
+const PASTE_WRAPPER_RE = /^<pasted_content id="([^"<>\s]+)">\n([\s\S]*)\n<\/pasted_content id="\1">$/;
+const unwrapPasted = (text: string): string => PASTE_WRAPPER_RE.exec(text)?.[2] ?? text;
+
 /** Claude Code adds its own `<system-reminder>` and interrupt blocks next to what the user typed. */
 const isTyped = (text: string): boolean => text !== "" && !text.startsWith("<") && !text.startsWith("[Request interrupted");
 
 const typedTexts = (message: ApiMessage): string[] =>
   message.role === "user"
-    ? blocksOf(message.content).flatMap((b) => (b.type === "text" && isTyped((b.text ?? "").trim()) ? [(b.text ?? "").trim()] : []))
+    ? blocksOf(message.content).flatMap((b) => {
+        if (b.type !== "text") return [];
+        const text = unwrapPasted((b.text ?? "").trim());
+        return isTyped(text) ? [text] : [];
+      })
     : [];
 
 /**

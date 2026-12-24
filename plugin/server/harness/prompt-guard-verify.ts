@@ -1,5 +1,6 @@
 import { normalizeComparisonText } from "./prompt-guard-box.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
+import { verifyScrolledComposerMatch } from "./prompt-guard-scrolled.js";
 import type {
   GuardedPromptHarnessId,
   PastedInputCheck,
@@ -11,11 +12,13 @@ const BARE_SLASH_COMMAND_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*$/;
 /** Slash command with a single non-whitespace argument (e.g. `/model gemini-4-neon-high`). */
 const SLASH_COMMAND_WITH_SINGLE_ARG_RE = /^(\/[A-Za-z][A-Za-z0-9:_-]*)\s+(\S+)$/;
 
-/** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`) and Codex (`[Pasted Content 1234 chars]`). */
+/** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`), Codex (`[Pasted Content 1234 chars]`), and Antigravity (`[Pasted text #1 1234 chars]`). */
 const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
 const CLAUDE_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
 const CODEX_PASTED_BADGE_RE = /^\[Pasted Content (\d+) chars?\]$/i;
 const CODEX_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted Content (\d+) chars?\]$/i;
+const AGY_PASTED_BADGE_RE = /^\[Pasted text #\d+ (\d+) chars?\]$/i;
+const AGY_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+ (\d+) chars?\]$/i;
 const LONG_PASTE_COLLAPSE_MIN_CHARS = 200;
 
 /**
@@ -219,7 +222,7 @@ function matchWrappedChip(
  * accepting literal spaces or leftover drafts).
  * Any leftover user draft text in the prefix fails this check.
  */
-function isOnlyAttachmentPrefix(
+export function isOnlyAttachmentPrefix(
   prefix: string | readonly string[],
   expectedAttachmentPaths?: readonly string[],
 ): boolean {
@@ -419,6 +422,24 @@ function matchesCodexPasteBadge(
   return false;
 }
 
+function matchesAgyPasteBadge(
+  trimmedActual: string,
+  expectedChars: number,
+  options?: VerifyPastedInputOptions,
+): boolean {
+  const exact = trimmedActual.match(AGY_PASTED_BADGE_RE);
+  if (exact) {
+    return Number.parseInt(exact[1]!, 10) === expectedChars;
+  }
+  if (options?.allowLeadingAttachments === true) {
+    const trailing = trimmedActual.match(AGY_TRAILING_PASTED_BADGE_RE);
+    if (trailing && isOnlyAttachmentPrefix(trailing[1]!, options.expectedAttachmentPaths)) {
+      return Number.parseInt(trailing[2]!, 10) === expectedChars;
+    }
+  }
+  return false;
+}
+
 function matchesExpectedBoxText(
   harness: GuardedPromptHarnessId,
   boxText: string,
@@ -432,13 +453,16 @@ function matchesExpectedBoxText(
   const isLongOrMultiline = expectedExtraLines > 0 || expectedChars >= LONG_PASTE_COLLAPSE_MIN_CHARS;
   const trimmedActual = boxText.trim();
 
-  // Handle collapsed paste badges emitted by Claude Code (`+M lines`) and Codex (`N chars`) for
-  // multi-line or long pastes, verifying the reported count matches what we actually pasted.
+  // Handle collapsed paste badges emitted by Claude Code (`+M lines`), Codex (`N chars`), and
+  // Antigravity (`#N M chars`) for multi-line or long pastes, verifying the reported count matches.
   if (isLongOrMultiline) {
     if (harness === "claude" && matchesClaudePasteBadge(trimmedActual, expectedExtraLines, options)) {
       return true;
     }
     if (harness === "codex" && matchesCodexPasteBadge(trimmedActual, expectedChars, options)) {
+      return true;
+    }
+    if (harness === "agy" && matchesAgyPasteBadge(trimmedActual, expectedChars, options)) {
       return true;
     }
   }
@@ -498,6 +522,11 @@ export function verifyPastedInput(
     case "empty":
       return expectedText.trim() === "" ? { ok: true } : { ok: false, reason: "mismatch" };
     case "draft":
+      if (parsed.scrolled) {
+        return verifyScrolledComposerMatch(parsed.text, expectedText, parsed.scrolled, options)
+          ? { ok: true }
+          : { ok: false, reason: "mismatch" };
+      }
       return matchesExpectedBoxText(harness, parsed.text, expectedText, options)
         ? { ok: true }
         : { ok: false, reason: "mismatch" };

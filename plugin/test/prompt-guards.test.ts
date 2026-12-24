@@ -2883,3 +2883,325 @@ describe("prompt guard message formatters", () => {
     );
   });
 });
+
+describe("scrolled composer parsing & strict tail verification (#583)", () => {
+  const RULE80 = "─".repeat(80);
+  const RULE120 = "─".repeat(120);
+  const topOverflow = (n: number, width = 80) => {
+    const prefix = `─── ↑ ${n} more `;
+    return `${prefix}${"─".repeat(Math.max(4, width - prefix.length))}`;
+  };
+  const bottomOverflow = (n: number, width = 80) => {
+    const prefix = `─── ↓ ${n} more `;
+    return `${prefix}${"─".repeat(Math.max(4, width - prefix.length))}`;
+  };
+  const claudeScrolled = (
+    topRule: string,
+    bodyLines: readonly string[],
+    bottomRule = RULE80,
+    below: readonly string[] = ["  ⏸ manual mode on"],
+    above: readonly string[] = ["Claude Code v2.1", ""],
+  ) => [...above, topRule, ...bodyLines, bottomRule, ...below].join("\n");
+
+  const ASCII_700 = `${Array.from(
+    { length: 14 },
+    (_, i) => `seg${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789_abcd`,
+  ).join(" ")} _END700`;
+  const ASCII_700_VISIBLE = [
+    "  seg08_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg09_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg10_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg11_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg12_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg13_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+    "  seg14_abcdefghijklmnopqrstuvwxyz_0123456789_abcd _END700",
+  ];
+
+  it("parses Claude scrolled states (bottom-, top-, mid-scrolled, bash mode, completion menu) and keeps approval dialogs unknown", () => {
+    // Bottom-scrolled (`↑ N more` top, solid bottom) -> draft with scrolled metadata
+    const bottomScrolled = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE);
+    expect(parseInputBox("claude", bottomScrolled)).toEqual({
+      kind: "draft",
+      text: ASCII_700_VISIBLE.map((l) => l.trim()).join("\n"),
+      scrolled: { topScrolled: true, topHiddenLines: 7, bottomScrolled: false, ruleWidth: 80 },
+    });
+
+    // Top-scrolled (solid top with `❯`, `↓ M more` bottom) -> draft with bottomScrolled
+    const topScrolled = claudeScrolled(
+      RULE80,
+      [
+        "❯\u00a0seg01_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg02_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg03_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg04_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg05_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg06_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+        "  seg07_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      ],
+      bottomOverflow(7),
+    );
+    expect(parseInputBox("claude", topScrolled)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: false, bottomScrolled: true, bottomHiddenLines: 7, ruleWidth: 80 },
+    });
+
+    // Mid-scrolled (`↑ M more` top and `↓ N more` bottom)
+    const midScrolled = claudeScrolled(topOverflow(5), ASCII_700_VISIBLE, bottomOverflow(2));
+    expect(parseInputBox("claude", midScrolled)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 5, bottomScrolled: true, bottomHiddenLines: 2, ruleWidth: 80 },
+    });
+
+    // Scrolled bash mode (`!` pinned at col 0 under `↑ N more`) -> bash_mode, never draft
+    const bashScrolled = claudeScrolled(
+      topOverflow(4),
+      ["!\u00a0echo line5", "  echo line6", "  echo line7"],
+      RULE80,
+      ["  ! for shell mode"],
+    );
+    expect(parseInputBox("claude", bashScrolled)).toEqual({
+      kind: "bash_mode",
+      text: "echo line5\necho line6\necho line7",
+    });
+
+    // Normal 2-space indented continuation line starting with `!` is NOT bash_mode
+    const bangContinuation = claudeScrolled(topOverflow(4), ["  !important note", "  line 6", "  line 7"]);
+    expect(parseInputBox("claude", bangContinuation)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 4, bottomScrolled: false, ruleWidth: 80 },
+    });
+
+    // Scrolled composer with open `@` completion menu -> completion_menu
+    const menuScrolled = claudeScrolled(
+      topOverflow(4),
+      ["  line 5", "  line 6", "  check @src"],
+      RULE80,
+      ["  ⏸ manual mode on"],
+      ["Claude Code v2.1", "", "    + src/app.ts", "    + src/util.ts"],
+    );
+    expect(parseInputBox("claude", menuScrolled)).toMatchObject({
+      kind: "completion_menu",
+      menuKind: "mention",
+    });
+
+    // Approval dialog framed with `↑ N more` MUST remain `unknown`, never `draft`!
+    const approvalWithOverflow = claudeScrolled(
+      topOverflow(12),
+      ["  Do you want to proceed?", "  ❯ 1. Yes", "    2. No"],
+      RULE80,
+      ["  Esc to cancel · Tab to amend"],
+    );
+    expect(parseInputBox("claude", approvalWithOverflow)).toEqual({ kind: "unknown" });
+
+    // Framed AskUserQuestion with `↑ N more` and `·`-separated nav/submit footers MUST remain `unknown`!
+    const askUserQuestionWithNavFooter = claudeScrolled(
+      topOverflow(3),
+      ["  ❯ 1. PostgreSQL", "    2. SQLite", "    3. DuckDB"],
+      RULE80,
+      ["  ↑/↓ to navigate · enter to select · esc to cancel"],
+    );
+    expect(parseInputBox("claude", askUserQuestionWithNavFooter)).toEqual({ kind: "unknown" });
+
+    const askUserQuestionWithSubmitFooter = claudeScrolled(
+      topOverflow(3),
+      ["  ❯ 1. PostgreSQL", "    2. SQLite", "    3. Type something else"],
+      RULE80,
+      ["  enter to submit · ctrl+g to edit in Vim"],
+    );
+    expect(parseInputBox("claude", askUserQuestionWithSubmitFooter)).toEqual({ kind: "unknown" });
+
+    // Blank-visible scrolled draft (user typed draft + 8+ newlines pushing all text above viewport) -> draft (never unknown!)
+    const blankVisibleScrolled = claudeScrolled(topOverflow(4), ["  ", "  ", "  ", "  ", "  ", "  ", "  "]);
+    expect(parseInputBox("claude", blankVisibleScrolled)).toEqual({
+      kind: "draft",
+      text: "",
+      scrolled: { topScrolled: true, topHiddenLines: 4, bottomScrolled: false, ruleWidth: 80 },
+    });
+    expect(verifyPastedInput("claude", blankVisibleScrolled, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // A plain rule + echoed `❯ old` in transcript history above a scrolled composer must not swallow the scrolled box.
+    const withPriorHistoryRule = claudeScrolled(
+      topOverflow(7),
+      ASCII_700_VISIBLE,
+      RULE80,
+      ["  ⏸ manual mode on"],
+      ["Claude Code v2.1", RULE80, "❯ old message", "  reply text", ""],
+    );
+    expect(parseInputBox("claude", withPriorHistoryRule)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 7, bottomScrolled: false, ruleWidth: 80 },
+    });
+  });
+
+  it("parses Codex right-edge ↑/↓ scrollbar without stripping literal user ↑, and parses Agy scrolled + paste badge", () => {
+    const ASCII_850 = `${Array.from(
+      { length: 17 },
+      (_, i) => `segment_${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789`,
+    ).join(" ")} _END_ASCII`;
+    const codexRow1 = `${"› segment_04_abcdefghijklmnopqrstuvwxyz_0123456789".padEnd(79, " ")}↑`;
+    const codexScrolledScreen = [
+      "OpenAI Codex",
+      "",
+      RULE80,
+      codexRow1,
+      ...Array.from({ length: 12 }, (_, i) => `  segment_${String(i + 5).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789`),
+      "  segment_17_abcdefghijklmnopqrstuvwxyz_0123456789 _END_ASCII",
+      RULE80,
+    ].join("\n");
+    const parsedCodex = parseInputBox("codex", codexScrolledScreen);
+    expect(parsedCodex).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, bottomScrolled: false, ruleWidth: 80 },
+    });
+    if (parsedCodex.kind === "draft") {
+      expect(parsedCodex.text.startsWith("segment_04_abcdefghijklmnopqrstuvwxyz_0123456789\n")).toBe(true);
+      expect(parsedCodex.text).not.toContain("↑");
+    }
+    expect(verifyPastedInput("codex", codexScrolledScreen, ASCII_850, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    expect(verifyPastedInput("codex", codexScrolledScreen, ASCII_850)).toEqual({ ok: false, reason: "mismatch" });
+
+    // Negative case: literal user `↑` inside a non-scrolled multi-line prompt (not at col 80) is NEVER stripped!
+    const literalUpCodex = [
+      RULE80,
+      "› check ↑ arrow",
+      "  second line",
+      "  third line",
+      RULE80,
+      "  GPT-6 default · /work",
+    ].join("\n");
+    expect(parseInputBox("codex", literalUpCodex)).toEqual({
+      kind: "draft",
+      text: "check ↑ arrow\nsecond line\nthird line",
+    });
+    expect(verifyPastedInput("codex", literalUpCodex, "check ↑ arrow\nsecond line\nthird line")).toEqual({ ok: true });
+
+    // Agy scrolled composer (`> ↑ 5 more lines`)
+    const agyScrolledScreen = [
+      "Antigravity CLI",
+      RULE80,
+      "> ↑ 5 more lines",
+      ...Array.from({ length: 11 }, (_, i) => `  segment_${String(i + 6).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789`),
+      "  segment_17_abcdefghijklmnopqrstuvwxyz_0123456789 _END_ASCII",
+      RULE80,
+      "  auto · Gemini Neon · high",
+    ].join("\n");
+    expect(parseInputBox("agy", agyScrolledScreen)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 5, bottomScrolled: false, ruleWidth: 80 },
+    });
+    expect(verifyPastedInput("agy", agyScrolledScreen, ASCII_850, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", agyScrolledScreen, ASCII_850)).toEqual({ ok: false, reason: "mismatch" });
+
+    // Agy collapsed paste badge (`[Pasted text #1 N chars]`) with exact char-count verification
+    const utf8Long = `${"长文本".repeat(2700)}_END_SINGLE`;
+    const agyBadge = (n: number) => [RULE80, `> [Pasted text #1 ${n} chars]`, RULE80, "  auto · Gemini Neon · high"].join("\n");
+    expect(verifyPastedInput("agy", agyBadge(8111), utf8Long)).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", agyBadge(8110), utf8Long)).toEqual({ ok: false, reason: "mismatch" });
+    expect(verifyPastedInput("agy", agyBadge(8112), utf8Long)).toEqual({ ok: false, reason: "mismatch" });
+    expect(
+      verifyPastedInput(
+        "agy",
+        [RULE80, "> [Image #1] [Pasted text #1 8111 chars]", RULE80, "  auto · Gemini Neon · high"].join("\n"),
+        utf8Long,
+        { allowLeadingAttachments: true },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      verifyPastedInput(
+        "agy",
+        [RULE80, "> leftover [Pasted text #1 8111 chars]", RULE80, "  auto · Gemini Neon · high"].join("\n"),
+        utf8Long,
+        { allowLeadingAttachments: true },
+      ),
+    ).toEqual({ ok: false, reason: "mismatch" });
+  });
+
+  it("enforces every scrolled-tail verification safety invariant (accept & refuse matrix, including 120x40 tall composer)", () => {
+    const validScreen = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE);
+
+    // 1. Accepts with positive preBoxVerifiedEmpty proof
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+
+    // 2. Refuses when preBoxVerifiedEmpty is omitted or false (e.g. NO_COLOR unstyled single-line box)
+    expect(verifyPastedInput("claude", validScreen, ASCII_700)).toEqual({ ok: false, reason: "mismatch" });
+    expect(verifyPastedInput("claude", validScreen, ASCII_700, { preBoxVerifiedEmpty: false })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 3. Refuses mid-scroll (`↓ M more` present -> not bottom-anchored)
+    const midScreen = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE, bottomOverflow(1));
+    expect(verifyPastedInput("claude", midScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 4. Refuses partial / truncated paste (`↑ N more` below minimum hidden rows)
+    const truncatedCountScreen = claudeScrolled(topOverflow(2), ASCII_700_VISIBLE);
+    expect(verifyPastedInput("claude", truncatedCountScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 5. Refuses inflated `↑ N more` (e.g. large race-window draft pushed off top)
+    const inflatedCountScreen = claudeScrolled(topOverflow(25), ASCII_700_VISIBLE);
+    expect(verifyPastedInput("claude", inflatedCountScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 6. Refuses short prompt with empty hiddenPrefix (visible lines consume entire expectedText)
+    const shortText = ASCII_700_VISIBLE.map((l) => l.trim()).join(" ");
+    expect(verifyPastedInput("claude", validScreen, shortText, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 7. Refuses tiny viewport (< 3 visible lines)
+    const twoLineScreen = claudeScrolled(topOverflow(12), ASCII_700_VISIBLE.slice(-2));
+    expect(verifyPastedInput("claude", twoLineScreen, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 8. Refuses tail mismatch (even 1 char altered)
+    const tamperedTail = claudeScrolled(topOverflow(7), [
+      ...ASCII_700_VISIBLE.slice(0, -1),
+      "  seg14_abcdefghijklmnopqrstuvwxyz_0123456789_abcd _END701",
+    ]);
+    expect(verifyPastedInput("claude", tamperedTail, ASCII_700, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 9. Accepts 120x40 tall scrolled composer (15 visible CJK rows + `↑ 125 more` for 24 KiB UTF-8)
+    const utf824k = `${"长文本".repeat(2700)}_END_SINGLE`;
+    const cjkTail15: string[] = [];
+    const totalVisibleCjk = 14 * 58 + 38;
+    const visibleSlice = utf824k.slice(8100 - totalVisibleCjk);
+    for (let i = 0; i < 14; i++) {
+      cjkTail15.push(`  ${visibleSlice.slice(i * 58, (i + 1) * 58)}`);
+    }
+    cjkTail15.push(`  ${visibleSlice.slice(14 * 58)}`);
+    const tall120x40 = claudeScrolled(topOverflow(125, 120), cjkTail15, RULE120);
+    expect(verifyPastedInput("claude", tall120x40, utf824k, { preBoxVerifiedEmpty: true })).toEqual({ ok: true });
+    expect(verifyPastedInput("claude", claudeScrolled(topOverflow(60, 120), cjkTail15, RULE120), utf824k, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+
+    // 10. Multi-row whitespace runs inside hiddenPrefix must not invert [minRows, maxRows]
+    const internalSpacesPrompt = `prefix${" ".repeat(300)}middle ${ASCII_700_VISIBLE.map((l) => l.trim()).join(" ")}`;
+    const trailingSpacesPrompt = `prefix${" ".repeat(300)}${ASCII_700_VISIBLE.map((l) => l.trim()).join(" ")}`;
+    const wideSpacesScreen = claudeScrolled(topOverflow(5), ASCII_700_VISIBLE);
+    expect(verifyPastedInput("claude", wideSpacesScreen, internalSpacesPrompt, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: true,
+    });
+    expect(verifyPastedInput("claude", wideSpacesScreen, trailingSpacesPrompt, { preBoxVerifiedEmpty: true })).toEqual({
+      ok: true,
+    });
+  });
+});

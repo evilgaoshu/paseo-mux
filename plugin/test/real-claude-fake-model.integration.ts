@@ -9,6 +9,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
 import { muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
 import { hasBackend, hasBinary, type RealBackend, type RealCliSandbox, startRealCliSandbox, waitFor } from "./support/real-cli-sandbox.js";
@@ -47,10 +48,12 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       return overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.paseoAgentId === agentId);
     };
     const rows = async (type: string, text: string) =>
-      (await sandbox.client.fetchAgentTimeline(agentId)).entries.filter(
-        ({ item }) => item.type === type && "text" in item && typeof item.text === "string" && item.text.trim() === text,
-      );
-    const send = (text: string) => sandbox.client.sendMessage(agentId, text, { messageId: `msg-${text}` });
+      (await sandbox.client.fetchAgentTimeline(agentId)).entries.filter(({ item }) => {
+        if (item.type !== type || !("text" in item) || typeof item.text !== "string") return false;
+        const trimmed = item.text.trim();
+        return trimmed === text || (type === "user_message" && unwrapClaudePrompt(trimmed, { pastedImages: 0 }) === text);
+      });
+    const send = (text: string, messageId = `msg-${text}`) => sandbox.client.sendMessage(agentId, text, { messageId });
     const waitForIdle = () =>
       waitFor("idle chat", async () => {
         const status = (await snapshot())?.status === "idle" ? (await overviewRow())?.status : undefined;
@@ -125,6 +128,27 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         expect(await rows("assistant_message", `reply: ${text}`)).toHaveLength(1);
       }
     }, 90_000);
+
+    // Issue #583: long single-line prompts that scroll past Claude's composer viewport (`↑ N more`) — both
+    // ordinary ~700-char wrapped ASCII and 24 KiB unbracketed UTF-8 — must deliver once without stranding.
+    it("delivers long single-line prompts that scroll the composer once and shows each reply once (#583)", async () => {
+      const longAscii = `${Array.from(
+        { length: 14 },
+        (_, i) => `seg${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789_abcd`,
+      ).join(" ")} _END700`;
+      const longUtf8 = `${"长文本".repeat(2700)}_END_SINGLE`;
+      const cases = [
+        ["msg-scrolled-ascii", longAscii],
+        ["msg-scrolled-utf8-24k", longUtf8],
+      ] as const;
+      for (const [messageId, text] of cases) {
+        await send(text, messageId);
+        await waitForReply(`reply: ${text}`);
+        expect(api.userTexts().filter((t) => t === text)).toHaveLength(1);
+        expect(await rows("user_message", text)).toHaveLength(1);
+        expect(await rows("assistant_message", `reply: ${text}`)).toHaveLength(1);
+      }
+    }, 120_000);
 
     it("Allow on a tool approval runs the command, Deny does not", async () => {
       await send("bash: touch allowed.txt");

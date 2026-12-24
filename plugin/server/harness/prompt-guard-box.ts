@@ -12,8 +12,8 @@ import type { ParseInputBoxOptions } from "./prompt-guards.js";
 // ---------------------------------------------------------------------------
 
 export const TAIL_WINDOW_LINES = 120;
-const MAX_BOX_HEIGHT = 80;
-const MAX_BELOW_BOX_LINES = 20;
+export const MAX_BOX_HEIGHT = 80;
+export const MAX_BELOW_BOX_LINES = 20;
 
 export const HORIZONTAL_RULE_RE = /^\s*[─━═]{8,}\s*$/;
 export const BOX_TOP_RE = /^\s*[╭┌][─━═]{6,}[╮┐]\s*$/;
@@ -35,6 +35,8 @@ export const APPROVAL_FOOTER_RE =
  * Intentionally excludes `esc to cancel`, which Antigravity also draws on live completion-popup status bars.
  */
 const UNAMBIGUOUS_APPROVAL_FOOTER_RE = /(?:press\s+enter\s+to\s+confirm|tab\s+(?:to\s+)?amend|esc\s+(?:to\s+)?skip)/i;
+/** Selection/question dialog navigation footers that can contain `·` separators matching status-bar patterns. */
+const DIALOG_NAV_FOOTER_RE = /(?:↑\/↓|arrows?)\s+to\s+navigate|enter\s+to\s+(?:select|submit)/i;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^\s*[❯›>▶➤]\s*\d+[.)]\s+\S/;
 
@@ -248,7 +250,8 @@ export function isFramedBoxAnApprovalDialog(
     const aboveContext = lines.slice(Math.max(0, box.topIdx - 6), box.topIdx);
     if (
       interiorNonEmpty.some((l) => APPROVAL_QUESTION_RE.test(l)) ||
-      aboveContext.some((l) => APPROVAL_QUESTION_RE.test(l))
+      aboveContext.some((l) => APPROVAL_QUESTION_RE.test(l)) ||
+      belowLines.some((l) => APPROVAL_FOOTER_RE.test(l) || DIALOG_NAV_FOOTER_RE.test(l))
     ) {
       return true;
     }

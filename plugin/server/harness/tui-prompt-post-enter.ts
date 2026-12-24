@@ -48,6 +48,7 @@ export interface ClassifyPostEnterScreenOptions {
   readonly text: string;
   readonly hasAttachments?: boolean;
   readonly expectedAttachmentPaths?: readonly string[];
+  readonly preBoxVerifiedEmpty?: boolean;
   readonly drawnCursor?: boolean;
   readonly detectPanelMarker?: (screenText: string) => boolean;
 }
@@ -89,6 +90,7 @@ export function classifyPostEnterScreen(
   const verifyOptions: VerifyPastedInputOptions = {
     allowLeadingAttachments: options.hasAttachments === true,
     ...(options.expectedAttachmentPaths ? { expectedAttachmentPaths: options.expectedAttachmentPaths } : {}),
+    ...(options.preBoxVerifiedEmpty ? { preBoxVerifiedEmpty: true } : {}),
   };
   const check = verifyPastedInput(options.harness, plainScreen, options.text, verifyOptions);
   if (check.ok) {

@@ -1,0 +1,24 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.180.0)[0m
+     [2m/tmp/pmx-workspace[0m
+
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m segment_04_abcdefghijklmnopqrstuvwxyz_0123456789                             [2m↑
+[0m  segment_05_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_06_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_07_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_08_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_09_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_10_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_11_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_12_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_13_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_14_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_15_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_16_abcdefghijklmnopqrstuvwxyz_0123456789
+  segment_17_abcdefghijklmnopqrstuvwxyz_0123456789 _END_ASCII
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────

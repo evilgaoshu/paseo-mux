@@ -29,6 +29,12 @@ import {
   type DetectedOverlay,
   type FooterMatcher,
 } from "./prompt-guard-overlays.js";
+import {
+  detectAgyScrolledComposer,
+  detectCodexScrollbar,
+  extractScrolledBoxBody,
+  findScrolledRuledBox,
+} from "./prompt-guard-scrolled.js";
 import type {
   CompletionMenuKind,
   GuardedPromptHarnessId,
@@ -114,6 +120,44 @@ function isClaudeFooterLine(line: string): boolean {
 
 function parseClaudeInputBox(screen: NormalizedScreen, options: ParseInputBoxOptions): ParsedInputBox {
   const box = findBottomFramedBox(screen, CLAUDE_PROMPT_LINE_RE);
+  const scrolledMatch = findScrolledRuledBox(screen, CLAUDE_PROMPT_LINE_RE);
+  const useScrolled =
+    scrolledMatch !== null &&
+    (box === null ||
+      scrolledMatch.box.bottomIdx > box.bottomIdx ||
+      (scrolledMatch.box.bottomIdx === box.bottomIdx && scrolledMatch.box.topIdx > box.topIdx));
+
+  if (useScrolled && scrolledMatch) {
+    const { box: sBox, scrolled } = scrolledMatch;
+    if (isFramedBoxAnApprovalDialog(screen.lines, sBox, isClaudeFooterLine)) {
+      return { kind: "unknown" };
+    }
+    let effectiveText: string;
+    if (scrolled.topScrolled) {
+      const body = extractScrolledBoxBody(screen, sBox);
+      if (!body) return { kind: "unknown" };
+      if (body.isBashMode) {
+        return { kind: "bash_mode", text: body.text };
+      }
+      effectiveText = body.text;
+    } else {
+      const prompt = extractPromptFromBox(screen, sBox, CLAUDE_PROMPT_LINE_RE);
+      if (!prompt) return { kind: "unknown" };
+      if (prompt.glyph === "!") {
+        return { kind: "bash_mode", text: prompt.nonDimText };
+      }
+      effectiveText = screen.hasAnsiSgr && prompt.nonDimText.length > 0 ? prompt.nonDimText : prompt.text;
+    }
+    const belowLines = screen.lines.slice(sBox.bottomIdx + 1);
+    const overlay =
+      detectCompletionOverlayAbove(screen.lines, sBox.topIdx, effectiveText, CLAUDE_FOOTER_MATCHER) ??
+      detectCompletionOverlayBelow(belowLines, effectiveText, CLAUDE_FOOTER_MATCHER);
+    if (overlay) {
+      return formatCompletionMenu(effectiveText, overlay);
+    }
+    return { kind: "draft", text: effectiveText, scrolled };
+  }
+
   if (!box) return { kind: "unknown" };
   if (isFramedBoxAnApprovalDialog(screen.lines, box, isClaudeFooterLine)) {
     return { kind: "unknown" };
@@ -417,8 +461,15 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
           (text) => CODEX_PLACEHOLDER_RE.test(text),
           options,
         );
-    const effectiveText =
-      classified.kind === "draft" ? classified.text : classified.kind === "unknown" ? prompt.text : "";
+    const scrolledDetection =
+      classified.kind === "draft" ? detectCodexScrollbar(screen, box, classified.text) : null;
+    const effectiveText = scrolledDetection
+      ? scrolledDetection.text
+      : classified.kind === "draft"
+        ? classified.text
+        : classified.kind === "unknown"
+          ? prompt.text
+          : "";
 
     const belowLines = screen.lines.slice(box.bottomIdx + 1);
     const overlay =
@@ -426,6 +477,10 @@ function parseCodexInputBox(screen: NormalizedScreen, options: ParseInputBoxOpti
       detectCompletionOverlayBelow(belowLines, effectiveText, CODEX_FOOTER_MATCHER);
     if (overlay) {
       return formatCompletionMenu(effectiveText, overlay);
+    }
+
+    if (scrolledDetection) {
+      return { kind: "draft", text: scrolledDetection.text, scrolled: scrolledDetection.scrolled };
     }
 
     return classified;
@@ -455,6 +510,18 @@ function parseAgyInputBox(screen: NormalizedScreen, options: ParseInputBoxOption
 
   if (prompt.glyph === "!") {
     return { kind: "bash_mode", text: prompt.nonDimText };
+  }
+
+  const scrolledDetection = detectAgyScrolledComposer(screen, box, prompt);
+  if (scrolledDetection) {
+    const belowLines = screen.lines.slice(box.bottomIdx + 1);
+    const overlay =
+      detectCompletionOverlayBelow(belowLines, scrolledDetection.text, AGY_FOOTER_MATCHER) ??
+      detectCompletionOverlayAbove(screen.lines, box.topIdx, scrolledDetection.text, AGY_FOOTER_MATCHER);
+    if (overlay) {
+      return formatCompletionMenu(scrolledDetection.text, overlay);
+    }
+    return { kind: "draft", text: scrolledDetection.text, scrolled: scrolledDetection.scrolled };
   }
 
   const classified = classifyPromptText(

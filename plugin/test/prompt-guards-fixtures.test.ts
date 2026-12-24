@@ -12,7 +12,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   LONG_PASTE_TEXT,
+  LONG_SINGLE_LINE_UTF8_TEXT,
   PROMPT_SETTLE_MS,
+  SCROLLED_CODEX_AGY_TEXT,
+  SCROLLED_SINGLE_LINE_TEXT,
   SHORT_MULTILINE_TEXT,
   WRAPPED_DRAFT_TEXT,
 } from "../../scripts/capture-tui-fixtures.mjs";
@@ -279,6 +282,81 @@ describe("issue #86 questions on real Claude Code screens", () => {
     expect(checkLexicalPromptHazard("claude", "please review @src/app")).toEqual({
       kind: "trailing_mention",
       token: "@src/app",
+    });
+  });
+});
+
+describe("issue #583 real captured scrolled composer & Agy paste-badge fixtures", () => {
+  it("verifies real Claude scrolled inline (~700 chars) and 24 KiB UTF-8 fixtures strictly with preBoxVerifiedEmpty", () => {
+    const inlineFixture = load("claude", "input-scrolled-inline");
+    expect(parseInputBox("claude", inlineFixture.screen)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 7, bottomScrolled: false, ruleWidth: 80 },
+    });
+    expect(verifyPastedInput("claude", inlineFixture.plain, SCROLLED_SINGLE_LINE_TEXT)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput("claude", inlineFixture.plain, SCROLLED_SINGLE_LINE_TEXT, { preBoxVerifiedEmpty: true }),
+    ).toEqual({ ok: true });
+
+    const utf8Fixture = load("claude", "input-scrolled-24k");
+    expect(parseInputBox("claude", utf8Fixture.screen)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 207, bottomScrolled: false, ruleWidth: 80 },
+    });
+    expect(verifyPastedInput("claude", utf8Fixture.plain, LONG_SINGLE_LINE_UTF8_TEXT)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput("claude", utf8Fixture.plain, LONG_SINGLE_LINE_UTF8_TEXT, { preBoxVerifiedEmpty: true }),
+    ).toEqual({ ok: true });
+  });
+
+  it("verifies real Codex scrolled inline (~843 chars, right-edge ↑) fixture strictly with preBoxVerifiedEmpty", () => {
+    const fixture = load("codex", "input-scrolled-inline");
+    const parsed = parseInputBox("codex", fixture.screen);
+    expect(parsed).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, bottomScrolled: false, ruleWidth: 80 },
+    });
+    if (parsed.kind === "draft") {
+      expect(parsed.text).not.toContain("↑");
+    }
+    expect(verifyPastedInput("codex", fixture.plain, SCROLLED_CODEX_AGY_TEXT)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput("codex", fixture.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxVerifiedEmpty: true }),
+    ).toEqual({ ok: true });
+  });
+
+  it("verifies real Antigravity scrolled inline (`> ↑ N more lines`) and collapsed paste-badge (`[Pasted text #1 N chars]`) fixtures", () => {
+    const scrolled = load("agy", "scrolled-inline-ansi");
+    expect(parseInputBox("agy", scrolled.screen)).toMatchObject({
+      kind: "draft",
+      scrolled: { topScrolled: true, topHiddenLines: 5, bottomScrolled: false, ruleWidth: 80 },
+    });
+    expect(verifyPastedInput("agy", scrolled.plain, SCROLLED_CODEX_AGY_TEXT)).toEqual({
+      ok: false,
+      reason: "mismatch",
+    });
+    expect(
+      verifyPastedInput("agy", scrolled.plain, SCROLLED_CODEX_AGY_TEXT, { preBoxVerifiedEmpty: true }),
+    ).toEqual({ ok: true });
+
+    const badge = load("agy", "paste-badge-ansi");
+    expect(parseInputBox("agy", badge.screen)).toEqual({
+      kind: "draft",
+      text: "[Pasted text #1 8111 chars]",
+    });
+    expect(verifyPastedInput("agy", badge.plain, LONG_SINGLE_LINE_UTF8_TEXT)).toEqual({ ok: true });
+    expect(verifyPastedInput("agy", badge.plain, LONG_SINGLE_LINE_UTF8_TEXT.slice(1))).toEqual({
+      ok: false,
+      reason: "mismatch",
     });
   });
 });

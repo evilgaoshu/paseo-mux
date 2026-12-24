@@ -90,6 +90,7 @@ export interface ExpectedVerifyPastedSpec {
   ok: boolean;
   reason?: PastedInputFailureReason;
   stripAnsi: boolean;
+  preBoxVerifiedEmpty?: boolean;
 }
 
 export interface StaticScenarioEvalSpec {
@@ -405,7 +406,12 @@ export function evaluateStaticFixture(params: {
       failures.push(`verifyPastedInput is not supported for agent "${spec.agent}"`);
     } else {
       const targetScreen = spec.expectedVerifyPasted.stripAnsi ? visibleScreen : screenText;
-      const check = verifyPastedInput(spec.agent, targetScreen, spec.expectedVerifyPasted.text);
+      const check = verifyPastedInput(
+        spec.agent,
+        targetScreen,
+        spec.expectedVerifyPasted.text,
+        spec.expectedVerifyPasted.preBoxVerifiedEmpty ? { preBoxVerifiedEmpty: true } : undefined,
+      );
       if (check.ok !== spec.expectedVerifyPasted.ok) {
         failures.push(
           `verifyPastedInput ok mismatch: expected ${String(spec.expectedVerifyPasted.ok)}, got ${JSON.stringify(check)}`,
