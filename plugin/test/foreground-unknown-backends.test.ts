@@ -10,7 +10,6 @@ import {
   PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
   type AgentInfo,
-  type PaneProcessInfo,
 } from "../server/backend/protocol.js";
 import { BackendError } from "../server/backend/types.js";
 import { hashGuardedScreen, runBestEffortGuardedSendKeys } from "../server/backend/guarded-write.js";
@@ -722,21 +721,18 @@ describe("rex foreground_unknown handling (#271)", () => {
 });
 
 describe("shared write guards on foreground_unknown (#271)", () => {
-  it("guarded-write rejects with code: 'unavailable' and sends 0 keys", async () => {
-    const sendKeys = vi.fn(async () => ({ type: "ok" as const }));
-    const unknownProc: PaneProcessInfo = {
-      pane_id: "tmux:%1",
-      shell_pid: 1000,
-      foreground_process_group_id: null,
-      tty: "/dev/pts/1",
-      foreground_processes: [],
-      foreground_unknown: true,
-      foreground_command_hint: "claude",
-    };
+  it("guarded-write forwards expectedPid to paneSendKeys and rejects pre-write unavailable with 0 keys", async () => {
+    const sendKeys = vi.fn(async (_paneId: string, _keys: readonly string[], opts?: { expectedPid?: number }) => {
+      if (opts?.expectedPid !== undefined) {
+        throw new BackendError("unavailable", "Could not verify the foreground process for tmux pane tmux:%1", {
+          preWrite: true,
+        });
+      }
+      return { type: "ok" as const };
+    });
 
     const result = await runBestEffortGuardedSendKeys(
       {
-        paneProcessInfo: async () => ({ type: "pane_process_info", process_info: unknownProc }),
         readPane: async () => ({ type: "pane_read", read: { pane_id: "tmux:%1", text: CLAUDE_IDLE } }),
         paneSendKeys: sendKeys,
       },
@@ -747,7 +743,8 @@ describe("shared write guards on foreground_unknown (#271)", () => {
     );
 
     expect(result).toMatchObject({ type: "rejected", mode: "best-effort", code: "unavailable" });
-    expect(sendKeys).not.toHaveBeenCalled();
+    expect(sendKeys).toHaveBeenCalledTimes(1);
+    expect(sendKeys).toHaveBeenCalledWith("tmux:%1", ["enter"], { expectedPid: 2000 });
   });
 
   it("tui-approvals rejects Allow with code: 'unavailable' without dropping active approval card, and succeeds once foreground recovers", async () => {

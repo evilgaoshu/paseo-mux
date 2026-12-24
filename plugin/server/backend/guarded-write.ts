@@ -15,9 +15,14 @@ import {
   isSelfContainedBelowBodyDialog,
   locateApprovalDialog,
 } from "./approval-anchor.js";
-import type { GuardedSendKeysResult, PaneProcessInfoResult, PaneReadResult } from "./protocol.js";
-import type { GuardedSendKeysOptions, PaneReadOptions } from "./pane-backend.js";
-import { BackendError, isAbortedOrRetiredError, type RequestOptions } from "./types.js";
+import type { GuardedSendKeysResult, PaneReadResult } from "./protocol.js";
+import type { GuardedSendKeysOptions, PaneReadOptions, SendKeysOptions } from "./pane-backend.js";
+import {
+  BackendError,
+  isAbortError,
+  isPreWriteBackendError,
+  type RequestOptions,
+} from "./types.js";
 
 /**
  * Screen hashing mode for pre-write TOCTOU verification in `guardedSendKeys`:
@@ -174,16 +179,8 @@ export function hashGuardedScreen(screen: string, mode: GuardedScreenHashMode = 
 
 /** Minimal backend surface needed to execute narrow best-effort verify-then-write keystroke delivery. */
 export interface BestEffortGuardedWriteBackend {
-  paneProcessInfo(paneId: string, options?: RequestOptions, cached?: boolean): Promise<PaneProcessInfoResult>;
   readPane(paneId: string, read: PaneReadOptions, options?: RequestOptions): Promise<PaneReadResult>;
-  paneSendKeys(paneId: string, keys: readonly string[], options?: RequestOptions): Promise<unknown>;
-}
-
-function isAbortError(error: unknown): boolean {
-  return (
-    isAbortedOrRetiredError(error) ||
-    (error instanceof Error && error.name === "AbortError")
-  );
+  paneSendKeys(paneId: string, keys: readonly string[], options?: SendKeysOptions): Promise<unknown>;
 }
 
 function errorMessage(error: unknown): string {
@@ -193,9 +190,15 @@ function errorMessage(error: unknown): string {
 /**
  * Shared best-effort guarded keystroke delivery for backends without server-side atomic CAS write.
  *
- * Re-verifies optional `expectedPid` (live, uncached) and visible screen hash immediately prior to
- * calling `paneSendKeys`. Any verification mismatch or pre-write read failure returns a structured
- * `rejected` result with `mode: "best-effort"` without invoking `paneSendKeys`.
+ * Re-verifies the visible screen hash first, then calls `paneSendKeys` with optional `expectedPid`
+ * so the live, uncached foreground process check runs right before the terminal write (closing the
+ * screen-read -> key-send PID race without paying for two live process scans per key).
+ *
+ * Only failures proven to occur strictly before the write (screen read/hash mismatch or a
+ * `BackendError` tagged `preWrite: true` from `paneSendKeys`'s pre-write guard phase) return a
+ * structured `rejected` result with `mode: "best-effort"`. Any write-command failure (including an
+ * untagged `unavailable` error, timeout, or transport failure) is rethrown so callers report
+ * `uncertain` and never retry or misclassify it as `not_written`.
  */
 export async function runBestEffortGuardedSendKeys(
   backend: BestEffortGuardedWriteBackend,
@@ -207,37 +210,6 @@ export async function runBestEffortGuardedSendKeys(
   const reqOptions: RequestOptions = options.signal ? { signal: options.signal } : {};
   if (options.signal?.aborted) {
     throw new BackendError("aborted", "guardedSendKeys aborted before verification");
-  }
-
-  if (typeof options.expectedPid === "number") {
-    let proc: PaneProcessInfoResult;
-    try {
-      proc = await backend.paneProcessInfo(paneId, reqOptions, false);
-    } catch (error) {
-      if (isAbortError(error)) throw error;
-      return {
-        type: "rejected",
-        mode: "best-effort",
-        code: "unavailable",
-        message: `Could not verify foreground process before sending keys: ${errorMessage(error)}`,
-      };
-    }
-    if (proc.process_info.foreground_unknown) {
-      return {
-        type: "rejected",
-        mode: "best-effort",
-        code: "unavailable",
-        message: "Could not verify foreground process before sending keys.",
-      };
-    }
-    if (proc.process_info.foreground_process_group_id !== options.expectedPid) {
-      return {
-        type: "rejected",
-        mode: "best-effort",
-        code: "process_changed",
-        message: "The foreground process in the terminal changed before keys were sent.",
-      };
-    }
   }
 
   const readOptions: PaneReadOptions = {
@@ -272,6 +244,21 @@ export async function runBestEffortGuardedSendKeys(
     throw new BackendError("aborted", "guardedSendKeys aborted before sending keys");
   }
 
-  await backend.paneSendKeys(paneId, keys, reqOptions);
+  const sendKeysOptions: SendKeysOptions =
+    typeof options.expectedPid === "number" ? { ...reqOptions, expectedPid: options.expectedPid } : reqOptions;
+  try {
+    await backend.paneSendKeys(paneId, keys, sendKeysOptions);
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    if (isPreWriteBackendError(error)) {
+      return {
+        type: "rejected",
+        mode: "best-effort",
+        code: error.code === "process_changed" ? "process_changed" : "unavailable",
+        message: error.message || "Could not verify terminal before sending keys.",
+      };
+    }
+    throw error;
+  }
   return { type: "ok", mode: "best-effort" };
 }

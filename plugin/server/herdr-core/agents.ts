@@ -7,7 +7,13 @@ import {
   stripAnsi,
 } from "../backend/shell-quote.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
-import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import {
+  BackendError,
+  isAbortError,
+  toPreWriteBackendError,
+  type AgentPromptParams,
+  type RequestOptions,
+} from "../backend/types.js";
 import type {
   ClosePaneOptions,
   InterruptPaneOptions,
@@ -284,20 +290,31 @@ export class HerdrCoreAgents {
 
   async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`, { preWrite: true });
     if (options.checkWritable || options.expectedPid !== undefined) {
-      const liveTerm = await this.fetchLiveTerminal(addr, options);
-      if (!liveTerm) {
-        throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
-      }
-      if (options.expectedPid !== undefined) {
-        const liveProc = buildProcessInfo(liveTerm, null);
-        if (liveProc.foreground_unknown) {
-          throw new BackendError("unavailable", `Could not verify the foreground process for herdr-core terminal ${paneId}`);
+      try {
+        const liveTerm = await this.fetchLiveTerminal(addr, options);
+        if (!liveTerm) {
+          throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`, { preWrite: true });
         }
-        if (liveProc.foreground_process_group_id !== options.expectedPid) {
-          throw new BackendError("process_changed", "The foreground process in the terminal changed");
+        if (options.expectedPid !== undefined) {
+          const liveProc = buildProcessInfo(liveTerm, null);
+          if (liveProc.foreground_unknown) {
+            throw new BackendError(
+              "unavailable",
+              `Could not verify the foreground process for herdr-core terminal ${paneId}`,
+              { preWrite: true },
+            );
+          }
+          if (liveProc.foreground_process_group_id !== options.expectedPid) {
+            throw new BackendError("process_changed", "The foreground process in the terminal changed", {
+              preWrite: true,
+            });
+          }
         }
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw toPreWriteBackendError(error, "Could not verify herdr-core terminal before sending keys");
       }
     }
     if (!keys.length) return { type: "ok" };

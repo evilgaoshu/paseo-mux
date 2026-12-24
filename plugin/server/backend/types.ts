@@ -43,12 +43,24 @@ export class BackendError extends Error {
   readonly code: string;
   /** Structured health probe classification when thrown by a backend's `ping()` / status probe. */
   readonly healthReason?: BackendProbeFailureReason;
-  constructor(code: string, message: string, options?: { cause?: unknown; healthReason?: BackendProbeFailureReason }) {
+  /**
+   * True ONLY when proven to have been thrown strictly before any byte was written to the target PTY.
+   * Transport, timeout, abort, and write-command errors must leave this unset so callers fail closed to `uncertain`.
+   */
+  readonly preWrite?: boolean;
+  constructor(
+    code: string,
+    message: string,
+    options?: { cause?: unknown; healthReason?: BackendProbeFailureReason; preWrite?: boolean },
+  ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "BackendError";
     this.code = code;
     if (options?.healthReason !== undefined) {
       this.healthReason = options.healthReason;
+    }
+    if (options?.preWrite === true) {
+      this.preWrite = true;
     }
   }
 }
@@ -65,6 +77,36 @@ export class ClientRetiredError extends BackendError {
 /** True when `error` is a `BackendError` representing either request/client abort or settings-driven client retirement. */
 export function isAbortedOrRetiredError(error: unknown): boolean {
   return error instanceof BackendError && (error.code === "aborted" || error.code === "client_retired");
+}
+
+/** True when `error` represents an abort (`AbortError` / `BackendError("aborted")`) or client retirement. */
+export function isAbortError(error: unknown): boolean {
+  return isAbortedOrRetiredError(error) || (error instanceof Error && error.name === "AbortError");
+}
+
+/** True when `error` is a `BackendError` explicitly proven to have occurred strictly before any terminal write. */
+export function isPreWriteBackendError(error: unknown): error is BackendError & { readonly preWrite: true } {
+  return error instanceof BackendError && error.preWrite === true;
+}
+
+/**
+ * Mark an error caught strictly in a pre-write verification phase (before any write command is invoked)
+ * with `preWrite: true`. Never call this for abort/retirement errors or any write-command failure.
+ */
+export function toPreWriteBackendError(error: unknown, fallbackMessage: string): BackendError {
+  if (isPreWriteBackendError(error)) return error;
+  if (error instanceof BackendError) {
+    return new BackendError(error.code, error.message, {
+      cause: error,
+      ...(error.healthReason !== undefined ? { healthReason: error.healthReason } : {}),
+      preWrite: true,
+    });
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  return new BackendError("unavailable", detail ? `${fallbackMessage}: ${detail}` : fallbackMessage, {
+    cause: error,
+    preWrite: true,
+  });
 }
 
 /**
