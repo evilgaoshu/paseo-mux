@@ -1,5 +1,11 @@
 import { parseJsonlRecords } from "../jsonl-tail.js";
 import { normalizeClaudePermissionMode } from "./modes.js";
+import {
+  collectBypassedAwaySummaryUuids,
+  extractAutoCompactAnchorUuids,
+  resolveAutoCompactFallbackParent,
+  resolveManualCompactFallbackParent,
+} from "./transcript-continuity.js";
 
 export type Row = Record<string, unknown>;
 
@@ -9,12 +15,6 @@ export function record(value: unknown): Row | undefined {
 
 export function string(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export function count(value: unknown): number | undefined {
@@ -126,50 +126,11 @@ interface ReconstructedClaudeBranch {
   readonly inactiveAssistantMsgIds: Set<string>;
   readonly inactiveToolResultIds: Set<string>;
   readonly syntheticCompactUuids: Set<string>;
+  readonly provisionalAutoCompactUuids: Set<string>;
 }
 
 function isExplicitRoot(entry: ClaudeEntry): boolean {
   return Boolean(entry.uuid && entry.parentUuid === null);
-}
-
-/**
- * Defensive fallback when a manual `compact_boundary` has a missing or unpersisted `logicalParentUuid`.
- * Links ONLY with positive evidence: main chain (not sidechain), `parentUuid === null`, explicit
- * `compactMetadata.trigger === "manual"`, strict file order, and the exact same non-empty `sessionId`
- * on both the boundary and its immediately preceding entry. Never overrides a real parent in `byUuid`.
- *
- * Known synthetic-only limitation: Claude Code writes no conversational row for `/rewind` itself, so
- * a `/rewind` followed immediately by a manual `/compact` whose `logicalParentUuid` is missing produces
- * the exact same JSONL rows as a normal linear `/compact` with a missing `logicalParentUuid` and cannot
- * be distinguished from the rows alone.
- */
-function resolveManualCompactFallbackParent(
-  node: ClaudeEntry,
-  allNodes: readonly ClaudeEntry[],
-  byUuid: ReadonlyMap<string, ClaudeEntry>,
-  indexByEntry: ReadonlyMap<ClaudeEntry, number>,
-  includeSidechain: boolean,
-): string | undefined {
-  if (includeSidechain) return undefined;
-  if (!node.uuid || node.parentUuid !== null) return undefined;
-  if (node.type !== "system" || string(node.raw.subtype) !== "compact_boundary") return undefined;
-  if (node.raw.isSidechain !== undefined && node.raw.isSidechain !== false) return undefined;
-  if (typeof node.logicalParentUuid === "string" && byUuid.has(node.logicalParentUuid)) return undefined;
-  const meta = record(node.raw.compactMetadata) ?? record(node.raw.compact_metadata);
-  if (string(meta?.trigger) !== "manual") return undefined;
-  const boundarySessionId = nonEmptyString(node.raw.sessionId);
-  if (!boundarySessionId) return undefined;
-
-  const nodeIdx = indexByEntry.get(node);
-  if (nodeIdx === undefined || nodeIdx <= 0) return undefined;
-  const prev = allNodes[nodeIdx - 1];
-  if (!prev?.uuid || prev.uuid === node.uuid) return undefined;
-  if (prev.lineIndex >= node.lineIndex) return undefined;
-  if (prev.raw.isSidechain !== undefined && prev.raw.isSidechain !== false) return undefined;
-  const prevSessionId = nonEmptyString(prev.raw.sessionId);
-  if (!prevSessionId || prevSessionId !== boundarySessionId) return undefined;
-  if (byUuid.get(prev.uuid) !== prev) return undefined;
-  return prev.uuid;
 }
 
 function reconstructClaudeBranch(
@@ -200,6 +161,7 @@ function reconstructClaudeBranch(
       inactiveAssistantMsgIds: new Set(),
       inactiveToolResultIds: new Set(),
       syntheticCompactUuids: new Set(),
+      provisionalAutoCompactUuids: new Set(),
     };
   }
 
@@ -221,6 +183,7 @@ function reconstructClaudeBranch(
       inactiveAssistantMsgIds: new Set(),
       inactiveToolResultIds: new Set(),
       syntheticCompactUuids: new Set(),
+      provisionalAutoCompactUuids: new Set(),
     };
   }
 
@@ -233,6 +196,7 @@ function reconstructClaudeBranch(
   const activeMsgIds = new Set<string>();
   const activeToolUseIds = new Set<string>();
   const syntheticCompactUuids = new Set<string>();
+  const provisionalAutoCompactUuids = new Set<string>();
 
   const addWithAncestors = (startUuid: string | null | undefined): boolean => {
     let added = false;
@@ -249,16 +213,32 @@ function reconstructClaudeBranch(
       }
       let nextCursor = node.parentUuid ?? node.logicalParentUuid;
       if (!nextCursor || !byUuid.has(nextCursor)) {
-        const fallbackParent = resolveManualCompactFallbackParent(
+        const manualFallback = resolveManualCompactFallbackParent(
           node,
           allNodes,
           byUuid,
           indexByEntry,
           includeSidechain,
         );
-        if (fallbackParent) {
+        if (manualFallback) {
           syntheticCompactUuids.add(cursor);
-          nextCursor = fallbackParent;
+          nextCursor = manualFallback;
+        } else {
+          const autoFallback = resolveAutoCompactFallbackParent(
+            node,
+            allNodes,
+            byUuid,
+            indexByEntry,
+            activeUuids,
+            includeSidechain,
+          );
+          if (autoFallback) {
+            syntheticCompactUuids.add(cursor);
+            if (autoFallback.provisionalAnchor) {
+              provisionalAutoCompactUuids.add(cursor);
+            }
+            nextCursor = autoFallback.parentUuid;
+          }
         }
       }
       cursor = nextCursor;
@@ -297,6 +277,11 @@ function reconstructClaudeBranch(
     }
   }
 
+  for (const recapUuid of collectBypassedAwaySummaryUuids(allNodes, byUuid, activeUuids, includeSidechain)) {
+    activeUuids.add(recapUuid);
+    syntheticCompactUuids.add(recapUuid);
+  }
+
   const branch: ClaudeEntry[] = [];
   const inactiveAssistantMsgIds = new Set<string>();
   const inactiveToolResultIds = new Set<string>();
@@ -324,6 +309,7 @@ function reconstructClaudeBranch(
     inactiveAssistantMsgIds,
     inactiveToolResultIds,
     syntheticCompactUuids,
+    provisionalAutoCompactUuids,
   };
 }
 
@@ -430,7 +416,9 @@ export interface ClaudeTranscriptState {
   unresolvedParentUuids: Set<string>;
   inactiveAssistantMsgIds: Set<string>;
   inactiveToolResultIds: Set<string>;
+  /** UUIDs linked or preserved via synthetic continuity fallbacks (compact boundaries & bypassed away_summary). */
   syntheticCompactUuids: Set<string>;
+  provisionalAutoCompactUuids: Set<string>;
   branch: ClaudeEntry[];
 }
 
@@ -448,6 +436,7 @@ export function createClaudeTranscriptState(): ClaudeTranscriptState {
     inactiveAssistantMsgIds: new Set(),
     inactiveToolResultIds: new Set(),
     syntheticCompactUuids: new Set(),
+    provisionalAutoCompactUuids: new Set(),
     branch: [],
   };
 }
@@ -526,7 +515,7 @@ export function foldClaudeTranscriptLinesIncremental(
 
     const duplicateUuid = Boolean(uuid && state.byUuid.has(uuid));
     const resolvesUnresolvedParent = Boolean(uuid && state.unresolvedParentUuids.has(uuid));
-    if (duplicateUuid || resolvesUnresolvedParent) {
+    if (duplicateUuid || resolvesUnresolvedParent || state.provisionalAutoCompactUuids.size > 0) {
       needsRebuild = true;
     }
 
@@ -543,6 +532,11 @@ export function foldClaudeTranscriptLinesIncremental(
     }
     if (typeof logicalParentUuid === "string" && !state.byUuid.has(logicalParentUuid)) {
       state.unresolvedParentUuids.add(logicalParentUuid);
+    }
+    for (const anchorUuid of extractAutoCompactAnchorUuids(entry)) {
+      if (!state.byUuid.has(anchorUuid)) {
+        state.unresolvedParentUuids.add(anchorUuid);
+      }
     }
 
     const linksIntoTree = typeof parentUuid === "string" && state.byUuid.has(parentUuid);
@@ -598,6 +592,7 @@ export function foldClaudeTranscriptLinesIncremental(
     state.inactiveAssistantMsgIds = rebuilt.inactiveAssistantMsgIds;
     state.inactiveToolResultIds = rebuilt.inactiveToolResultIds;
     state.syntheticCompactUuids = rebuilt.syntheticCompactUuids;
+    state.provisionalAutoCompactUuids = rebuilt.provisionalAutoCompactUuids;
     state.branch = rebuilt.branch;
     return { kind: "rebuild", branch: state.branch };
   }
