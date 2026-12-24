@@ -248,7 +248,7 @@ paseo plugin install evilgaoshu/paseo-mux
 这会安装 [Paseo 插件仓库](https://paseo.sh/plugins/evilgaoshu/paseo-mux) 审核过的版本，并锁定到对应的 commit。也可以从 git 安装，这时用 `--ref` 固定到某个发布 tag；不加时 Paseo 会安装 `main` 分支当前的代码：
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.0
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
 ```
 
 ### 2. 关闭 Paseo 自带的用量轮询
@@ -289,7 +289,7 @@ paseo daemon restart
 # 检查并应用可用更新（从插件仓库安装的会更新到最新审核版本）
 paseo plugin update paseo-mux
 # 将 git 安装切换到另一个发布 tag（从插件仓库安装的不支持 --ref）
-paseo plugin update paseo-mux --ref v0.6.0
+paseo plugin update paseo-mux --ref v0.6.1
 
 # 卸载插件并自动清理其安装的 Hook、缓存与 Pi Companion
 paseo plugin remove paseo-mux
