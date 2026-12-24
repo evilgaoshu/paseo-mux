@@ -1,0 +1,23 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     /tmp/pmx-workspace
+
+
+
+
+
+
+
+
+
+  >_ Session status                                                   v0.179.0
+
+   Overview   Configuration   Session
+
+  Collaboration mode:  Default
+  Session:             01a2a105-9ee0-7513-a8f0-b13f85e06f6a
+
+
+
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close

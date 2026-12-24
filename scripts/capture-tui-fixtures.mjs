@@ -548,6 +548,8 @@ export function normalizeScreenForDiff(text) {
       .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<TIMESTAMP>")
       .replace(/\b\d{2}:\d{2}:\d{2}\b/g, "<TIME>")
       .replace(/^[·✢✳✶✻✽]\s+[A-Z][A-Za-z]+ for \d+(?:\.\d+)?s(?:\s*·\s*done\s+\d{1,2}:\d{2}\s*[AP]M)?$/gm, "✻ <TURN_DONE>")
+      .replace(/^(\s*Worked for )\d+(?:\.\d+)?s(\s*•\s*)\d{1,2}:\d{2}$/gm, "$1<DURATION>$2<TIME>")
+      .replace(/^(\s*• Working \()\d+(?:\.\d+)?s(\s*•\s*esc to interrupt\))$/gm, "$1<DURATION>$2")
       .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
       .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
       .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
@@ -1004,9 +1006,15 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") 
  * Local loopback model for both the Anthropic Messages and the OpenAI Responses APIs (zero network, zero tokens). A
  * request that mentions `stream-now` gets `lines` text lines, one every 500 ms; any other request gets a short reply.
  * @param {number} lines
- * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
+ * @param {{ initialDelayMs?: number }} [opts]
+ * @returns {Promise<{ baseUrl: string; done: Promise<void>; close: () => Promise<void> }>}
  */
-async function startStreamingModelServer(lines) {
+async function startStreamingModelServer(lines, opts = {}) {
+  /** @type {() => void} */
+  let resolveDone = () => undefined;
+  const done = new Promise((resolve) => {
+    resolveDone = () => resolve(undefined);
+  });
   const server = http.createServer((req, res) => {
     /** @type {Buffer[]} */
     const chunks = [];
@@ -1037,6 +1045,9 @@ async function startStreamingModelServer(lines) {
         send({ type: "response.created", response: { id: "resp_1" } });
         send({ type: "response.output_item.added", output_index: 0, item });
       }
+      if (stream && opts.initialDelayMs && !res.destroyed) {
+        await new Promise((r) => setTimeout(r, opts.initialDelayMs));
+      }
       let text = "";
       for (let i = 1; i <= (stream ? lines : 1) && !res.destroyed; i++) {
         const delta = stream ? `streamed line ${i} of the answer\n\n` : "ok";
@@ -1053,11 +1064,12 @@ async function startStreamingModelServer(lines) {
         send({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage });
         send({ type: "message_stop" });
       } else {
-        const done = { ...item, content: [{ type: "output_text", text }] };
-        send({ type: "response.output_item.done", output_index: 0, item: done });
+        const doneItem = { ...item, content: [{ type: "output_text", text }] };
+        send({ type: "response.output_item.done", output_index: 0, item: doneItem });
         send({ type: "response.completed", response: { id: "resp_1", usage } });
       }
       res.end();
+      if (stream) resolveDone();
     });
   });
   await new Promise((resolve, reject) => {
@@ -1067,8 +1079,10 @@ async function startStreamingModelServer(lines) {
   const addr = /** @type {import("node:net").AddressInfo} */ (server.address());
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
+    done,
     close: () =>
       new Promise((resolve) => {
+        resolveDone();
         server.close(() => resolve(undefined));
         server.closeAllConnections();
       }),
@@ -1076,27 +1090,27 @@ async function startStreamingModelServer(lines) {
 }
 
 /**
- * Screens around a slash panel opened while idle and while a reply is streaming (#534). Each scenario replays the flow
- * in a fresh session up to its own frame.
+ * Screens around a slash panel or slash popup opened while idle and while a reply is streaming (#534, #565).
+ * Each scenario replays the flow in a fresh session up to its own frame.
  * @param {"claude" | "codex"} agent
  * @returns {ScenarioSpec[]}
  */
 function panelTurnScenarios(agent) {
   const apiKey = "sk-ant-api03-fixture-placeholder-not-real-000000000000";
-  /** @type {Map<string, () => Promise<void>>} */
+  /** @type {Map<string, { close: () => Promise<void>; done: Promise<void> }>} */
   const servers = new Map();
   /**
    * @param {string} scenario
    * @param {string} description
-   * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<void> }) => Promise<string | null>} run
-   * @param {{ lines?: number; cols?: number; rows?: number }} [cfg]
+   * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<boolean>; streamDone: () => Promise<void> }) => Promise<string | null>} run
+   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked" }} [cfg]
    * @returns {ScenarioSpec}
    */
   const scene = (scenario, description, run, cfg = {}) => ({
     agent,
     scenario,
     description: `${description} (isolated ${agent === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"} + loopback fake API, zero tokens)`,
-    expectedStatus: "idle",
+    expectedStatus: cfg.expectedStatus ?? "idle",
     expectedDialog: false,
     captureMode: "safe",
     isolatedConfig: true,
@@ -1115,8 +1129,8 @@ function panelTurnScenarios(agent) {
       return agent === "claude" ? claudeEnv : { CODEX_HOME: configDir };
     },
     setup: async ({ cwd, configDir }) => {
-      const server = await startStreamingModelServer(cfg.lines ?? 60);
-      servers.set(configDir, server.close);
+      const server = await startStreamingModelServer(cfg.lines ?? 60, { initialDelayMs: cfg.initialDelayMs });
+      servers.set(configDir, { close: server.close, done: server.done });
       if (agent === "claude") {
         await fsp.writeFile(
           path.join(configDir, ".claude.json"),
@@ -1148,9 +1162,9 @@ function panelTurnScenarios(agent) {
       );
     },
     teardown: async ({ configDir }) => {
-      const close = servers.get(configDir);
+      const entry = servers.get(configDir);
       servers.delete(configDir);
-      if (close) await close();
+      if (entry) await entry.close();
     },
     interact: async (ctx) => {
       if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
@@ -1161,56 +1175,153 @@ function panelTurnScenarios(agent) {
       };
       const prompt = async () => {
         await submit("stream-now");
-        await ctx.waitFor(/streamed line [3-9]/, 30_000);
+        return (await ctx.waitFor(/streamed line [3-9]/, 30_000)) !== null;
       };
-      return run({ ...ctx, slash: submit, prompt });
+      const streamDone = async () => {
+        const entry = servers.get(ctx.configDir);
+        if (entry) await entry.done;
+      };
+      return run({ ...ctx, slash: submit, prompt, streamDone });
     },
   });
 
-  /** Open `command` over a streaming reply, then capture `delayMs` later. */
-  const midTurn = (/** @type {string} */ command, /** @type {number} */ delayMs) =>
-    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<void> }} ctx */ async (ctx) => {
-      await ctx.prompt();
+  /**
+   * Open `command` over a streaming reply, capture `delayMs` later, and return `null` (untested) unless
+   * `panelText` actually rendered on screen.
+   * @param {string} command
+   * @param {number} delayMs
+   * @param {RegExp} panelText
+   */
+  const midTurn = (command, delayMs, panelText) =>
+    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<boolean> }} ctx */ async (ctx) => {
+      if (!(await ctx.prompt())) return null;
       await ctx.slash(command);
       await ctx.sleep(delayMs);
-      return ctx.capture();
+      const screen = await ctx.capture();
+      return panelText.test(stripAnsiEscapes(screen)) ? screen : null;
     };
-  /** Open `command` over a short reply and capture once the reply has finished. */
-  const turnEnded = (/** @type {string} */ command, /** @type {RegExp} */ done) =>
-    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<void> }} ctx */ async (ctx) => {
-      await ctx.prompt();
+  /**
+   * Type `/` (without Enter) over a streaming reply to open the slash autocomplete popup, capture `delayMs` later,
+   * and return `null` (untested) unless `popupText` actually rendered on screen.
+   * @param {number} delayMs
+   * @param {RegExp} popupText
+   */
+  const midTurnSlashPopup = (delayMs, popupText) =>
+    /** @param {InteractContext & { prompt: () => Promise<boolean> }} ctx */ async (ctx) => {
+      if (!(await ctx.prompt())) return null;
+      await ctx.sendText("/");
+      await ctx.sleep(delayMs);
+      const screen = await ctx.capture();
+      return popupText.test(stripAnsiEscapes(screen)) ? screen : null;
+    };
+  /**
+   * Open `command` over a short reply and capture once the reply has finished, verifying `panelText` is visible.
+   * @param {string} command
+   * @param {RegExp} done
+   * @param {RegExp} panelText
+   */
+  const turnEnded = (command, done, panelText) =>
+    /** @param {InteractContext & { slash: (c: string) => Promise<void>; prompt: () => Promise<boolean> }} ctx */ async (ctx) => {
+      if (!(await ctx.prompt())) return null;
       await ctx.slash(command);
-      return ctx.waitFor(done, 40_000);
+      const screen = await ctx.waitFor(done, 40_000);
+      return screen !== null && panelText.test(stripAnsiEscapes(screen)) ? screen : null;
     };
 
   if (agent === "claude") {
+    const configPanel = /Search settings/;
+    const slashPopup = /\/add-dir\b/;
     return [
       scene("panel-composer-80x24", "Claude idle composer at 80x24, the screen before /config", (ctx) => ctx.capture()),
       scene("slash-config-idle-80x24", "Claude /config opened from the idle composer", async (ctx) => {
         await ctx.slash("/config");
-        return ctx.waitFor(/Search settings/, 15_000);
+        return ctx.waitFor(configPanel, 15_000);
       }),
       scene("slash-config-idle-search-80x24", "Claude idle /config after typing `auto` in its search box", async (ctx) => {
         await ctx.slash("/config");
-        await ctx.waitFor(/Search settings/, 15_000);
+        if ((await ctx.waitFor(configPanel, 15_000)) === null) return null;
         await ctx.sendText("auto");
         return ctx.waitFor(/⌕ auto/, 15_000);
       }),
-      scene("slash-config-midturn-a-80x24", "Claude /config over a streaming reply (turn running)", midTurn("/config", 1500)),
-      scene("slash-config-midturn-b-80x24", "Claude /config over the same reply, later (turn running)", midTurn("/config", 5000)),
-      scene("slash-config-turn-ended-80x24", "Claude /config still open after the reply finished", turnEnded("/config", /for \d+s · done/), {
+      scene("slash-config-midturn-a-80x24", "Claude /config over a streaming reply (turn running)", midTurn("/config", 1500, configPanel)),
+      scene("slash-config-midturn-b-80x24", "Claude /config over the same reply, later (turn running)", midTurn("/config", 5000, configPanel)),
+      scene("slash-config-turn-ended-80x24", "Claude /config still open after the reply finished", turnEnded("/config", /for \d+s · done/, configPanel), {
         lines: 12,
       }),
+      scene(
+        "slash-popup-midturn-waiting-80x24",
+        "Claude `/` autocomplete popup opened while waiting for the first token (hides spinner and esc to interrupt)",
+        async (ctx) => {
+          await ctx.slash("stream-now");
+          if ((await ctx.waitFor(/esc to interrupt/i, 15_000)) === null) return null;
+          await ctx.sendText("/");
+          return ctx.waitFor(slashPopup, 15_000);
+        },
+        { lines: 12, initialDelayMs: 12_000 },
+      ),
+      scene("slash-popup-midturn-a-80x24", "Claude `/` autocomplete popup over a streaming reply (turn running)", midTurnSlashPopup(1500, slashPopup)),
+      scene("slash-popup-midturn-b-80x24", "Claude `/` autocomplete popup over the same reply, later (turn running)", midTurnSlashPopup(4500, slashPopup)),
+      scene(
+        "slash-popup-closed-postturn-80x24",
+        "Claude after a streaming reply finished while `/` was open and Backspace closed the popup",
+        async (ctx) => {
+          if (!(await ctx.prompt())) return null;
+          await ctx.sendText("/");
+          if ((await ctx.waitFor(slashPopup, 15_000)) === null) return null;
+          await ctx.streamDone();
+          await ctx.sleep(600);
+          await ctx.sendKeys(["BSpace"]);
+          return ctx.waitFor(/for \d+s · done/, 15_000);
+        },
+        { lines: 12 },
+      ),
     ];
   }
+  const statusPanel = /Session status/;
+  const diffPanel = /│\s*Diff\b/;
+  const codexSlashPopup = /›\s+\/model\b/;
+  const codexWorkingBanner = /• Working \(\d+(?:\.\d+)?s • esc to interrupt\)/;
   return [
-    scene("slash-status-midturn-a-80x24", "Codex /status over a streaming reply (turn running)", midTurn("/status", 1500)),
-    scene("slash-status-midturn-b-80x24", "Codex /status over the same reply, later (turn running)", midTurn("/status", 5000)),
-    scene("slash-status-turn-ended-80x24", "Codex /status still open after the reply finished", turnEnded("/status", /Worked for \d+s/), {
+    scene("panel-composer-80x24", "Codex idle composer at 80x24, the screen before /status", (ctx) => ctx.capture()),
+    scene("slash-status-idle-overview-80x24", "Codex idle /status panel on the Overview tab", async (ctx) => {
+      await ctx.slash("/status");
+      return ctx.waitFor(/Limits:/, 15_000);
+    }),
+    scene("slash-status-idle-config-80x24", "Codex idle /status panel after switching to the Configuration tab", async (ctx) => {
+      await ctx.slash("/status");
+      if ((await ctx.waitFor(statusPanel, 15_000)) === null) return null;
+      await ctx.sendKeys(["Right"]);
+      return ctx.waitFor(/Model provider:/, 15_000);
+    }),
+    scene("slash-status-idle-session-80x24", "Codex idle /status panel after switching to the Session tab", async (ctx) => {
+      await ctx.slash("/status");
+      if ((await ctx.waitFor(statusPanel, 15_000)) === null) return null;
+      await ctx.sendKeys(["Right"]);
+      if ((await ctx.waitFor(/Model provider:/, 15_000)) === null) return null;
+      await ctx.sendKeys(["Right"]);
+      return ctx.waitFor(/Collaboration mode:/, 15_000);
+    }),
+    scene("slash-status-midturn-a-80x24", "Codex /status over a streaming reply (turn running)", midTurn("/status", 1500, statusPanel)),
+    scene("slash-status-midturn-b-80x24", "Codex /status over the same reply, later (turn running)", midTurn("/status", 5000, statusPanel)),
+    scene("slash-status-turn-ended-80x24", "Codex /status still open after the reply finished", turnEnded("/status", /Worked for \d+s/, statusPanel), {
       lines: 12,
     }),
-    scene("slash-diff-midturn-a", "Codex /diff sidebar beside a streaming reply (turn running)", midTurn("/diff", 1500), { cols: 120, rows: 40 }),
-    scene("slash-diff-midturn-b", "Codex /diff sidebar beside the same reply, later (turn running)", midTurn("/diff", 5000), { cols: 120, rows: 40 }),
+    scene("slash-diff-midturn-a", "Codex /diff sidebar beside a streaming reply (turn running)", midTurn("/diff", 1500, diffPanel), { cols: 120, rows: 40 }),
+    scene("slash-diff-midturn-b", "Codex /diff sidebar beside the same reply, later (turn running)", midTurn("/diff", 5000, diffPanel), { cols: 120, rows: 40 }),
+    scene(
+      "slash-popup-midturn-waiting-80x24",
+      "Codex `/` autocomplete popup opened while waiting for the first token (pushes `• Working` above line -12)",
+      async (ctx) => {
+        await ctx.slash("stream-now");
+        if ((await ctx.waitFor(codexWorkingBanner, 15_000)) === null) return null;
+        await ctx.sendText("/");
+        const screen = await ctx.waitFor(codexSlashPopup, 15_000);
+        return screen !== null && codexWorkingBanner.test(stripAnsiEscapes(screen)) ? screen : null;
+      },
+      { lines: 12, initialDelayMs: 12_000, expectedStatus: "working" },
+    ),
+    scene("slash-popup-midturn-a-80x24", "Codex `/` autocomplete popup over a streaming reply (hides esc to interrupt)", midTurnSlashPopup(1500, codexSlashPopup)),
+    scene("slash-popup-midturn-b-80x24", "Codex `/` autocomplete popup over the same reply, later (turn running)", midTurnSlashPopup(4500, codexSlashPopup)),
   ];
 }
 

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "panel-composer-80x24",
+  "description": "Codex idle composer at 80x24, the screen before /status (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.179.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-23T03:50:14.998Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "745c6e09072002def04d801efc8fb3aa4d4c2ffa1b349108e92bae4157bd883f"
+}
