@@ -1,0 +1,27 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.4
+     ▀▀▀▀▀▀       user@example.test (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Carbon (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your interactive question tool to ask me 1 multi-select (checkbox, allow selecting multiple options) question
+  before doing anything else. Question: "Which features should we enable?" Options: "Logging" (Structured JSON log
+  output), "Metrics" (Prometheus counters and histograms), "Tracing" (OpenTelemetry span export). Do not answer it
+  yourself.
+
+? Which features should we enable?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which features should we enable?
+
+> 1. [ ] Logging — Structured JSON log output
+  2. [ ] Metrics — Prometheus counters and histograms
+  3. [ ] Tracing — OpenTelemetry span export
+  4. Write-in...
+
+  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip
+esc to cancel                                                  auto · Gemini Carbon · low · ⚑ 1 needs you · alt+[ agents

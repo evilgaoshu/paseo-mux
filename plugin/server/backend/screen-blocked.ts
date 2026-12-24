@@ -181,12 +181,14 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   if (bottom20Lines.length === 0) return null;
   const bottom12Lines = bottom20Lines.slice(-12);
   const bottom2 = bottom12Lines.slice(-2).join("\n").toLowerCase();
+  const bottom3 = bottom12Lines.slice(-3).join("\n").toLowerCase();
   const bottom8 = bottom12Lines.slice(-8).join("\n").toLowerCase();
   const bottom12 = bottom12Lines.join("\n").toLowerCase();
 
   if (kind === "agy") {
     if (
-      (bottom2.includes("navigate") && (bottom2.includes("tab amend") || bottom2.includes("esc skip"))) ||
+      (bottom3.includes("navigate") &&
+        (bottom3.includes("tab amend") || bottom3.includes("esc skip") || bottom3.includes("ctrl+r review"))) ||
       (bottom8.includes("do you trust the contents of this project?") && bottom8.includes("enter confirm")) ||
       bottom8.includes("requesting permission for:")
     ) {

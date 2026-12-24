@@ -1393,6 +1393,69 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-single-select",
+      "screenFile": "agy/question-single-select.screen.txt",
+      "metaFile": "agy/question-single-select.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-single-select-yes",
+      "screenFile": "agy/question-single-select-yes.screen.txt",
+      "metaFile": "agy/question-single-select-yes.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-write-in-cursor",
+      "screenFile": "agy/question-write-in-cursor.screen.txt",
+      "metaFile": "agy/question-write-in-cursor.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-narrow",
+      "screenFile": "agy/question-narrow.screen.txt",
+      "metaFile": "agy/question-narrow.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-multi-select",
+      "screenFile": "agy/question-multi-select.screen.txt",
+      "metaFile": "agy/question-multi-select.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-multi-select-ticked",
+      "screenFile": "agy/question-multi-select-ticked.screen.txt",
+      "metaFile": "agy/question-multi-select-ticked.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "question-multi-question",
+      "screenFile": "agy/question-multi-question.screen.txt",
+      "metaFile": "agy/question-multi-question.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
     }
   ],
   "sequences": [

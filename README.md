@@ -105,7 +105,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Steer a running turn | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Approval cards | ✅ | ✅ | ✅ | In terminal | In terminal |
-| Question cards | Single-choice | In terminal | In terminal | In terminal | In terminal |
+| Question cards | Single-choice | In terminal | Read-only | In terminal | In terminal |
 | Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ | ❌ |
 | Switch model live | ❌ | ✅ local | ❌ | 🧩 local | ❌ |
 | Switch thinking live | ❌ | ❌ | ❌ | 🧩 local | ❌ |
@@ -166,7 +166,7 @@ You can use both side by side.
 | Change permission mode mid-chat | ✅ | ❌ | With Mux, change it in the terminal |
 | Approve or deny from Paseo | ✅ | ✅ | Mux: Claude Code, Codex, Antigravity, through the terminal's own dialog |
 | Approve without touching the terminal | ✅ | 🪝 | Mux: Claude Code only |
-| Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code, single-choice questions that are fully visible |
+| Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code single-choice questions that are fully visible; Antigravity shows read-only question cards (answered in the terminal) |
 | Paseo tools and MCP servers added by Paseo | ✅ | ❌ | With Mux, the agent uses its own MCP config |
 | **Usage and overview** | | | |
 | Context usage | ✅ | ✅ | Not for Generic |
@@ -217,7 +217,7 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#what-needs-hooks). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | Multi-question, multi-select, cut-off and free-text questions are read-only in Paseo | Answer them in the terminal |
 | **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
-| **Antigravity** | Quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | `/refresh-quota` or `Mod+Shift+U`. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
+| **Antigravity** | Question screens render as read-only question cards in Paseo (no `Allow once` or `Deny`); quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | Answer questions in the terminal; `/refresh-quota` or `Mod+Shift+U` for quota. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#pi-input-companion), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Generic** (Experimental) | One screen sample per turn, attach only | Open **Terminal** for the full output. [More](docs/USAGE.md#generic-experimental-screen-samples) |
 | **Approvals** | Allow is left out when the dialog is cut off, unrecognised, or has no one-time option. If the screen changes first, nothing is sent | Answer in the terminal, or tap **Deny**. [More](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |

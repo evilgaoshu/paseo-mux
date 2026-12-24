@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "question-single-select-yes",
+  "description": "Opt-in LLM-backed single-select interactive question titled `Do you want to ...?` with cursor on `Yes, ...` (regression screen for tool-approval misclassification; dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-24T07:58:28.988Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "a28b08a9c925fe7b19352774cdb2f6c3ba8a99c314fa95a2247e9678722d6ba4"
+}

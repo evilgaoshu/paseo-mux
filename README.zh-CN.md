@@ -105,7 +105,7 @@
 | 运行中 Steer | ✅ | ✅ | ✅ | ✅ | ❌ |
 | Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
 | 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 | 在终端处理 |
-| 提问卡片 | 单选题 | 在终端处理 | 在终端处理 | 在终端处理 | 在终端处理 |
+| 提问卡片 | 单选题 | 在终端处理 | 只读 | 在终端处理 | 在终端处理 |
 | 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ | ❌ |
 | 实时切换模型 | ❌ | ✅ 本地 | ❌ | 🧩 本地 | ❌ |
 | 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 | ❌ |
@@ -166,7 +166,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 对话中途切换权限模式 | ✅ | ❌ | 使用 Mux 时在终端里切换 |
 | 在 Paseo 中批准或拒绝 | ✅ | ✅ | Mux：Claude Code、Codex、Antigravity，通过终端自身的弹窗完成 |
 | 审批时不向终端发送按键 | ✅ | 🪝 | Mux：仅 Claude Code |
-| 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题 |
+| 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题；Antigravity 显示只读提问卡片（在终端中回答） |
 | Paseo 自带工具及由 Paseo 添加的 MCP 服务器 | ✅ | ❌ | 使用 Mux 时，Agent 使用自己的 MCP 配置 |
 | **用量与总览** | | | |
 | 上下文用量 | ✅ | ✅ | Generic 不支持 |
@@ -217,7 +217,7 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 | **`tmux`** | 未安装 Hook 时，同一目录下的多个 Agent 可能匹配到错误的会话 | [安装 Hook](#需要-hook-的功能)。[详情](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | 多问题、多选、显示不完整和自由输入的提问在 Paseo 中只读 | 在终端中回答 |
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
-| **Antigravity** | 只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
+| **Antigravity** | 提问界面在 Paseo 中显示为只读提问卡片（无 `Allow once` 或 `Deny`）；只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | 在终端中回答提问；配额用 `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#pi-input-companion)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Generic**（Experimental） | 每回合只采样一次屏幕，仅支持附着 | 打开 **Terminal** 查看完整输出。[详情](docs/USAGE.md#generic-experimental-screen-samples) |
 | **审批** | 弹窗显示不完整、无法识别或没有单次允许选项时，不提供 Allow；如果屏幕先发生变化，则不发送任何按键 | 在终端中处理，或点击 **Deny**。[详情](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
