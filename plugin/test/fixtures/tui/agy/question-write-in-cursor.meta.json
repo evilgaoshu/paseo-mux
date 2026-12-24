@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "question-write-in-cursor",
+  "description": "Opt-in LLM-backed single-select interactive question dialog with cursor navigated onto `Write-in...` (reuses single-select question; dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-24T07:58:16.604Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "bddb7ec6f0a06e3abef8657efed53da77e12718a1531f7315f66ee9e58448ae3"
+}

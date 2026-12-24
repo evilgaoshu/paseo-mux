@@ -1,0 +1,27 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.4
+     ▀▀▀▀▀▀       user@example.test (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Carbon (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your interactive question tool to ask me 1 single-select question before doing anything else. Question: "Do you
+  want to enable verbose logging?" Options: "Yes, enable verbose logging" (Print detailed diagnostic events), "No, keep
+  default logging" (Only print standard messages), "Only for errors" (Log extra context on failures). Do not answer it
+  yourself.
+
+? Do you want to enable verbose logging?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Do you want to enable verbose logging?
+
+> 1. Yes, enable verbose logging — Print detailed diagnostic events
+  2. No, keep default logging — Only print standard messages
+  3. Only for errors — Log extra context on failures
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel                                                  auto · Gemini Carbon · low · ⚑ 1 needs you · alt+[ agents

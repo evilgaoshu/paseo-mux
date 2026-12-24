@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "question-single-select",
+  "description": "Opt-in LLM-backed single-select interactive question dialog (Question 1/1, initial cursor on option 1; session-only --settings workspace trust; dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-24T07:58:16.599Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "28c1830420cb866ef31fb9e6af16317015f571f860c36043c09c0a3c5662ec68"
+}

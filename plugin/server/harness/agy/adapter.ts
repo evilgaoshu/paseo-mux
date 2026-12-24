@@ -3,7 +3,7 @@ import { openJsonlTranscript, type IncrementalJsonlParser, type ParsedJsonlSnaps
 import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
-import { createTuiApprovalSupport } from "../tui-approvals.js";
+import { createAgyTuiDecisionSupport } from "./question-support.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import { agyCatalogCacheKey, agyLaunchArgs, normalizeAgyModelConfig, readAgyCatalog } from "./models.js";
@@ -311,7 +311,7 @@ export const agyAdapter: AgyAdapter = {
   legacyQuotaRefreshRpc: "mux.quota.refresh-agy",
   quotaEmptyHint: "Run /refresh-quota",
   quotaRefreshHint: "Run /refresh-quota",
-  ...createTuiApprovalSupport({ label: "Antigravity", harness: "agy", allowNonOnceOptionTargets: true }),
+  ...createAgyTuiDecisionSupport({ allowNonOnceOptionTargets: true }),
   isOccupant: isAgyProcess,
   blockedHint: "Antigravity needs attention in its terminal — run: <attach command>",
   subagents: createAgySubagentSupport(openAgySubagentTranscript),

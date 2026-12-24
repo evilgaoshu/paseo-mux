@@ -105,11 +105,14 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   extraEnv?: (ctx: { cwd: string; configDir: string }) => Record<string, string>;
  *   secrets?: () => string[];
  *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
+ *   sessionGroup?: string;
+ *   prepareSession?: (ctx: InteractContext) => Promise<boolean>;
+ *   finishSession?: (ctx: InteractContext) => Promise<void>;
  *   interact?: (ctx: InteractContext) => Promise<string | null>;
  * }} ScenarioSpec
  *
  * `cols` / `rows` override the CLI geometry for one scenario; `input` is a human-readable note of what was typed,
- * recorded in the meta.
+ * recorded in the meta. Scenarios sharing `sessionGroup` reuse one isolated tmux session when captured together.
  *
  * @typedef {{
  *   cwd: string;
@@ -117,6 +120,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   sendKeys: (keys: string[]) => Promise<void>;
  *   sendText: (text: string) => Promise<void>;
  *   pasteText: (text: string) => Promise<void>;
+ *   resizeWindow: (cols: number, rows: number) => Promise<void>;
  *   sleep: (ms: number) => Promise<void>;
  *   waitStable: (ms?: number) => Promise<string>;
  *   waitFor: (pattern: RegExp, timeoutMs?: number) => Promise<string | null>;
@@ -3620,6 +3624,189 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           agyLiveScenario("slash-model-gemini-4-neon-high-1.5s", "Agy /model <arg> switches model locally on 1 Enter", "/model gemini-4-neon-high", 1500),
           agyLiveScenario("slash-keybindings-1.5s", "Agy /keybindings spawns external vi", "/keybindings", 1500),
         );
+
+        /**
+         * Opt-in live `agy` interactive question scenario using session-only `--settings` workspace trust.
+         * Scenarios sharing `sessionGroup` reuse one isolated tmux session and one LLM prompt when captured together,
+         * and always dismiss the dialog with `Esc` before closing the session.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {{
+         *   sessionGroup: string;
+         *   prompt: string;
+         *   waitPattern: RegExp;
+         *   cols?: number;
+         *   rows?: number;
+         *   finishEscCount?: number;
+         *   captureStep: (ctx: InteractContext) => Promise<string | null>;
+         * }} cfg
+         * @returns {ScenarioSpec}
+         */
+        const agyQuestionScenario = (scenario, description, cfg) => ({
+          agent: "agy",
+          scenario,
+          description,
+          expectedStatus: "blocked",
+          expectedDialog: false,
+          captureMode: "prompts",
+          isolatedConfig: false,
+          auth: "google_oauth",
+          ...(cfg.cols ? { cols: cfg.cols } : {}),
+          ...(cfg.rows ? { rows: cfg.rows } : {}),
+          argv: [
+            "agy",
+            "--model",
+            "gemini-4-carbon-low",
+            "--settings",
+            '{"trustedWorkspaces":["__CWD__"]}',
+          ],
+          sessionGroup: cfg.sessionGroup,
+          prepareSession: async ({ sendText, sendKeys, sleep, capture }) => {
+            if ((await waitForAgyIdle({ sendKeys, capture })) === null) return false;
+            await sendText(cfg.prompt);
+            await sleep(200);
+            await sendKeys(["Enter"]);
+            const opened = await waitForDialog(
+              capture,
+              new RegExp(cfg.waitPattern.source, cfg.waitPattern.flags),
+              90_000,
+            );
+            return opened !== null;
+          },
+          finishSession: async ({ sendKeys, sleep }) => {
+            const count = cfg.finishEscCount ?? 1;
+            for (let i = 0; i < count; i++) {
+              await sendKeys(["Escape"]);
+              await sleep(400);
+            }
+          },
+          interact: cfg.captureStep,
+        });
+
+        const agySingleQuestionPrompt =
+          'Use your interactive question tool to ask me 1 single-select question before doing anything else. Question: "Which database should we use for local storage?" Options: "SQLite" (Lightweight embedded single-file database), "PostgreSQL" (Full-featured relational database server), "DuckDB" (In-process analytical SQL database). Do not answer it yourself.';
+        const agySingleQuestionWait =
+          /^Question\n─{20,}[\s\S]*Question\s+1\/1:[\s\S]*Which database should we use[\s\S]*SQLite[\s\S]*Write-in[\s\S]*esc\s+Skip/m;
+
+        const agySingleYesQuestionPrompt =
+          'Use your interactive question tool to ask me 1 single-select question before doing anything else. Question: "Do you want to enable verbose logging?" Options: "Yes, enable verbose logging" (Print detailed diagnostic events), "No, keep default logging" (Only print standard messages), "Only for errors" (Log extra context on failures). Do not answer it yourself.';
+        const agySingleYesQuestionWait =
+          /^Question\n─{20,}[\s\S]*Question\s+1\/1:[\s\S]*Do you want to enable verbose logging\?[\s\S]*Yes,\s*enable verbose logging[\s\S]*esc\s+Skip/m;
+
+        const agyMultiSelectPrompt =
+          'Use your interactive question tool to ask me 1 multi-select (checkbox, allow selecting multiple options) question before doing anything else. Question: "Which features should we enable?" Options: "Logging" (Structured JSON log output), "Metrics" (Prometheus counters and histograms), "Tracing" (OpenTelemetry span export). Do not answer it yourself.';
+        const agyMultiSelectWait =
+          /^Question\n─{20,}[\s\S]*Question\s+1\/1:[\s\S]*Which features should we enable\?[\s\S]*Logging[\s\S]*Metrics[\s\S]*esc\s+Skip/m;
+
+        const agyMultiQuestionPrompt =
+          'Use your interactive question tool to ask me 2 separate questions in a single interactive question tool call before doing anything else. Question 1 (single-select): "Which database should we use?" with options "SQLite" (Embedded single-file DB) and "PostgreSQL" (Client-server relational DB). Question 2 (single-select): "Which test runner should we configure?" with options "Vitest" (Fast Vite-native test runner) and "Node test" (Built-in node:test runner). Do not answer them yourself.';
+        const agyMultiQuestionWait =
+          /^Question\n─{20,}[\s\S]*Question\s+1\/[2-9]:[\s\S]*Which database should we use\?[\s\S]*SQLite[\s\S]*esc\s+Skip/m;
+
+        specs.push(
+          agyQuestionScenario(
+            "question-single-select",
+            "Opt-in LLM-backed single-select interactive question dialog (Question 1/1, initial cursor on option 1; session-only --settings workspace trust; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-single",
+              prompt: agySingleQuestionPrompt,
+              waitPattern: agySingleQuestionWait,
+              captureStep: async ({ capture }) => capture(),
+            },
+          ),
+          agyQuestionScenario(
+            "question-write-in-cursor",
+            "Opt-in LLM-backed single-select interactive question dialog with cursor navigated onto `Write-in...` (reuses single-select question; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-single",
+              prompt: agySingleQuestionPrompt,
+              waitPattern: agySingleQuestionWait,
+              captureStep: async ({ sendKeys, sleep, capture }) => {
+                for (let i = 0; i < 6; i++) {
+                  const cur = stripAnsiEscapes(await capture());
+                  if (/^>\s*\d+\.\s*Write-in/m.test(cur)) {
+                    await sleep(400);
+                    return capture();
+                  }
+                  await sendKeys(["Down"]);
+                  await sleep(350);
+                }
+                const last = stripAnsiEscapes(await capture());
+                return /^>\s*\d+\.\s*Write-in/m.test(last) ? capture() : null;
+              },
+            },
+          ),
+          agyQuestionScenario(
+            "question-narrow",
+            "Opt-in LLM-backed single-select interactive question dialog in a narrow 60x24 terminal (reuses single-select question; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-single",
+              prompt: agySingleQuestionPrompt,
+              waitPattern: agySingleQuestionWait,
+              cols: 60,
+              rows: 24,
+              captureStep: async ({ sendKeys, resizeWindow, sleep, capture }) => {
+                for (let i = 0; i < 6; i++) {
+                  if (/^>\s*1\./m.test(stripAnsiEscapes(await capture()))) break;
+                  await sendKeys(["Up"]);
+                  await sleep(300);
+                }
+                await resizeWindow(60, 24);
+                await sleep(800);
+                const screen = await capture();
+                return /SQLite/i.test(stripAnsiEscapes(screen)) ? screen : null;
+              },
+            },
+          ),
+          agyQuestionScenario(
+            "question-single-select-yes",
+            "Opt-in LLM-backed single-select interactive question titled `Do you want to ...?` with cursor on `Yes, ...` (regression screen for tool-approval misclassification; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-single-yes",
+              prompt: agySingleYesQuestionPrompt,
+              waitPattern: agySingleYesQuestionWait,
+              captureStep: async ({ capture }) => capture(),
+            },
+          ),
+          agyQuestionScenario(
+            "question-multi-select",
+            "Opt-in LLM-backed multi-select interactive question dialog with nothing ticked (session-only --settings workspace trust; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-multi-select",
+              prompt: agyMultiSelectPrompt,
+              waitPattern: agyMultiSelectWait,
+              captureStep: async ({ capture }) => capture(),
+            },
+          ),
+          agyQuestionScenario(
+            "question-multi-select-ticked",
+            "Opt-in LLM-backed multi-select interactive question dialog with option 1 ticked via Space (reuses multi-select question; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-multi-select",
+              prompt: agyMultiSelectPrompt,
+              waitPattern: agyMultiSelectWait,
+              captureStep: async ({ sendKeys, sleep, capture }) => {
+                const before = await capture();
+                const plainBefore = stripAnsiEscapes(before);
+                const toggleKey = /enter\s+toggle/i.test(plainBefore) && !/space\s+toggle/i.test(plainBefore) ? "Enter" : "Space";
+                await sendKeys([toggleKey]);
+                await sleep(700);
+                const after = await capture();
+                return after !== before ? after : null;
+              },
+            },
+          ),
+          agyQuestionScenario(
+            "question-multi-question",
+            "Opt-in LLM-backed multi-question interactive question dialog (`Question 1/2:`; session-only --settings workspace trust; dismissed with Esc)",
+            {
+              sessionGroup: "agy-question-multi-question",
+              prompt: agyMultiQuestionPrompt,
+              waitPattern: agyMultiQuestionWait,
+              captureStep: async ({ capture }) => capture(),
+            },
+          ),
+        );
       }
     }
   }
@@ -4734,6 +4921,10 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
      * @param {RegExp} pattern
      * @param {number} [timeoutMs]
      */
+    /**
+     * @param {RegExp} pattern
+     * @param {number} [timeoutMs]
+     */
     const waitFor = async (pattern, timeoutMs = opts.timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -4761,6 +4952,9 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
           // Same as the tmux backend's bracketed `sendText`: a named buffer pasted with `-p` and deleted (`-d`).
           await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
           await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        },
+        resizeWindow: async (cols, rows) => {
+          await runTmux(["resize-window", "-t", `${sessionName}:0`, "-x", String(cols), "-y", String(rows)]);
         },
         sleep,
         waitStable,
@@ -4801,6 +4995,261 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
     if (spec.teardown && cwd && configDir) {
       await spec.teardown({ cwd, configDir }).catch((error) => {
         console.error(`[teardown] ${spec.agent}/${spec.scenario}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    if (tmuxTmpDir) await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
+    if (cwd) await fsp.rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+    if (configDir) await fsp.rm(configDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Capture a batch of static scenarios sharing `sessionGroup` inside one isolated temporary tmux server,
+ * reusing a single startup / LLM prompt across all scenarios in the group.
+ *
+ * @param {readonly ScenarioSpec[]} groupSpecs
+ * @param {{ cols: number; rows: number; timeoutMs: number; tmuxBin: string; ansi?: boolean; continueOnError?: boolean }} opts
+ * @returns {Promise<{
+ *   results: Array<{
+ *     spec: ScenarioSpec;
+ *     screenText: string;
+ *     redactions: string[];
+ *     paneDead: boolean;
+ *     captureArgs: string[];
+ *     resolvedArgv: string[];
+ *     geometry: { cols: number; rows: number };
+ *   }>;
+ *   stepErrors: Array<{ spec: ScenarioSpec; message: string }>;
+ * }>}
+ */
+async function captureScenarioGroupInIsolatedTmux(groupSpecs, opts) {
+  const lead = groupSpecs[0];
+  /** @type {string | null} */
+  let tmuxTmpDir = null;
+  /** @type {string | null} */
+  let cwd = null;
+  /** @type {string | null} */
+  let configDir = null;
+  /** @type {NodeJS.ProcessEnv | null} */
+  let env = null;
+  let tmuxStarted = false;
+
+  try {
+    tmuxTmpDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-tui-"));
+    cwd = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cwd-"));
+    configDir = await fsp.realpath(await fsp.mkdtemp("/tmp/pmx-cfg-"));
+    const resolvedCwd = cwd;
+    const resolvedConfigDir = configDir;
+
+    /** @type {NodeJS.ProcessEnv} */
+    const localEnv = { ...process.env };
+    for (const key of Object.keys(localEnv)) {
+      if (
+        /^(?:CLAUDE|CODEX_)/.test(key) ||
+        key === "TMUX" ||
+        key === "TMUX_PANE" ||
+        key === "EDITOR" ||
+        key === "VISUAL"
+      ) {
+        delete localEnv[key];
+      }
+    }
+    Object.assign(localEnv, {
+      TMUX_TMPDIR: tmuxTmpDir,
+      TERM: "xterm-256color",
+      ...(lead.extraEnv ? lead.extraEnv({ cwd: resolvedCwd, configDir: resolvedConfigDir }) : {}),
+    });
+    env = localEnv;
+
+    const sessionName = "pmxcap";
+    const targetPane = `${sessionName}:0.0`;
+    const useAnsi = Boolean(opts.ansi || lead.captureAnsi);
+    const captureArgs = useAnsi ? ["capture-pane", "-e", "-p", "-t", targetPane] : ["capture-pane", "-p", "-t", targetPane];
+    const resolvedArgv = lead.argv.map((arg) =>
+      arg.replaceAll("__CONFIG_DIR__", resolvedConfigDir).replaceAll("__CWD__", resolvedCwd),
+    );
+
+    /** @param {string[]} args */
+    const runTmux = (args) =>
+      execFileAsync(opts.tmuxBin, ["-f", "/dev/null", ...args], {
+        env: localEnv,
+        encoding: "utf8",
+        timeout: Math.max(opts.timeoutMs, 5000),
+        maxBuffer: 4 * 1024 * 1024,
+      });
+
+    const capturePane = async () => {
+      const { stdout } = await runTmux(captureArgs);
+      return stdout;
+    };
+
+    /** @param {number} ms */
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    const waitStable = async (ms = opts.timeoutMs) => {
+      const intervalMs = 250;
+      const steps = Math.max(4, Math.ceil(ms / intervalMs));
+      let prev = "";
+      let stableCount = 0;
+      let last = "";
+      for (let i = 0; i < steps; i++) {
+        await sleep(intervalMs);
+        last = await capturePane();
+        if (last.trim().length > 0 && last === prev) {
+          stableCount += 1;
+          if (stableCount >= 5) break;
+        } else {
+          stableCount = 0;
+          prev = last;
+        }
+      }
+      return last;
+    };
+
+    /**
+     * @param {RegExp} pattern
+     * @param {number} [timeoutMs]
+     */
+    const waitFor = async (pattern, timeoutMs = opts.timeoutMs) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(200);
+        if (!pattern.test(stripAnsiEscapes(await capturePane()))) continue;
+        await sleep(1200);
+        const settled = await capturePane();
+        if (pattern.test(stripAnsiEscapes(settled))) return settled;
+      }
+      return null;
+    };
+
+    if (lead.gitInit) {
+      await execFileAsync("git", ["init", "-q"], { cwd: resolvedCwd, env: localEnv, timeout: 5000 });
+    }
+    if (lead.setup) {
+      const setupResult = await lead.setup({ cwd: resolvedCwd, configDir: resolvedConfigDir });
+      if (setupResult?.extraEnv) {
+        Object.assign(localEnv, setupResult.extraEnv);
+      }
+    }
+
+    const initialCols = opts.cols;
+    const initialRows = opts.rows;
+    tmuxStarted = true;
+    await runTmux([
+      "start-server",
+      ";",
+      "set-option",
+      "-g",
+      "remain-on-exit",
+      "on",
+      ";",
+      "new-session",
+      "-d",
+      "-s",
+      sessionName,
+      "-x",
+      String(initialCols),
+      "-y",
+      String(initialRows),
+      "-c",
+      resolvedCwd,
+      "--",
+      ...resolvedArgv,
+    ]);
+
+    const userInfo = os.userInfo();
+    /** @param {string} text */
+    const redact = (text) =>
+      redactScreenText(text, {
+        cwd: resolvedCwd,
+        cwdParent: path.dirname(resolvedCwd),
+        configDir: resolvedConfigDir,
+        home: os.homedir(),
+        username: userInfo.username,
+        hostname: os.hostname(),
+        extraSecrets: lead.secrets ? lead.secrets() : [],
+      });
+
+    let currentCols = initialCols;
+    let currentRows = initialRows;
+    /** @type {InteractContext} */
+    const ctx = {
+      cwd: resolvedCwd,
+      configDir: resolvedConfigDir,
+      sendKeys: async (keys) => {
+        await runTmux(["send-keys", "-t", targetPane, ...keys]);
+      },
+      sendText: async (text) => {
+        await runTmux(["send-keys", "-l", "-t", targetPane, "--", text]);
+      },
+      pasteText: async (text) => {
+        await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
+        await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+      },
+      resizeWindow: async (cols, rows) => {
+        await runTmux(["resize-window", "-t", `${sessionName}:0`, "-x", String(cols), "-y", String(rows)]);
+        currentCols = cols;
+        currentRows = rows;
+      },
+      sleep,
+      waitStable,
+      waitFor,
+      capture: capturePane,
+    };
+
+    if (lead.prepareSession) {
+      const ok = await lead.prepareSession(ctx);
+      if (!ok) {
+        const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
+        throw new Error(
+          `${lead.agent}/${lead.sessionGroup}: session preparation failed; last (redacted) screen:\n${last}`,
+        );
+      }
+    }
+
+    const sanitizedArgv = resolvedArgv.map((arg) =>
+      arg.replaceAll(resolvedConfigDir, "<CONFIG_DIR>").replaceAll(resolvedCwd, "<CWD>"),
+    );
+
+    const results = [];
+    /** @type {Array<{ spec: ScenarioSpec; message: string }>} */
+    const stepErrors = [];
+    for (const spec of groupSpecs) {
+      const rawScreen = spec.interact ? await spec.interact(ctx) : await capturePane();
+      if (rawScreen === null) {
+        const last = stripAnsiEscapes(redact(await capturePane().catch(() => "")).text);
+        const msg = `${spec.agent}/${spec.scenario}: the expected screen never appeared; nothing was written. Last (redacted) screen:\n${last}`;
+        if (!opts.continueOnError) throw new Error(msg);
+        stepErrors.push({ spec, message: msg });
+        continue;
+      }
+      const { stdout: deadOut } = await runTmux(["display-message", "-p", "-t", targetPane, "#{pane_dead}"]);
+      const paneDead = deadOut.trim() === "1";
+      const redacted = redact(rawScreen);
+      results.push({
+        spec,
+        screenText: redacted.text,
+        redactions: redacted.redactions,
+        paneDead,
+        captureArgs: useAnsi ? ["capture-pane", "-e", "-p"] : ["capture-pane", "-p"],
+        resolvedArgv: sanitizedArgv,
+        geometry: { cols: spec.cols ?? currentCols, rows: spec.rows ?? currentRows },
+      });
+    }
+
+    if (lead.finishSession) {
+      await lead.finishSession(ctx).catch(() => undefined);
+    }
+
+    return { results, stepErrors };
+  } finally {
+    if (tmuxStarted && env) {
+      await execFileAsync(opts.tmuxBin, ["kill-server"], { env, timeout: 5000 }).catch(() => undefined);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (lead.teardown && cwd && configDir) {
+      await lead.teardown({ cwd, configDir }).catch((error) => {
+        console.error(`[teardown] ${lead.agent}/${lead.scenario}: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
     if (tmuxTmpDir) await fsp.rm(tmuxTmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -5000,6 +5449,10 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
      * @param {RegExp} pattern
      * @param {number} [timeoutMs]
      */
+    /**
+     * @param {RegExp} pattern
+     * @param {number} [timeoutMs]
+     */
     const waitFor = async (pattern, timeoutMs = opts.timeoutMs) => {
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
@@ -5027,6 +5480,9 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         pasteText: async (text) => {
           await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
           await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        },
+        resizeWindow: async (cols, rows) => {
+          await runTmux(["resize-window", "-t", `${sessionName}:0`, "-x", String(cols), "-y", String(rows)]);
         },
         sleep,
         waitStable,
@@ -5179,6 +5635,63 @@ export async function runCaptureToDir(opts, targetDir) {
 
   await fsp.mkdir(targetDir, { recursive: true });
 
+  /**
+   * Persist one captured static scenario screen + provenance metadata.
+   * @param {ScenarioSpec} spec
+   * @param {{ screenText: string; redactions: string[]; paneDead: boolean; captureArgs: string[]; resolvedArgv: string[]; geometry?: { cols: number; rows: number } }} captured
+   * @param {string} cliVersion
+   */
+  const writeStaticCapture = async (spec, captured, cliVersion) => {
+    if (!captured.screenText.trim()) {
+      throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} (paneDead=${captured.paneDead})`);
+    }
+    const agentDir = path.join(targetDir, spec.agent);
+    await fsp.mkdir(agentDir, { recursive: true });
+    const screenFile = `${spec.agent}/${spec.scenario}.screen.txt`;
+    const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
+    const screenSha256 = createHash("sha256").update(captured.screenText).digest("hex");
+
+    const meta = {
+      schemaVersion: 1,
+      agent: spec.agent,
+      scenario: spec.scenario,
+      description: spec.description,
+      expectedStatus: spec.expectedStatus,
+      expectedDialog: spec.expectedDialog,
+      captureMode: spec.captureMode,
+      isolatedConfig: spec.isolatedConfig,
+      ...(spec.backend ? { backend: spec.backend } : {}),
+      ...(spec.auth ? { auth: spec.auth } : {}),
+      ...(spec.captureOffsetMs !== undefined ? { captureOffsetMs: spec.captureOffsetMs } : {}),
+      cliVersion,
+      tmuxVersion,
+      geometry: captured.geometry ?? { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
+      ...(spec.input ? { input: spec.input } : {}),
+      captureArgs: captured.captureArgs,
+      argv: captured.resolvedArgv,
+      capturedAt: new Date().toISOString(),
+      platform: process.platform,
+      paneDead: captured.paneDead,
+      redactions: captured.redactions,
+      screenSha256,
+    };
+
+    await fsp.writeFile(path.join(targetDir, screenFile), captured.screenText, "utf8");
+    await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+    entries.push({
+      agent: spec.agent,
+      scenario: spec.scenario,
+      screenFile,
+      metaFile,
+      expectedStatus: spec.expectedStatus,
+      expectedDialog: spec.expectedDialog,
+      cliVersion,
+    });
+    console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
+  };
+
+  /** @type {Set<string>} */
+  const handledGroups = new Set();
   for (const spec of specs) {
     const cliVersion = cliVersions[spec.agent];
     if (!cliVersion) {
@@ -5195,6 +5708,49 @@ export async function runCaptureToDir(opts, targetDir) {
       }
       continue;
     }
+    if (spec.sessionGroup) {
+      const groupKey = `${spec.agent}:${spec.sessionGroup}`;
+      if (handledGroups.has(groupKey)) continue;
+      handledGroups.add(groupKey);
+      const groupSpecs = specs.filter((s) => s.agent === spec.agent && s.sessionGroup === spec.sessionGroup);
+      try {
+        const { results: batch, stepErrors } = await captureScenarioGroupInIsolatedTmux(groupSpecs, {
+          cols: opts.cols,
+          rows: opts.rows,
+          timeoutMs: opts.timeoutMs,
+          tmuxBin: opts.tmuxBin,
+          ansi: opts.ansi,
+          continueOnError,
+        });
+        for (const item of batch) {
+          await writeStaticCapture(item.spec, item, cliVersion);
+        }
+        for (const stepErr of stepErrors) {
+          console.error(`[error] ${stepErr.spec.agent}/${stepErr.spec.scenario}: ${stepErr.message}`);
+          errors.push({
+            agent: stepErr.spec.agent,
+            scenario: stepErr.spec.scenario,
+            kind: "static",
+            reason: "capture_failed",
+            message: stepErr.message,
+          });
+        }
+      } catch (error) {
+        if (!continueOnError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        for (const item of groupSpecs) {
+          console.error(`[error] ${item.agent}/${item.scenario}: ${message}`);
+          errors.push({
+            agent: item.agent,
+            scenario: item.scenario,
+            kind: "static",
+            reason: "capture_failed",
+            message,
+          });
+        }
+      }
+      continue;
+    }
     try {
       const captured = await captureScenarioInIsolatedTmux(spec, {
         cols: opts.cols,
@@ -5203,53 +5759,7 @@ export async function runCaptureToDir(opts, targetDir) {
         tmuxBin: opts.tmuxBin,
         ansi: opts.ansi,
       });
-      if (!captured.screenText.trim()) {
-        throw new Error(`Captured empty screen for ${spec.agent}/${spec.scenario} (paneDead=${captured.paneDead})`);
-      }
-
-      const agentDir = path.join(targetDir, spec.agent);
-      await fsp.mkdir(agentDir, { recursive: true });
-      const screenFile = `${spec.agent}/${spec.scenario}.screen.txt`;
-      const metaFile = `${spec.agent}/${spec.scenario}.meta.json`;
-      const screenSha256 = createHash("sha256").update(captured.screenText).digest("hex");
-
-      const meta = {
-        schemaVersion: 1,
-        agent: spec.agent,
-        scenario: spec.scenario,
-        description: spec.description,
-        expectedStatus: spec.expectedStatus,
-        expectedDialog: spec.expectedDialog,
-        captureMode: spec.captureMode,
-        isolatedConfig: spec.isolatedConfig,
-        ...(spec.backend ? { backend: spec.backend } : {}),
-        ...(spec.auth ? { auth: spec.auth } : {}),
-        ...(spec.captureOffsetMs !== undefined ? { captureOffsetMs: spec.captureOffsetMs } : {}),
-        cliVersion,
-        tmuxVersion,
-        geometry: { cols: spec.cols ?? opts.cols, rows: spec.rows ?? opts.rows },
-        ...(spec.input ? { input: spec.input } : {}),
-        captureArgs: captured.captureArgs,
-        argv: captured.resolvedArgv,
-        capturedAt: new Date().toISOString(),
-        platform: process.platform,
-        paneDead: captured.paneDead,
-        redactions: captured.redactions,
-        screenSha256,
-      };
-
-      await fsp.writeFile(path.join(targetDir, screenFile), captured.screenText, "utf8");
-      await fsp.writeFile(path.join(targetDir, metaFile), `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-      entries.push({
-        agent: spec.agent,
-        scenario: spec.scenario,
-        screenFile,
-        metaFile,
-        expectedStatus: spec.expectedStatus,
-        expectedDialog: spec.expectedDialog,
-        cliVersion,
-      });
-      console.log(`[captured] ${spec.agent}/${spec.scenario} (${cliVersion}, ${captured.screenText.split("\n").length} lines)`);
+      await writeStaticCapture(spec, captured, cliVersion);
     } catch (error) {
       if (!continueOnError) throw error;
       const message = error instanceof Error ? error.message : String(error);
