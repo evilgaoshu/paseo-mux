@@ -1,0 +1,24 @@
+  streamed line 4 of the answer
+
+  streamed line 5 of the answer
+
+  streamed line 6 of the answer
+
+  streamed line 7 of the answer
+
+  streamed line 8 of the answer
+
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+✻ Cogitated for 6s · done 11:50 AM
+  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · ? for shortcuts

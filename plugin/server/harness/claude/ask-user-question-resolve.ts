@@ -12,7 +12,7 @@ import {
 } from "../tui-menu-nav.js";
 import type { ApprovalContext, ConfigTarget, Decision, DecisionRecord, PendingQuestion, ResolveResult } from "../types.js";
 import { isSyntheticQuestionOptionLabel, parseClaudeQuestionDialog, type ParsedClaudeQuestionDialog, type ParsedClaudeQuestionOption } from "./ask-user-question-parse.js";
-import { matchScreenWithTranscriptQuestion, readPendingClaudeTranscriptQuestion } from "./ask-user-question-transcript.js";
+import { bindScreenToTranscriptQuestion, readPendingClaudeTranscriptQuestion } from "./ask-user-question-transcript.js";
 
 const MAX_RETAINED_OUTCOMES = 32;
 const approvalsLog = createLogger("approvals");
@@ -60,7 +60,8 @@ function matchLiveQuestionOption(
   if (!live || live.key !== active.key) return fail("dialog_changed", "key_mismatch", "The terminal now shows a different prompt; review the new card or answer in the terminal.");
   if (live.truncated) return fail("truncated_dialog", live.truncationReason ?? "screen_cutoff", "Part of this question is cut off in the terminal; answer in the terminal.");
   if (live.optionsKey !== active.optionsKey) return fail("dialog_changed", "options_changed", "The terminal options changed; review the new card or answer in the terminal.");
-  if (live.multiQuestion || live.multiSelect || live.isSubmitTab) return fail("unsafe_selection", "unsupported_question_shape", "This question cannot be answered from Paseo; answer in the terminal.");
+  // `key` already covers the tab row and the Submit page; only answerable (transcript-bound) cards get here.
+  if (live.multiSelect) return fail("unsafe_selection", "unsupported_question_shape", "This question cannot be answered from Paseo; answer in the terminal.");
   if (live.ambiguousCursor || live.highlightedIndex === null) return fail("unsafe_selection", live.ambiguousCursor ? "ambiguous_cursor" : "no_selection", "Could not see which option is selected in the terminal; answer in the terminal.");
   if (live.cursorOnSynthetic) return fail("unsafe_selection", "cursor_on_synthetic", "The terminal cursor is on a free-text option; answer in the terminal.");
   if (!live.navigable) return fail("unsafe_selection", "options_not_navigable", "Could not safely navigate the terminal options; answer in the terminal.");
@@ -186,7 +187,8 @@ export async function resolveClaudeQuestion(
     if (tx.status === "unavailable") {
       return reject("unavailable", "Could not verify the session transcript before answering; answer in the terminal.", { reason: "transcript_unavailable" });
     }
-    if (tx.status !== "found" || tx.pending.toolUseId !== active.transcriptToolUseId || !matchScreenWithTranscriptQuestion(live!, tx.pending).matched) {
+    const binding = tx.status === "found" && tx.pending.toolUseId === active.transcriptToolUseId ? bindScreenToTranscriptQuestion(live!, tx.pending) : null;
+    if (!binding?.matched || binding.questionId !== active.questionId) {
       clearIfActive();
       return reject("dialog_changed", "The session transcript no longer matches the terminal question; answer in the terminal.", { reason: tx.status === "found" ? "transcript_mismatch" : `transcript_${tx.status}` });
     }

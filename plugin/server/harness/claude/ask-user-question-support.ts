@@ -22,7 +22,7 @@ import {
   type SessionQuestionState,
 } from "./ask-user-question-resolve.js";
 import {
-  matchScreenWithTranscriptQuestion,
+  bindScreenToTranscriptQuestion,
   readPendingClaudeTranscriptQuestion,
   type TranscriptAskReadResult,
 } from "./ask-user-question-transcript.js";
@@ -50,7 +50,7 @@ const norm = (value: string): string => value.replace(/\s+/g, "").toLowerCase();
 function buildQuestionDescription(parsed: ParsedClaudeQuestionDialog, canAttachTerminal: boolean): string {
   const hint = canAttachTerminal ? " (use Terminal from the chat input)" : "";
   if (parsed.truncated) return `Part of this question is cut off in the terminal. Answer in the terminal${hint}.`;
-  if (parsed.multiQuestion) return `Multi-question prompts can only be answered in the terminal${hint}.`;
+  if (parsed.multiQuestion) return `This multi-question prompt can only be answered in the terminal${hint}.`;
   if (parsed.multiSelect) return `Multi-select questions can only be answered in the terminal${hint}.`;
   return readOnlyQuestionNotice(canAttachTerminal);
 }
@@ -169,7 +169,8 @@ export function createClaudeTuiDecisionSupport(
           let transcriptToolUseId: string | null = null;
           let boundOptions: BoundClaudeQuestionOption[] = [];
 
-          if (!parsed.multiQuestion && !parsed.multiSelect && !parsed.isSubmitTab) {
+          // Remote panes have no transcript to bind a tab to, so their multi-question prompts stay read-only.
+          if (!parsed.multiSelect && !(isRemote && parsed.multiQuestion)) {
             if (!isRemote) {
               const tx =
                 prefetchedTx ??
@@ -188,10 +189,10 @@ export function createClaudeTuiDecisionSupport(
                 return { pending: [state.active.card], outcomes, cursor: state.seq, lost: lost || approvalLost };
               }
               if (tx.status === "found") {
-                const matched = matchScreenWithTranscriptQuestion(parsed, tx.pending);
+                const matched = bindScreenToTranscriptQuestion(parsed, tx.pending);
                 if (matched.matched) {
                   item = {
-                    id: tx.pending.toolUseId,
+                    id: matched.questionId,
                     question: matched.question.question,
                     header: matched.question.header ?? parsed.header,
                     options: matched.question.options.map((o) => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })),

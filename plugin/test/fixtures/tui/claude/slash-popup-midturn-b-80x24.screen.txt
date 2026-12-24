@@ -1,0 +1,24 @@
+  streamed line 5 of the answer
+
+  streamed line 6 of the answer
+
+  streamed line 7 of the answer
+
+  streamed line 8 of the answer
+
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+  ❯ /add-dir                    Add a working directory
+    /auto-mode-setup            Teach auto mode about your environment
+    /autocompact                Set how full the context gets before
+                                auto-summarizing
+────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
