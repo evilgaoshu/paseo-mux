@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## 0.6.2 (unreleased)
+
+### Features
+
+- Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566).
+
 ## 0.6.1 (2026-12-24)
 
 ### Features
