@@ -545,7 +545,7 @@ describe.skipIf(!runnable)("real Paseo frontend E2E — AskUserQuestion answerab
     await waitFor("multi-question read-only card rendered with Read-only banner", async () => {
       const text = await readPageText(desktopPage);
       return text.includes("Read-only:") &&
-        text.includes("Multi-question prompts can only be answered in the terminal") &&
+        text.includes("This multi-question prompt can only be answered in the terminal") &&
         text.includes("Which database should we use?") &&
         text.includes("SQLite") && text.includes("PostgreSQL")
         ? true : undefined;
