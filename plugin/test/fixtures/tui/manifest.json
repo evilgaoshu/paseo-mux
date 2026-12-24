@@ -1459,6 +1459,51 @@
     },
     {
       "agent": "claude",
+      "scenario": "input-scrolled-inline",
+      "screenFile": "claude/input-scrolled-inline.screen.txt",
+      "metaFile": "claude/input-scrolled-inline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-scrolled-24k",
+      "screenFile": "claude/input-scrolled-24k.screen.txt",
+      "metaFile": "claude/input-scrolled-24k.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-scrolled-inline",
+      "screenFile": "codex/input-scrolled-inline.screen.txt",
+      "metaFile": "codex/input-scrolled-inline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "scrolled-inline-ansi",
+      "screenFile": "agy/scrolled-inline-ansi.screen.txt",
+      "metaFile": "agy/scrolled-inline-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "agy",
+      "scenario": "paste-badge-ansi",
+      "screenFile": "agy/paste-badge-ansi.screen.txt",
+      "metaFile": "agy/paste-badge-ansi.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "claude",
       "scenario": "slash-popup-midturn-waiting-80x24",
       "screenFile": "claude/slash-popup-midturn-waiting-80x24.screen.txt",
       "metaFile": "claude/slash-popup-midturn-waiting-80x24.meta.json",
@@ -1680,8 +1725,8 @@
   ],
   "cliVersions": {
     "claude": "2.1.352 (Claude Code)",
-    "codex": "codex-cli 0.179.0",
-    "agy": "1.6.0",
+    "codex": "codex-cli 0.180.0",
+    "agy": "1.6.4",
     "pi": "1.10.0"
   }
 }

@@ -68,7 +68,12 @@ export async function resolveUnstyledDraft(
   parsed: ParsedInputBox,
   ctx: DraftStyleContext,
 ): Promise<{ parsed: ParsedInputBox; unverified: boolean }> {
-  if (parsed.kind !== "draft" || parsed.text.includes("\n") || ctx.capabilities?.ansiScreenRead !== false) {
+  if (
+    parsed.kind !== "draft" ||
+    parsed.scrolled !== undefined ||
+    parsed.text.includes("\n") ||
+    ctx.capabilities?.ansiScreenRead !== false
+  ) {
     return { parsed, unverified: false };
   }
   const style = ctx.capabilities.styledObservation ? await observeDraftStyle(parsed.text, ctx) : "unknown";

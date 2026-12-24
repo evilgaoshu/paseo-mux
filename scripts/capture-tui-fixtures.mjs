@@ -58,6 +58,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   ok: boolean;
  *   reason?: "completion_menu" | "bash_mode" | "mismatch" | "unrecognised";
  *   stripAnsi: boolean;
+ *   preBoxText?: string;
  * }} ExpectedVerifyPastedSpec
  *
  * @typedef {{
@@ -119,7 +120,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   configDir: string;
  *   sendKeys: (keys: string[]) => Promise<void>;
  *   sendText: (text: string) => Promise<void>;
- *   pasteText: (text: string) => Promise<void>;
+ *   pasteText: (text: string, bracketed?: boolean) => Promise<void>;
  *   resizeWindow: (cols: number, rows: number) => Promise<void>;
  *   sleep: (ms: number) => Promise<void>;
  *   waitStable: (ms?: number) => Promise<string>;
@@ -1414,12 +1415,28 @@ export const SHORT_MULTILINE_TEXT = "first line of the draft\nsecond line of the
 export const WRAPPED_DRAFT_TEXT =
   "please read the parser in src/app.ts and the helpers in src/util.ts, then explain how the prompt box is detected and which screens are treated as an open completion menu";
 
+/** Single-line ASCII prompt (~693 chars, <=800) that wraps >7 rows and scrolls inline in an 80x24 Claude composer. */
+export const SCROLLED_SINGLE_LINE_TEXT = `${Array.from(
+  { length: 14 },
+  (_, i) => `seg${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789_abcd`,
+).join(" ")} _END700`;
+
+/** Single-line ASCII prompt (~843 chars, <1000) that scrolls inline in 80x24 Codex (right-edge `↑`) and Agy (`↑ N more lines`). */
+export const SCROLLED_CODEX_AGY_TEXT = `${Array.from(
+  { length: 17 },
+  (_, i) => `segment_${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789`,
+).join(" ")} _END_ASCII`;
+
+/** 24 KiB single-line UTF-8 prompt (8111 chars): scrolls inline on unbracketed Claude and collapses to a badge on bracketed Agy. */
+export const LONG_SINGLE_LINE_UTF8_TEXT = `${"长文本".repeat(2700)}_END_SINGLE`;
+
 /**
  * @typedef {{
  *   scenario: string;
  *   description: string;
  *   input: string;
  *   cols?: number;
+ *   rows?: number;
  *   expectedInputBox: ExpectedInputBoxSpec;
  *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
  *   run: (ctx: InteractContext) => Promise<string | null>;
@@ -1665,7 +1682,60 @@ function inputBoxSteps(agent, readyPattern) {
         expectedVerifyPasted: { text: "/keyb", ok: false, reason: "completion_menu", stripAnsi: true },
         run: typed("/keyb", /^\s+❯ \/keybindings\s{2,}\S/m),
       },
+      {
+        scenario: "input-scrolled-inline",
+        description: "Long single-line ASCII prompt (~700 chars) scrolling inline past Claude's 80x24 viewport (`↑ N more`), not submitted",
+        input: "send-keys -l <SCROLLED_SINGLE_LINE_TEXT>",
+        cols: 80,
+        rows: 24,
+        expectedInputBox: { kind: "draft" },
+        expectedVerifyPasted: {
+          text: SCROLLED_SINGLE_LINE_TEXT,
+          ok: true,
+          stripAnsi: true,
+          preBoxText: "",
+        },
+        run: typed(SCROLLED_SINGLE_LINE_TEXT, /↑\s*\d+\s+more.*[\s\S]*_END700/),
+      },
+      {
+        scenario: "input-scrolled-24k",
+        description: "24 KiB single-line UTF-8 prompt pasted unbracketed in 80x24 Claude (`↑ 207 more`), not submitted",
+        input: "load-buffer + paste-buffer -d -r <LONG_SINGLE_LINE_UTF8_TEXT>",
+        cols: 80,
+        rows: 24,
+        expectedInputBox: { kind: "draft" },
+        expectedVerifyPasted: {
+          text: LONG_SINGLE_LINE_UTF8_TEXT,
+          ok: true,
+          stripAnsi: true,
+          preBoxText: "",
+        },
+        run: async (ctx) => {
+          if (!(await ready(ctx))) return null;
+          await ctx.pasteText(LONG_SINGLE_LINE_UTF8_TEXT, false);
+          return ctx.waitFor(/↑\s*\d+\s+more.*[\s\S]*_END_SINGLE/, 20_000);
+        },
+      },
     );
+  }
+  if (agent === "codex") {
+    steps.push({
+      scenario: "input-scrolled-inline",
+      description: "Long single-line ASCII prompt (~843 chars, <1000) scrolling inline in 80x24 Codex with right-edge `↑`, not submitted",
+      input: "load-buffer + paste-buffer -p <SCROLLED_CODEX_AGY_TEXT>",
+      cols: 80,
+      rows: 24,
+      expectedInputBox: { kind: "draft" },
+      expectedVerifyPasted: {
+        text: SCROLLED_CODEX_AGY_TEXT,
+        // Codex does not say how many rows are hidden, so Enter is withheld.
+        ok: false,
+        reason: "mismatch",
+        stripAnsi: true,
+        preBoxText: "",
+      },
+      run: pasted(SCROLLED_CODEX_AGY_TEXT, /↑[\s\S]*_END_ASCII/),
+    });
   }
   return steps;
 }
@@ -1751,6 +1821,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           captureAnsi: true,
           input: step.input,
           ...(step.cols ? { cols: step.cols } : {}),
+          ...(step.rows ? { rows: step.rows } : {}),
           // Not `--bare`: real sessions run without it (Claude Code 2.1.345 shows the dim placeholder either way).
           argv: ["claude"],
           extraEnv: ({ configDir }) => ({
@@ -2850,6 +2921,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           captureAnsi: true,
           input: step.input,
           ...(step.cols ? { cols: step.cols } : {}),
+          ...(step.rows ? { rows: step.rows } : {}),
           argv: ["codex", "-c", 'approval_policy="on-request"'],
           extraEnv: ({ configDir }) => ({
             CODEX_HOME: configDir,
@@ -3282,6 +3354,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
        * @param {{
        *   expectedInputBox: ExpectedInputBoxSpec;
        *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
+       *   cols?: number;
+       *   rows?: number;
        *   setup?: ScenarioSpec["setup"];
        *   interact: NonNullable<ScenarioSpec["interact"]>;
        * }} config
@@ -3295,6 +3369,8 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         expectedDialog: false,
         expectedInputBox: config.expectedInputBox,
         ...(config.expectedVerifyPasted ? { expectedVerifyPasted: config.expectedVerifyPasted } : {}),
+        ...(config.cols ? { cols: config.cols } : {}),
+        ...(config.rows ? { rows: config.rows } : {}),
         captureMode: "safe",
         captureAnsi: true,
         isolatedConfig: false,
@@ -3524,6 +3600,48 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
                 capture,
                 (plain) => plain.includes("! git status") && plain.includes("activated bash mode"),
               );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "scrolled-inline-ansi",
+          "Long single-line ASCII prompt (~843 chars) scrolling inline in 80x24 Antigravity (`> ↑ N more lines`, capture-pane -e; never submitted)",
+          {
+            cols: 80,
+            rows: 24,
+            expectedInputBox: { kind: "draft" },
+            expectedVerifyPasted: {
+              text: SCROLLED_CODEX_AGY_TEXT,
+              ok: true,
+              stripAnsi: true,
+              preBoxText: "",
+            },
+            interact: async ({ pasteText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await pasteText(SCROLLED_CODEX_AGY_TEXT, true);
+              return waitForAgyPlain(
+                capture,
+                (plain) => /↑\s*\d+\s+more\s+lines/i.test(plain) && plain.includes("_END_ASCII"),
+              );
+            },
+          },
+        ),
+        agyAnsiScenario(
+          "paste-badge-ansi",
+          "24 KiB single-line UTF-8 bracketed paste collapsed to `[Pasted text #1 8111 chars]` in 80x24 Antigravity (capture-pane -e; never submitted)",
+          {
+            cols: 80,
+            rows: 24,
+            expectedInputBox: { kind: "draft", textPattern: "^\\[Pasted text #\\d+ \\d+ chars?\\]$" },
+            expectedVerifyPasted: {
+              text: LONG_SINGLE_LINE_UTF8_TEXT,
+              ok: true,
+              stripAnsi: true,
+            },
+            interact: async ({ pasteText, sendKeys, capture }) => {
+              if ((await waitForAgyIdle({ sendKeys, capture })) === null) return null;
+              await pasteText(LONG_SINGLE_LINE_UTF8_TEXT, true);
+              return waitForAgyPlain(capture, (plain) => /\[Pasted text #\d+ 8111 chars?\]/.test(plain));
             },
           },
         ),
@@ -4837,6 +4955,24 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
         maxBuffer: 4 * 1024 * 1024,
       });
 
+    /**
+     * @param {string[]} args
+     * @param {string} input
+     */
+    const runTmuxStdin = (args, input) =>
+      new Promise((resolve, reject) => {
+        const child = execFile(
+          opts.tmuxBin,
+          ["-f", "/dev/null", ...args],
+          { env: localEnv, encoding: "utf8", timeout: Math.max(opts.timeoutMs, 5000), maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            if (err) reject(new Error(`tmux ${args.join(" ")} failed: ${stderr || err.message}`));
+            else resolve({ stdout, stderr });
+          },
+        );
+        child.stdin?.end(input);
+      });
+
     const capturePane = async () => {
       const { stdout } = await runTmux(captureArgs);
       return stdout;
@@ -4948,10 +5084,18 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
         sendText: async (text) => {
           await runTmux(["send-keys", "-l", "-t", targetPane, "--", text]);
         },
-        pasteText: async (text) => {
-          // Same as the tmux backend's bracketed `sendText`: a named buffer pasted with `-p` and deleted (`-d`).
-          await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
-          await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        pasteText: async (text, bracketed = true) => {
+          // Same as the tmux backend's `sendText`: load via stdin (no argv size limit), paste with `-p` or `-r`, delete (`-d`).
+          await runTmuxStdin(["load-buffer", "-b", "pmxcap-paste", "-"], text);
+          await runTmux([
+            "paste-buffer",
+            ...(bracketed ? ["-p"] : ["-r"]),
+            "-d",
+            "-b",
+            "pmxcap-paste",
+            "-t",
+            targetPane,
+          ]);
         },
         resizeWindow: async (cols, rows) => {
           await runTmux(["resize-window", "-t", `${sessionName}:0`, "-x", String(cols), "-y", String(rows)]);
@@ -5337,6 +5481,24 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         maxBuffer: 4 * 1024 * 1024,
       });
 
+    /**
+     * @param {string[]} args
+     * @param {string} input
+     */
+    const runTmuxStdin = (args, input) =>
+      new Promise((resolve, reject) => {
+        const child = execFile(
+          opts.tmuxBin,
+          ["-f", "/dev/null", ...args],
+          { env: localEnv, encoding: "utf8", timeout: Math.max(opts.timeoutMs, 5000), maxBuffer: 4 * 1024 * 1024 },
+          (err, stdout, stderr) => {
+            if (err) reject(new Error(`tmux ${args.join(" ")} failed: ${stderr || err.message}`));
+            else resolve({ stdout, stderr });
+          },
+        );
+        child.stdin?.end(input);
+      });
+
     const capturePane = async () => {
       const { stdout } = await runTmux(captureArgs);
       return stdout;
@@ -5477,9 +5639,17 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         sendText: async (text) => {
           await runTmux(["send-keys", "-l", "-t", targetPane, "--", text]);
         },
-        pasteText: async (text) => {
-          await runTmux(["set-buffer", "-b", "pmxcap-paste", "--", text]);
-          await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxcap-paste", "-t", targetPane]);
+        pasteText: async (text, bracketed = true) => {
+          await runTmuxStdin(["load-buffer", "-b", "pmxcap-paste", "-"], text);
+          await runTmux([
+            "paste-buffer",
+            ...(bracketed ? ["-p"] : ["-r"]),
+            "-d",
+            "-b",
+            "pmxcap-paste",
+            "-t",
+            targetPane,
+          ]);
         },
         resizeWindow: async (cols, rows) => {
           await runTmux(["resize-window", "-t", `${sessionName}:0`, "-x", String(cols), "-y", String(rows)]);

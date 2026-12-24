@@ -4,9 +4,22 @@ export type GuardedPromptHarnessId = "claude" | "codex" | "agy";
 
 export type CompletionMenuKind = "slash" | "mention" | "other";
 
+export interface ScrolledComposerInfo {
+  /** True when the TUI indicates content is scrolled off above the visible viewport. */
+  readonly topScrolled: boolean;
+  /** Exact hidden line count above the viewport when reported by the TUI (e.g. `↑ N more`, `↑ N more lines`). */
+  readonly topHiddenLines?: number;
+  /** True when the TUI indicates content is scrolled off below the visible viewport. */
+  readonly bottomScrolled: boolean;
+  /** Exact hidden line count below the viewport when reported by the TUI (e.g. `↓ M more`). */
+  readonly bottomHiddenLines?: number;
+  /** Display-column width of the composer's framing rule / viewport. */
+  readonly ruleWidth: number;
+}
+
 export type ParsedInputBox =
   | { kind: "empty" }
-  | { kind: "draft"; text: string }
+  | { kind: "draft"; text: string; scrolled?: ScrolledComposerInfo }
   | { kind: "bash_mode"; text: string }
   | {
       kind: "completion_menu";
@@ -45,6 +58,11 @@ export interface VerifyPastedInputOptions {
   allowLeadingAttachments?: boolean;
   /** Exact attachment file paths pasted before follow-up text; strictly allowlisted in leading prefixes. */
   expectedAttachmentPaths?: readonly string[];
+  /**
+   * What the input box held right before the paste: `""` when it was empty, or only the chips of images pasted before.
+   * Omitted when that is not known. Required to accept a composer that has scrolled.
+   */
+  preBoxText?: string;
 }
 
 export type LexicalHazard =

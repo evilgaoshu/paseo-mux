@@ -1377,4 +1377,60 @@ describe("real shipped adapters wire post-Enter verification", () => {
     expect(backend.counts().sendTextCount).toBe(1);
     expect(backend.counts().enterCount).toBe(1);
   });
+
+  it("returns still_present -> uncertain when a swallowed Enter leaves a scrolled prompt in the composer (#583)", async () => {
+    const rule80 = "─".repeat(80);
+    const topOverflow7 = `─── ↑ 7 more ${"─".repeat(80 - "─── ↑ 7 more ".length)}`;
+    const ascii700 = `${Array.from(
+      { length: 14 },
+      (_, i) => `seg${String(i + 1).padStart(2, "0")}_abcdefghijklmnopqrstuvwxyz_0123456789_abcd`,
+    ).join(" ")} _END700`;
+    const scrolledScreen = [
+      "Claude Code v2.1",
+      "",
+      topOverflow7,
+      "  seg08_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg09_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg10_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg11_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg12_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg13_abcdefghijklmnopqrstuvwxyz_0123456789_abcd",
+      "  seg14_abcdefghijklmnopqrstuvwxyz_0123456789_abcd _END700",
+      rule80,
+      "  ⏸ manual mode on",
+    ].join("\n");
+
+    expect(
+      classifyPostEnterScreen(scrolledScreen, {
+        harness: "claude",
+        text: ascii700,
+        preBoxText: "",
+        drawnCursor: true,
+        detectPanelMarker: hasClaudePanelMarker,
+      }),
+    ).toBe("still_present");
+
+    const backend = createMockPaneBackend({
+      harness: "claude",
+      postPasteScreen: scrolledScreen,
+      postEnterScreens: [scrolledScreen],
+    });
+    const support = createTuiPromptSupport({
+      harness: "claude",
+      label: "Claude Code",
+      nativeKind: "claude",
+      drawnCursor: true,
+      detectPanelMarker: hasClaudePanelMarker,
+      postEnterCheck: FAST_TIMING,
+    });
+    const result = await support.submitPrompt(makeTarget("claude"), ascii700, {
+      request: backend.request,
+      signal: new AbortController().signal,
+      capabilities: () => ANSI_GUARDED_CAPS,
+      promptSettleMs: 0,
+    });
+    expect(result.type).toBe("uncertain");
+    expect(backend.counts().sendTextCount).toBe(1);
+    expect(backend.counts().enterCount).toBe(1);
+  });
 });
