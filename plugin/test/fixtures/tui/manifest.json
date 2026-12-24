@@ -1438,6 +1438,105 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.6.4"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-popup-midturn-waiting-80x24",
+      "screenFile": "claude/slash-popup-midturn-waiting-80x24.screen.txt",
+      "metaFile": "claude/slash-popup-midturn-waiting-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-popup-midturn-a-80x24",
+      "screenFile": "claude/slash-popup-midturn-a-80x24.screen.txt",
+      "metaFile": "claude/slash-popup-midturn-a-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-popup-midturn-b-80x24",
+      "screenFile": "claude/slash-popup-midturn-b-80x24.screen.txt",
+      "metaFile": "claude/slash-popup-midturn-b-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-popup-closed-postturn-80x24",
+      "screenFile": "claude/slash-popup-closed-postturn-80x24.screen.txt",
+      "metaFile": "claude/slash-popup-closed-postturn-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.352 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "panel-composer-80x24",
+      "screenFile": "codex/panel-composer-80x24.screen.txt",
+      "metaFile": "codex/panel-composer-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-idle-overview-80x24",
+      "screenFile": "codex/slash-status-idle-overview-80x24.screen.txt",
+      "metaFile": "codex/slash-status-idle-overview-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-idle-config-80x24",
+      "screenFile": "codex/slash-status-idle-config-80x24.screen.txt",
+      "metaFile": "codex/slash-status-idle-config-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-idle-session-80x24",
+      "screenFile": "codex/slash-status-idle-session-80x24.screen.txt",
+      "metaFile": "codex/slash-status-idle-session-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-popup-midturn-a-80x24",
+      "screenFile": "codex/slash-popup-midturn-a-80x24.screen.txt",
+      "metaFile": "codex/slash-popup-midturn-a-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-popup-midturn-b-80x24",
+      "screenFile": "codex/slash-popup-midturn-b-80x24.screen.txt",
+      "metaFile": "codex/slash-popup-midturn-b-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-popup-midturn-waiting-80x24",
+      "screenFile": "codex/slash-popup-midturn-waiting-80x24.screen.txt",
+      "metaFile": "codex/slash-popup-midturn-waiting-80x24.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.179.0"
     }
   ],
   "sequences": [

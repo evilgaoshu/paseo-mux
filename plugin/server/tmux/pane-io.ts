@@ -1,5 +1,11 @@
 import type { SendKeysOptions, SendTextOptions, StartAgentParams } from "../backend/pane-backend.js";
-import { BackendError, type AgentPromptParams, type RequestOptions } from "../backend/types.js";
+import {
+  BackendError,
+  isAbortError,
+  toPreWriteBackendError,
+  type AgentPromptParams,
+  type RequestOptions,
+} from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import {
@@ -209,27 +215,37 @@ export class TmuxPaneIo {
     options: SendKeysOptions = {},
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
-    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`);
-    if (options.checkWritable || options.expectedPid !== undefined) {
-      if (options.expectedPid !== undefined) {
-        const live = await this.processes.getLiveProcess(paneId, options);
-        if (options.checkWritable) {
-          const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(rawPane), {
-            paneInMode: live.paneInMode,
-            paneDead: live.paneDead,
-          });
-          if (blockReason) {
-            throw new BackendError("agent_not_ready", blockReason);
+    if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`, { preWrite: true });
+    if (options.checkWritable || options.expectedPid !== undefined || options.confirmBeforeWrite) {
+      try {
+        if (options.expectedPid !== undefined) {
+          const live = await this.processes.getLiveProcess(paneId, options);
+          if (options.checkWritable) {
+            const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(rawPane), {
+              paneInMode: live.paneInMode,
+              paneDead: live.paneDead,
+            });
+            if (blockReason) {
+              throw new BackendError("agent_not_ready", blockReason, { preWrite: true });
+            }
           }
+          if (live.proc.foreground_unknown) {
+            throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`, {
+              preWrite: true,
+            });
+          }
+          if (live.proc.foreground_process_group_id !== options.expectedPid) {
+            throw new BackendError("process_changed", "The foreground process in the terminal changed", {
+              preWrite: true,
+            });
+          }
+        } else if (options.checkWritable) {
+          await this.assertPaneWritable(paneId, rawPane, options);
         }
-        if (live.proc.foreground_unknown) {
-          throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
-        }
-        if (live.proc.foreground_process_group_id !== options.expectedPid) {
-          throw new BackendError("process_changed", "The foreground process in the terminal changed");
-        }
-      } else {
-        await this.assertPaneWritable(paneId, rawPane, options);
+        await options.confirmBeforeWrite?.();
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw toPreWriteBackendError(error, "Could not verify tmux pane before sending keys");
       }
     }
     if (!keys.length) return { type: "ok" };

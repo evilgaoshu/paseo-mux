@@ -11,6 +11,7 @@ import {
   locateApprovalDialog,
   type UpperDialogContext,
 } from "../backend/approval-anchor.js";
+import { normalizeUpperDialogLinesForKey } from "./approval-key-normalize.js";
 import {
   addsToAffirmative,
   BOX_BOTTOM_BORDER_RE,
@@ -480,7 +481,8 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       ? "card_truncated"
       : undefined;
   const fingerprint = hashPreview(previewResult.text, label);
-  const key = [...effectiveUpper.upperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
+  const keyUpperLines = normalizeUpperDialogLinesForKey(resolvedHarness, effectiveUpper.upperRawLines);
+  const key = [...keyUpperLines, titleLine, ...effectiveBelow].map(normalizeKeyLine).filter(Boolean).join("\n");
   // Unnumbered menus parse differently depending on where the cursor sits, so their key uses `stableOptions`.
   const optionsKey =
     parsedOptions.numbered === false && parsedOptions.options.length > 0 && parsedOptions.stableOptions

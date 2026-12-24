@@ -156,7 +156,7 @@ describe("Claude AskUserQuestion screen parser (real captured fixtures)", () => 
 
     const multiQ = parseClaudeQuestionDialog(readClaudeFixture("question-multi-question"));
     expect(multiQ).not.toBeNull();
-    expect(multiQ).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: false });
+    expect(multiQ).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: true });
 
     const multiSel = parseClaudeQuestionDialog(readClaudeFixture("question-multi-select"));
     expect(multiSel).not.toBeNull();
@@ -267,9 +267,9 @@ describe("Claude AskUserQuestion screen parser (real captured fixtures)", () => 
     expect(parseClaudeQuestionDialog(otherEsc.steps[4]!.screen)).toBeNull();
 
     const multiFlow = loadRecordedTuiSequence("claude", "question-multi-question-flow");
-    expect(parseClaudeQuestionDialog(multiFlow.steps[0]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: false });
-    expect(parseClaudeQuestionDialog(multiFlow.steps[1]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: false });
-    expect(parseClaudeQuestionDialog(multiFlow.steps[2]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: true, navigable: false });
+    expect(parseClaudeQuestionDialog(multiFlow.steps[0]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: true });
+    expect(parseClaudeQuestionDialog(multiFlow.steps[1]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: false, navigable: true });
+    expect(parseClaudeQuestionDialog(multiFlow.steps[2]!.screen)).toMatchObject({ multiQuestion: true, isSubmitTab: true, navigable: true });
     expect(parseClaudeQuestionDialog(multiFlow.steps[3]!.screen)).toBeNull();
   });
 

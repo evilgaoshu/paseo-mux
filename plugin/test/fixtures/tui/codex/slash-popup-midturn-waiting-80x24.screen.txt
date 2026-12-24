@@ -1,0 +1,23 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     /tmp/pmx-workspace
+
+
+› stream-now
+
+
+• Working (2s • esc to interrupt)
+
+› /model         gpt-fixture · choose model and reasoning effort
+  /presets       run or save reusable prompts and slash commands
+  /ide           include current selection, open files, and other context from
+                 your IDE
+  /permissions   choose what Codex is allowed to do
+  /keymap        remap TUI shortcuts
+  /vim           toggle Vim mode for the composer
+  /experimental  toggle experimental features
+  /approve       approve one retry of a recent auto-review denial
+────────────────────────────────────────────────────────────────────────────────
+› /
+────────────────────────────────────────────────────────────────────────────────
+  gpt-fixture default · /tmp/pmx-workspace · stream-now

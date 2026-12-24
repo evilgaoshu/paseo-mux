@@ -2,6 +2,7 @@
 // a login, tokens or network access. The last user text decides the answer:
 // - `bash: <command>`  one Bash tool call; after its result, `tool done: <result>` (or `tool refused: …`)
 // - `bg: <command>`    the same with `run_in_background`, so the turn ends while the command still runs
+// - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
 // Claude Code's own "prompt suggestion" request (a grey hint in its input box) is answered with `PROMPT_SUGGESTION`.
@@ -59,7 +60,9 @@ export const PROMPT_SUGGESTION = "run the sample tests";
 const isSuggestionRequest = (messages: ApiMessage[]): boolean =>
   JSON.stringify(messages.at(-1)?.content ?? "").includes("SUGGESTION MODE");
 
-type Answer = { text: string; hold?: string } | { command: string; background?: boolean };
+type Answer = { text: string; hold?: string } | { tool: string; input: Record<string, unknown> };
+const bash = (command: string, extra: Record<string, unknown> = {}): Answer =>
+  ({ tool: "Bash", input: { command, description: "test command", ...extra } });
 
 function answerFor(messages: ApiMessage[]): Answer {
   const last = messages.findLast((m) => m.role === "user");
@@ -70,8 +73,9 @@ function answerFor(messages: ApiMessage[]): Answer {
     return { text: `${result.is_error ? "tool refused" : "tool done"}: ${output.slice(0, 200)}` };
   }
   const text = typed ?? "";
-  if (text.startsWith("bash: ")) return { command: text.slice("bash: ".length) };
-  if (text.startsWith("bg: ")) return { command: text.slice("bg: ".length), background: true };
+  if (text.startsWith("bash: ")) return bash(text.slice("bash: ".length));
+  if (text.startsWith("bg: ")) return bash(text.slice("bg: ".length), { run_in_background: true });
+  if (text.startsWith("ask: ")) return { tool: "AskUserQuestion", input: { questions: JSON.parse(text.slice("ask: ".length)) } };
   if (text.startsWith("hold: ")) return { text: `partial ${text.slice("hold: ".length)}`, hold: text.slice("hold: ".length) };
   return { text: `reply: ${text}` };
 }
@@ -112,13 +116,11 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
   });
 
   function sendAnswer(res: ServerResponse, id: string, model: string, stream: boolean, answer: Answer): void {
-    const isTool = "command" in answer;
+    const isTool = "tool" in answer;
     const usage = { input_tokens: 10, output_tokens: 5 };
     const message = { id: `msg_${id}`, type: "message", role: "assistant", model, stop_sequence: null, usage };
-    const toolUse = { type: "tool_use", id: `toolu_${id}`, name: "Bash" };
-    const toolInput = isTool
-      ? { command: answer.command, description: "test command", ...(answer.background ? { run_in_background: true } : {}) }
-      : null;
+    const toolUse = { type: "tool_use", id: `toolu_${id}`, name: isTool ? answer.tool : "" };
+    const toolInput = isTool ? answer.input : null;
     const stopReason = isTool ? "tool_use" : "end_turn";
     if (!stream) {
       const content = isTool

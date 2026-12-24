@@ -1,9 +1,10 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { BackendError } from "../server/backend/types.js";
 import { hashGuardedScreen, normalizeGuardedApprovalScreen } from "../server/backend/guarded-write.js";
 import { createCompositeBackend } from "../server/backend/composite.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
@@ -12,6 +13,7 @@ import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
+import { createTuiPromptSupport } from "../server/harness/tui-prompt.js";
 import type { ApprovalContext, ConfigTarget, PaneObservation } from "../server/harness/types.js";
 import { bindingOf } from "../server/binding.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -45,6 +47,9 @@ interface HcRpcCall {
 async function createFakeHerdrCoreServer(handlers: {
   getScreen: () => string;
   getPid?: () => number;
+  onRead?: () => void;
+  getTerminal?: () => Record<string, unknown> | { error: { code: number; message: string; data?: { kind?: string } } };
+  onKeys?: (sock: Socket, req: HcRpcCall) => boolean | undefined;
 }) {
   const dir = await mkdtemp(join(tmpdir(), "guarded-hc-"));
   tempDirs.push(dir);
@@ -74,10 +79,21 @@ async function createFakeHerdrCoreServer(handlers: {
           continue;
         }
         if (req.method === "terminal.read") {
-          sock.write(JSON.stringify({ id: req.id, result: { text: handlers.getScreen() } }) + "\n");
+          const text = handlers.getScreen();
+          handlers.onRead?.();
+          sock.write(JSON.stringify({ id: req.id, result: { text } }) + "\n");
           continue;
         }
         if (req.method === "terminal.get") {
+          if (handlers.getTerminal) {
+            const custom = handlers.getTerminal();
+            if ("error" in custom && custom.error) {
+              sock.write(JSON.stringify({ id: req.id, error: custom.error }) + "\n");
+            } else {
+              sock.write(JSON.stringify({ id: req.id, result: custom }) + "\n");
+            }
+            continue;
+          }
           const pid = handlers.getPid?.() ?? 4242;
           sock.write(
             JSON.stringify({
@@ -93,6 +109,9 @@ async function createFakeHerdrCoreServer(handlers: {
           continue;
         }
         if (req.method === "terminal.keys") {
+          if (handlers.onKeys?.(sock, req) === true) {
+            continue;
+          }
           sock.write(JSON.stringify({ id: req.id, result: { ok: true } }) + "\n");
           continue;
         }
@@ -1155,6 +1174,626 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       expect(hashGuardedScreen(footerBeforeScroll(12), "approval_dialog")).not.toBe(
         hashGuardedScreen(footerBeforeScroll(11), "approval_dialog"),
       );
+    });
+  });
+
+  describe("final expectedPid check & error provenance (#586)", () => {
+    it("rejects process_changed with zero keys sent when foreground PID changes AFTER screen read on all three backends", async () => {
+      const dialog = "Bash command\n  git status\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+      const hash = hashGuardedScreen(dialog);
+
+      // 1. tmux: PID changes right after capture-pane returns
+      let tmuxPid = 1234;
+      const tmuxCmds: string[][] = [];
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          tmuxCmds.push([...args]);
+          if (args[0] === "capture-pane") {
+            tmuxPid = 9999; // swap occupant after screen read
+            return { stdout: dialog, stderr: "" };
+          }
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%1", "$0", "main", "@0", "work", "0", "1", "/work", String(tmuxPid), "/dev/pts/1", "claude", "claude"].join(
+                  TMUX_FIELD_SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => ({
+          pane_id: "tmux:%1",
+          shell_pid: tmuxPid,
+          foreground_process_group_id: tmuxPid,
+          tty: "/dev/pts/1",
+          foreground_processes: [{ pid: tmuxPid, name: "claude", argv: ["claude"], cwd: "/work" }],
+        }),
+      });
+      cleanups.push(() => tmuxClient.dispose());
+      const tmuxRes = await tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 });
+      expect(tmuxRes).toMatchObject({ type: "rejected", mode: "best-effort", code: "process_changed" });
+      expect(tmuxCmds.filter((c) => c[0] === "send-keys")).toEqual([]);
+
+      // 2. herdr-core: PID changes right after terminal.read returns
+      let hcPid = 4242;
+      const hcServer = await createFakeHerdrCoreServer({
+        getScreen: () => dialog,
+        getPid: () => hcPid,
+        onRead: () => {
+          hcPid = 8888;
+        },
+      });
+      const hcClient = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hcClient.dispose());
+      const hcRes = await hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 });
+      expect(hcRes).toMatchObject({ type: "rejected", mode: "best-effort", code: "process_changed" });
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toEqual([]);
+
+      // 3. Rex: PID changes right after capture returns
+      let rexPid = 5678;
+      const rexCalls: string[][] = [];
+      const rexClient = createRexClient({
+        rexBin: "/usr/local/bin/rex",
+        execRex: async (args) => {
+          const rest = args.filter((a) => !a.startsWith("--autostart"));
+          rexCalls.push([...rest]);
+          if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "work" }] }), stderr: "" };
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                revision: 1,
+                session_id: "session:s1",
+                label: "work",
+                active_window_id: "window:w1",
+                windows: [{ window_id: "window:w1", label: "tab1", focused_block_id: "block:b1" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "block" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                blocks: [{ block_id: "block:b1", window_id: "window:w1", creator_name: "com.superlogical.terminal", label: "claude", placement: "placed" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "capture") {
+            rexPid = 7777;
+            return { stdout: dialog, stderr: "" };
+          }
+          if (rest[0] === "block" && rest[1] === "call") {
+            const method = rest[rest.indexOf("-b") + 2]!;
+            if (method === "process") {
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: rexPid, name: "bash" },
+                  foreground: { pid: rexPid, name: "claude", argv0: "claude", cwd: "/work" },
+                }),
+                stderr: "",
+              };
+            }
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+      cleanups.push(() => rexClient.dispose());
+      const rexRes = await rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 });
+      expect(rexRes).toMatchObject({ type: "rejected", mode: "best-effort", code: "process_changed" });
+      expect(rexCalls.filter((c) => c[0] === "send-key")).toEqual([]);
+    });
+
+    it("rejects screen_changed with zero keys sent when the same process redraws another dialog during the PID probe on all three backends", async () => {
+      const dialogA = "Bash command\n  git status\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+      const dialogB = dialogA.replace("git status", "rm -rf build");
+      const hash = hashGuardedScreen(dialogA);
+      const rejected = { type: "rejected", mode: "best-effort", code: "screen_changed" };
+
+      // 1. tmux: the dialog changes while the foreground process is inspected
+      let tmuxScreen = dialogA;
+      const tmuxCmds: string[][] = [];
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          tmuxCmds.push([...args]);
+          if (args[0] === "capture-pane") return { stdout: tmuxScreen, stderr: "" };
+          if (args[0] === "list-panes") {
+            const row = ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"];
+            return { stdout: `${row.join(TMUX_FIELD_SEP)}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => {
+          tmuxScreen = dialogB;
+          return {
+            pane_id: "tmux:%1",
+            shell_pid: 1234,
+            foreground_process_group_id: 1234,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 1234, name: "claude", argv: ["claude"], cwd: "/work" }],
+          };
+        },
+      });
+      cleanups.push(() => tmuxClient.dispose());
+      expect(await tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).toMatchObject(rejected);
+      expect(tmuxCmds.filter((c) => c[0] === "send-keys")).toEqual([]);
+
+      // 2. herdr-core: the dialog changes while terminal.get answers
+      let hcScreen = dialogA;
+      const hcServer = await createFakeHerdrCoreServer({
+        getScreen: () => hcScreen,
+        getTerminal: () => {
+          hcScreen = dialogB;
+          return { address: "t1", pid: 4242, state: "running", foreground: { pid: 4242, name: "claude", argv: ["claude"], cwd: "/work" } };
+        },
+      });
+      const hcClient = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hcClient.dispose());
+      expect(await hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).toMatchObject(rejected);
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toEqual([]);
+
+      // 3. Rex: the dialog changes while the block's process is read
+      let rexScreen = dialogA;
+      const rexCalls: string[][] = [];
+      const rexWindow = { window_id: "window:w1", label: "tab1", focused_block_id: "block:b1" };
+      const rexBlock = { block_id: "block:b1", window_id: "window:w1", creator_name: "com.superlogical.terminal", label: "claude", placement: "placed" };
+      const rexClient = createRexClient({
+        rexBin: "/usr/local/bin/rex",
+        execRex: async (args) => {
+          const rest = args.filter((a) => !a.startsWith("--autostart"));
+          rexCalls.push([...rest]);
+          const json = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: "" });
+          if (rest[0] === "ls") return json({ sessions: [{ session_id: "session:s1", label: "work" }] });
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return json({ revision: 1, session_id: "session:s1", label: "work", active_window_id: "window:w1", windows: [rexWindow] });
+          }
+          if (rest[0] === "block" && rest[1] === "ls") return json({ blocks: [rexBlock] });
+          if (rest[0] === "capture") return { stdout: rexScreen, stderr: "" };
+          if (rest[0] === "block" && rest[1] === "call" && rest[rest.indexOf("-b") + 2] === "process") {
+            rexScreen = dialogB;
+            return json({ child: { pid: 5678, name: "bash" }, foreground: { pid: 5678, name: "claude", argv0: "claude", cwd: "/work" } });
+          }
+          return json({});
+        },
+      });
+      cleanups.push(() => rexClient.dispose());
+      expect(await rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).toMatchObject(rejected);
+      expect(rexCalls.filter((c) => c[0] === "send-key")).toEqual([]);
+    });
+
+    it("throws the abort with zero keys sent when the request is aborted during the PID probe", async () => {
+      const dialog = "Do you want to proceed?\n❯ 1. Yes\n  2. No";
+      const controller = new AbortController();
+      const tmuxCmds: string[][] = [];
+      const client = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          tmuxCmds.push([...args]);
+          if (args[0] === "capture-pane") return { stdout: dialog, stderr: "" };
+          if (args[0] === "list-panes") {
+            const row = ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"];
+            return { stdout: `${row.join(TMUX_FIELD_SEP)}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => {
+          controller.abort();
+          throw new BackendError("aborted", "aborted during the probe");
+        },
+      });
+      cleanups.push(() => client.dispose());
+      await expect(
+        client.guardedSendKeys("tmux:%1", hashGuardedScreen(dialog), ["enter"], { expectedPid: 1234, signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "aborted" });
+      expect(tmuxCmds.filter((c) => c[0] === "send-keys")).toEqual([]);
+    });
+
+    it("never misclassifies write-command failures (including unavailable) as rejected, while pre-write failures still reject with 0 keys", async () => {
+      const dialog = "Bash command\n  git status\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+      const hash = hashGuardedScreen(dialog);
+
+      // --- 1. herdr-core ---
+      let hcMode: "keys_unavailable" | "keys_drop" | "pre_fg_unknown" | "pre_get_error" = "keys_unavailable";
+      const hcServer = await createFakeHerdrCoreServer({
+        getScreen: () => dialog,
+        getTerminal: () => {
+          if (hcMode === "pre_fg_unknown") {
+            return { address: "t1", pid: 4242, state: "running", foreground: null };
+          }
+          if (hcMode === "pre_get_error") {
+            return { error: { code: -32000, message: "daemon busy", data: { kind: "unavailable" } } };
+          }
+          return { address: "t1", pid: 4242, state: "running", foreground: { pid: 4242, name: "claude", argv: ["claude"], cwd: "/work" } };
+        },
+        onKeys: (sock, req) => {
+          if (hcMode === "keys_unavailable") {
+            sock.write(
+              JSON.stringify({
+                id: req.id,
+                error: { code: -32000, message: "PTY write unavailable", data: { kind: "unavailable" } },
+              }) + "\n",
+            );
+            return true;
+          }
+          if (hcMode === "keys_drop") {
+            sock.destroy();
+            return true;
+          }
+          return false;
+        },
+      });
+      const hcClient = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hcClient.dispose());
+
+      // Write-phase `unavailable` from terminal.keys MUST throw (never `{ type: "rejected" }`)
+      await expect(hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).rejects.toMatchObject({
+        name: "BackendError",
+        code: "unavailable",
+      });
+      // Write-phase socket drop MUST throw
+      hcMode = "keys_drop";
+      await expect(hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).rejects.toThrow();
+      const keysCallsBeforePreWrite = hcServer.calls.filter((c) => c.method === "terminal.keys").length;
+      // Pre-write `foreground_unknown` and pre-write `terminal.get` error MUST return `rejected / unavailable` with 0 keys
+      hcMode = "pre_fg_unknown";
+      expect(await hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      hcMode = "pre_get_error";
+      expect(await hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toHaveLength(keysCallsBeforePreWrite);
+
+      // --- 2. tmux ---
+      let tmuxMode: "keys_unavailable" | "keys_error" | "pre_fg_unknown" | "pre_probe_error" = "keys_unavailable";
+      let tmuxSendCalls = 0;
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          if (args[0] === "capture-pane") return { stdout: dialog, stderr: "" };
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"].join(
+                  TMUX_FIELD_SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === "send-keys") {
+            tmuxSendCalls += 1;
+            if (tmuxMode === "keys_unavailable") throw new BackendError("unavailable", "tmux send-keys unavailable");
+            if (tmuxMode === "keys_error") throw new Error("tmux server exited mid-write");
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => {
+          if (tmuxMode === "pre_probe_error") throw new Error("ps failed before write");
+          if (tmuxMode === "pre_fg_unknown") {
+            return {
+              pane_id: "tmux:%1",
+              shell_pid: 1234,
+              foreground_process_group_id: null,
+              tty: "/dev/pts/1",
+              foreground_processes: [],
+              foreground_unknown: true,
+            };
+          }
+          return {
+            pane_id: "tmux:%1",
+            shell_pid: 1234,
+            foreground_process_group_id: 1234,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 1234, name: "claude", argv: ["claude"], cwd: "/work" }],
+          };
+        },
+      });
+      cleanups.push(() => tmuxClient.dispose());
+
+      await expect(tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).rejects.toMatchObject({
+        name: "BackendError",
+        code: "unavailable",
+      });
+      tmuxMode = "keys_error";
+      await expect(tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).rejects.toThrow(
+        "tmux server exited mid-write",
+      );
+      const tmuxSendBeforePreWrite = tmuxSendCalls;
+      tmuxMode = "pre_fg_unknown";
+      expect(await tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      tmuxMode = "pre_probe_error";
+      expect(await tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      expect(tmuxSendCalls).toBe(tmuxSendBeforePreWrite);
+
+      // --- 3. Rex ---
+      let rexMode: "keys_unavailable" | "keys_error" | "pre_fg_unknown" | "pre_probe_error" = "keys_unavailable";
+      let rexSendCalls = 0;
+      const rexClient = createRexClient({
+        rexBin: "/usr/local/bin/rex",
+        execRex: async (args) => {
+          const rest = args.filter((a) => !a.startsWith("--autostart"));
+          if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s1", label: "work" }] }), stderr: "" };
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                revision: 1,
+                session_id: "session:s1",
+                label: "work",
+                active_window_id: "window:w1",
+                windows: [{ window_id: "window:w1", label: "tab1", focused_block_id: "block:b1" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "block" && rest[1] === "ls") {
+            return {
+              stdout: JSON.stringify({
+                blocks: [{ block_id: "block:b1", window_id: "window:w1", creator_name: "com.superlogical.terminal", label: "claude", placement: "placed" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (rest[0] === "capture") return { stdout: dialog, stderr: "" };
+          if (rest[0] === "block" && rest[1] === "call") {
+            const method = rest[rest.indexOf("-b") + 2]!;
+            if (method === "process") {
+              if (rexMode === "pre_probe_error") throw new Error("rex process probe failed");
+              if (rexMode === "pre_fg_unknown") return { stdout: JSON.stringify({ child: { pid: 5678, name: "bash" } }), stderr: "" };
+              return {
+                stdout: JSON.stringify({
+                  child: { pid: 5678, name: "bash" },
+                  foreground: { pid: 5678, name: "claude", argv0: "claude", cwd: "/work" },
+                }),
+                stderr: "",
+              };
+            }
+          }
+          if (rest[0] === "send-key") {
+            rexSendCalls += 1;
+            if (rexMode === "keys_unavailable") throw new BackendError("unavailable", "rex send-key unavailable");
+            if (rexMode === "keys_error") throw new Error("rex send-key exit 4");
+          }
+          return { stdout: "{}", stderr: "" };
+        },
+      });
+      cleanups.push(() => rexClient.dispose());
+
+      await expect(rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).rejects.toMatchObject({
+        name: "BackendError",
+        code: "unavailable",
+      });
+      rexMode = "keys_error";
+      await expect(rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).rejects.toThrow(
+        "rex send-key exit 4",
+      );
+      const rexSendBeforePreWrite = rexSendCalls;
+      rexMode = "pre_fg_unknown";
+      expect(await rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      rexMode = "pre_probe_error";
+      expect(await rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).toMatchObject({
+        type: "rejected",
+        mode: "best-effort",
+        code: "unavailable",
+      });
+      expect(rexSendCalls).toBe(rexSendBeforePreWrite);
+    });
+
+    it("surfaces write-phase unavailable as uncertain (never rejected/written_not_submitted) in tui-approvals and tui-prompt", async () => {
+      // 1. tui-approvals over HerdrCoreClient where terminal.keys returns data.kind === "unavailable"
+      const dialog = ["Bash command", "  git status", "Do you want to proceed?", "❯ 1. Yes", "  2. No"].join("\n");
+      const hcServer = await createFakeHerdrCoreServer({
+        getScreen: () => dialog,
+        getPid: () => 4242,
+        onKeys: (sock, req) => {
+          sock.write(
+            JSON.stringify({
+              id: req.id,
+              error: { code: -32000, message: "terminal.keys unavailable", data: { kind: "unavailable" } },
+            }) + "\n",
+          );
+          return true;
+        },
+      });
+      const hcClient = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hcClient.dispose());
+
+      const ac = new AbortController();
+      const approvalPane: PaneObservation = {
+        terminalId: "hc:t1",
+        paneId: () => "hc:t1",
+        request: mockBackendRequest(async (method, params, options) => {
+          if (method === "agent.get") {
+            return { type: "agent_info", agent: makeAgent({ terminal_id: "hc:t1", pane_id: "hc:t1", agent_status: "blocked" }) };
+          }
+          return hcClient.request(method, params, options);
+        }),
+        signal: ac.signal,
+      };
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        readProcessInstanceId: async (livePid) => `${livePid}@1`,
+      });
+      const target: ConfigTarget = { pid: 4242, ref: { kind: "id", value: "s-1" }, instanceId: "4242@1" };
+      const ctx: ApprovalContext = { pane: approvalPane, status: "blocked" };
+      const snap = await support.snapshotApprovals!(target, null, ac.signal, ctx);
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      const approvalRes = await support.resolveApproval!(target, card!.id, { type: "allow" }, ac.signal, ctx);
+      expect(approvalRes.type).toBe("uncertain");
+
+      // 2. tui-prompt over TmuxClient where guarded Enter's tmux send-keys throws BackendError("unavailable")
+      const emptyBox = ["────────────────────────────────────────", "❯ ", "────────────────────────────────────────"].join("\n");
+      const pastedBox = ["────────────────────────────────────────", "❯ hello world", "────────────────────────────────────────"].join("\n");
+      let screen = emptyBox;
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          if (args[0] === "capture-pane") return { stdout: screen, stderr: "" };
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"].join(
+                  TMUX_FIELD_SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === "send-keys") {
+            if (args.includes("-l")) {
+              screen = pastedBox;
+              return { stdout: "", stderr: "" };
+            }
+            throw new BackendError("unavailable", "tmux send-keys failed mid-write");
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => ({
+          pane_id: "tmux:%1",
+          shell_pid: 1234,
+          foreground_process_group_id: 1234,
+          tty: "/dev/pts/1",
+          foreground_processes: [{ pid: 1234, name: "claude", argv: ["claude"], cwd: "/work" }],
+        }),
+      });
+      cleanups.push(() => tmuxClient.dispose());
+
+      const promptSupport = createTuiPromptSupport({ harness: "claude", label: "Claude Code", nativeKind: "claude" });
+      const promptRes = await promptSupport.submitPrompt(
+        { pid: 1234, ref: { kind: "id", value: "s-1" }, instanceId: "1234@1", paneId: "tmux:%1", terminalId: "tmux:%1" },
+        "hello world",
+        {
+          delivery: "auto",
+          signal: ac.signal,
+          promptSettleMs: 0,
+          capabilities: () => tmuxClient.capabilities("tmux:%1"),
+          request: mockBackendRequest(async (method, params, options) => {
+            if (method === "agent.get") {
+              return { type: "agent_info", agent: makeAgent({ agent: "claude", agent_status: "idle" }) };
+            }
+            return tmuxClient.request(method, params, options);
+          }),
+        },
+      );
+      expect(promptRes.type).toBe("uncertain");
+    });
+
+    it("multi-step approval navigation (navigateAndConfirmMenu) returns uncertain with zero further keys when PID changes after step 2's screen read before Enter", async () => {
+      const opt2Label = "Yes, and always allow access to /tmp/pmx-workspace from this project";
+      const screenOnOpt1 = [
+        "────────────────────────────────────────",
+        " Bash command",
+        "  git status",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        `   2. ${opt2Label}`,
+        "   3. No",
+        " Esc to cancel",
+      ].join("\n");
+      const screenOnOpt2 = screenOnOpt1.replace(" ❯ 1. Yes", "   1. Yes").replace(`   2. ${opt2Label}`, ` ❯ 2. ${opt2Label}`);
+
+      let screen = screenOnOpt1;
+      let pid = 4200;
+      let enterGuardReadPending = false;
+      const sendKeysCmds: string[][] = [];
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          if (args[0] === "capture-pane") {
+            const current = screen;
+            if (enterGuardReadPending) {
+              // Mutate PID AFTER Enter's guardedSendKeys screen read and BEFORE paneSendKeys!
+              enterGuardReadPending = false;
+              pid = 9999;
+            }
+            return { stdout: current, stderr: "" };
+          }
+          if (args[0] === "list-panes") {
+            return {
+              stdout:
+                ["%1", "$0", "main", "@0", "work", "0", "1", "/work", String(pid), "/dev/pts/1", "claude", "claude"].join(
+                  TMUX_FIELD_SEP,
+                ) + "\n",
+              stderr: "",
+            };
+          }
+          if (args[0] === "send-keys") {
+            sendKeysCmds.push([...args]);
+            if (args.includes("Down")) {
+              screen = screenOnOpt2;
+            }
+            return { stdout: "", stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => ({
+          pane_id: "tmux:%1",
+          shell_pid: pid,
+          foreground_process_group_id: pid,
+          tty: "/dev/pts/1",
+          foreground_processes: [{ pid, name: "claude", argv: ["claude"], cwd: "/work" }],
+        }),
+      });
+      cleanups.push(() => tmuxClient.dispose());
+
+      const ac = new AbortController();
+      const pane: PaneObservation = {
+        terminalId: "tmux:%1",
+        paneId: () => "tmux:%1",
+        request: mockBackendRequest(async (method, params, options) => {
+          if (method === "agent.get") {
+            return { type: "agent_info", agent: makeAgent({ agent: "claude", agent_status: "blocked" }) };
+          }
+          if (method === "pane.guarded_send_keys" && Array.isArray(params?.keys) && params.keys.includes("enter")) {
+            enterGuardReadPending = true;
+          }
+          return tmuxClient.request(method, params, options);
+        }),
+        signal: ac.signal,
+      };
+      const support = createTuiApprovalSupport({
+        label: "Claude Code",
+        harness: "claude",
+        sleep: async () => {},
+        navSettleDelaysMs: [10, 10],
+        readProcessInstanceId: async (livePid) => `${livePid}@1`,
+        allowNonOnceOptionTargets: true,
+      });
+      const target: ConfigTarget = { pid: 4200, ref: { kind: "id", value: "s-1" }, instanceId: "4200@1" };
+      const ctx: ApprovalContext = { pane, status: "blocked" };
+
+      const snap = await support.snapshotApprovals!(target, null, ac.signal, ctx);
+      const card = snap !== "unsupported" ? snap.pending[0]! : null;
+      const res = await support.resolveApproval!(
+        target,
+        card!.id,
+        { type: "allow", option: { index: 2, label: opt2Label, scope: "persistent" } },
+        ac.signal,
+        ctx,
+      );
+
+      // Step 1 (`down`) landed; step 2 (`enter`) was rejected with `process_changed` BEFORE send-keys ->
+      // navigateAndConfirmMenu MUST latch `uncertain` and send ZERO `Enter` keys.
+      expect(res.type).toBe("uncertain");
+      expect(sendKeysCmds).toEqual([["send-keys", "-t", "%1", "--", "Down"]]);
     });
   });
 });
