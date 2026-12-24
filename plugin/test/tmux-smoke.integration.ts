@@ -1538,10 +1538,11 @@ describe("TmuxClient real tmux integration smoke", () => {
       const serverEnv = (await rawTmux("show-environment", "-g")).split("\n");
       expect(serverEnv.filter((line) => /^(?:LANG|LC_)/.test(line))).toEqual(["LC_ALL=C"]);
 
-      // One line per write path: `send-keys -l`, `set-buffer`, and `load-buffer` (over 8 KiB, in tty-sized lines).
+      // One line per write path: `send-keys -l`, `set-buffer`, and `load-buffer` (over 8 KiB in total).
+      // Lines stay under 1024 bytes: `cat` reads in canonical mode, where macOS accepts no longer line (Linux: 4096).
       const literal = "键盘 é ─ 😀";
       const pasted = "粘贴 é ─ 😀";
-      const long = Array.from({ length: 4 }, (_, i) => `${i}${"长文本".repeat(300)}`);
+      const long = Array.from({ length: 12 }, (_, i) => `${i}${"长文本".repeat(100)}`);
       await client.sendText(paneId, "cat > received.txt", {}, false);
       await client.paneSendKeys(paneId, ["Enter"]);
       await new Promise((r) => setTimeout(r, 300));
