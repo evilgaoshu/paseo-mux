@@ -110,10 +110,15 @@ export function matchScreenWithTranscriptQuestion(
   if (q.multiSelect || screen.multiSelect || screen.multiQuestion || screen.isSubmitTab) return { matched: false, reason: "unsupported_shape" };
   if (q.header && norm(screen.header) !== norm(q.header)) return { matched: false, reason: "header_mismatch" };
   if (norm(screen.question) !== norm(q.question)) return { matched: false, reason: "question_mismatch" };
+  const optionMismatch = optionMismatchReason(screen, q);
+  return optionMismatch ? { matched: false, reason: optionMismatch } : { matched: true, question: q };
+}
+
+function optionMismatchReason(screen: ParsedClaudeQuestionDialog, q: TranscriptAskQuestion): string | null {
   const seenLabels = new Set(q.options.map((o) => norm(o.label)));
-  if (seenLabels.size !== q.options.length) return { matched: false, reason: "duplicate_option_labels" };
+  if (seenLabels.size !== q.options.length) return "duplicate_option_labels";
   const visibleReal = screen.options.filter((opt) => !opt.synthetic);
-  if (visibleReal.length !== q.options.length) return { matched: false, reason: "option_count_mismatch" };
+  if (visibleReal.length !== q.options.length) return "option_count_mismatch";
   for (let i = 0; i < q.options.length; i++) {
     const expected = norm(q.options[i]!.label);
     const vis = visibleReal[i]!;
@@ -122,7 +127,79 @@ export function matchScreenWithTranscriptQuestion(
       let acc = vis.label;
       for (const cont of vis.continuationLines) { acc = `${acc} ${cont}`; if (norm(acc) === expected) { ok = true; break; } }
     }
-    if (!ok) return { matched: false, reason: "option_label_mismatch" };
+    if (!ok) return "option_label_mismatch";
   }
-  return { matched: true, question: q };
+  return null;
+}
+
+export const SUBMIT_ANSWERS_LABEL = "Submit answers";
+export const CANCEL_ANSWERS_LABEL = "Cancel";
+
+/** The one prompt on screen, bound to its tool call; `questionId` is unique per tab and for the Submit page. */
+export type ScreenQuestionBinding =
+  | { readonly matched: true; readonly questionId: string; readonly question: TranscriptAskQuestion }
+  | { readonly matched: false; readonly reason: string };
+
+/**
+ * Bind the visible prompt (single question, one unanswered tab of a multi-question call, or its Submit page) to the
+ * pending `AskUserQuestion`. Every tab label must equal its question's header, in order, so a different or reordered
+ * call never matches. The plain-text screen does not say which tab is active: the question text and options do.
+ */
+export function bindScreenToTranscriptQuestion(
+  screen: ParsedClaudeQuestionDialog,
+  pending: PendingTranscriptAskUserQuestion,
+): ScreenQuestionBinding {
+  const fail = (reason: string): ScreenQuestionBinding => ({ matched: false, reason });
+  const { questions, toolUseId } = pending;
+  if (questions.length === 1) {
+    const single = matchScreenWithTranscriptQuestion(screen, pending);
+    return single.matched ? { matched: true, questionId: toolUseId, question: single.question } : single;
+  }
+  if (screen.truncated) return fail("screen_truncated");
+  if (!screen.multiQuestion || screen.multiSelect || questions.some((q) => q.multiSelect)) return fail("unsupported_shape");
+  if (screen.tabs.length !== questions.length) return fail("tab_count_mismatch");
+  if (questions.some((q, i) => !q.header || norm(q.header) !== norm(screen.tabs[i]!.label))) return fail("header_mismatch");
+  if (new Set(questions.map((q) => norm(q.header!))).size !== questions.length) return fail("duplicate_headers");
+
+  if (screen.isSubmitTab) return bindSubmitPage(screen, pending);
+
+  const matches = questions.flatMap((q, i) =>
+    norm(q.question) === norm(screen.question) && optionMismatchReason(screen, q) === null ? [i] : []);
+  if (matches.length !== 1) return fail(matches.length === 0 ? "question_mismatch" : "ambiguous_question");
+  const index = matches[0]!;
+  // Changing an answer that is already given stays in the terminal.
+  if (screen.tabs[index]!.answered) return fail("already_answered");
+  const q = questions[index]!;
+  return {
+    matched: true,
+    questionId: `${toolUseId}#${index + 1}`,
+    question: { ...q, question: `(${index + 1}/${questions.length}) ${q.question}` },
+  };
+}
+
+/** The Submit page binds only when every question is answered with one of its listed options, shown in full. */
+function bindSubmitPage(screen: ParsedClaudeQuestionDialog, pending: PendingTranscriptAskUserQuestion): ScreenQuestionBinding {
+  const fail = (reason: string): ScreenQuestionBinding => ({ matched: false, reason });
+  const { questions, toolUseId } = pending;
+  if (screen.tabs.some((tab) => !tab.answered)) return fail("unanswered_tab");
+  const labels = screen.options.map((opt) => opt.label);
+  if (labels.length !== 2 || labels[0] !== SUBMIT_ANSWERS_LABEL || labels[1] !== CANCEL_ANSWERS_LABEL) return fail("submit_options_mismatch");
+  if (screen.questionLines.length !== questions.length) return fail("submit_summary_mismatch");
+  const summary: string[] = [];
+  for (const [i, q] of questions.entries()) {
+    const line = screen.questionLines[i]!;
+    const answers = q.options.filter((opt) => norm(line) === norm(`${q.header}:${opt.label}`));
+    if (answers.length !== 1) return fail("submit_summary_mismatch");
+    summary.push(`- ${q.header}: ${answers[0]!.label}`);
+  }
+  return {
+    matched: true,
+    questionId: `${toolUseId}#submit`,
+    question: {
+      question: `Submit these answers?\n\n${summary.join("\n")}`,
+      header: "Submit",
+      options: [{ label: SUBMIT_ANSWERS_LABEL }, { label: CANCEL_ANSWERS_LABEL }],
+      multiSelect: false,
+    },
+  };
 }

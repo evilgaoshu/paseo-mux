@@ -31,9 +31,16 @@ export interface ParsedClaudeQuestionOption {
   readonly synthetic: boolean;
 }
 
+/** One question tab of a multi-question dialog (`Database ✔`); the trailing `Submit` tab is not included. */
+export interface ParsedClaudeQuestionTab { readonly label: string; readonly answered: boolean; }
+
 export interface ParsedClaudeQuestionDialog {
   readonly header: string;
   readonly question: string;
+  /** Raw text rows above the options; on the Submit page, one `<header>:  <answer>` row per question. */
+  readonly questionLines: readonly string[];
+  /** Question tabs in screen order; empty for single-question dialogs or when the tab row is not visible. */
+  readonly tabs: readonly ParsedClaudeQuestionTab[];
   readonly options: readonly ParsedClaudeQuestionOption[];
   readonly multiQuestion: boolean;
   readonly multiSelect: boolean;
@@ -43,6 +50,7 @@ export interface ParsedClaudeQuestionDialog {
   readonly cursorOnSynthetic: boolean;
   readonly truncated: boolean;
   readonly truncationReason?: "screen_cutoff";
+  /** The option list alone is safe to walk with arrows; callers still decide which question shapes they answer. */
   readonly navigable: boolean;
   readonly key: string;
   readonly optionsKey: string;
@@ -54,6 +62,13 @@ const hashFields = (payload: unknown): string => createHash("sha256").update(JSO
 /** True when `label` is a synthetic free-text/chat row (`Type something else`, `Other`, `Chat about this`, etc.). */
 export function isSyntheticQuestionOptionLabel(label: string): boolean {
   return SYNTHETIC_OPTION_RE.test(label.replace(/\s+/g, " ").trim());
+}
+
+function parseQuestionTabs(tabRow: string): ParsedClaudeQuestionTab[] {
+  return tabRow.trim().split(/\s{2,}/).map((cell) => {
+    const answered = /\s✔$/.test(cell);
+    return { label: answered ? cell.slice(0, -1).trim() : cell, answered };
+  });
 }
 
 function hasLiveComposerBelow(lines: readonly string[], startIdx: number): boolean {
@@ -92,6 +107,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   let headerIdx = -1;
   let header = "";
   let multiQuestion = false;
+  let tabs: ParsedClaudeQuestionTab[] = [];
   let topCutOff = false;
 
   if (ruleIdx >= 0) {
@@ -104,6 +120,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
       headerIdx = i;
       multiQuestion = multi !== null;
       header = (single ? single[1] : multi![1])!.trim();
+      if (multi) tabs = parseQuestionTabs(header);
       break;
     }
     if (headerIdx < 0) return null;
@@ -191,16 +208,14 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
     cursorCount === 1 &&
     !ambiguousCursor &&
     !truncated &&
-    !multiQuestion &&
     !multiSelect &&
-    !isSubmitTab &&
     !cursorOnSynthetic &&
     realOptions.length >= 2;
   const optionsKey = hashFields(options.map((o) => [o.index, norm(o.label), o.synthetic, o.checked !== undefined]));
   const key = hashFields(["ask-user-question", norm(header), norm(question), multiQuestion, multiSelect, isSubmitTab, optionsKey]);
 
   return {
-    header, question, options, multiQuestion, multiSelect, isSubmitTab,
+    header, question, questionLines, tabs, options, multiQuestion, multiSelect, isSubmitTab,
     highlightedIndex: highlightedOpt?.index ?? null, ambiguousCursor, cursorOnSynthetic,
     truncated, ...(truncated ? { truncationReason: "screen_cutoff" as const } : {}), navigable, key, optionsKey,
   };
