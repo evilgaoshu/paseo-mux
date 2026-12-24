@@ -1600,6 +1600,15 @@
       "expectedStatus": "working",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.179.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "input-image-path-spaces",
+      "screenFile": "codex/input-image-path-spaces.screen.txt",
+      "metaFile": "codex/input-image-path-spaces.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.180.0"
     }
   ],
   "sequences": [

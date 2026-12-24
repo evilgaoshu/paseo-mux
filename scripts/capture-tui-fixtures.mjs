@@ -1399,6 +1399,15 @@ async function seedDummyWorkspace(cwd) {
   }
 }
 
+/** 1x1 PNG for image-attachment scenarios. */
+const TINY_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
+/** Message pasted after the image in `input-image-path-spaces`. */
+export const IMAGE_FOLLOW_UP_TEXT = "describe this image";
+
 /** Settle delay the tmux split path waits between writing a prompt and re-reading the box (`tui-prompt.ts`). */
 export const PROMPT_SETTLE_MS = 120;
 
@@ -1720,6 +1729,23 @@ function inputBoxSteps(agent, readyPattern) {
   }
   if (agent === "codex") {
     steps.push({
+      scenario: "input-image-path-spaces",
+      description: "Saved image whose path has spaces, pasted single-quoted, then a pasted message (#603), not submitted",
+      input: "paste-buffer -p '<CWD>/my state dir/sample.png' (with the quotes) + paste-buffer -p <IMAGE_FOLLOW_UP_TEXT>",
+      expectedInputBox: { kind: "draft", text: `[Image #1] ${IMAGE_FOLLOW_UP_TEXT}` },
+      expectedVerifyPasted: { text: `[Image #1] ${IMAGE_FOLLOW_UP_TEXT}`, ok: true, stripAnsi: true },
+      run: async (ctx) => {
+        const imagePath = path.join(ctx.cwd, "my state dir", "sample.png");
+        await fsp.mkdir(path.dirname(imagePath));
+        await fsp.writeFile(imagePath, TINY_PNG_BYTES);
+        if (!(await ready(ctx))) return null;
+        await ctx.pasteText(`'${imagePath}'`);
+        if ((await ctx.waitFor(/\[Image #1\]/, 10_000)) === null) return null;
+        await ctx.pasteText(IMAGE_FOLLOW_UP_TEXT);
+        return ctx.waitFor(/describe this image/, 15_000);
+      },
+    });
+    steps.push({
       scenario: "input-scrolled-inline",
       description: "Long single-line ASCII prompt (~843 chars, <1000) scrolling inline in 80x24 Codex with right-edge `↑`, not submitted",
       input: "load-buffer + paste-buffer -p <SCROLLED_CODEX_AGY_TEXT>",
@@ -1897,10 +1923,6 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           { length: 28 },
           (_, i) => `Line ${String(i + 1).padStart(2, "0")}: fixture transcript output for viewport fill.`,
         ).join("\n");
-        const tinyPngBytes = Buffer.from(
-          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-          "base64",
-        );
         /** @type {Map<string, () => Promise<void>>} */
         const slashHistoryFakeServers = new Map();
         /**
@@ -2012,7 +2034,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             setup: async ({ cwd, configDir }) => {
               await seedDummyWorkspace(cwd);
               await fsp.writeFile(path.join(cwd, "qa-notes.txt"), "fixture attachment notes\n");
-              await fsp.writeFile(path.join(cwd, "sample.png"), tinyPngBytes);
+              await fsp.writeFile(path.join(cwd, "sample.png"), TINY_PNG_BYTES);
               await fsp.writeFile(
                 path.join(configDir, ".claude.json"),
                 JSON.stringify({

@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "input-image-path-spaces",
+  "description": "Saved image whose path has spaces, pasted single-quoted, then a pasted message (#603), not submitted (ANSI; isolated CODEX_HOME with the temp repo pre-trusted, placeholder API key, Enter never pressed)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.180.0",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "paste-buffer -p '<CWD>/my state dir/sample.png' (with the quotes) + paste-buffer -p <IMAGE_FOLLOW_UP_TEXT>",
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-24T11:41:38.540Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "c2a33eaf9bbadc00c3e654a5949fcb6fec7521a0e0aedcdf028c3d07b3e99da4"
+}
