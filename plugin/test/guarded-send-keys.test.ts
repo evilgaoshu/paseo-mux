@@ -1286,6 +1286,111 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       expect(rexCalls.filter((c) => c[0] === "send-key")).toEqual([]);
     });
 
+    it("rejects screen_changed with zero keys sent when the same process redraws another dialog during the PID probe on all three backends", async () => {
+      const dialogA = "Bash command\n  git status\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
+      const dialogB = dialogA.replace("git status", "rm -rf build");
+      const hash = hashGuardedScreen(dialogA);
+      const rejected = { type: "rejected", mode: "best-effort", code: "screen_changed" };
+
+      // 1. tmux: the dialog changes while the foreground process is inspected
+      let tmuxScreen = dialogA;
+      const tmuxCmds: string[][] = [];
+      const tmuxClient = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          tmuxCmds.push([...args]);
+          if (args[0] === "capture-pane") return { stdout: tmuxScreen, stderr: "" };
+          if (args[0] === "list-panes") {
+            const row = ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"];
+            return { stdout: `${row.join(TMUX_FIELD_SEP)}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => {
+          tmuxScreen = dialogB;
+          return {
+            pane_id: "tmux:%1",
+            shell_pid: 1234,
+            foreground_process_group_id: 1234,
+            tty: "/dev/pts/1",
+            foreground_processes: [{ pid: 1234, name: "claude", argv: ["claude"], cwd: "/work" }],
+          };
+        },
+      });
+      cleanups.push(() => tmuxClient.dispose());
+      expect(await tmuxClient.guardedSendKeys("tmux:%1", hash, ["enter"], { expectedPid: 1234 })).toMatchObject(rejected);
+      expect(tmuxCmds.filter((c) => c[0] === "send-keys")).toEqual([]);
+
+      // 2. herdr-core: the dialog changes while terminal.get answers
+      let hcScreen = dialogA;
+      const hcServer = await createFakeHerdrCoreServer({
+        getScreen: () => hcScreen,
+        getTerminal: () => {
+          hcScreen = dialogB;
+          return { address: "t1", pid: 4242, state: "running", foreground: { pid: 4242, name: "claude", argv: ["claude"], cwd: "/work" } };
+        },
+      });
+      const hcClient = createHerdrCoreClient({ socketPath: hcServer.socketPath, snapshotCacheTtlMs: 0 });
+      cleanups.push(() => hcClient.dispose());
+      expect(await hcClient.guardedSendKeys("hc:t1", hash, ["enter"], { expectedPid: 4242 })).toMatchObject(rejected);
+      expect(hcServer.calls.filter((c) => c.method === "terminal.keys")).toEqual([]);
+
+      // 3. Rex: the dialog changes while the block's process is read
+      let rexScreen = dialogA;
+      const rexCalls: string[][] = [];
+      const rexWindow = { window_id: "window:w1", label: "tab1", focused_block_id: "block:b1" };
+      const rexBlock = { block_id: "block:b1", window_id: "window:w1", creator_name: "com.superlogical.terminal", label: "claude", placement: "placed" };
+      const rexClient = createRexClient({
+        rexBin: "/usr/local/bin/rex",
+        execRex: async (args) => {
+          const rest = args.filter((a) => !a.startsWith("--autostart"));
+          rexCalls.push([...rest]);
+          const json = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: "" });
+          if (rest[0] === "ls") return json({ sessions: [{ session_id: "session:s1", label: "work" }] });
+          if (rest[0] === "window" && rest[1] === "ls") {
+            return json({ revision: 1, session_id: "session:s1", label: "work", active_window_id: "window:w1", windows: [rexWindow] });
+          }
+          if (rest[0] === "block" && rest[1] === "ls") return json({ blocks: [rexBlock] });
+          if (rest[0] === "capture") return { stdout: rexScreen, stderr: "" };
+          if (rest[0] === "block" && rest[1] === "call" && rest[rest.indexOf("-b") + 2] === "process") {
+            rexScreen = dialogB;
+            return json({ child: { pid: 5678, name: "bash" }, foreground: { pid: 5678, name: "claude", argv0: "claude", cwd: "/work" } });
+          }
+          return json({});
+        },
+      });
+      cleanups.push(() => rexClient.dispose());
+      expect(await rexClient.guardedSendKeys("rex:block:b1", hash, ["enter"], { expectedPid: 5678 })).toMatchObject(rejected);
+      expect(rexCalls.filter((c) => c[0] === "send-key")).toEqual([]);
+    });
+
+    it("throws the abort with zero keys sent when the request is aborted during the PID probe", async () => {
+      const dialog = "Do you want to proceed?\n❯ 1. Yes\n  2. No";
+      const controller = new AbortController();
+      const tmuxCmds: string[][] = [];
+      const client = createTmuxClient({
+        snapshotCacheTtlMs: 0,
+        execTmux: async (args) => {
+          tmuxCmds.push([...args]);
+          if (args[0] === "capture-pane") return { stdout: dialog, stderr: "" };
+          if (args[0] === "list-panes") {
+            const row = ["%1", "$0", "main", "@0", "work", "0", "1", "/work", "1234", "/dev/pts/1", "claude", "claude"];
+            return { stdout: `${row.join(TMUX_FIELD_SEP)}\n`, stderr: "" };
+          }
+          return { stdout: "", stderr: "" };
+        },
+        inspectProcess: async () => {
+          controller.abort();
+          throw new BackendError("aborted", "aborted during the probe");
+        },
+      });
+      cleanups.push(() => client.dispose());
+      await expect(
+        client.guardedSendKeys("tmux:%1", hashGuardedScreen(dialog), ["enter"], { expectedPid: 1234, signal: controller.signal }),
+      ).rejects.toMatchObject({ code: "aborted" });
+      expect(tmuxCmds.filter((c) => c[0] === "send-keys")).toEqual([]);
+    });
+
     it("never misclassifies write-command failures (including unavailable) as rejected, while pre-write failures still reject with 0 keys", async () => {
       const dialog = "Bash command\n  git status\nDo you want to proceed?\n❯ 1. Yes\n  2. No";
       const hash = hashGuardedScreen(dialog);

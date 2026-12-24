@@ -188,6 +188,8 @@ export interface SendKeysOptions extends RequestOptions {
   checkWritable?: boolean;
   /** Optional expected foreground process group PID to re-verify live immediately before writing. */
   expectedPid?: number;
+  /** Last check, run after the `expectedPid` probe and right before the write command; throwing means no key is sent. */
+  confirmBeforeWrite?: () => Promise<void>;
 }
 
 export interface ResetTerminalOptions extends RequestOptions {

@@ -291,7 +291,7 @@ export class HerdrCoreAgents {
   async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {
     const addr = parseHcPaneId(paneId);
     if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`, { preWrite: true });
-    if (options.checkWritable || options.expectedPid !== undefined) {
+    if (options.checkWritable || options.expectedPid !== undefined || options.confirmBeforeWrite) {
       try {
         const liveTerm = await this.fetchLiveTerminal(addr, options);
         if (!liveTerm) {
@@ -312,6 +312,7 @@ export class HerdrCoreAgents {
             });
           }
         }
+        await options.confirmBeforeWrite?.();
       } catch (error) {
         if (isAbortError(error)) throw error;
         throw toPreWriteBackendError(error, "Could not verify herdr-core terminal before sending keys");

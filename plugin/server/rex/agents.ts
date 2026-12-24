@@ -292,6 +292,7 @@ export class RexAgents {
           });
         }
       }
+      await options.confirmBeforeWrite?.();
     } catch (error) {
       if (isAbortError(error)) throw error;
       throw toPreWriteBackendError(error, "Could not verify Rex block before sending keys");

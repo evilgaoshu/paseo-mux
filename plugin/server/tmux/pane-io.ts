@@ -216,7 +216,7 @@ export class TmuxPaneIo {
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
     if (!rawPane) throw new BackendError("pane_not_found", `Invalid tmux pane_id: ${paneId}`, { preWrite: true });
-    if (options.checkWritable || options.expectedPid !== undefined) {
+    if (options.checkWritable || options.expectedPid !== undefined || options.confirmBeforeWrite) {
       try {
         if (options.expectedPid !== undefined) {
           const live = await this.processes.getLiveProcess(paneId, options);
@@ -239,9 +239,10 @@ export class TmuxPaneIo {
               preWrite: true,
             });
           }
-        } else {
+        } else if (options.checkWritable) {
           await this.assertPaneWritable(paneId, rawPane, options);
         }
+        await options.confirmBeforeWrite?.();
       } catch (error) {
         if (isAbortError(error)) throw error;
         throw toPreWriteBackendError(error, "Could not verify tmux pane before sending keys");

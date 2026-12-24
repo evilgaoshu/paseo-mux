@@ -744,7 +744,7 @@ describe("shared write guards on foreground_unknown (#271)", () => {
 
     expect(result).toMatchObject({ type: "rejected", mode: "best-effort", code: "unavailable" });
     expect(sendKeys).toHaveBeenCalledTimes(1);
-    expect(sendKeys).toHaveBeenCalledWith("tmux:%1", ["enter"], { expectedPid: 2000 });
+    expect(sendKeys).toHaveBeenCalledWith("tmux:%1", ["enter"], { expectedPid: 2000, confirmBeforeWrite: expect.any(Function) });
   });
 
   it("tui-approvals rejects Allow with code: 'unavailable' without dropping active approval card, and succeeds once foreground recovers", async () => {

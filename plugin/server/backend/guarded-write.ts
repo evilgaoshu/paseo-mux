@@ -190,9 +190,10 @@ function errorMessage(error: unknown): string {
 /**
  * Shared best-effort guarded keystroke delivery for backends without server-side atomic CAS write.
  *
- * Re-verifies the visible screen hash first, then calls `paneSendKeys` with optional `expectedPid`
- * so the live, uncached foreground process check runs right before the terminal write (closing the
- * screen-read -> key-send PID race without paying for two live process scans per key).
+ * Order: read and compare the screen, then `paneSendKeys` probes the live, uncached foreground process
+ * (`expectedPid`), then the screen is read and compared once more right before the write command. The process
+ * probe can take ~80-90 ms (tmux/Rex on macOS), long enough for the same agent to draw another dialog, so the
+ * screen comparison has to be the last step. Without `expectedPid` there is no probe and one comparison is enough.
  *
  * Only failures proven to occur strictly before the write (screen read/hash mismatch or a
  * `BackendError` tagged `preWrite: true` from `paneSendKeys`'s pre-write guard phase) return a
@@ -217,36 +218,32 @@ export async function runBestEffortGuardedSendKeys(
     ...(options.screen?.lines !== undefined ? { lines: options.screen.lines } : {}),
     stripAnsi: options.screen?.stripAnsi ?? true,
   };
-  let read: PaneReadResult;
-  try {
-    read = await backend.readPane(paneId, readOptions, reqOptions);
-  } catch (error) {
-    if (isAbortError(error)) throw error;
-    return {
-      type: "rejected",
-      mode: "best-effort",
-      code: "unavailable",
-      message: `Could not read terminal screen before sending keys: ${errorMessage(error)}`,
-    };
-  }
-
-  const actualHash = hashGuardedScreen(read.read.text, options.screenHashMode ?? "raw");
-  if (actualHash !== expectedScreenHash) {
-    return {
-      type: "rejected",
-      mode: "best-effort",
-      code: "screen_changed",
-      message: "The terminal screen changed before keys were sent.",
-    };
-  }
-
-  if (options.signal?.aborted) {
-    throw new BackendError("aborted", "guardedSendKeys aborted before sending keys");
-  }
+  /** Throws a `preWrite` error (or the abort) unless the screen still matches `expectedScreenHash`. */
+  const confirmScreen = async (): Promise<void> => {
+    let read: PaneReadResult;
+    try {
+      read = await backend.readPane(paneId, readOptions, reqOptions);
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw new BackendError("unavailable", `Could not read terminal screen before sending keys: ${errorMessage(error)}`, {
+        cause: error,
+        preWrite: true,
+      });
+    }
+    if (hashGuardedScreen(read.read.text, options.screenHashMode ?? "raw") !== expectedScreenHash) {
+      throw new BackendError("screen_changed", "The terminal screen changed before keys were sent.", { preWrite: true });
+    }
+    if (options.signal?.aborted) {
+      throw new BackendError("aborted", "guardedSendKeys aborted before sending keys");
+    }
+  };
 
   const sendKeysOptions: SendKeysOptions =
-    typeof options.expectedPid === "number" ? { ...reqOptions, expectedPid: options.expectedPid } : reqOptions;
+    typeof options.expectedPid === "number"
+      ? { ...reqOptions, expectedPid: options.expectedPid, confirmBeforeWrite: confirmScreen }
+      : reqOptions;
   try {
+    await confirmScreen();
     await backend.paneSendKeys(paneId, keys, sendKeysOptions);
   } catch (error) {
     if (isAbortError(error)) throw error;
@@ -254,7 +251,7 @@ export async function runBestEffortGuardedSendKeys(
       return {
         type: "rejected",
         mode: "best-effort",
-        code: error.code === "process_changed" ? "process_changed" : "unavailable",
+        code: error.code === "process_changed" || error.code === "screen_changed" ? error.code : "unavailable",
         message: error.message || "Could not verify terminal before sending keys.",
       };
     }
