@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../server/backend/types.js";
 import {
   AgentInfoResultSchema,
@@ -2162,25 +2162,45 @@ describe("TmuxClient (mocked tmux runner)", () => {
   });
 
   it("createTmuxExec streams UTF-8 stdin to the spawned process and honors AbortSignal (#546)", async () => {
-    const execNode = createTmuxExec({
-      tmuxBin: process.execPath,
+    const countBin = join(dir, "count-stdin-tmux.sh");
+    await writeFile(countBin, "#!/bin/sh\nwc -c | tr -d ' \\n'\n", { encoding: "utf8", mode: 0o755 });
+    const execCount = createTmuxExec({
+      tmuxBin: countBin,
       effectiveSignal: (s) => s ?? new AbortController().signal,
     });
     const payload = "长文本".repeat(20000);
-    const { stdout } = await execNode(
-      [
-        "-e",
-        'const chunks=[]; process.stdin.on("data",(c)=>chunks.push(c)); process.stdin.on("end",()=>process.stdout.write(String(Buffer.concat(chunks).byteLength)));',
-      ],
-      { stdin: payload },
-    );
+    const { stdout } = await execCount(["load-buffer", "-"], { stdin: payload });
     expect(stdout).toBe("180000");
 
     const aborted = new AbortController();
     aborted.abort();
-    await expect(execNode(["-e", "process.stdout.write('nope')"], { stdin: "hi", signal: aborted.signal })).rejects.toMatchObject({
+    await expect(execCount(["load-buffer", "-"], { stdin: "hi", signal: aborted.signal })).rejects.toMatchObject({
       code: "aborted",
     });
+  });
+
+  it("spawns tmux with -u and an untouched environment, and hides the flag from an injected execTmux (#603)", async () => {
+    const echoBin = join(dir, "echo-tmux.sh");
+    await writeFile(
+      echoBin,
+      `#!/bin/sh\nprintf '%s\\n' "$@" "LANG=\${LANG-unset}" "LC_ALL=\${LC_ALL-unset}" "LC_CTYPE=\${LC_CTYPE-unset}"\n`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+    vi.stubEnv("LANG", undefined);
+    vi.stubEnv("LC_CTYPE", undefined);
+    vi.stubEnv("LC_ALL", "C");
+    try {
+      const { stdout } = await createRawTmuxExec({ tmuxBin: echoBin })(["list-panes", "-a", "-F", "a\tb"]);
+      expect(stdout.trimEnd().split("\n")).toEqual([
+        "-u", "list-panes", "-a", "-F", "a\tb", "LANG=unset", "LC_ALL=C", "LC_CTYPE=unset",
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    const execTmux = vi.fn(async () => ({ stdout: "", stderr: "" }));
+    await createRawTmuxExec({ tmuxBin: echoBin, execTmux })(["list-panes"]);
+    expect(execTmux).toHaveBeenCalledWith(["list-panes"]);
   });
 
   it("runs delete-buffer cleanup with its own short timeout even after client.dispose() between load-buffer/set-buffer and paste-buffer (#565)", async () => {

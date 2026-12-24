@@ -838,7 +838,7 @@ describe("Declarative Mux composer pills", () => {
     expect(termCreate).toHaveBeenCalledWith({
       name: "tmux: Fix tests",
       command: "tmux",
-      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%0"],
+      args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%0"],
     });
   });
 

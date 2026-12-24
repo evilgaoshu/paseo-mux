@@ -564,7 +564,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       backend: "tmux",
       terminalId: "tmux:%1",
       provider: "mux-claude",
-      attach: { command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] },
+      attach: { command: "/usr/bin/tmux", args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] },
     });
 
     const diag = diagnosticsSchema.parse(await handlers.get("mux.diagnostics")!({}, { paseo: noChats }));
@@ -577,7 +577,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
 
     const paneCreated = muxPaneCreateRpc.output.parse(await handlers.get("mux.pane.create")!({ workspaceId: "tmux:ws:$0" }, { paseo: noChats }));
     expect(paneCreated.terminalId).toBe("tmux:%2");
-    expect(paneCreated.attach).toEqual({ command: "/usr/bin/tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"] });
+    expect(paneCreated.attach).toEqual({ command: "/usr/bin/tmux", args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"] });
 
     const wsCreated = muxWorkspaceCreateRpc.output.parse(await handlers.get("mux.workspace.create")!({ cwd: "/tmp" }, { paseo: noChats }));
     expect(wsCreated.terminalId).toBe("tmux:%3");
@@ -591,7 +591,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(backendLabel("herdr-core")).toBe("herdr-core");
     expect(backendLabel("rex")).toBe("Rex (Experimental)");
     expect(backendModeLabel(overview.backends!.mode)).toBe("Auto (herdr-core + Rex (Experimental) + tmux)");
-    expect(tmuxClientAttachSpec("tmux:%1", "tmux:ws:$0")).toEqual({ command: "tmux", args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] });
+    expect(tmuxClientAttachSpec("tmux:%1", "tmux:ws:$0")).toEqual({ command: "tmux", args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"] });
     expect(tmuxClientAttachSpec("tmux:bad-pane")).toBeNull();
     expect(herdrCoreClientAttachSpec("hc:t6")).toEqual({ command: "herdr-core", args: ["attach", "t6"] });
     expect(herdrCoreClientAttachSpec("hc:machine/t7")).toEqual({ command: "herdr-core", args: ["attach", "machine/t7"] });
@@ -605,7 +605,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
     expect(createTerminal).toHaveBeenCalledWith({
       name: "tmux: claude",
       command: "tmux",
-      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+      args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
     });
 
     // Rex panes are GUI-managed and not attachable in Paseo terminal tabs
@@ -1659,7 +1659,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       expect(rpcCreated.terminalId).toBe("tmux:p1");
       expect(rpcCreated.attach).toEqual({
         command: "/usr/bin/tmux",
-        args: ["attach-session", "-t", "1", ";", "select-pane", "-t", "p1"],
+        args: ["-u", "attach-session", "-t", "1", ";", "select-pane", "-t", "p1"],
       });
     }
 
@@ -1781,7 +1781,7 @@ describe("tri-backend RPC overview, diagnostics, and client helpers", () => {
       expect(await attach.terminalAttachFor("rex:block:b1")).toBeNull();
       expect(await attach.terminalAttachFor("tmux:%1", { workspaceId: "tmux:ws:$0" }, capsWithAttach(true))).toEqual({
         command: "/usr/bin/tmux",
-        args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+        args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
       });
       expect(await attach.terminalAttachFor("tmux:%1", { workspaceId: "tmux:ws:$0" }, capsWithAttach(false))).toBeNull();
       expect(await attach.terminalAttachFor("hc:t1", undefined, capsWithAttach(false))).toBeNull();

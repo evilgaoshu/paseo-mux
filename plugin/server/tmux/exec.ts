@@ -6,6 +6,12 @@ const DEFAULT_TMUX_TIMEOUT_MS = 5000;
 export const TMUX_ABORT_MESSAGE = "tmux request aborted";
 /** Tab delimiter used in `tmux -F` format strings (`tmux` octal-escapes non-tab C0 control chars like `\x1f`). */
 export const TMUX_FIELD_SEP = "\t";
+/**
+ * Global flags for every spawned tmux client. `-u`: without a UTF-8 `LC_ALL` / `LC_CTYPE` / `LANG` (a launchd or
+ * systemd service), tmux prints each tab and non-ASCII character of its output as `_`. A flag rather than an env
+ * override, because the client that starts the server passes its environment on to every pane.
+ */
+const TMUX_GLOBAL_ARGS = ["-u"] as const;
 
 export type TmuxExecFn = (
   args: readonly string[],
@@ -46,7 +52,7 @@ export function createRawTmuxExec({
         }
         const child = execFile(
           tmuxBin,
-          [...args],
+          [...TMUX_GLOBAL_ARGS, ...args],
           {
             encoding: "utf8",
             timeout: execOpts?.timeoutMs ?? DEFAULT_TMUX_TIMEOUT_MS,

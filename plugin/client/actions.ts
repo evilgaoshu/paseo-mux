@@ -53,7 +53,8 @@ export function tmuxClientAttachSpec(terminalId: string, workspaceId?: string): 
       ? workspaceId.slice(5)
       : null;
   const rawWs = rawWsCandidate && TMUX_SESSION_RE.test(rawWsCandidate) ? rawWsCandidate : null;
-  const args = rawWs ? ["attach-session", "-t", rawWs] : ["attach-session"];
+  // `-u` as in the daemon's own attach argv (`server/rpc-attach.ts`): draw UTF-8 whatever the daemon's locale.
+  const args = ["-u", "attach-session", ...(rawWs ? ["-t", rawWs] : [])];
   args.push(";", "select-pane", "-t", rawPane);
   return { command: "tmux", args };
 }
