@@ -640,6 +640,7 @@ export class MuxHarnessSession {
     this.state.generation++;
     this.live.stop();
     this.state.pending = null;
+    this.state.pendingSessionSwitch = null;
     this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
     this.state.tracker.close();
@@ -704,6 +705,7 @@ export class MuxHarnessSession {
     this.prompts.cancelInterruptWatch();
     this.state.tracker.bindingLost(description, this.prompts.pendingBindingLoss(description));
     this.state.pending = null;
+    this.state.pendingSessionSwitch = null;
     this.state.uncorrelatedPrompts = [];
     this.clearPendingSteers();
     this.live.stop();
@@ -732,6 +734,7 @@ export class MuxHarnessSession {
       this.state.binding.occupant = { ...this.state.binding.occupant, instanceId: newInstanceId };
     }
     this.state.binding.sessionRef = newRef ? { kind: newRef.kind, value: newRef.value } : null;
+    this.state.pendingSessionSwitch = null;
     this.state.binding.submittedMessages = {};
     this.state.snapshot = null;
     this.state.timeline = emptyTimelineState();

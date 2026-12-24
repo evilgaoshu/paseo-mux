@@ -35,6 +35,7 @@ import {
   UNCORRELATED_PROMPT_IDLE_EXPIRE_MS,
 } from "./live-session-correlation.js";
 import { createLogger, extractErrorCode } from "./log.js";
+import { disarmPendingSessionSwitchIfOldTranscriptAdvanced } from "./deferred-session-rebind.js";
 import { observability } from "./observability.js";
 import {
   RECONCILE_DISCONNECTED_BACKOFF_MS,
@@ -762,6 +763,7 @@ export class LiveSession {
     }
     this.lastTranscriptReadFailed = false;
     if (!session.current(generation) || state.reader !== reader || state.outcome !== "active") return;
+    disarmPendingSessionSwitchIfOldTranscriptAdvanced(session, snapshot);
     const previous = state.snapshot;
     if (previous && snapshot !== previous && !snapshot.extendsPrevious(previous) && isStrictPrefixTruncation(previous, snapshot)) {
       for (const delayMs of TRUNCATION_CONFIRM_DELAYS_MS) {

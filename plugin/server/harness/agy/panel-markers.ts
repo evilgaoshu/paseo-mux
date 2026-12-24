@@ -1,5 +1,6 @@
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
 import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
+import { hasAgyQuestionDialogOnScreen } from "./question-parse.js";
 
 /** `Keyboard:` action footer used by below-composer pickers/sliders (e.g. `/effort`, `/model`). */
 const AGY_KEYBOARD_ESC_FOOTER_RE =
@@ -31,6 +32,7 @@ export const hasAgyPanelMarker: (screenText: string) => boolean = createPanelMar
   ],
   {
     excludeComposerInterior: true,
-    excludeScreen: hasApprovalDialogOnScreen,
+    // Active approval, workspace-trust, and interactive question dialogs must never be reported as closable panels (`Esc` would deny/skip them).
+    excludeScreen: (screen) => hasApprovalDialogOnScreen(screen) || hasAgyQuestionDialogOnScreen(screen),
   },
 );

@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "question-narrow",
+  "description": "Opt-in LLM-backed single-select interactive question dialog in a narrow 60x24 terminal (reuses single-select question; dismissed with Esc)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.4",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 60,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-4-carbon-low",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2026-12-24T07:58:16.605Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "855add672759517c2881b3face089a208b627b8e0d9a43a8eb9cb9115d5cbd8e"
+}

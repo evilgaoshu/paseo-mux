@@ -1,0 +1,27 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.4
+     ▀▀▀▀▀▀       user@example.test (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Carbon (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Use your interactive question tool to ask me 1 single-select question before doing anything else. Question: "Which
+  database should we use for local storage?" Options: "SQLite" (Lightweight embedded single-file database),
+  "PostgreSQL" (Full-featured relational database server), "DuckDB" (In-process analytical SQL database). Do not answer
+  it yourself.
+
+? Which database should we use for local storage?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/1: Which database should we use for local storage?
+
+> 1. SQLite (Lightweight embedded single-file database)
+  2. PostgreSQL (Full-featured relational database server)
+  3. DuckDB (In-process analytical SQL database)
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Select · esc Skip
+esc to cancel                                                  auto · Gemini Carbon · low · ⚑ 1 needs you · alt+[ agents

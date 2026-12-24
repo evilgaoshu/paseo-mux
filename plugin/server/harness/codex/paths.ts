@@ -388,6 +388,13 @@ interface CodexPidCandidate {
   lockPath: string | null;
 }
 
+/** When a Codex session was created: its id is a UUIDv7, whose first 48 bits are Unix milliseconds. `null` for any other ref. */
+export function codexSessionCreatedAtMs(ref: { readonly kind: string; readonly value: string }): number | null {
+  const id = ref.kind === "id" ? ref.value : extractCodexSessionIdFromRolloutFilename(ref.value.split(/[\\/]/).at(-1) ?? "");
+  const match = id?.match(/^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  return match ? Number.parseInt(`${match[1]}${match[2]}`, 16) : null;
+}
+
 /**
  * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
  * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`

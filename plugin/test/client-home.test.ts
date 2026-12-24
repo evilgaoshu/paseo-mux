@@ -223,6 +223,61 @@ describe("launchMuxAgent & availableLaunchAgents", () => {
       await paseo.dispose();
     }
   });
+
+  it("forwards explicit model, thinkingOptionId, and modeId (including slash-qualified Pi model IDs) to workspace.agents.create", async () => {
+    const createAgent = vi.fn(async () => ({ id: "chat-launched-3" }));
+    const openProject = vi.fn(async (cwd: string) => ({ workspace: { id: "ws-launch", workspaceDirectory: cwd } }));
+    const paseo = fakePaseo({ openProject, createAgent });
+    try {
+      await launchMuxAgent(paseo, "/repo", "mux-agy", {
+        title: "repo",
+        workspaceId: "hc:ws:1",
+        model: "gemini-4-neon",
+        thinkingOptionId: "high",
+        modeId: "auto",
+      });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        workspaceId: "ws-launch",
+        config: expect.objectContaining({
+          provider: "mux-agy",
+          model: "gemini-4-neon",
+          thinkingOptionId: "high",
+          modeId: "auto",
+          providerOptions: { muxWorkspaceId: "hc:ws:1" },
+        }),
+      }));
+
+      // Slash-qualified Pi model IDs keep everything after the first `/` as the model ID.
+      await launchMuxAgent(paseo, "/repo", "mux-pi", {
+        model: "anthropic/claude-sonnet-4-6",
+        thinkingOptionId: "medium",
+      });
+      expect(createAgent).toHaveBeenLastCalledWith(expect.objectContaining({
+        config: expect.objectContaining({
+          provider: "mux-pi",
+          model: "anthropic/claude-sonnet-4-6",
+          thinkingOptionId: "medium",
+        }),
+      }));
+      const piCall = (createAgent.mock.calls as unknown[][]).at(-1)?.[0] as { config?: { modeId?: unknown } } | undefined;
+      expect(piCall?.config?.modeId).toBeUndefined();
+
+      // Blank values fall back to native-default and omit thinkingOptionId/modeId.
+      await launchMuxAgent(paseo, "/repo", "mux-claude", {
+        model: "   ",
+        thinkingOptionId: "  ",
+        modeId: "",
+      });
+      const blankCall = (createAgent.mock.calls as unknown[][]).at(-1)?.[0] as {
+        config?: { model?: unknown; thinkingOptionId?: unknown; modeId?: unknown };
+      } | undefined;
+      expect(blankCall?.config?.model).toBe("native-default");
+      expect(blankCall?.config?.thinkingOptionId).toBeUndefined();
+      expect(blankCall?.config?.modeId).toBeUndefined();
+    } finally {
+      await paseo.dispose();
+    }
+  });
 });
 
 describe("bindMuxChat", () => {

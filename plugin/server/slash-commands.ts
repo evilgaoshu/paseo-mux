@@ -5,6 +5,7 @@ import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "./backend/protocol.js";
 import { sameRef, sessionRefOf } from "./binding.js";
 import { observeBackgroundShells } from "./background-shells.js";
+import { tryArmDeferredLazyReset } from "./deferred-session-rebind.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type {
   InputTarget,
@@ -754,6 +755,9 @@ export async function deliverSessionSlashCommand(params: {
     }
 
     progress.deliveryStarted = true;
+    const previousSwitch = state.pendingSessionSwitch ?? null;
+    state.pendingSessionSwitch = null;
+    const submittedAtMs = session.now();
     const resetTarget = { ...target, ref: null };
     const outcome =
       matchesResetCmd && session.adapter.submitInProcessReset
@@ -772,6 +776,8 @@ export async function deliverSessionSlashCommand(params: {
     // Only `rejected` and `written_not_submitted` return immediately; `uncertain` may still have
     // submitted the command, so poll for a confirmed session switch before reporting uncertainty.
     if (outcome.type !== "accepted" && outcome.type !== "uncertain") {
+      // Nothing was written, so an earlier `/clear` still waiting for its new session keeps waiting.
+      if (outcome.type === "rejected") state.pendingSessionSwitch = previousSwitch;
       applyTerminalOverlayFromRejection(session, outcome);
       settleNonAcceptedDelivery(outcome, fail);
       return;
@@ -842,6 +848,24 @@ export async function deliverSessionSlashCommand(params: {
     }
     if (outcome.type === "uncertain") {
       settleNonAcceptedDelivery(outcome, fail);
+      return;
+    }
+    const deferredArm = await tryArmDeferredLazyReset({
+      session,
+      generation,
+      rawText,
+      submittedAtMs,
+      oldRef,
+      occupantPid,
+      verifySameOccupantPid,
+    });
+    if (deferredArm === "interrupted") {
+      failInterrupted();
+      return;
+    }
+    if (deferredArm === "armed") {
+      emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
+      emitLocalCommandRow(session, commandLabel);
       return;
     }
     emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });

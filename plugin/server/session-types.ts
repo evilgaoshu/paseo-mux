@@ -27,6 +27,7 @@ import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { SubmittedPrompt } from "./submitted-prompt.js";
 import type { StaleWorkingGuard } from "./busy-verdict.js";
+import type { PendingSessionSwitch } from "./deferred-session-rebind.js";
 import type { SubsessionRegistry } from "./subsession-registry.js";
 
 export interface SessionDeps {
@@ -216,6 +217,8 @@ export interface SessionState {
   backgroundShellCount: number | null;
   /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
   switchingSession?: boolean;
+  /** Single-shot deferred rebind armed after an accepted lazy-reset slash command whose ref only switches on the next turn. */
+  pendingSessionSwitch?: PendingSessionSwitch | null;
   /** True while a TUI slash runtime configure command is executing and polling for confirmation (defers reconcile). */
   configuring?: boolean;
   tracker: TurnTracker;

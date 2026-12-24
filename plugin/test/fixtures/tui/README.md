@@ -115,6 +115,20 @@ Captured with `node scripts/capture-tui-fixtures.mjs --include-prompts --agents 
 
 `agy/approval-command` was captured with `--include-prompts --agents agy --scenarios approval-command` on `darwin` using `tmux 3.8a`: Antigravity ran with `--model gemini-4-carbon-low --mode accept-edits --settings '{"trustedWorkspaces":["<CWD>"]}'` (session-only workspace trust; host `~/.gemini/antigravity-cli/settings.json` verified byte-identical before and after), and the approval was dismissed with `Esc`, so the command never ran.
 
+### Captured Antigravity Interactive Question Screens (`--include-prompts`, tmux `3.8a`)
+
+Captured on `darwin` against `agy 1.6.4` (`--model gemini-4-carbon-low --settings '{"trustedWorkspaces":["<CWD>"]}'`; host `settings.json` verified untouched; dismissed with `Esc`; scenarios sharing a `sessionGroup` reuse one prompt):
+
+| Scenario | Geom | Screen Summary (`expectedStatus: blocked`, `expectedDialog: false`) |
+| --- | --- | --- |
+| `question-single-select` | `120x40` | `Question 1/1: Which database should we use for local storage?` — `> 1. SQLite (…)`, `2. PostgreSQL (…)`, `3. DuckDB (…)`, `4. Write-in...`; `↑/↓ Navigate · enter Select · esc Skip` |
+| `question-single-select-yes` | `120x40` | `Question 1/1: Do you want to enable verbose logging?` — `> 1. Yes, enable verbose logging — …`, `2. No, …`, `3. Only for errors — …`, `4. Write-in...` (approval-misclassification regression) |
+| `question-write-in-cursor` | `120x40` | Reuses single-select with cursor on `> 4. Write-in...`; footer switches to `enter Write-in` |
+| `question-narrow` | `60x24` | Reuses single-select resized to `60x24`; wrapped `Question 1/1:` header and compact `⚑ 1 needs you` status row |
+| `question-multi-select` | `120x40` | `Question 1/1: Which features should we enable?` — `> 1. [ ] Logging — …` … `4. Write-in...`; `↑/↓ Navigate · space Toggle · enter Submit · esc Skip` |
+| `question-multi-select-ticked` | `120x40` | Reuses multi-select after `Space` ticks option 1 (`> 1. [x] Logging — …`) |
+| `question-multi-question` | `120x40` | 2-question batch (`Question 1/2:`); footer `↑/↓ Navigate · → Next · enter Select · esc Skip` |
+
 ### Captured Tool-Approval Navigation Sequences (`--include-prompts`, tmux `3.8a`)
 
 | Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
@@ -141,6 +155,7 @@ Captured on `darwin` at `120x40` across both isolated `tmux` (`capture-pane -e -
 
 - **Pi tool approval / inline `[y/n]` prompt:** Verified empirically on `@earendil-works/pi-coding-agent` `1.10.0` (`docs/security.md`, `docs/extensions.md`, `examples/extensions/permission-gate.ts`): vanilla Pi has **no built-in terminal tool approval or inline `[y/n]` prompt** (*"it does not ask for approval before every tool call"*). Its only built-in terminal confirmation dialog is the startup `Trust project folder?` prompt (covered by `pi/trust-prompt`, `pi/trust-prompt-allow`, and `pi/trust-prompt-deny`). Tool confirmations only exist via third-party/user extensions (`ctx.ui.select` / `ctx.ui.confirm`).
 - **Codex session-scoped approval option:** Verified empirically on `codex-cli 0.178.0` under default `--ask-for-approval on-request --sandbox read-only`: even for compound `&&` and `sh -c` shell redirection commands, Codex synthesizes a persistent prefix-rule option (`2. Yes, and don't ask again for commands that start with … (p)`) rather than a session-scoped option. Codex's session-scoped permission/network approval strings sit behind disabled-by-default `under development` / `experimental` feature flags (`request_permissions_tool`, `exec_permission_approvals`, `network_proxy`). Real session-scoped TUI approval options are covered by `claude/approval-write` + `claude/approval-write-nav-deny`, `agy/approval-command` + `agy/approval-command-nav-deny`, and `pi/trust-prompt`.
+- **Antigravity (`agy`) `ctrl+r Review` question page:** Verified on `agy 1.6.4`: multi-question dialogs (`Question 1/2:` → `Question 2/2:`) have no question-answer review tab (`2/2` shows `← Back · enter Submit All · esc Skip`); `ctrl+r` opens the **Artifact Review** panel (`Artifacts` / `No artifacts` / `esc Dismiss`), not a question review screen.
 
 To capture opt-in interactive LLM-backed approval screens and navigation sequences locally when you have valid auth and explicitly want to spend tokens:
 
@@ -166,56 +181,22 @@ npm run test -- test/tui-fixtures.test.ts test/tui-approvals.test.ts
 
 ## Real-CLI Canary (`npm run test:e2e:real-cli`)
 
-To verify end-to-end compatibility against real locally installed CLIs (`claude`, `codex`, `pi`, `agy`) through an isolated `paseo daemon` + real `tmux` server — **with zero LLM token consumption** — run:
-
-```bash
-cd plugin
-npm run test:e2e:real-cli
-```
-
-- **Not in per-PR CI**: this is a local / scheduled canary gate; per-PR Linux CI runs the recorded fixture & PTY replay tests (`npm test` + `npm run test:tmux-smoke`) without requiring upstream agent CLIs.
-- **Prerequisites**: `paseo` (`@getpaseo/cli`), `tmux`, and any subset of `claude`, `codex`, `pi`, `agy` on `PATH` (each per-CLI test skips cleanly if its binary is absent; set `PASEO_MUX_E2E_REQUIRED=1` to fail instead of skipping when `paseo` or `tmux` is missing).
-- **Strict isolation & zero LLM tokens**: everything runs inside one temporary `/tmp/pmx-canary-*` root (`PASEO_HOME`, `HOME`, `XDG_*`, `TMUX_TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, stubbed `rex`, placeholder API keys). Host `~/.paseo`, the user's tmux server, and host CLI configs (including `~/.gemini/antigravity-cli/settings.json`) are never mutated; teardown kills the daemon process group + sandbox tmux server and removes `/tmp/pmx-canary-*`.
-- **What it verifies**:
-  1. **Claude Code** workspace-trust approval in a brand-new untrusted folder: detects the trust prompt, sends Allow through Paseo's permission API (`Down` → verified cursor → `Enter`), and asserts Claude reaches input-ready `idle` within **5 seconds** with zero duplicate permission cards.
-  2. **Codex** cold-start process identification, catalog discovery, and zero-token interrupt (`cancelAgent`).
-  3. **Pi** isolated companion installation (`mux.companion`), live Unix-socket companion handshake (`inputMode: "companion"`, `inputReady: true`), and zero-token interrupt.
-  4. **Antigravity (`agy`)** isolated cold-start process identification (`Select login method` in isolated `HOME`, asserting host `~/.gemini/antigravity-cli/settings.json` stays untouched).
-  5. **Drift check**: runs `capture-tui-fixtures.mjs --diff` against checked-in fixtures (must exit `0`) and against a perturbed fixture copy (must exit `1` with unified diff).
-- **Drift troubleshooting**: if `capture-tui-fixtures.mjs --diff` exits non-zero, inspect the printed unified diff to check whether an upstream CLI changed its prompt wording, cursor glyph, or layout; update parser logic in `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`) if needed, then refresh fixtures from the repo root with `node scripts/capture-tui-fixtures.mjs --scenarios <name>` and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli` from `plugin/`.
+Verifies real local CLIs (`claude`, `codex`, `pi`, `agy`) through an isolated `paseo daemon` + `tmux` server with zero LLM token consumption (`cd plugin && npm run test:e2e:real-cli`). Not in per-PR CI; skips missing CLIs unless `PASEO_MUX_E2E_REQUIRED=1`. Everything runs under `/tmp/pmx-canary-*` with isolated config/home/tmux dirs and placeholder keys, leaving host `~/.paseo`, tmux, and CLI configs untouched. Covers: (1) Claude workspace-trust Allow (`Down` → `Enter` → idle <=5s); (2) Codex cold-start + cancel; (3) Pi companion install/handshake + cancel; (4) `agy` cold-start (`Select login method`) with host `settings.json` untouched; (5) `capture-tui-fixtures.mjs --diff` pass and perturbed-copy failure. On drift, update `plugin/server/harness/{tui-approvals,approval-options,prompt-guards}.ts` (or `plugin/server/tmux/detect.ts`), refresh with `node scripts/capture-tui-fixtures.mjs --scenarios <name>`, and re-run `npm test && npm run test:tmux-smoke && npm run test:e2e:real-cli`.
 
 ## Real-CLI Slash Delivery on `herdr-core` (`npm run test:e2e:real-cli-slash`)
 
-An opt-in end-to-end suite (`plugin/test/real-cli-slash-herdr-core.integration.ts`) exercises slash-command, composer-guard, draft, and terminal-panel delivery across real `claude`, `codex`, `agy`, and `pi` CLIs hosted inside an isolated `herdr-core` server and isolated `paseo daemon`.
+Opt-in (`PASEO_MUX_REAL_CLI_PROMPTS=1`, spends LLM tokens; not in per-PR CI) suite (`plugin/test/real-cli-slash-herdr-core.integration.ts`) exercising slash-command, composer-guard, draft, and terminal-panel delivery across real `claude`, `codex`, `agy`, and `pi` CLIs under isolated `/tmp/pmx-slash-*` `herdr-core` + `paseo daemon`.
 
-- **Opt-in & spends LLM tokens**: gated behind `PASEO_MUX_REAL_CLI_PROMPTS=1` (skips cleanly when unset) because it sends real one-line prompts using the cheapest verified model per agent. Intentionally **not** wired into per-PR CI and **not** run by `npm test`.
-- **Run locally**:
-
-```bash
-cd plugin
-PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-slash
-```
-
-- **Isolation**: runs under a short `/tmp/pmx-slash-*` root with an isolated `herdr-core` server (`HC_SOCKET`), isolated `paseo daemon`, stubbed `rex`, and isolated CLI config directories seeded with host auth (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`; `agy` uses host profile with session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` and verifies host `~/.gemini/antigravity-cli/settings.json` stays untouched). Teardown kills every started server even on failure.
 - **Deliberate host writes/restores**:
   - **`~/.codex/auth.json`**: Codex rotates its OAuth refresh token whenever it refreshes an expired access token. If Codex refreshes `auth.json` inside the isolated `CODEX_HOME` during a run, teardown atomically writes the refreshed file back to host `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) — **only** if the host file is still unchanged since it was copied — so the host login stays valid.
   - **`~/.gemini/antigravity-cli/settings.json` during `agy` `C4` (`/model`)**: `agy` requires host `HOME` for auth and persists `"model"` to host `settings.json` when `/model <arg>` runs. `C4` snapshots host `settings.json` before `/model`, asserts that at most `"model"` changed (`trustedWorkspaces` and all other keys identical), and restores the exact original bytes and timestamps in `finally`. `C6` (`/status`) and teardown verify the host file is strictly untouched (size, SHA-256, and mtime within 1 ms `utimesSync` rounding). No other host file is modified.
 
 ## Nightly Real-CLI TUI Drift Check (CI)
 
-`.github/workflows/ci-nightly-compat.yml` runs an independent, non-blocking `real-cli` job (`ubuntu-latest`, `permissions: contents: read`, zero secrets, zero LLM calls) that installs the latest `claude`, `codex`, `pi`, and `agy` CLIs and evaluates fresh captures with `scripts/nightly-real-cli-check.mjs`:
-
-- **What is tested nightly**:
-  - `test:e2e:real-cli` canary checks (`PASEO_MUX_REAL_CLI_SKIP_TEXT_DIFF=1`, `PASEO_MUX_E2E_REQUIRED=1`) against an isolated `paseo` daemon and isolated `tmux` server.
-  - Safe-mode, self-contained (`--isolated-only`) static fixtures, interactive sequences, and ANSI prompt-guard screens for `claude`, `codex`, `pi`, and pre-login `agy` (`login-prompt`), evaluated directly by the plugin's real parsers (`detectTmuxScreenStatus`, `parseDialog`, `createTuiApprovalSupport`, `parseInputBox`, `verifyPastedInput`).
-  - Redacted fresh screens are uploaded as the `real-cli-captured-screens` workflow artifact (`retention-days: 14`), and results reconcile into the same single rolling tracking issue managed by `.github/scripts/nightly-compat-issue.mjs`.
-- **What is NOT tested nightly**:
-  - `agy` workspace-trust and ANSI composer scenarios that require a real logged-in Antigravity profile.
-  - Mid-turn `working` screens and live tool-approval dialogs (`--include-prompts`), which require real model turns and API credentials.
-- **How results are classified**:
-  - `PASS`: canary passed and every plugin parser check recognized the freshly captured screens — even if upstream wording or layout changed (`Text Diffs` are reported as informational only and never fail the check).
-  - `FAIL`: a canary assertion failed or a plugin parser could not recognize a captured screen / approval transition (UI compatibility regression).
-  - `UNTESTED`: a CLI failed to install, was missing, failed to launch/capture, or `real-cli-report.json` was missing. `UNTESTED` fails closed (opens/updates the tracking issue) so silent coverage loss is visible, and is explicitly labeled as **not tested — not UI drift**.
+`.github/workflows/ci-nightly-compat.yml` runs a non-blocking `real-cli` job (`ubuntu-latest`, zero secrets/tokens) via `scripts/nightly-real-cli-check.mjs`:
+- **Tested**: `test:e2e:real-cli` (`PASEO_MUX_REAL_CLI_SKIP_TEXT_DIFF=1`, `PASEO_MUX_E2E_REQUIRED=1`) and `--isolated-only` safe captures for `claude`, `codex`, `pi`, and pre-login `agy` (`login-prompt`), evaluated with real parsers; redacted screens upload as `real-cli-captured-screens` (14d) and update the rolling tracking issue.
+- **Not tested**: logged-in `agy` trust/composer captures and `--include-prompts` live working/approval screens.
+- **Outcomes**: `PASS` (canary + parsers pass; text diffs are informational), `FAIL` (canary or parser regression), `UNTESTED` (install/launch/report failure; fails closed as not tested, not UI drift).
 - **Handling a nightly failure**:
   1. Download the `real-cli-captured-screens` artifact from the failing workflow run and inspect the failing scenario/canary message in the tracking issue.
   2. Distinguish a real upstream TUI change from an `UNTESTED` install/capture issue.
@@ -223,4 +204,4 @@ PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-slash
 
 ## Privacy & Redaction
 
-`scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home directories (`/home/fixture-user`), OS username, hostname (unless it is just an agent/product name such as `claude`), email addresses, API key/token patterns, and (for prompt captures) every credential string passed to the agent before writing any fixture — evaluating redactions over visible text mapped back onto raw ANSI output so tokens adjacent to or split across escape sequences are scrubbed without corrupting SGR codes. The isolated tmux server starts with `-f /dev/null`, so the user's `tmux.conf` never applies, and the host agent's own `CLAUDE*` / `CODEX_*` environment is not inherited. `plugin/test/tui-fixtures.test.ts` additionally verifies that checked-in fixtures (both raw and ANSI-stripped) contain no personal paths, emails, or secret patterns.
+`scripts/capture-tui-fixtures.mjs` scrubs temp paths (`/tmp/pmx-workspace`), home dirs (`/home/fixture-user`), OS username, hostname (unless an agent/product name), emails, API keys/tokens, and prompt-capture credentials across raw ANSI text without corrupting SGR codes. The isolated tmux server uses `-f /dev/null` and strips host `CLAUDE*`/`CODEX_*` env vars. `plugin/test/tui-fixtures.test.ts` checks both raw and ANSI-stripped fixtures for leaks.
