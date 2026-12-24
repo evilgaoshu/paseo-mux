@@ -1727,4 +1727,129 @@ describe("capture-tui-fixtures script helpers", () => {
     expect(keyDrift.diffText).toContain('-["down"]');
     expect(keyDrift.diffText).toContain('+["up"]');
   });
+
+  it("normalizes Codex's volatile `Worked for Ns • HH:MM` clock/duration without touching unrelated times", () => {
+    const checkedIn = fs.readFileSync(path.join(FIXTURES_DIR, "codex", "slash-status-turn-ended-80x24.screen.txt"), "utf8");
+    const laterRun = checkedIn.replace("Worked for 6s • 15:47", "Worked for 7s • 11:39");
+    const sameClockDiff = diffFixtureScreens(checkedIn, laterRun, { label: "codex/slash-status-turn-ended-80x24.screen.txt" });
+    expect(sameClockDiff.normalizedIdentical).toBe(true);
+    expect(sameClockDiff.changedLines).toBe(0);
+
+    // Non-volatile wording changes on the same line and unrelated HH:MM clocks elsewhere must still trigger drift.
+    expect(normalizeScreenForDiff("  Worked for 6s • 15:47\n")).toBe("  Worked for <DURATION> • <TIME>\n");
+    expect(normalizeScreenForDiff("• Working (2s • esc to interrupt)\n")).toBe("• Working (<DURATION> • esc to interrupt)\n");
+    expect(normalizeScreenForDiff("  5h limit: 100% left (resets 15:14)\n")).toBe("  5h limit: 100% left (resets 15:14)\n");
+    const wordingDrifted = diffFixtureScreens(
+      "  Worked for 6s • 15:47\n",
+      "  Finished in 6s • 15:47\n",
+      { label: "codex/slash-status-turn-ended-80x24.screen.txt" },
+    );
+    expect(wordingDrifted.normalizedIdentical).toBe(false);
+  });
+
+  it("returns null (untested) from mid-turn and turn-ended panel captures when the panel text is not visible", async () => {
+    const specs = buildScenarioSpecs(["claude", "codex"], false);
+    const makeCtx = (opts: { captureScreen: string; promptFound?: boolean; doneScreen?: string }) => ({
+      cwd: "/tmp/pmx-workspace",
+      configDir: "/tmp/pmx-config",
+      sendKeys: async () => undefined,
+      sendText: async () => undefined,
+      pasteText: async () => undefined,
+      sleep: async () => undefined,
+      waitStable: async () => opts.captureScreen,
+      waitFor: async (pattern: RegExp) => {
+        if (pattern.source.includes("for shortcuts")) return "? for shortcuts\n";
+        if (pattern.source.includes("streamed line")) return opts.promptFound === false ? null : "streamed line 4\n";
+        return opts.doneScreen ?? opts.captureScreen;
+      },
+      capture: async () => opts.captureScreen,
+    });
+
+    const midTurnCases = [
+      {
+        agent: "claude",
+        scenario: "slash-config-midturn-a-80x24",
+        validScreen: "  streamed line 10\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Settings  Status\n  ⌕ Search settings…\n",
+      },
+      {
+        agent: "claude",
+        scenario: "slash-config-midturn-b-80x24",
+        validScreen: "  streamed line 17\n▔▔▔▔▔▔▔▔▔▔▔▔\n  Settings  Status\n  ⌕ Search settings…\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-status-midturn-a-80x24",
+        validScreen: "  streamed line 10\n  >_ Session status   v0.179.0\n  ←/→ tabs · esc close\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-status-midturn-b-80x24",
+        validScreen: "  streamed line 17\n  >_ Session status   v0.179.0\n  ←/→ tabs · esc close\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-diff-midturn-a",
+        validScreen: "  streamed line 10  │ Diff       ×\n  esc close · ↑/↓ read\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-diff-midturn-b",
+        validScreen: "  streamed line 17  │ Diff       ×\n  esc close · ↑/↓ read\n",
+      },
+      {
+        agent: "claude",
+        scenario: "slash-popup-midturn-a-80x24",
+        validScreen: "  streamed line 6\n  ❯ /add-dir   Add a working directory\n❯ /\n  ⏸ manual mode on\n",
+      },
+      {
+        agent: "claude",
+        scenario: "slash-popup-midturn-b-80x24",
+        validScreen: "  streamed line 12\n  ❯ /add-dir   Add a working directory\n❯ /\n  ⏸ manual mode on\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-popup-midturn-a-80x24",
+        validScreen: "  streamed line 4\n› /model   choose model\n› /\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-popup-midturn-b-80x24",
+        validScreen: "  streamed line 10\n› /model   choose model\n› /\n",
+      },
+    ] as const;
+
+    const streamingWithoutPanel = "  streamed line 10 of the answer\n  • Working (3s • esc to interrupt)\n";
+    for (const tc of midTurnCases) {
+      const spec = specs.find((s) => s.agent === tc.agent && s.scenario === tc.scenario);
+      expect(spec?.interact, `${tc.agent}/${tc.scenario}`).toBeTypeOf("function");
+      // Panel failed to render in time -> must return null so capture records capture_failed / untested.
+      expect(await spec!.interact!(makeCtx({ captureScreen: streamingWithoutPanel })), `${tc.agent}/${tc.scenario} missing panel`).toBeNull();
+      // Stream never started -> must return null.
+      expect(await spec!.interact!(makeCtx({ captureScreen: tc.validScreen, promptFound: false })), `${tc.agent}/${tc.scenario} no stream`).toBeNull();
+      // Panel visible -> returns the captured screen.
+      expect(await spec!.interact!(makeCtx({ captureScreen: tc.validScreen })), `${tc.agent}/${tc.scenario} rendered`).toBe(tc.validScreen);
+    }
+
+    const turnEndedCases = [
+      {
+        agent: "claude",
+        scenario: "slash-config-turn-ended-80x24",
+        doneNoPanel: "✻ Worked for 6s · done 3:45 PM\n❯ \n? for shortcuts\n",
+        doneWithPanel: "✻ Worked for 6s · done 3:45 PM\n▔▔▔▔▔▔▔▔▔▔▔▔\n  ⌕ Search settings…\n",
+      },
+      {
+        agent: "codex",
+        scenario: "slash-status-turn-ended-80x24",
+        doneNoPanel: "  Worked for 6s • 15:47\n› \n? for shortcuts\n",
+        doneWithPanel: "  Worked for 6s • 15:47\n  >_ Session status   v0.179.0\n  ←/→ tabs · esc close\n",
+      },
+    ] as const;
+
+    for (const tc of turnEndedCases) {
+      const spec = specs.find((s) => s.agent === tc.agent && s.scenario === tc.scenario);
+      expect(spec?.interact, `${tc.agent}/${tc.scenario}`).toBeTypeOf("function");
+      expect(await spec!.interact!(makeCtx({ captureScreen: tc.doneNoPanel, doneScreen: tc.doneNoPanel })), `${tc.agent}/${tc.scenario} missing panel`).toBeNull();
+      expect(await spec!.interact!(makeCtx({ captureScreen: tc.doneWithPanel, doneScreen: tc.doneWithPanel })), `${tc.agent}/${tc.scenario} rendered`).toBe(tc.doneWithPanel);
+    }
+  });
 });

@@ -1,0 +1,23 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     /tmp/pmx-workspace
+
+
+
+
+
+
+
+
+
+  >_ Session status                                                   v0.179.0
+
+   Overview   Configuration   Session
+
+  Model:               gpt-fixture (reasoning none, summaries auto)
+  Token usage:         0 total  (0 input + 0 output)
+  Limits:              data not available yet
+
+
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close

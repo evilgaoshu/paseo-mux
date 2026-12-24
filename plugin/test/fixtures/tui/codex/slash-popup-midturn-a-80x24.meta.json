@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-popup-midturn-a-80x24",
+  "description": "Codex `/` autocomplete popup over a streaming reply (hides esc to interrupt) (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.179.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-23T03:50:46.498Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "3fd5a3c6b1bb1c62fd346cf9f415e665af9e35504011daaf71e2d936d7867b5a"
+}

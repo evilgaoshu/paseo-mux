@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "slash-status-idle-overview-80x24",
+  "description": "Codex idle /status panel on the Overview tab (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.179.0",
+  "tmuxVersion": "tmux 3.8a",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-23T03:50:20.972Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "6509427478d139496119af15d2d68e4e7bd29d2b3d42ec1bd5b7bc03a22f64d4"
+}

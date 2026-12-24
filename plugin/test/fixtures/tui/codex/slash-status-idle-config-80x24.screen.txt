@@ -1,0 +1,23 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     /tmp/pmx-workspace
+
+
+
+
+
+
+
+
+
+  >_ Session status                                                   v0.179.0
+
+   Overview   Configuration   Session
+
+  Model:               gpt-fixture (reasoning none, summaries auto)
+  Model provider:      fixture
+  Directory:           /tmp/pmx-workspace
+  Permissions:         Workspace (Ask for approval)
+  Agents.md:           <none>
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close
