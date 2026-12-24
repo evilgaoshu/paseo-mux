@@ -220,6 +220,14 @@ describe("tmux mid-turn slash popups and Codex /status tab switches (#565)", () 
     });
   });
 
+  it("does not hold an idle Codex or agy pane as working for spinner text quoted above the bottom 12 lines", () => {
+    const filler = Array.from({ length: 15 }, (_, i) => `  reply line ${i + 1}`);
+    const codex = ["• Working (5s • esc to interrupt)", ...filler, "› "].join("\n");
+    const agy = ["⡿ Generating...", ...filler, "> "].join("\n");
+    expect(classifyTmuxScreenStatus("codex", codex).status).toBe("idle");
+    expect(classifyTmuxScreenStatus("agy", agy).status).toBe("idle");
+  });
+
   it("keeps an idle Codex /status pane idle across tab switches via positive recognition while failing closed otherwise", async () => {
     const idleTabs = await replay("codex", [
       "codex/panel-composer-80x24",

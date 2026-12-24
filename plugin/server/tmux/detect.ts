@@ -253,19 +253,21 @@ export function classifyTmuxScreenStatus(
   ) {
     return { status: "working", rule: "esc_cancel_footer" };
   }
-  if ((kind === "agy" ? bottom20Lines : bottom12Lines).some((line) => BRAILLE_SPINNER_RE.test(line))) {
+  // An open popup pushes the spinner up. Look further only then: scrollback quoting a spinner must not hold an idle pane.
+  const hasPopup = hasOpenCompletionPopup(kind, clean);
+  const spinnerLines = hasPopup || isAgyComposerEscHint ? bottom20Lines : bottom12Lines;
+  if (spinnerLines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (kind === "pi" && hasPiWorkingBorder(bottom20Lines)) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (
-    (kind === "codex" && bottom20Lines.some((line) => CODEX_WORKING_RE.test(line))) ||
+    (kind === "codex" && spinnerLines.some((line) => CODEX_WORKING_RE.test(line))) ||
     (kind === "claude" && bottom20Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
   ) {
     return { status: "working", rule: "working_indicator" };
   }
-  const hasPopup = hasOpenCompletionPopup(kind, clean);
   const panelChange = options.changedSinceLastSample ? (options.panelChange ?? "inside") : "inside";
   if (isModelPicker && panelChange !== "outside") {
     // Keep interactive `/model` / reasoning-effort pickers `idle_default` even across arrow-key redraws
