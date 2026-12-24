@@ -202,6 +202,18 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(api.userTexts().filter((text) => text === "after the gap")).toHaveLength(1);
     }, 90_000);
 
+    // A back-to-back no-op `/compact` finishes locally in ~5 ms without working spinner; chat must still settle idle (#593).
+    it("back-to-back /compact settles idle and accepts the next message", async () => {
+      await sandbox.client.sendMessage(agentId, "/compact", { messageId: "msg-compact-1" });
+      await waitForIdle();
+      await sandbox.client.sendMessage(agentId, "/compact", { messageId: "msg-compact-2" });
+      await waitForIdle();
+
+      await send("after double compact");
+      await waitForReply("reply: after double compact");
+      expect(api.userTexts().filter((text) => text === "after double compact")).toHaveLength(1);
+    }, 90_000);
+
     // herdr-core and Rex pass on Claude's own report, which stays `working` until the last background shell exits.
     it("a background shell is counted, and does not keep the chat running", async () => {
       await send("bg: sleep 300");
