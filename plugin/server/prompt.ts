@@ -657,7 +657,9 @@ export class PromptController {
       const fallbackText = hasAttachments ? formatPromptWithAttachments(rawText, savedImagePaths, uploadedPaths) : rawText;
       let deliveredLabel = fallbackText;
       let pastedImages = 0;
-      const target = { pid: occupant.pid, ref, instanceId: occupant.instanceId,
+      const deferRefExpectation =
+        !isSteer && slash?.effect !== "local" && Boolean(state.pendingSessionSwitch && sameRef(ref, state.pendingSessionSwitch.fromRef));
+      const target = { pid: occupant.pid, ref: deferRefExpectation ? null : ref, instanceId: occupant.instanceId,
         paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, agentKind: activeAgent.agent ?? null,
         pane: { paneId: activeAgent.pane_id, terminalId: activeAgent.terminal_id, process: processInfo } };
       const ctx: PromptDeliveryContext = {

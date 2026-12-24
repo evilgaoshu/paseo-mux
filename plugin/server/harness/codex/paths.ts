@@ -496,10 +496,14 @@ export async function readCodexPidSessionId(
       mtime = await lstat(candidate.lockPath).then((s) => s.mtimeMs).catch(() => 0);
     }
 
+    // After `/clear` or `/new`, Codex keeps prior rollout/lock FDs open while immediately creating
+    // a new `thread-writer-locks/<new-id>.lock` (deferring the new rollout JSONL until the next turn).
+    // Rank primarily by effective mtime (rollout mtime when present, else lock mtime) and break exact
+    // ties in favor of a rollout-backed candidate.
     if (
       bestId === null ||
-      (hasRollout && !bestHasRollout) ||
-      (hasRollout === bestHasRollout && mtime > bestMtime)
+      mtime > bestMtime ||
+      (mtime === bestMtime && hasRollout && !bestHasRollout)
     ) {
       bestId = id;
       bestHasRollout = hasRollout;

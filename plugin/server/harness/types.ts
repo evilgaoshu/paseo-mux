@@ -637,12 +637,10 @@ export interface HarnessAdapter {
   readonly launch?: LaunchSpec;
   /** Optional: permission modes exposed in the provider catalog and selectable on launch. */
   readonly permissionModes?: PermissionModesSpec;
-  /**
-   * Optional: native TUI slash command (`/clear` or `/new`) that resets the conversation to a fresh
-   * session inside the running process without restarting it. Used on Paseo `/clear` / `/new` when
-   * the active session reference can be verified to switch in place; falls back to in-pane restart.
-   */
+  /** Optional: native TUI slash command (`/clear` or `/new`) that resets the conversation in-process; falls back to restart. */
   readonly inProcessResetCommand?: "/clear" | "/new";
+  /** Optional: bare `"session"` slash commands whose new lazy ref may only appear on the next turn (arming a one-shot deferred rebind). */
+  readonly lazySessionResetCommands?: readonly string[];
   /**
    * Optional pre-reset terminal draft/dialog check run before in-place reset or in-pane `SIGTERM`
    * relaunch so unsent terminal text is never destroyed. Defaults to `checkPromptInput` when absent.

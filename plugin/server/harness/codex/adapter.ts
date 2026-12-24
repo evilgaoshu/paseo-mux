@@ -162,6 +162,7 @@ export const codexAdapter: CodexAdapter = {
   readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
   getCatalogCacheKey: (options) => codexCatalogCacheKey(options),
   inProcessResetCommand: "/new",
+  lazySessionResetCommands: ["/clear"],
   confirmInProcessReset: confirmCodexNewConversation,
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
