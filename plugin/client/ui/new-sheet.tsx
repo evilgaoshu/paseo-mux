@@ -238,20 +238,12 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     mutationKey: NEW_SHEET_CREATE_MUTATION_KEY,
     mutationFn: async (): Promise<NewAgentResult> => {
       const title = name.trim() || undefined;
-      const launchModel = launchConfig.resolved.activeModel?.id;
-      const launchThinking = launchConfig.resolved.activeThinkingId ?? undefined;
-      const launchMode = launchConfig.resolved.activeMode?.id;
-      const launchSelection = {
-        ...(launchModel ? { model: launchModel } : {}),
-        ...(launchThinking ? { thinkingOptionId: launchThinking } : {}),
-        ...(launchMode ? { modeId: launchMode } : {}),
-      };
       if (workspace && usesSelectedWorkspace) {
         if (agent) {
           return launchMuxAgent(paseo, workspace.cwd!, agent.provider, {
             title: title ?? workspaceText(workspace),
             workspaceId: workspace.id,
-            ...launchSelection,
+            ...launchConfig.picks,
           });
         }
         return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
@@ -263,7 +255,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           resolve: resolveHome,
           ...(title ? { title } : {}),
           ...(targetBackend ? { backend: targetBackend } : {}),
-          ...launchSelection,
+          ...launchConfig.picks,
         });
       }
       return createMuxTerminal(paseo, targetCwd, async (cwd) => {
@@ -523,22 +515,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
       </SheetSection>
 
       {agent && !agentBlocked ? (
-        <LaunchConfigSections
-          catalogState={launchConfig.catalogState}
-          resolved={launchConfig.resolved}
-          modelPickerOpen={launchConfig.modelPickerOpen}
-          modelFilter={launchConfig.modelFilter}
-          modelFilterFocused={launchConfig.modelFilterFocused}
-          starting={starting}
-          onToggleModelPicker={launchConfig.toggleModelPicker}
-          onChangeModelFilter={launchConfig.setModelFilter}
-          onModelFilterFocusChange={launchConfig.setModelFilterFocused}
-          onSelectModel={launchConfig.selectModel}
-          onSelectThinking={launchConfig.selectThinking}
-          onSelectMode={launchConfig.selectMode}
-          theme={theme}
-          styles={styles}
-        />
+        <LaunchConfigSections config={launchConfig} starting={starting} theme={theme} styles={styles} />
       ) : null}
 
       {showBackendSelector ? (

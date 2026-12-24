@@ -222,11 +222,11 @@ export async function launchMuxAgent(
     workspaceId?: string;
     /** Target backend for launching in a new folder (`"auto"` overrides `defaultLaunchBackend` with automatic priority). */
     backend?: LaunchBackendWire;
-    /** Provider model ID to launch with (defaults to `native-default` when omitted). */
+    /** Model the user picked; omitted means `native-default`, the agent's own configuration. */
     model?: string;
-    /** Optional thinking/effort level ID for the selected model. */
+    /** Thinking level the user picked; omitted means none is sent. */
     thinkingOptionId?: string;
-    /** Optional permission mode ID for the launched session. */
+    /** Permission mode the user picked; omitted means none is sent, so the agent's configured mode applies. */
     modeId?: string;
   } = {},
 ): Promise<NewAgentResult> {

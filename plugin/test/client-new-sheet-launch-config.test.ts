@@ -1,12 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LaunchAgentOption } from "../client/helpers.js";
-import {
-  loadLaunchCatalog,
-  matchesModelFilter,
-  resolveLaunchSelection,
-  type LaunchCatalog,
-  type LaunchModelOption,
-} from "../client/launch-config.js";
+import { loadLaunchCatalog, matchesModelFilter, pickModel, resolveLaunchPicks, selectableModels } from "../client/launch-config.js";
 
 interface EffectSlot {
   deps: readonly unknown[] | undefined;
@@ -349,277 +343,222 @@ beforeEach(() => {
     }
     return { models: [] };
   });
-  mockListModes = vi.fn(async () => ({ modes: [] }));
-  mockSnapshot = vi.fn(async () => ({
-    entries: [
-      { provider: "mux-agy", status: "ready", models: agyModelsPayload, modes: agyModesPayload, defaultModeId: "auto" },
-      { provider: "mux-pi", status: "ready", modes: [], defaultModeId: null },
-    ],
-  }));
+  mockListModes = vi.fn(async (provider: string) => ({ modes: provider === "mux-agy" ? agyModesPayload : [] }));
+  mockSnapshot = vi.fn(async () => ({ entries: [] }));
 });
+
+type Rendered = Awaited<ReturnType<typeof renderSheet>>;
+
+const chip = (sheet: Rendered, label: string) =>
+  collectElements(sheet.tree, (el) => el.type === Chip && el.props?.label === label);
+const pressable = (sheet: Rendered, label: string) =>
+  collectElements(sheet.tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === label);
+const sectionLabels = (sheet: Rendered) =>
+  collectElements(sheet.tree, (el) => el.type === SheetSection).map((el) => el.props?.label);
+const texts = (sheet: Rendered) =>
+  collectElements(sheet.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
+
+/** Press the only element found and render again, letting a started catalog load finish. */
+async function press(inst: HookInstance, found: ElementNode[]): Promise<Rendered> {
+  expect(found).toHaveLength(1);
+  (found[0]!.props!.onPress as () => void)();
+  await renderSheet({ instance: inst });
+  await flushMicrotasks();
+  return renderSheet({ instance: inst });
+}
+
+async function launchedConfig(sheet: Rendered): Promise<Record<string, unknown>> {
+  await sheet.mutationFn();
+  return (mockCreateAgent.mock.calls.at(-1)![0] as { config: Record<string, unknown> }).config;
+}
 
 describe("new-sheet launch config helpers", () => {
-  it("loads models and modes from listModels + snapshot, preferring real models over cold native-default", async () => {
-    const paseo = {
-      providers: {
-        listModels: vi.fn(async () => ({
-          models: [{ id: "native-default", label: "Configured default" }],
-        })),
-        snapshot: vi.fn(async () => ({
-          entries: [
-            {
-              provider: "mux-agy",
-              models: [
-                { id: "hidden-model", label: "Hidden", isSelectable: false },
-                ...agyModelsPayload,
-              ],
-              modes: agyModesPayload,
-              defaultModeId: "auto",
-            },
-          ],
-        })),
-        listModes: vi.fn(),
-      },
+  it("loads only the asked provider and never warms up the others through snapshot", async () => {
+    const providers = {
+      listModels: vi.fn(async () => ({
+        models: [{ id: "native-default", label: "Configured default" }, { id: "hidden", isSelectable: false }, ...agyModelsPayload],
+      })),
+      listModes: vi.fn(async () => ({ modes: agyModesPayload })),
+      snapshot: vi.fn(),
     };
-    const catalog = await loadLaunchCatalog(paseo as never, "mux-agy", "/repo");
-    expect(catalog.models.map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
+    const catalog = await loadLaunchCatalog({ providers } as never, "mux-agy", "/repo");
+    expect(selectableModels(catalog).map((m) => m.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]);
     expect(catalog.modes.map((m) => m.id)).toEqual(["plan", "accept-edits", "auto", "full-access"]);
-    expect(catalog.defaultModeId).toBe("auto");
-    expect(paseo.providers.listModes).not.toHaveBeenCalled();
+    expect(providers.listModels).toHaveBeenCalledExactlyOnceWith("mux-agy", { cwd: "/repo" });
+    expect(providers.listModes).toHaveBeenCalledExactlyOnceWith("mux-agy", { cwd: "/repo" });
+    expect(providers.snapshot).not.toHaveBeenCalled();
   });
 
-  it("falls back to listModes when snapshot has no modes without blindly defaulting to modes[0]", async () => {
-    const paseo = {
-      providers: {
-        listModels: vi.fn(async () => ({ models: agyModelsPayload })),
-        snapshot: vi.fn(async () => ({ entries: [] })),
-        listModes: vi.fn(async () => ({ modes: agyModesPayload })),
-      },
-    };
-    const catalog = await loadLaunchCatalog(paseo as never, "mux-agy");
-    expect(catalog.modes.map((m) => m.id)).toEqual(["plan", "accept-edits", "auto", "full-access"]);
-    expect(catalog.defaultModeId).toBeNull();
-    // Must NOT default to modes[0] ("plan") when defaultModeId is unknown.
-    const resolved = resolveLaunchSelection(catalog);
-    expect(resolved.activeMode).toBeNull();
-    expect(resolveLaunchSelection(catalog, { modeId: "accept-edits" }).activeMode?.id).toBe("accept-edits");
+  it("keeps what loaded when one of the two lists fails, and throws when both fail", async () => {
+    const fail = vi.fn(async () => { throw new Error("daemon busy"); });
+    const models = vi.fn(async () => ({ models: agyModelsPayload }));
+    const partial = await loadLaunchCatalog({ providers: { listModels: models, listModes: fail } } as never, "mux-agy");
+    expect(partial.models).toHaveLength(3);
+    expect(partial.modes).toEqual([]);
+    await expect(loadLaunchCatalog({ providers: { listModels: fail, listModes: fail } } as never, "mux-agy")).rejects.toThrow("daemon busy");
   });
 
-  it("resolves model, thinking, and mode defaults and falls back cleanly when switching models", async () => {
-    const catalog: LaunchCatalog = {
-      models: agyModelsPayload as readonly LaunchModelOption[],
+  it("resolves nothing that was not picked and drops a thinking level the new model does not offer", () => {
+    const catalog = {
+      models: [
+        { id: "native-default", label: "Configured default", thinkingOptions: [{ id: "low", label: "Low" }] },
+        ...agyModelsPayload,
+      ],
       modes: agyModesPayload,
-      defaultModeId: "auto",
     };
+    const untouched = resolveLaunchPicks(catalog, {});
+    expect(untouched).toMatchObject({ model: null, thinking: null, mode: null });
+    // Without a model, only the levels of the agent's own default entry are offered.
+    expect(untouched.thinkingOptions.map((o) => o.id)).toEqual(["low"]);
 
-    const initial = resolveLaunchSelection(catalog);
-    expect(initial.activeModel?.id).toBe("gemini-4-neon");
-    expect(initial.activeThinkingId).toBe("high");
-    expect(initial.activeMode?.id).toBe("auto");
+    expect(pickModel(catalog, { model: "gemini-4-neon", thinkingOptionId: "xhigh", modeId: "plan" }, "claude-opus-5-5"))
+      .toEqual({ model: "claude-opus-5-5", modeId: "plan" });
+    expect(pickModel(catalog, { thinkingOptionId: "low" }, "claude-opus-5-5")).toEqual({ model: "claude-opus-5-5", thinkingOptionId: "low" });
+    expect(pickModel(catalog, { model: "claude-opus-5-5", thinkingOptionId: "medium" }, null)).toEqual({});
 
-    // Switching from xhigh-capable model to claude-opus-5-5 (no xhigh) falls back to its defaultThinkingOptionId ("medium").
-    const switched = resolveLaunchSelection(catalog, { model: "claude-opus-5-5", thinkingOptionId: "xhigh" });
-    expect(switched.activeModel?.id).toBe("claude-opus-5-5");
-    expect(switched.activeThinkingId).toBe("medium");
-
-    // Switching to a non-reasoning model clears thinking.
-    const noThinking = resolveLaunchSelection(catalog, { model: "gemini-pro-orchestrator", thinkingOptionId: "high" });
-    expect(noThinking.thinkingOptions).toEqual([]);
-    expect(noThinking.activeThinkingId).toBeNull();
-
-    expect(matchesModelFilter(catalog.models[1]!, "carbon")).toBe(true);
-    expect(matchesModelFilter(catalog.models[1]!, "configurable")).toBe(true);
-    expect(matchesModelFilter(catalog.models[1]!, "neon")).toBe(false);
+    expect(matchesModelFilter(catalog.models[2]!, "carbon")).toBe(true);
+    expect(matchesModelFilter(catalog.models[2]!, "neon")).toBe(false);
   });
 });
 
-describe("NewSheet model, thinking, and mode pickers", () => {
-  it("loads provider defaults and passes real model, thinkingOptionId, and modeId on launch instead of native-default", async () => {
-    const inst = createHookInstance();
-    const first = await renderSheet({ instance: inst });
-    expect(mockListModels).toHaveBeenCalledWith("mux-agy", { cwd: "/repo/paseo-mux" });
-    const loadingTexts = collectElements(first.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
-    expect(loadingTexts).toContain("Loading models…");
-
-    await flushMicrotasks();
-    const loaded = await renderSheet({ instance: inst });
-
-    // Trigger displays default model, Thinking chips select High, Mode chips select Auto mode (not Plan Mode).
-    const modelTrigger = collectElements(
-      loaded.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Model, Gemini 4 Neon",
-    );
-    expect(modelTrigger).toHaveLength(1);
-    const highChip = collectElements(loaded.tree, (el) => el.type === Chip && el.props?.label === "High")[0]!;
-    expect(highChip.props?.selected).toBe(true);
-    const autoModeChip = collectElements(loaded.tree, (el) => el.type === Chip && el.props?.label === "Auto mode")[0]!;
-    expect(autoModeChip.props?.selected).toBe(true);
-    const planModeChip = collectElements(loaded.tree, (el) => el.type === Chip && el.props?.label === "Plan Mode")[0]!;
-    expect(planModeChip.props?.selected).toBe(false);
-
-    await loaded.mutationFn();
-    expect(mockCreateAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      title: "paseo-mux",
-      config: expect.objectContaining({
-        provider: "mux-agy/gemini-4-neon",
-        thinkingOptionId: "high",
-        modeId: "auto",
-        options: { muxWorkspaceId: "hc:ws:1" },
-      }),
-    }));
-  });
-
-  it("lets the user pick a different model, thinking level, and permission mode and hides Thinking for non-reasoning models", async () => {
+describe("NewSheet agent options", () => {
+  it("loads nothing and sends no model, thinking, or mode when the user picks nothing", async () => {
     const inst = createHookInstance();
     await renderSheet({ instance: inst });
     await flushMicrotasks();
-    const loaded = await renderSheet({ instance: inst });
+    const sheet = await renderSheet({ instance: inst });
+    expect(mockListModels).not.toHaveBeenCalled();
+    expect(mockListModes).not.toHaveBeenCalled();
+    expect(mockSnapshot).not.toHaveBeenCalled();
+    expect(pressable(sheet, "Agent options, Configured default")).toHaveLength(1);
 
-    // Open Model picker, select Claude Opus 5.5 -> Thinking updates to its default (Medium), then pick Low and Accept File Edits.
-    const trigger = collectElements(
-      loaded.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Model, Gemini 4 Neon",
-    )[0]!;
-    (trigger.props!.onPress as () => void)();
-    const expanded = await renderSheet({ instance: inst });
-    const opusRadio = collectElements(
-      expanded.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && el.props?.accessibilityLabel === "Claude Opus 5.5",
-    )[0]!;
-    (opusRadio.props!.onPress as () => void)();
-
-    const afterModel = await renderSheet({ instance: inst });
-    expect(collectElements(afterModel.tree, (el) => el.type === Chip && el.props?.label === "Medium")[0]!.props?.selected).toBe(true);
-    expect(collectElements(afterModel.tree, (el) => el.type === Chip && el.props?.label === "Extra")).toHaveLength(0);
-
-    (collectElements(afterModel.tree, (el) => el.type === Chip && el.props?.label === "Low")[0]!.props!.onPress as () => void)();
-    (collectElements(afterModel.tree, (el) => el.type === Chip && el.props?.label === "Accept File Edits")[0]!.props!.onPress as () => void)();
-    const finalRendered = await renderSheet({ instance: inst });
-    await finalRendered.mutationFn();
-    expect(mockCreateAgent).toHaveBeenLastCalledWith(expect.objectContaining({
-      config: expect.objectContaining({
-        provider: "mux-agy/claude-opus-5-5",
-        thinkingOptionId: "low",
-        modeId: "accept-edits",
-      }),
-    }));
-
-    // Switching to a non-reasoning model hides the Thinking section and omits thinkingOptionId.
-    const opusTrigger = collectElements(
-      finalRendered.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Model, Claude Opus 5.5",
-    )[0]!;
-    (opusTrigger.props!.onPress as () => void)();
-    const expandedAgain = await renderSheet({ instance: inst });
-    const orchRadio = collectElements(
-      expandedAgain.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel).startsWith("Orchestrator (Carbon)"),
-    )[0]!;
-    (orchRadio.props!.onPress as () => void)();
-    const noThinkingSheet = await renderSheet({ instance: inst });
-    const sections = collectElements(noThinkingSheet.tree, (el) => el.type === SheetSection).map((el) => el.props?.label);
-    expect(sections).not.toContain("Thinking");
-    await noThinkingSheet.mutationFn();
-    const lastCall = mockCreateAgent.mock.calls.at(-1)?.[0] as { config?: Record<string, unknown> };
-    expect(lastCall?.config?.provider).toBe("mux-agy/gemini-pro-orchestrator");
-    expect(lastCall?.config?.thinkingOptionId).toBeUndefined();
+    const closed = await launchedConfig(sheet);
+    // Opening the options is not a pick either, even though the catalog names defaults.
+    const opened = await press(inst, pressable(sheet, "Agent options, Configured default"));
+    expect(sectionLabels(opened)).toEqual(expect.arrayContaining(["Model", "Mode"]));
+    for (const config of [closed, await launchedConfig(opened)]) {
+      expect(config.provider).toBe("mux-agy/native-default");
+      expect(config).not.toHaveProperty("thinkingOptionId");
+      expect(config).not.toHaveProperty("modeId");
+    }
+    expect(mockSnapshot).not.toHaveBeenCalled();
   });
 
-  it("hides Mode for Pi, hides all launch config sections for Terminal, and preserves cached selections on switch-back", async () => {
+  it("sends exactly the picked model, thinking level, and mode, and lets the user undo each pick", async () => {
     const inst = createHookInstance();
-    await renderSheet({ instance: inst });
-    await flushMicrotasks();
-    const agyLoaded = await renderSheet({ instance: inst });
-    (collectElements(agyLoaded.tree, (el) => el.type === Chip && el.props?.label === "Extra")[0]!.props!.onPress as () => void)();
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    sheet = await press(inst, pressable(sheet, "Model, Configured default"));
+    sheet = await press(inst, pressable(sheet, "Claude Opus 5.5"));
+    expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-agy/claude-opus-5-5" });
+    expect(await launchedConfig(sheet)).not.toHaveProperty("thinkingOptionId");
 
-    // Switch to Pi: Mode section hidden (Pi has no modes), Model + Thinking shown.
-    (collectElements(agyLoaded.tree, (el) => el.type === Chip && el.props?.label === "Pi")[0]!.props!.onPress as () => void)();
-    await renderSheet({ instance: inst });
-    await flushMicrotasks();
-    const piLoaded = await renderSheet({ instance: inst });
-    const piSections = collectElements(piLoaded.tree, (el) => el.type === SheetSection).map((el) => el.props?.label);
-    expect(piSections).toContain("Model");
-    expect(piSections).toContain("Thinking");
-    expect(piSections).not.toContain("Mode");
-
-    // Switch to Terminal: Model, Thinking, and Mode sections all hidden.
-    (collectElements(piLoaded.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!.props!.onPress as () => void)();
-    const terminalSheet = await renderSheet({ instance: inst });
-    const termSections = collectElements(terminalSheet.tree, (el) => el.type === SheetSection).map((el) => el.props?.label);
-    expect(termSections).not.toContain("Model");
-    expect(termSections).not.toContain("Thinking");
-    expect(termSections).not.toContain("Mode");
-
-    // Switch back to Antigravity: hits cache (listModels called once for mux-agy) and restores Extra selection.
-    (collectElements(terminalSheet.tree, (el) => el.type === Chip && el.props?.label === "Antigravity")[0]!.props!.onPress as () => void)();
-    const backToAgy = await renderSheet({ instance: inst });
-    expect(mockListModels.mock.calls.filter(([p]) => p === "mux-agy")).toHaveLength(1);
-    expect(collectElements(backToAgy.tree, (el) => el.type === Chip && el.props?.label === "Extra")[0]!.props?.selected).toBe(true);
-  });
-
-  it("ignores stale catalog responses when switching agents quickly and degrades gracefully on catalog error", async () => {
-    let resolveAgy!: (value: Record<string, unknown>) => void;
-    mockListModels = vi.fn((provider: string) => {
-      if (provider === "mux-agy") {
-        return new Promise<Record<string, unknown>>((resolve) => { resolveAgy = resolve; });
-      }
-      return Promise.reject(new Error("daemon busy"));
+    expect(chip(sheet, "Extra")).toHaveLength(0);
+    sheet = await press(inst, chip(sheet, "Low"));
+    sheet = await press(inst, chip(sheet, "Accept File Edits"));
+    expect(pressable(sheet, "Agent options, Claude Opus 5.5 · Low · Accept File Edits")).toHaveLength(1);
+    expect(await launchedConfig(sheet)).toMatchObject({
+      provider: "mux-agy/claude-opus-5-5", thinkingOptionId: "low", modeId: "accept-edits",
     });
-    mockSnapshot = vi.fn(async () => { throw new Error("snapshot unavailable"); });
+
+    // A model without thinking levels hides the section and drops the level.
+    sheet = await press(inst, pressable(sheet, "Model, Claude Opus 5.5"));
+    sheet = await press(inst, pressable(sheet, "Orchestrator (Carbon), No configurable effort"));
+    expect(sectionLabels(sheet)).not.toContain("Thinking");
+    expect(await launchedConfig(sheet)).not.toHaveProperty("thinkingOptionId");
+
+    sheet = await press(inst, pressable(sheet, "Model, Orchestrator (Carbon)"));
+    sheet = await press(inst, pressable(sheet, "Configured default"));
+    sheet = await press(inst, chip(sheet, "Configured default"));
+    const undone = await launchedConfig(sheet);
+    expect(undone.provider).toBe("mux-agy/native-default");
+    expect(undone).not.toHaveProperty("modeId");
+  });
+
+  it("never sends a pick for another workspace or agent, and restores it on the way back", async () => {
+    const workspaces = [...defaultWorkspaces, { id: "hc:ws:2", number: 2, label: "other", cwd: "/repo/other", remoteMachines: [] }];
+    const inst = createHookInstance();
+    const render = async () => {
+      await renderSheet({ instance: inst, workspaces });
+      await flushMicrotasks();
+      return renderSheet({ instance: inst, workspaces });
+    };
+    const tap = async (found: ElementNode[]) => {
+      expect(found).toHaveLength(1);
+      (found[0]!.props!.onPress as () => void)();
+      return render();
+    };
+    const workspaceRow = (sheet: Rendered, name: string) =>
+      collectElements(sheet.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel).includes(name));
+
+    let sheet = await tap(pressable(await render(), "Agent options, Configured default"));
+    sheet = await tap(chip(sheet, "Full Access"));
+    expect(texts(sheet)).toContain("Auto-approve all tool requests.");
+    expect(await launchedConfig(sheet)).toMatchObject({ modeId: "full-access" });
+
+    sheet = await tap(workspaceRow(sheet, "other"));
+    expect(pressable(sheet, "Agent options, Configured default")).toHaveLength(1);
+    expect(await launchedConfig(sheet)).not.toHaveProperty("modeId");
+    expect(mockListModels).toHaveBeenCalledTimes(1);
+
+    sheet = await tap(chip(sheet, "Pi"));
+    expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-pi/native-default" });
+    expect(await launchedConfig(sheet)).not.toHaveProperty("modeId");
+    expect(mockListModels).toHaveBeenCalledTimes(1);
+
+    sheet = await tap(chip(sheet, "Terminal"));
+    expect(sectionLabels(sheet)).not.toContain("Agent options");
+
+    sheet = await tap(chip(sheet, "Antigravity"));
+    sheet = await tap(workspaceRow(sheet, "paseo-mux"));
+    expect(pressable(sheet, "Agent options, Full Access")).toHaveLength(1);
+    expect(await launchedConfig(sheet)).toMatchObject({ modeId: "full-access" });
+    expect(mockListModels).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a late catalog of the previous agent, and still launches after a failed load", async () => {
+    let resolveAgy!: (value: Record<string, unknown>) => void;
+    mockListModels = vi.fn((provider: string) =>
+      provider === "mux-agy"
+        ? new Promise<Record<string, unknown>>((resolve) => { resolveAgy = resolve; })
+        : Promise.reject(new Error("daemon busy")));
+    mockListModes = vi.fn(async () => { throw new Error("daemon busy"); });
 
     const inst = createHookInstance();
-    const first = await renderSheet({ instance: inst });
-    // Switch to Pi before mux-agy resolves.
-    (collectElements(first.tree, (el) => el.type === Chip && el.props?.label === "Pi")[0]!.props!.onPress as () => void)();
-    await renderSheet({ instance: inst });
-    await flushMicrotasks();
-
-    // Now resolve the stale mux-agy request; it must NOT overwrite Pi's state.
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    expect(texts(sheet)).toContain("Loading options…");
+    sheet = await press(inst, chip(sheet, "Pi"));
+    sheet = await press(inst, pressable(sheet, "Agent options, Configured default"));
     resolveAgy({ models: agyModelsPayload });
     await flushMicrotasks();
-    const piAfterStale = await renderSheet({ instance: inst });
-    const texts = collectElements(piAfterStale.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
-    expect(texts).toContain("Using the agent's configured default model.");
-
-    // Launch still succeeds using native-default fallback when catalog failed.
-    await piAfterStale.mutationFn();
-    expect(mockCreateAgent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      config: expect.objectContaining({ provider: "mux-pi/native-default" }),
-    }));
+    sheet = await renderSheet({ instance: inst });
+    expect(texts(sheet)).toContain("Could not load the options. The agent starts with its configured defaults.");
+    expect(sectionLabels(sheet)).not.toContain("Model");
+    expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-pi/native-default" });
   });
 
-  it("shows model filter input when a provider has more than 6 models and filters results", async () => {
-    const manyModels = Array.from({ length: 8 }, (_, idx) => ({
-      id: `provider/model-${idx + 1}`,
-      label: idx === 5 ? "Special Target Model" : `Model ${idx + 1}`,
-      description: `vendor-${idx + 1}`,
-      thinkingOptions: [],
+  it("hides the options when Paseo has no catalog API", async () => {
+    mockProvidersEnabled = false;
+    const sheet = await renderSheet();
+    expect(sectionLabels(sheet)).not.toContain("Agent options");
+    expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-agy/native-default" });
+  });
+
+  it("filters a long model list", async () => {
+    mockListModels = vi.fn(async () => ({
+      models: Array.from({ length: 8 }, (_, idx) => ({
+        id: `provider/model-${idx + 1}`,
+        label: idx === 5 ? "Special Target Model" : `Model ${idx + 1}`,
+        description: `vendor-${idx + 1}`,
+      })),
     }));
-    mockListModels = vi.fn(async () => ({ models: manyModels }));
-    mockSnapshot = vi.fn(async () => ({ entries: [] }));
-
     const inst = createHookInstance();
-    await renderSheet({ instance: inst });
-    await flushMicrotasks();
-    const loaded = await renderSheet({ instance: inst });
-    const trigger = collectElements(
-      loaded.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityLabel === "Model, Model 1",
-    )[0]!;
-    (trigger.props!.onPress as () => void)();
-    const expanded = await renderSheet({ instance: inst });
-    const filterInput = collectElements(
-      expanded.tree,
-      (el) => el.type === TextInput && el.props?.accessibilityLabel === "Filter models",
-    )[0]!;
-    expect(filterInput).toBeDefined();
-
-    (filterInput.props!.onChangeText as (v: string) => void)("special");
-    const filtered = await renderSheet({ instance: inst });
-    const radios = collectElements(
-      filtered.tree,
-      (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel).includes("Model"),
-    );
-    expect(radios.map((r) => r.props?.accessibilityLabel)).toEqual(["Special Target Model, vendor-6"]);
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    sheet = await press(inst, pressable(sheet, "Model, Configured default"));
+    const input = collectElements(sheet.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Filter models")[0]!;
+    (input.props!.onChangeText as (v: string) => void)("special");
+    sheet = await renderSheet({ instance: inst });
+    const group = collectElements(sheet.tree, (el) => el.type === "View" && el.props?.accessibilityRole === "radiogroup" && el.props?.accessibilityLabel === "Model");
+    const rows = collectElements(group[0], (el) => el.type === "Pressable");
+    expect(rows.map((r) => r.props?.accessibilityLabel)).toEqual(["Special Target Model, vendor-6"]);
   });
 });
