@@ -82,6 +82,12 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+/** A Codex session id (UUIDv7) created at `ms`. */
+function sessionIdAt(ms: number, tail: string): string {
+  const hex = ms.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8)}-7bf0-b36a-${tail}`;
+}
+
 function textPrompt(clientMessageId: string, text: string): ProviderPrompt {
   return {
     clientMessageId,
@@ -183,7 +189,8 @@ async function setupCodexRig(opts: CodexRigOptions) {
   await mkdir(fdDir, { recursive: true });
 
   const uuid1 = "01a2a70d-1111-7263-8946-0f0e08d414f3";
-  const uuid2 = "01a2a70d-2222-7bf0-b36a-ade484d467df";
+  // Codex creates the id of the new session when `/clear` runs.
+  let uuid2 = sessionIdAt(Date.parse("2026-12-24T10:01:00Z"), "ade484d467df");
   const uuid3 = "01a2a70d-3333-7bf0-b36a-ade484d467df";
 
   const lock1 = join(locksDir, `${uuid1}.lock`);
@@ -196,8 +203,8 @@ async function setupCodexRig(opts: CodexRigOptions) {
   await symlink(lock1, join(fdDir, "10"));
   await symlink(rollout1, join(fdDir, "11"));
 
-  const lock2 = join(locksDir, `${uuid2}.lock`);
-  const rollout2 = join(dayDir, `rollout-2026-12-24T10-01-00-${uuid2}.jsonl`);
+  const lock2 = () => join(locksDir, `${uuid2}.lock`);
+  const rollout2 = () => join(dayDir, `rollout-2026-12-24T10-01-00-${uuid2}.jsonl`);
   const turns2: Array<{ turnId: string; user: string; assistant: string }> = [];
 
   const pathCtx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
@@ -225,6 +232,8 @@ async function setupCodexRig(opts: CodexRigOptions) {
   let clearedPendingTurn = false;
   let nextTurnNum = 1;
   const submittedTexts: string[] = [];
+  /** Outcome of each normal message. */
+  const deliveries: PromptDelivery["type"][] = [];
   const events: ProviderEvent[] = [];
 
   const resolveCurrentSession = async (): Promise<AgentSessionInfo | null> =>
@@ -273,11 +282,12 @@ async function setupCodexRig(opts: CodexRigOptions) {
   const applyCodexClear = async () => {
     if (opts.noopClear) return;
     clearedPendingTurn = true;
+    uuid2 = sessionIdAt(Date.now(), "ade484d467df");
     // Real codex 0.180.0 keeps rollout1 + lock1 open, opens lock2 immediately with newer mtime,
     // clears OSC 7577 (`record: null`), and does NOT fire SessionStart hook until Turn 2.
-    await writeFile(lock2, "", "utf8");
-    await utimes(lock2, new Date("2026-12-24T10:00:10Z"), new Date("2026-12-24T10:00:10Z"));
-    await symlink(lock2, join(fdDir, "12")).catch(() => {});
+    await writeFile(lock2(), "", "utf8");
+    await utimes(lock2(), new Date("2026-12-24T10:00:10Z"), new Date("2026-12-24T10:00:10Z"));
+    await symlink(lock2(), join(fdDir, "12")).catch(() => {});
     oscResume = { kind: "cleared" };
   };
 
@@ -288,9 +298,9 @@ async function setupCodexRig(opts: CodexRigOptions) {
     if (clearedPendingTurn) {
       clearedPendingTurn = false;
       turns2.push({ turnId, user: text, assistant: reply });
-      await writeFile(rollout2, rolloutLines(uuid2, turns2), "utf8");
-      await utimes(rollout2, new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`));
-      await symlink(rollout2, join(fdDir, "13")).catch(() => {});
+      await writeFile(rollout2(), rolloutLines(uuid2, turns2), "utf8");
+      await utimes(rollout2(), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`));
+      await symlink(rollout2(), join(fdDir, "13")).catch(() => {});
       oscResume = {
         kind: "ref",
         info: { source: "hc:codex", agent: "codex", kind: "id", value: uuid2 },
@@ -298,8 +308,8 @@ async function setupCodexRig(opts: CodexRigOptions) {
       if (opts.withHooks) hookSessionId = uuid2;
     } else if (turns2.length > 0) {
       turns2.push({ turnId, user: text, assistant: reply });
-      await writeFile(rollout2, rolloutLines(uuid2, turns2), "utf8");
-      await utimes(rollout2, new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`));
+      await writeFile(rollout2(), rolloutLines(uuid2, turns2), "utf8");
+      await utimes(rollout2(), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`), new Date(`2026-12-24T10:01:${String(10 + nextTurnNum).padStart(2, "0")}Z`));
     } else {
       turns1.push({ turnId, user: text, assistant: reply });
       await writeFile(rollout1, rolloutLines(uuid1, turns1), "utf8");
@@ -330,7 +340,7 @@ async function setupCodexRig(opts: CodexRigOptions) {
         await applyCodexPromptTurn(text);
         const liveAgent = await buildAgent();
         const { classifyPromptDelivery } = await import("../server/prompt.js");
-        return classifyPromptDelivery(
+        const delivery = classifyPromptDelivery(
           { type: "agent_prompted", agent: liveAgent },
           undefined,
           {
@@ -339,9 +349,12 @@ async function setupCodexRig(opts: CodexRigOptions) {
             accepts: (kind) => kind === "codex",
           },
         );
+        deliveries.push(delivery.type);
+        return delivery;
       }
       await applyCodexPromptTurn(text);
       void ctx;
+      deliveries.push("accepted");
       return { type: "accepted" };
     },
   };
@@ -407,14 +420,20 @@ async function setupCodexRig(opts: CodexRigOptions) {
     session,
     events,
     submittedTexts,
+    deliveries,
     uuid1,
-    uuid2,
+    get uuid2() {
+      return uuid2;
+    },
     uuid3,
     setHookSessionId: (next: string | null) => {
       hookSessionId = next;
     },
     setOscResume: (next: LiveResumeOutcome) => {
       oscResume = next;
+    },
+    setClearOutcome: (next: PromptDelivery) => {
+      opts.clearOutcome = next;
     },
     setPid: (next: number) => {
       pid = next;
@@ -441,21 +460,23 @@ async function setupCodexRig(opts: CodexRigOptions) {
 
 describe("Codex /clear rebind across backends (#582)", () => {
   it.each<BackendKind>(["herdr-core", "rex", "tmux"])(
-    "embedded Codex (no hooks) on %s: /clear rebinds immediately via new lock FD, then two normal messages succeed",
+    "Codex without hooks on %s: the first message after /clear moves the chat to the new session, then a second one succeeds",
     async (backend) => {
       const rig = await setupCodexRig({ backend, withHooks: false });
       expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid1 });
 
-      // 1. /clear rebinds immediately to uuid2 (before uuid2 rollout exists on disk)
+      // 1. The new session has no rollout yet, so the chat waits for it on the old one
       await rig.session.prompt(textPrompt("c-clear", "/clear"));
       expect(promptResultsOf(rig.events, "c-clear")).toEqual([{ type: "completed" }]);
       expect(rig.session.state.outcome).toBe("active");
-      expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid2 });
+      expect(rig.session.state.binding.sessionRef).not.toEqual({ kind: "id", value: rig.uuid2 });
       expect(rig.events.some((e) => e.type === "session.notice" && e.notice.id === "session-switch-unconfirmed")).toBe(false);
 
       // 2. First normal message after /clear creates uuid2 rollout and completes cleanly
       await rig.session.prompt(textPrompt("m-1", "first after clear"));
       await rig.session.live.reconcile();
+      expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid2 });
+      expect(promptResultsOf(rig.events, "m-1")).toEqual([expect.objectContaining({ type: "turn" })]);
       expect(rig.session.state.outcome).toBe("active");
       expect(rig.session.state.tracker.activeTurn).toBeNull();
       expect(userRowsOf(rig.events)).toContainEqual({ text: "first after clear", clientMessageId: "m-1" });
@@ -494,6 +515,7 @@ describe("Codex /clear rebind across backends (#582)", () => {
       expect(rig.session.state.pendingSessionSwitch).toBeNull();
       expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid2 });
       expect(rig.session.state.tracker.activeTurn).toBeNull();
+      expect(promptResultsOf(rig.events, "h-m1")).toEqual([expect.objectContaining({ type: "turn" })]);
       expect(userRowsOf(rig.events)).toContainEqual({ text: "first with hooks", clientMessageId: "h-m1" });
       expect(assistantRowsOf(rig.events)).toContain("reply: first with hooks");
 
@@ -502,8 +524,12 @@ describe("Codex /clear rebind across backends (#582)", () => {
       await rig.session.live.reconcile();
       expect(rig.session.state.outcome).toBe("active");
       expect(rig.session.state.tracker.activeTurn).toBeNull();
+      expect(promptResultsOf(rig.events, "h-m2")).toEqual([expect.objectContaining({ type: "turn" })]);
       expect(userRowsOf(rig.events)).toContainEqual({ text: "second with hooks", clientMessageId: "h-m2" });
       expect(assistantRowsOf(rig.events)).toContain("reply: second with hooks");
+
+      // herdr-core's reply to the first message already names the new session: that is still an accepted delivery
+      expect(rig.deliveries).toEqual(["accepted", "accepted"]);
 
       // 4. One-shot invariant: a subsequent unrequested session change MUST still freeze
       await rig.switchToUuid3InTerminal();
@@ -514,6 +540,42 @@ describe("Codex /clear rebind across backends (#582)", () => {
       ).toBe(true);
     },
   );
+
+  it.each<BackendKind>(["herdr-core", "rex", "tmux"])(
+    "on %s, a session /clear did not create freezes the chat and gets no message",
+    async (backend) => {
+      const others: Array<(rig: Awaited<ReturnType<typeof setupCodexRig>>) => string | null> = [
+        (rig) => rig.uuid3, // `/resume` of an older session in the terminal
+        () => sessionIdAt(Date.now() + 60_000, "aaaaaaaaaaaa"), // a later `/new` or a sub-agent
+        () => "5f0c1b52-7d0e-4c6b-9a55-0d6a3c1f2e11", // no creation time in the id
+      ];
+      for (const other of others) {
+        const rig = await setupCodexRig({ backend, withHooks: true });
+        await rig.session.prompt(textPrompt("o-clear", "/clear"));
+        expect(rig.session.state.pendingSessionSwitch).not.toBeNull();
+        rig.setHookSessionId(other(rig));
+        await rig.session.prompt(textPrompt("o-msg", "meant for the cleared session"));
+        expect(rig.submittedTexts).toEqual(["/clear"]);
+        expect(promptResultsOf(rig.events, "o-msg")[0]).toMatchObject({ type: "failed", error: { code: "not_written" } });
+        expect(rig.session.state.outcome).toBe("readonly");
+      }
+    },
+  );
+
+  it("a second /clear that was not written keeps the first one waiting; one left in the input box does not", async () => {
+    for (const [outcome, kept] of [
+      [{ type: "rejected", message: "Draft present" }, true],
+      [{ type: "written_not_submitted", message: "Not submitted" }, false],
+    ] as const) {
+      const rig = await setupCodexRig({ backend: "tmux", withHooks: true });
+      await rig.session.prompt(textPrompt("k-1", "/clear"));
+      const armed = rig.session.state.pendingSessionSwitch;
+      expect(armed).not.toBeNull();
+      rig.setClearOutcome(outcome);
+      await rig.session.prompt(textPrompt("k-2", "/clear"));
+      expect(rig.session.state.pendingSessionSwitch).toEqual(kept ? armed : null);
+    }
+  });
 
   it("refuses /new typed in the chat box on Codex as panel (not_written, zero writes)", async () => {
     const rig = await setupCodexRig({ backend: "herdr-core", withHooks: false });

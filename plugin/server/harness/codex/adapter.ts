@@ -17,6 +17,7 @@ import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
 import { createCodexConfigureSupport } from "./configure.js";
 import { hasCodexPanelMarker } from "./panel-markers.js";
 import {
+  codexSessionCreatedAtMs,
   codexSessionRoots,
   findCodexRolloutFile,
   isSafeCodexSessionId,
@@ -162,7 +163,7 @@ export const codexAdapter: CodexAdapter = {
   readCatalog: (ctx) => readCodexCatalog({ host: ctx?.host }),
   getCatalogCacheKey: (options) => codexCatalogCacheKey(options),
   inProcessResetCommand: "/new",
-  lazySessionResetCommands: ["/clear"],
+  lazySessionReset: { commands: ["/clear"], createdAtMs: codexSessionCreatedAtMs },
   confirmInProcessReset: confirmCodexNewConversation,
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,

@@ -388,6 +388,13 @@ interface CodexPidCandidate {
   lockPath: string | null;
 }
 
+/** When a Codex session was created: its id is a UUIDv7, whose first 48 bits are Unix milliseconds. `null` for any other ref. */
+export function codexSessionCreatedAtMs(ref: { readonly kind: string; readonly value: string }): number | null {
+  const id = ref.kind === "id" ? ref.value : extractCodexSessionIdFromRolloutFilename(ref.value.split(/[\\/]/).at(-1) ?? "");
+  const match = id?.match(/^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+  return match ? Number.parseInt(`${match[1]}${match[2]}`, 16) : null;
+}
+
 /**
  * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
  * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
@@ -496,14 +503,10 @@ export async function readCodexPidSessionId(
       mtime = await lstat(candidate.lockPath).then((s) => s.mtimeMs).catch(() => 0);
     }
 
-    // After `/clear` or `/new`, Codex keeps prior rollout/lock FDs open while immediately creating
-    // a new `thread-writer-locks/<new-id>.lock` (deferring the new rollout JSONL until the next turn).
-    // Rank primarily by effective mtime (rollout mtime when present, else lock mtime) and break exact
-    // ties in favor of a rollout-backed candidate.
     if (
       bestId === null ||
-      mtime > bestMtime ||
-      (mtime === bestMtime && hasRollout && !bestHasRollout)
+      (hasRollout && !bestHasRollout) ||
+      (hasRollout === bestHasRollout && mtime > bestMtime)
     ) {
       bestId = id;
       bestHasRollout = hasRollout;

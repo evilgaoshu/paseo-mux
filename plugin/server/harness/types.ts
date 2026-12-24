@@ -639,8 +639,8 @@ export interface HarnessAdapter {
   readonly permissionModes?: PermissionModesSpec;
   /** Optional: native TUI slash command (`/clear` or `/new`) that resets the conversation in-process; falls back to restart. */
   readonly inProcessResetCommand?: "/clear" | "/new";
-  /** Optional: bare `"session"` slash commands whose new lazy ref may only appear on the next turn (arming a one-shot deferred rebind). */
-  readonly lazySessionResetCommands?: readonly string[];
+  /** Optional: session commands whose new ref may appear only on the next turn. `createdAtMs` (`null` = unknown) identifies the session they created. */
+  readonly lazySessionReset?: { readonly commands: readonly string[]; createdAtMs(ref: AgentSessionRef): number | null };
   /**
    * Optional pre-reset terminal draft/dialog check run before in-place reset or in-pane `SIGTERM`
    * relaunch so unsent terminal text is never destroyed. Defaults to `checkPromptInput` when absent.

@@ -482,7 +482,7 @@ export class SessionValidator {
     const moved = binding.terminalId !== agent.terminal_id || session.state.paneId !== agent.pane_id;
     const reportedRef = sessionRefOf(agent);
     let deferredRebound = false;
-    if (deferredSwitch && canConsumeDeferredSessionSwitch(session, reportedRef)) {
+    if (deferredSwitch && reportedRef !== null && canConsumeDeferredSessionSwitch(session, reportedRef)) {
       applyDeferredSessionRebind(session, reportedRef);
       deferredRebound = true;
     }
@@ -491,7 +491,7 @@ export class SessionValidator {
     if (adoptedRef) {
       binding.sessionRef = candidateRef;
     }
-    if ((adoptedRef || (deferredRebound && binding.sessionRef !== null)) && this.unresolvedSessionNoticeEmitted) {
+    if ((adoptedRef || deferredRebound) && this.unresolvedSessionNoticeEmitted) {
       const dismissTitle = this.unresolvedSessionNoticeTitle ?? session.adapter.unresolvedSessionNotice?.title;
       this.unresolvedSessionNoticeEmitted = false;
       this.unresolvedSessionNoticeTitle = null;

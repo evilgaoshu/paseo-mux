@@ -7,11 +7,12 @@ import { emptyTimelineState } from "./timeline.js";
 
 /**
  * Single-shot deferred rebind armed strictly after an `accepted` lazy-reset slash command
- * (declared via `HarnessAdapter.lazySessionResetCommands`) finishes its immediate poll still on
+ * (declared via `HarnessAdapter.lazySessionReset`) finishes its immediate poll still on
  * `fromRef` for the exact same verified occupant `(pid, tty, instanceId)`.
  *
- * Covers harnesses whose session-ref layer (e.g. a `SessionStart` hook firing lazily on the next
- * prompt, or a coarse-mtime lock tie) only surfaces the new session ref when the next turn starts.
+ * Covers harnesses whose session ref only surfaces when the next turn starts (e.g. a `SessionStart` hook that
+ * fires lazily, or a transcript file created on the first message). Only a session created when the command ran is
+ * adopted; any other one (`/resume`, a later `/new`, a sub-agent, an unknown creation time) still freezes the chat.
  * Never armed on `uncertain`, `rejected`, or `written_not_submitted` deliveries, and disarmed
  * immediately if `fromRef`'s transcript advances (proving the reset was a no-op).
  */
@@ -21,36 +22,36 @@ export interface PendingSessionSwitch {
   readonly tty: string | null;
   readonly instanceId: string;
   readonly baselineChainHead: string | null;
-  readonly commandLabel: string;
+  /** Wall-clock time right before the command was submitted. */
+  readonly submittedAtMs: number;
+  /** Wall-clock time when waiting for an immediate switch ended. The command's session was created before this. */
+  readonly armedAtMs: number;
 }
 
-/** True when `rawText` is an exact bare match for one of `adapter.lazySessionResetCommands`. */
+/** True when `rawText` is an exact bare match for one of `adapter.lazySessionReset.commands`. */
 export function matchesLazySessionResetCommand(
-  adapter: Pick<HarnessAdapter, "lazySessionResetCommands">,
+  adapter: Pick<HarnessAdapter, "lazySessionReset">,
   rawText: string,
 ): boolean {
-  const cmds = adapter.lazySessionResetCommands;
-  if (!cmds || cmds.length === 0) return false;
   const trimmed = rawText.trim().toLowerCase();
-  if (!trimmed) return false;
-  return cmds.some((cmd) => cmd.trim().toLowerCase() === trimmed);
+  return adapter.lazySessionReset?.commands.some((cmd) => cmd.toLowerCase() === trimmed) ?? false;
 }
 
 /**
- * Return the armed `PendingSessionSwitch` when `session` is a lazy-ref session still bound to
- * `fromRef` and the backend has now reported a distinct readable ref (or a clean `null` clear).
- * Returns `null` for any unrequested session change so `SessionValidator` still freezes it.
+ * Return the armed `PendingSessionSwitch` when `session` is still bound to `fromRef` and `reportedRef` is the session
+ * the reset command created. Returns `null` for any other change, including a missing ref, so `SessionValidator`
+ * still freezes it.
  */
 export function canConsumeDeferredSessionSwitch(
   session: MuxHarnessSession,
   reportedRef: AgentSessionRef | null,
 ): PendingSessionSwitch | null {
-  if (!session.lazySessionRef) return null;
   const pending = session.state.pendingSessionSwitch;
-  if (!pending) return null;
-  if (!sameRef(session.state.binding.sessionRef, pending.fromRef)) return null;
-  if (reportedRef !== null && sameRef(reportedRef, pending.fromRef)) return null;
-  return pending;
+  if (!session.lazySessionRef || !pending || reportedRef === null) return null;
+  if (!sameRef(session.state.binding.sessionRef, pending.fromRef) || sameRef(reportedRef, pending.fromRef)) return null;
+  const createdAtMs = session.adapter.lazySessionReset?.createdAtMs(reportedRef) ?? null;
+  if (createdAtMs === null) return null;
+  return createdAtMs >= pending.submittedAtMs && createdAtMs <= pending.armedAtMs ? pending : null;
 }
 
 /** Require exact occupant identity (`pid`, `instanceId`, and non-conflicting `tty`) before consuming a deferred rebind. */
@@ -87,7 +88,7 @@ export function disarmPendingSessionSwitchIfOldTranscriptAdvanced(
  */
 export function applyDeferredSessionRebind(
   session: MuxHarnessSession,
-  newRef: AgentSessionRef | null,
+  newRef: AgentSessionRef,
 ): void {
   const state = session.state;
   state.pendingSessionSwitch = null;
@@ -96,7 +97,7 @@ export function applyDeferredSessionRebind(
   state.locator = null;
   prevReader?.close();
   session.live.onReaderReplaced();
-  state.binding.sessionRef = newRef ? { kind: newRef.kind, value: newRef.value } : null;
+  state.binding.sessionRef = { kind: newRef.kind, value: newRef.value };
   state.binding.submittedMessages = {};
   state.snapshot = null;
   state.timeline = emptyTimelineState();
@@ -114,11 +115,7 @@ export function applyDeferredSessionRebind(
     };
   }
   session.subsessions.onParentRebind();
-  if (newRef === null && session.lazySessionRef) {
-    state.tracker.setEvidenceMode("status");
-  } else if (newRef !== null) {
-    state.tracker.setEvidenceMode(session.adapter.turnEvidence);
-  }
+  state.tracker.setEvidenceMode(session.adapter.turnEvidence);
 }
 
 /**
@@ -130,7 +127,7 @@ export async function tryArmDeferredLazyReset(params: {
   session: MuxHarnessSession;
   generation: number;
   rawText: string;
-  commandLabel: string;
+  submittedAtMs: number;
   oldRef: AgentSessionRef | null;
   occupantPid: number;
   verifySameOccupantPid: (
@@ -140,7 +137,7 @@ export async function tryArmDeferredLazyReset(params: {
     ref: AgentSessionRef | null,
   ) => Promise<{ ok: true; refreshedInstanceId?: string } | { ok: false; changed?: boolean }>;
 }): Promise<"armed" | "not_armed" | "interrupted"> {
-  const { session, generation, rawText, commandLabel, oldRef, occupantPid, verifySameOccupantPid } = params;
+  const { session, generation, rawText, submittedAtMs, oldRef, occupantPid, verifySameOccupantPid } = params;
   const state = session.state;
   if (oldRef === null || !session.lazySessionRef || !matchesLazySessionResetCommand(session.adapter, rawText)) {
     return "not_armed";
@@ -167,7 +164,8 @@ export async function tryArmDeferredLazyReset(params: {
     tty: state.binding.occupant.tty,
     instanceId: pidCheck.refreshedInstanceId ?? state.binding.occupant.instanceId,
     baselineChainHead: state.snapshot?.chainHead ?? null,
-    commandLabel,
+    submittedAtMs,
+    armedAtMs: session.now(),
   };
   return "armed";
 }

@@ -755,7 +755,9 @@ export async function deliverSessionSlashCommand(params: {
     }
 
     progress.deliveryStarted = true;
+    const previousSwitch = state.pendingSessionSwitch ?? null;
     state.pendingSessionSwitch = null;
+    const submittedAtMs = session.now();
     const resetTarget = { ...target, ref: null };
     const outcome =
       matchesResetCmd && session.adapter.submitInProcessReset
@@ -774,6 +776,8 @@ export async function deliverSessionSlashCommand(params: {
     // Only `rejected` and `written_not_submitted` return immediately; `uncertain` may still have
     // submitted the command, so poll for a confirmed session switch before reporting uncertainty.
     if (outcome.type !== "accepted" && outcome.type !== "uncertain") {
+      // Nothing was written, so an earlier `/clear` still waiting for its new session keeps waiting.
+      if (outcome.type === "rejected") state.pendingSessionSwitch = previousSwitch;
       applyTerminalOverlayFromRejection(session, outcome);
       settleNonAcceptedDelivery(outcome, fail);
       return;
@@ -850,7 +854,7 @@ export async function deliverSessionSlashCommand(params: {
       session,
       generation,
       rawText,
-      commandLabel,
+      submittedAtMs,
       oldRef,
       occupantPid,
       verifySameOccupantPid,

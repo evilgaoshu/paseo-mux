@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  codexSessionCreatedAtMs,
   codexHome,
   codexSessionRoots,
   extractCodexSessionIdFromRolloutFilename,
@@ -28,6 +29,16 @@ afterEach(async () => {
 });
 
 describe("codex paths", () => {
+  it("reads a session's creation time from its UUIDv7 id only", () => {
+    const at = Date.parse("2026-12-24T10:01:00.123Z");
+    const hex = at.toString(16).padStart(12, "0");
+    const id = `${hex.slice(0, 8)}-${hex.slice(8)}-7bf0-b36a-ade484d467df`;
+    expect(codexSessionCreatedAtMs({ kind: "id", value: id })).toBe(at);
+    expect(codexSessionCreatedAtMs({ kind: "path", value: `/h/.codex/sessions/2026/12/24/rollout-2026-12-24T10-01-00-${id}.jsonl` })).toBe(at);
+    expect(codexSessionCreatedAtMs({ kind: "id", value: id.replace("-7bf0-", "-4bf0-") })).toBeNull();
+    expect(codexSessionCreatedAtMs({ kind: "path", value: "/h/other.jsonl" })).toBeNull();
+  });
+
   it("resolves CODEX_HOME from env or falls back to ~/.codex", () => {
     expect(codexHome({ home: "/home/alice", env: {} })).toBe("/home/alice/.codex");
     expect(codexHome({ home: "/home/alice", env: { CODEX_HOME: "/custom/codex" } })).toBe("/custom/codex");
@@ -330,7 +341,7 @@ describe("codex paths", () => {
     await symlink(newerRollout, join(fdDir1, "41"));
     expect(await readCodexPidSessionId(710001, ctx)).toBe(newerId);
 
-    // 2a. Newer lock-only candidate (e.g. Codex `/clear` or `/new` before Turn 2 writes its rollout) beats an older open rollout
+    // 2. Rollout-backed candidate beats a lock-only candidate (no rollout on disk) even if lock mtime is newer
     const lockOnlyId = "33330000-3333-4333-8333-333333333333";
     const newerLockOnly = join(locksDir, `${lockOnlyId}.lock`);
     await writeFile(newerLockOnly, "", "utf8");
@@ -340,19 +351,7 @@ describe("codex paths", () => {
     await mkdir(fdDir2, { recursive: true });
     await symlink(newerLockOnly, join(fdDir2, "40"));
     await symlink(olderRollout, join(fdDir2, "41"));
-    expect(await readCodexPidSessionId(710002, ctx)).toBe(lockOnlyId);
-
-    // 2b. Older or equal-mtime lock-only candidate still loses to a rollout-backed candidate
-    const staleLockId = "33331111-3333-4333-8333-333333333333";
-    const staleLockOnly = join(locksDir, `${staleLockId}.lock`);
-    await writeFile(staleLockOnly, "", "utf8");
-    await utimes(staleLockOnly, new Date("2026-12-11T01:00:00Z"), new Date("2026-12-11T01:00:00Z"));
-
-    const fdDir2b = join(procRoot, "710022", "fd");
-    await mkdir(fdDir2b, { recursive: true });
-    await symlink(staleLockOnly, join(fdDir2b, "40"));
-    await symlink(olderRollout, join(fdDir2b, "41"));
-    expect(await readCodexPidSessionId(710022, ctx)).toBe(olderId);
+    expect(await readCodexPidSessionId(710002, ctx)).toBe(olderId);
 
     // 3. Two lock-only candidates (no rollouts on disk) -> falls back to newest lock mtime
     const lockOnlyOldId = "44440000-4444-4444-8444-444444444444";
