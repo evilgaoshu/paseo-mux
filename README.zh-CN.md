@@ -215,7 +215,7 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 | **`herdr-core`** | 发送前无法拦截终端里残留的单行草稿；发送过程中在终端打字，内容可能混在一起 | 先清空草稿。[详情](docs/USAGE.md#limits) |
 | **Rex**（Experimental） | 不能在 Paseo 中打开实时终端；Mux 不会启动 Rex；发送过程中在终端打字，内容可能混在一起 | 在 Rex 应用中使用终端。[详情](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | 未安装 Hook 时，同一目录下的多个 Agent 可能匹配到错误的会话 | [安装 Hook](#需要-hook-的功能)。[详情](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | 多问题、多选、显示不完整和自由输入的提问在 Paseo 中只读 | 在终端中回答 |
+| **Claude Code** | 多选、显示不完整和自由输入的提问，以及远程面板上的多问题提问，在 Paseo 中只读 | 在终端中回答 |
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | 只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | `/refresh-quota` 或 `Mod+Shift+U`。[快捷键](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#pi-input-companion)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
@@ -248,7 +248,7 @@ paseo plugin install evilgaoshu/paseo-mux
 这会安装 [Paseo 插件仓库](https://paseo.sh/plugins/evilgaoshu/paseo-mux) 审核过的版本，并锁定到对应的 commit。也可以从 git 安装，这时用 `--ref` 固定到某个发布 tag；不加时 Paseo 会安装 `main` 分支当前的代码：
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.0
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
 ```
 
 ### 2. 关闭 Paseo 自带的用量轮询
@@ -289,7 +289,7 @@ paseo daemon restart
 # 检查并应用可用更新（从插件仓库安装的会更新到最新审核版本）
 paseo plugin update paseo-mux
 # 将 git 安装切换到另一个发布 tag（从插件仓库安装的不支持 --ref）
-paseo plugin update paseo-mux --ref v0.6.0
+paseo plugin update paseo-mux --ref v0.6.1
 
 # 卸载插件并自动清理其安装的 Hook、缓存与 Pi Companion
 paseo plugin remove paseo-mux

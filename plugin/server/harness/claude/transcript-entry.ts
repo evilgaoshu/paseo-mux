@@ -6,6 +6,7 @@ const SYNTHETIC_USER_PREFIX_RE =
   /^<(?:local-command-caveat|local-command-stdout|local-command-stderr|command-name|bash-input|bash-stdout|bash-stderr|task-notification)(?:\s*\/?>|\s)/;
 const COMPACT_COMMAND_NAME_RE = /^<command-name>\s*\/compact\s*<\/command-name>(?:$|\s)/i;
 const LOCAL_COMMAND_STDOUT_RE = /^<local-command-stdout>([\s\S]*?)<\/local-command-stdout>$/;
+const LOCAL_COMMAND_STDERR_RE = /^<local-command-stderr>([\s\S]*?)<\/local-command-stderr>$/;
 const COMPACT_SUCCESS_STDOUT_RE = /^(?:compacted(?:\b|$)|conversation compacted(?:\b|$))/i;
 const COMPACT_FAILURE_WORD_RE = /\b(?:error|failed)\b/i;
 
@@ -235,6 +236,17 @@ export function isClaudeManualCompactCommandEntry(entry: ClaudeEntry): boolean {
   return COMPACT_COMMAND_NAME_RE.test(raw.trim());
 }
 
+function isNonCompactCommandRun(entry: ClaudeEntry): boolean {
+  if (entry.type !== "system") return false;
+  const command = string(record(entry.raw.commandRun)?.command)?.trim();
+  if (!command) return false;
+  return command.replace(/^\/+/, "").toLowerCase() !== "compact";
+}
+
+function isFailedCommandOutcome(entry: ClaudeEntry): boolean {
+  return entry.type === "system" && string(record(entry.raw.commandOutcome)?.kind)?.trim().toLowerCase() === "failed";
+}
+
 /**
  * True when an entry is a successful `<local-command-stdout>` receipt for manual `/compact`
  * (e.g. `<local-command-stdout>\x1b[2mCompacted (ctrl+o to see full summary)\x1b[22m</local-command-stdout>`).
@@ -244,7 +256,7 @@ export function isClaudeManualCompactCommandEntry(entry: ClaudeEntry): boolean {
  * non-compaction stdout such as `"Not enough messages to compact."`.
  */
 export function isClaudeSuccessfulCompactStdoutEntry(entry: ClaudeEntry): boolean {
-  if (entry.type === "system" && string(record(entry.raw.commandOutcome)?.kind) === "failed") {
+  if (isFailedCommandOutcome(entry) || isNonCompactCommandRun(entry)) {
     return false;
   }
   const raw = extractLocalCommandRawText(entry);
@@ -256,4 +268,42 @@ export function isClaudeSuccessfulCompactStdoutEntry(entry: ClaudeEntry): boolea
   const firstLine = plain.split(/\r?\n/, 1)[0]!.trim();
   if (!firstLine || COMPACT_FAILURE_WORD_RE.test(firstLine)) return false;
   return COMPACT_SUCCESS_STDOUT_RE.test(firstLine);
+}
+
+export type ClaudeNonSuccessCompactReceiptKind = "noop" | "failed";
+
+/**
+ * Classify a non-success local `/compact` termination receipt (its direct `parentUuid` match against
+ * a tracked `/compact` command UUID is enforced by `foldClaudeObservation`):
+ * - `"noop"`: non-error `<local-command-stdout>` receipt that did not report compaction success
+ *   (e.g. `<local-command-stdout>Not enough messages to compact.</local-command-stdout>`).
+ * - `"failed"`: `system/local_command` with `commandOutcome.kind === "failed"`, non-empty
+ *   `<local-command-stderr>`, or `<local-command-stdout>` whose first non-empty line contains a
+ *   failure word (`error` / `failed`).
+ * - `null`: successful compaction stdout (handled by {@link isClaudeSuccessfulCompactStdoutEntry}),
+ *   human-origin prompts, non-compact `commandRun`, or non-receipt entries.
+ */
+export function classifyClaudeNonSuccessCompactReceipt(
+  entry: ClaudeEntry,
+): ClaudeNonSuccessCompactReceiptKind | null {
+  if (isNonCompactCommandRun(entry) || isClaudeSuccessfulCompactStdoutEntry(entry)) {
+    return null;
+  }
+  if (entry.type === "system" && string(entry.raw.subtype) === "local_command" && isFailedCommandOutcome(entry)) {
+    return "failed";
+  }
+  const raw = extractLocalCommandRawText(entry);
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const stderrMatch = LOCAL_COMMAND_STDERR_RE.exec(trimmed);
+  if (stderrMatch) {
+    return stripAnsi(stderrMatch[1]!).trim().length > 0 ? "failed" : null;
+  }
+  const stdoutMatch = LOCAL_COMMAND_STDOUT_RE.exec(trimmed);
+  if (!stdoutMatch) return null;
+  const plain = stripAnsi(stdoutMatch[1]!).trim();
+  if (!plain) return null;
+  const firstLine = plain.split(/\r?\n/, 1)[0]!.trim();
+  if (!firstLine) return null;
+  return COMPACT_FAILURE_WORD_RE.test(firstLine) ? "failed" : "noop";
 }

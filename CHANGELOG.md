@@ -2,7 +2,13 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.1 (unreleased)
+## 0.6.2 (unreleased)
+
+### Features
+
+- Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566).
+
+## 0.6.1 (2026-12-24)
 
 ### Features
 
@@ -17,7 +23,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - A chat that had just been archived (for example the old one after `/clear`) could come back when the Mux overview refreshed or reconnected at the same moment, leaving the pane bound to the old chat. An automatic reconnect could also interrupt a turn that was starting. Mux now checks the chat's current state right before reconnecting it (#565, #574).
 - Claude Code chats no longer stay shown as running after the turn has ended: on `herdr-core` and Rex while only background shells are left running (messages were refused too), and on tmux when a custom status line of three or more rows redraws (#543, #563).
 - A message is no longer reported as sent when the agent's terminal ignored the Enter. On tmux and Rex, and for slash commands on `herdr-core`, Mux now looks at the input box again after pressing Enter. If your exact text is still there, it asks you to check the terminal; it never presses Enter or sends the text a second time. No warning is shown when the agent's session file already has the message (#546, #561, #565, #573, thanks @spellyaohui).
-- Claude Code: a manual `/compact` now ends its turn, so the chat no longer keeps showing it as running, also when the output of a `PreCompact` hook contains `failed` or `error`. The chat also stays usable when the compaction record points to an earlier entry that is missing from the session file (#546, #557, #565, #569, thanks @spellyaohui).
+- Claude Code: a manual `/compact` now ends its turn, so the chat no longer keeps showing it as running, also when the output of a `PreCompact` hook contains `failed` or `error`. The chat also stays usable when the compaction record points to an earlier entry that is missing from the session file. A `/compact` that finds nothing to compact, such as a second one right after the first, can still leave the chat shown as running (#546, #557, #565, #569, #593, thanks @spellyaohui).
 - A message sent while **Stop** is still finishing is now refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.` instead of `Agent is already working`. This also covers a **Stop** pressed while your previous message is still being delivered. Once Mux warns that the interrupt has not ended the turn, the refusal goes back to `Agent is already working`. Nothing is written in either case (#528, #559, #565, #573).
 - tmux: long messages (over 8 KiB) no longer fail with `command too long` or `E2BIG`. Mux now passes them to tmux through a paste buffer instead of a command-line argument (#546, #556, thanks @spellyaohui).
 - tmux: closing or reloading the plugin while a message was being pasted could leave a copy of the message in a tmux paste buffer. The buffer is now deleted (#565, #568).
@@ -29,6 +35,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Pi: the instructions for installing, updating or replacing the Pi input companion now name the buttons that are really on the screen (#534, #555).
 - `/clear` on Antigravity (`agy`) no longer starts the agent twice and fails on the first message when its sign-in check is slow. An automatic sign-in in progress now shows as working instead of as an approval request, and a restart made by `/clear` is reused only while its pane is provably unchanged (#545).
 - `herdr-core`: Claude Code's grey prompt suggestion no longer makes Mux refuse a message with "Terminal input already has a draft". Mux takes one extra read-only look at the text style and still refuses unless all of the text is proven to be a suggestion; a suggestion that wraps onto a second line is still refused (#140, #549).
+- Rex and tmux: Claude Code's grey prompt suggestion no longer makes Mux refuse a message with "Terminal input already has a draft" showing only its first letter. Claude Code draws its cursor over that letter, which Mux took for typed text before sending. A draft you typed is still refused (#581).
 - Antigravity (`agy`): the Context window now counts against the 512k auto-compact window that `agy /context` uses (or `AGY_CLI_AUTO_COMPACT_OVERRIDE`) instead of the model's full window, which showed about half the real fill. The Context window also says how to get quota for Claude Code, Codex and Antigravity when none is available (#547).
 - Approvals: when **Allow once** is refused because the terminal has a session or permanent option selected, the message no longer says that option is read-only on mobile; it points to the option's own button if the card has one (#539, #541).
 

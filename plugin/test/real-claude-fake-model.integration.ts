@@ -82,8 +82,7 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           ANTHROPIC_BASE_URL: api.baseUrl,
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1",
-          // Only herdr-core has the plain-text screen read that the grey-suggestion check is for.
-          ...(backend === "herdr-core" ? { CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true" } : {}),
+          CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: "true",
         }),
       });
       workDir = join(sandbox.root, "w");
@@ -142,6 +141,39 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(existsSync(join(workDir, "denied.txt"))).toBe(false);
     }, 90_000);
 
+    it("answers a multi-question prompt one question at a time, and submits only on the last card", async () => {
+      const questions = [
+        { question: "Which database?", header: "Database", multiSelect: false, options: [{ label: "SQLite", description: "file" }, { label: "PostgreSQL", description: "server" }] },
+        { question: "Which test runner?", header: "Testing", multiSelect: false, options: [{ label: "Vitest", description: "fast" }, { label: "Node test", description: "built in" }] },
+      ];
+      const pick = async (card: RegExp, header: string, label: string) => {
+        const shown = await waitFor(`question card ${card}`, async () =>
+          (await snapshot())?.pendingPermissions?.find((p) => p.kind === "question" && card.test(p.title ?? "")),
+        );
+        await new Promise((r) => setTimeout(r, 1_000));
+        await sandbox.client.respondToPermission(agentId, shown.id, { behavior: "allow", updatedInput: { answers: { [header]: label } } });
+      };
+
+      await send(`ask: ${JSON.stringify(questions)}`);
+      await pick(/^\(1\/2\) Which database/, "Database", "PostgreSQL");
+      await pick(/^\(2\/2\) Which test runner/, "Testing", "Vitest");
+      await pick(/Database: PostgreSQL\n- Testing: Vitest/, "Submit", "Submit answers");
+      await waitFor("both answers to reach the model", async () =>
+        (await sandbox.client.fetchAgentTimeline(agentId)).entries.some(({ item }) =>
+          item.type === "assistant_message" && /^tool done: .*PostgreSQL.*Vitest/s.test(item.text)) ? true : undefined,
+      );
+      await waitForIdle();
+
+      await send(`ask: ${JSON.stringify(questions.map((q) => ({ ...q, question: `${q.question.slice(0, -1)} now?` })))}`);
+      await pick(/^\(1\/2\) Which database now/, "Database", "SQLite");
+      await pick(/^\(2\/2\) Which test runner now/, "Testing", "Node test");
+      await pick(/Database: SQLite\n- Testing: Node test/, "Submit", "Cancel");
+      await waitForIdle();
+      expect((await snapshot())?.pendingPermissions ?? []).toEqual([]);
+      await send("after questions");
+      await waitForReply("reply: after questions");
+    }, 120_000);
+
     it("Stop ends a running turn, and the next message works", async () => {
       await send("hold: long-answer");
       await waitFor("the held answer", () => (api.startedHolds.has("long-answer") ? true : undefined));
@@ -157,18 +189,26 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       }
     }, 90_000);
 
-    // Claude Code's grey suggestion reads like a typed draft in herdr-core's plain text (#140).
-    it.runIf(backend === "herdr-core")("/clear goes through while Claude Code shows a grey suggestion", async () => {
+    // Claude Code's grey suggestion reads like a typed draft: in herdr-core's plain text (#140), and on tmux and Rex
+    // when its drawn cursor over the first letter is taken for one (#581).
+    it("a message and /clear go through while Claude Code shows a grey suggestion", async () => {
       const terminalId = (await overviewRow())!.terminalId!;
-      await waitFor("the grey suggestion", async () =>
-        (await sandbox.readScreen(terminalId)).includes(PROMPT_SUGGESTION) ? true : undefined,
-      );
+      const suggestionShown = () =>
+        waitFor("the grey suggestion", async () =>
+          (await sandbox.readScreen(terminalId)).includes(PROMPT_SUGGESTION) ? true : undefined,
+        );
+      await suggestionShown();
+      await send("over the suggestion");
+      await waitForReply("reply: over the suggestion");
+      expect(api.userTexts().filter((text) => text === "over the suggestion")).toHaveLength(1);
+
+      await suggestionShown();
       await send("/clear");
       await waitFor("the cleared screen", async () =>
-        (await sandbox.readScreen(terminalId)).includes("reply: after stop") ? undefined : true,
+        (await sandbox.readScreen(terminalId)).includes("reply: over the suggestion") ? undefined : true,
       );
       expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
-    }, 60_000);
+    }, 90_000);
 
     // `/restart` (only offered with a login, so not here) leaves Claude alive without its session file for a second or two.
     it("the chat pauses while Claude Code's session file is missing, and goes on once it is back", async () => {
@@ -193,6 +233,18 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await send("after the gap");
       await waitForReply("reply: after the gap");
       expect(api.userTexts().filter((text) => text === "after the gap")).toHaveLength(1);
+    }, 90_000);
+
+    // A back-to-back no-op `/compact` finishes locally in ~5 ms without working spinner; chat must still settle idle (#593).
+    it("back-to-back /compact settles idle and accepts the next message", async () => {
+      await sandbox.client.sendMessage(agentId, "/compact", { messageId: "msg-compact-1" });
+      await waitForIdle();
+      await sandbox.client.sendMessage(agentId, "/compact", { messageId: "msg-compact-2" });
+      await waitForIdle();
+
+      await send("after double compact");
+      await waitForReply("reply: after double compact");
+      expect(api.userTexts().filter((text) => text === "after double compact")).toHaveLength(1);
     }, 90_000);
 
     // herdr-core and Rex pass on Claude's own report, which stays `working` until the last background shell exits.

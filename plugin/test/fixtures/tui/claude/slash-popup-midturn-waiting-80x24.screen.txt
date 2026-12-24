@@ -1,0 +1,24 @@
+
+ ▐▛███▛█   Claude Code v2.1.352
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+
+❯ stream-now
+
+
+
+
+
+
+
+
+
+  ❯ /add-dir                    Add a working directory
+    /auto-mode-setup            Teach auto mode about your environment
+    /autocompact                Set how full the context gets before
+                                auto-summarizing
+────────────────────────────────────────────────────────────────────────────────
+❯ /
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on

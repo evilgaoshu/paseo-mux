@@ -215,7 +215,7 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 | **`herdr-core`** | One-line drafts left in the terminal are not caught before sending, and typing mid-send can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#what-needs-hooks). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | Multi-question, multi-select, cut-off and free-text questions are read-only in Paseo | Answer them in the terminal |
+| **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
 | **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | Quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | `/refresh-quota` or `Mod+Shift+U`. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
 | **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#pi-input-companion), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
@@ -248,7 +248,7 @@ paseo plugin install evilgaoshu/paseo-mux
 This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag with `--ref`; without it, Paseo installs whatever is on `main` right now:
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.0
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
 ```
 
 ### 2. Disable Paseo's built-in usage polling
@@ -289,7 +289,7 @@ Neither is ever installed automatically. Direct approvals wait up to 30 s, and o
 # Review and apply available updates (a registry install moves to the newest reviewed release)
 paseo plugin update paseo-mux
 # Move a git install to another release tag (registry installs do not take --ref)
-paseo plugin update paseo-mux --ref v0.6.0
+paseo plugin update paseo-mux --ref v0.6.1
 
 # Remove plugin + all hooks, caches, and Pi companion it installed
 paseo plugin remove paseo-mux

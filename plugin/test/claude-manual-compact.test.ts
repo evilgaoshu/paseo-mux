@@ -12,6 +12,11 @@ import {
   parseClaudeSnapshot,
 } from "../server/harness/claude/adapter.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import type { ClaudeEntry } from "../server/harness/claude/transcript.js";
+import {
+  classifyClaudeNonSuccessCompactReceipt,
+  isClaudeSuccessfulCompactStdoutEntry,
+} from "../server/harness/claude/transcript-entry.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -560,37 +565,217 @@ describe("Claude manual /compact success stdout turn completion (#546 item 2)", 
       expect(comparableSnapshot(inc), tc.name).toEqual(comparableSnapshot(full));
     }
 
-    // Failure words on the FIRST line must still be rejected even when starting with "Compacted".
-    const firstLineFailures = [
-      compactStdoutRow("cmd-compact", "<local-command-stdout>Compacted failed: timeout</local-command-stdout>", "fail-l1-a"),
-      compactStdoutRow(
-        "cmd-compact",
-        "<local-command-stdout>Compacted with error: incomplete summary</local-command-stdout>",
-        "fail-l1-b",
-      ),
-      line({
-        type: "system",
-        subtype: "local_command",
-        uuid: "fail-outcome",
-        parentUuid: "cmd-compact",
-        sessionId: SESSION_ID,
-        isSidechain: false,
-        commandRun: { command: "compact", args: "" },
-        commandOutcome: { kind: "failed" },
-        content: "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>",
-      }),
+    // Failure words on the FIRST line and failed commandOutcome must NEVER be treated as a successful
+    // compaction receipt (`isClaudeSuccessfulCompactStdoutEntry` stays strictly "succeeded"), while
+    // `classifyClaudeNonSuccessCompactReceipt` settles them as `"error"` instead of leaving the turn stuck.
+    const firstLineFailures: Array<{ row: string; id: string }> = [
+      {
+        row: compactStdoutRow("cmd-compact", "<local-command-stdout>Compacted failed: timeout</local-command-stdout>", "fail-l1-a"),
+        id: "fail-l1-a",
+      },
+      {
+        row: compactStdoutRow(
+          "cmd-compact",
+          "<local-command-stdout>Compacted with error: incomplete summary</local-command-stdout>",
+          "fail-l1-b",
+        ),
+        id: "fail-l1-b",
+      },
+      {
+        row: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "fail-outcome",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          commandOutcome: { kind: "failed" },
+          content: "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>",
+        }),
+        id: "fail-outcome",
+      },
     ];
-    for (const badRow of firstLineFailures) {
+    for (const tc of firstLineFailures) {
+      const parsedRaw = JSON.parse(tc.row) as Record<string, unknown>;
+      const entry: ClaudeEntry = {
+        lineIndex: 0,
+        id: tc.id,
+        uuid: tc.id,
+        parentUuid: "cmd-compact",
+        type: String(parsedRaw.type),
+        raw: parsedRaw,
+      };
+      expect(isClaudeSuccessfulCompactStdoutEntry(entry), tc.id).toBe(false);
+      expect(classifyClaudeNonSuccessCompactReceipt(entry), tc.id).toBe("failed");
       const snap = parseClaudeSnapshot(
-        [compactCaveatRow(null as never), compactCommandRow("caveat"), badRow],
+        [compactCaveatRow(null as never), compactCommandRow("caveat"), tc.row],
         "claude:first-line-fail",
       );
-      expect(snap.lastTurnEnd).toBeUndefined();
-      expect(snap.lastTurnEndId).toBeUndefined();
+      expect(snap.turnState, tc.id).toBe("idle");
+      expect(snap.lastTurnEnd, tc.id).toBe("error");
+      expect(snap.lastTurnEndId, tc.id).toBe(tc.id);
     }
   });
 
-  it("does not end a turn on auto compaction, failed stderr, back-to-back no-op stdout, or mismatched parentUuid", () => {
+  it("ends a manual /compact turn on no-op stdout and failed local receipts without resetting context (#593)", () => {
+    const cases: Array<{
+      name: string;
+      row: string;
+      id: string;
+      expectedReceipt: "noop" | "failed";
+      expectedEnd: "completed" | "error";
+    }> = [
+      {
+        name: "real 2.1.352 back-to-back no-op system/local_command stdout",
+        row: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "noop-b2b",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          level: "info",
+          isMeta: false,
+          commandRun: { command: "compact", args: "" },
+          content: "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
+        }),
+        id: "noop-b2b",
+        expectedReceipt: "noop",
+        expectedEnd: "completed",
+      },
+      {
+        name: "user-entry ANSI-wrapped no-op stdout",
+        row: compactStdoutRow(
+          "cmd-compact",
+          "<local-command-stdout>\u001b[2mNot enough messages to compact.\u001b[22m</local-command-stdout>",
+          "noop-user-out",
+        ),
+        id: "noop-user-out",
+        expectedReceipt: "noop",
+        expectedEnd: "completed",
+      },
+      {
+        name: "real 2.1.352 failed empty-session stderr + failed commandOutcome",
+        row: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "fail-empty",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          commandOutcome: { kind: "failed" },
+          content: "<local-command-stderr>Error: No messages to compact</local-command-stderr>",
+        }),
+        id: "fail-empty",
+        expectedReceipt: "failed",
+        expectedEnd: "error",
+      },
+      {
+        name: "real 2.1.352 failed API-400 stderr + failed commandOutcome",
+        row: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "fail-400",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          commandOutcome: { kind: "failed" },
+          content: "<local-command-stderr>Error during compaction: API Error: 400 Simulated failure</local-command-stderr>",
+        }),
+        id: "fail-400",
+        expectedReceipt: "failed",
+        expectedEnd: "error",
+      },
+      {
+        name: "system/local_command failed commandOutcome without stdout/stderr text",
+        row: line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "fail-empty-body",
+          parentUuid: "cmd-compact",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          commandOutcome: { kind: "failed" },
+          content: "",
+        }),
+        id: "fail-empty-body",
+        expectedReceipt: "failed",
+        expectedEnd: "error",
+      },
+      {
+        name: "user-entry failed stderr",
+        row: compactStdoutRow("cmd-compact", "<local-command-stderr>Error: No messages to compact</local-command-stderr>", "fail-user-err"),
+        id: "fail-user-err",
+        expectedReceipt: "failed",
+        expectedEnd: "error",
+      },
+      {
+        name: "user-entry failed stdout",
+        row: compactStdoutRow("cmd-compact", "<local-command-stdout>Error: failed to compact</local-command-stdout>", "fail-user-out"),
+        id: "fail-user-out",
+        expectedReceipt: "failed",
+        expectedEnd: "error",
+      },
+    ];
+
+    const turnWithUsage = [
+      preCompactTurn()[0]!,
+      line({
+        type: "assistant",
+        uuid: "tail",
+        parentUuid: "root",
+        sessionId: SESSION_ID,
+        isSidechain: false,
+        timestamp: "2026-12-22T13:39:02.000Z",
+        message: {
+          id: "msg-1",
+          model: "claude-sonnet-4-6",
+          role: "assistant",
+          content: [{ type: "text", text: "First reply" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 1200, output_tokens: 40, cache_read_input_tokens: 300, cache_creation_input_tokens: 0 },
+        },
+      }),
+    ];
+
+    for (const tc of cases) {
+      const parsedRaw = JSON.parse(tc.row) as Record<string, unknown>;
+      const entry: ClaudeEntry = {
+        lineIndex: 0,
+        id: tc.id,
+        uuid: tc.id,
+        parentUuid: "cmd-compact",
+        type: String(parsedRaw.type),
+        raw: parsedRaw,
+      };
+      expect(isClaudeSuccessfulCompactStdoutEntry(entry), tc.name).toBe(false);
+      expect(classifyClaudeNonSuccessCompactReceipt(entry), tc.name).toBe(tc.expectedReceipt);
+
+      const parser = createClaudeIncrementalParser(`claude:${tc.id}`);
+      const path = `/tmp/${tc.id}.jsonl`;
+      const state = parser.createState({ path });
+      const base = [...turnWithUsage, compactCommandRow("tail", "", "cmd-compact")];
+      parser.fold(state, base, 0, { path, updatedAt: UPDATED_AT });
+      parser.fold(state, [tc.row], base.length, { path, updatedAt: UPDATED_AT });
+      const inc = parser.toSnapshot(state, { path, updatedAt: UPDATED_AT });
+      const full = parseClaudeSnapshot([...base, tc.row], `claude:${tc.id}`, UPDATED_AT);
+
+      expect(inc.turnState, tc.name).toBe("idle");
+      expect(inc.lastTurnEnd, tc.name).toBe(tc.expectedEnd);
+      expect(inc.lastTurnEndId, tc.name).toBe(tc.id);
+      // Must NOT trigger compact_boundary or context reset semantics reserved for real compactions.
+      expect(inc.items.some((item) => item.type === "compaction"), tc.name).toBe(false);
+      expect(inc.usage?.contextWindowUsedTokens, tc.name).toBe(1500);
+      expect(inc.usage?.contextWindowUsedEstimated, tc.name).toBeUndefined();
+      expect(comparableSnapshot(inc), tc.name).toEqual(comparableSnapshot(full));
+    }
+  });
+
+  it("does not end a turn on auto compaction, mismatched parentUuid, non-compact commandRun, empty receipts, or human-quoted tags", () => {
     // 1. Auto compaction only
     const autoSnap = parseClaudeSnapshot(
       [
@@ -602,57 +787,39 @@ describe("Claude manual /compact success stdout turn completion (#546 item 2)", 
     expect(autoSnap.lastTurnEnd).toBeUndefined();
     expect(autoSnap.lastTurnEndId).toBeUndefined();
 
-    // 2. Real 2.1.352 failed empty-session / API-400 stderr outputs
-    const failedCases = [
+    // 2. Mismatched parentUuid (pointing to caveat or /cost instead of /compact) for success, no-op, and failed receipts
+    const wrongParentReceipts = [
+      compactStdoutRow("caveat"),
       line({
         type: "system",
         subtype: "local_command",
-        uuid: "fail-empty",
-        parentUuid: "cmd-compact",
+        uuid: "noop-wrong-parent",
+        parentUuid: "caveat",
+        sessionId: SESSION_ID,
+        isSidechain: false,
+        commandRun: { command: "compact", args: "" },
+        content: "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
+      }),
+      line({
+        type: "system",
+        subtype: "local_command",
+        uuid: "fail-wrong-parent",
+        parentUuid: "caveat",
         sessionId: SESSION_ID,
         isSidechain: false,
         commandRun: { command: "compact", args: "" },
         commandOutcome: { kind: "failed" },
         content: "<local-command-stderr>Error: No messages to compact</local-command-stderr>",
       }),
-      line({
-        type: "system",
-        subtype: "local_command",
-        uuid: "fail-400",
-        parentUuid: "cmd-compact",
-        sessionId: SESSION_ID,
-        isSidechain: false,
-        commandRun: { command: "compact", args: "" },
-        commandOutcome: { kind: "failed" },
-        content: "<local-command-stderr>Error during compaction: API Error: 400 Simulated failure</local-command-stderr>",
-      }),
-      // 3. Real 2.1.352 back-to-back /compact no-op stdout (uses <local-command-stdout> without "Compacted")
-      line({
-        type: "system",
-        subtype: "local_command",
-        uuid: "noop-b2b",
-        parentUuid: "cmd-compact",
-        sessionId: SESSION_ID,
-        isSidechain: false,
-        commandRun: { command: "compact", args: "" },
-        content: "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
-      }),
-      // 4. Failed text inside user <local-command-stdout>
-      compactStdoutRow("cmd-compact", "<local-command-stdout>Error: failed to compact</local-command-stdout>", "fail-user-out"),
     ];
-    for (const badOut of failedCases) {
-      const snap = parseClaudeSnapshot([compactCaveatRow(null as never), compactCommandRow("caveat"), badOut], "claude:bad");
-      expect(snap.lastTurnEnd).toBeUndefined();
-      expect(snap.lastTurnEndId).toBeUndefined();
+    for (const receipt of wrongParentReceipts) {
+      const wrongParentSnap = parseClaudeSnapshot(
+        [compactCaveatRow(null as never), compactCommandRow("caveat"), receipt],
+        "claude:wrong-parent",
+      );
+      expect(wrongParentSnap.lastTurnEnd).toBeUndefined();
+      expect(wrongParentSnap.lastTurnEndId).toBeUndefined();
     }
-
-    // 5. Mismatched parentUuid (pointing to caveat or /cost instead of /compact)
-    const wrongParentToCaveat = parseClaudeSnapshot(
-      [compactCaveatRow(null as never), compactCommandRow("caveat"), compactStdoutRow("caveat")],
-      "claude:wrong-parent",
-    );
-    expect(wrongParentToCaveat.lastTurnEnd).toBeUndefined();
-    expect(wrongParentToCaveat.lastTurnEndId).toBeUndefined();
 
     const otherCmd = line({
       type: "user",
@@ -662,24 +829,63 @@ describe("Claude manual /compact success stdout turn completion (#546 item 2)", 
       isSidechain: false,
       message: { role: "user", content: "<command-name>/cost</command-name>\n<command-message>cost</command-message>" },
     });
-    const wrongCmdSnap = parseClaudeSnapshot(
-      [compactCaveatRow(null as never), otherCmd, compactStdoutRow("cmd-cost")],
-      "claude:wrong-cmd",
-    );
-    expect(wrongCmdSnap.lastTurnEnd).toBeUndefined();
-    expect(wrongCmdSnap.lastTurnEndId).toBeUndefined();
+    for (const receipt of [
+      compactStdoutRow("cmd-cost"),
+      compactStdoutRow("cmd-cost", "<local-command-stdout>Not enough messages to compact.</local-command-stdout>", "cost-noop"),
+      compactStdoutRow("cmd-cost", "<local-command-stderr>Error: failed</local-command-stderr>", "cost-err"),
+    ]) {
+      const wrongCmdSnap = parseClaudeSnapshot([compactCaveatRow(null as never), otherCmd, receipt], "claude:wrong-cmd");
+      expect(wrongCmdSnap.lastTurnEnd).toBeUndefined();
+      expect(wrongCmdSnap.lastTurnEndId).toBeUndefined();
+    }
 
-    // 6. Human-origin prompt quoting literal <local-command-stdout> must not end a turn
-    const humanQuotedOut = compactStdoutRow("cmd-compact", undefined, "human-out", {
-      origin: { kind: "human" },
-      turnOrigin: "human",
+    // 3. Explicit non-compact commandRun on system/local_command must not match even if parentUuid points to /compact
+    const nonCompactRun = line({
+      type: "system",
+      subtype: "local_command",
+      uuid: "wrong-command-run",
+      parentUuid: "cmd-compact",
+      sessionId: SESSION_ID,
+      isSidechain: false,
+      commandRun: { command: "cost", args: "" },
+      content: "<local-command-stdout>Total cost: $0.01</local-command-stdout>",
     });
-    const humanSnap = parseClaudeSnapshot(
-      [compactCaveatRow(null as never), compactCommandRow("caveat"), humanQuotedOut],
-      "claude:human-quote",
+    const nonCompactRunSnap = parseClaudeSnapshot(
+      [compactCaveatRow(null as never), compactCommandRow("caveat"), nonCompactRun],
+      "claude:wrong-command-run",
     );
-    expect(humanSnap.lastTurnEnd).toBeUndefined();
-    expect(humanSnap.lastTurnEndId).toBeUndefined();
+    expect(nonCompactRunSnap.lastTurnEnd).toBeUndefined();
+    expect(nonCompactRunSnap.lastTurnEndId).toBeUndefined();
+
+    // 4. Blank stdout/stderr without failed commandOutcome must not end a turn
+    for (const blank of [
+      compactStdoutRow("cmd-compact", "<local-command-stdout>   </local-command-stdout>", "blank-out"),
+      compactStdoutRow("cmd-compact", "<local-command-stderr>   </local-command-stderr>", "blank-err"),
+    ]) {
+      const blankSnap = parseClaudeSnapshot([compactCaveatRow(null as never), compactCommandRow("caveat"), blank], "claude:blank");
+      expect(blankSnap.lastTurnEnd).toBeUndefined();
+      expect(blankSnap.lastTurnEndId).toBeUndefined();
+    }
+
+    // 5. Human-origin prompt quoting literal <local-command-stdout> or <local-command-stderr> must not end a turn
+    for (const humanQuoted of [
+      compactStdoutRow("cmd-compact", undefined, "human-out", { origin: { kind: "human" }, turnOrigin: "human" }),
+      compactStdoutRow("cmd-compact", "<local-command-stdout>Not enough messages to compact.</local-command-stdout>", "human-noop", {
+        origin: { kind: "human" },
+        turnOrigin: "human",
+      }),
+      compactStdoutRow("cmd-compact", "<local-command-stderr>Error: No messages to compact</local-command-stderr>", "human-err", {
+        origin: { kind: "human" },
+        turnOrigin: "human",
+      }),
+    ]) {
+      const humanSnap = parseClaudeSnapshot(
+        [compactCaveatRow(null as never), compactCommandRow("caveat"), humanQuoted],
+        "claude:human-quote",
+      );
+      expect(humanSnap.lastTurnEnd).toBeUndefined();
+      expect(humanSnap.lastTurnEndId).toBeUndefined();
+    }
   });
 
   it("maintains full vs incremental parity across 1-line increments for full manual /compact lifecycle", () => {
@@ -832,5 +1038,214 @@ describe("Claude manual /compact success stdout turn completion (#546 item 2)", 
     expect(events.some((e) => e.type === "session.notice" && e.notice.title === "The native conversation branched")).toBe(
       false,
     );
+  });
+
+  it("settles back-to-back no-op /compact and failed /compact without workingSeen on a polling backend and allows follow-up messages (#593)", async () => {
+    const home = join(dir, "home-noop");
+    const cwd = join(dir, "cwd-noop");
+    const projectDir = join(home, ".claude", "projects", encodeClaudeCwd(cwd));
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(cwd, { recursive: true });
+    const file = join(projectDir, `${SESSION_ID}.jsonl`);
+    await writeFile(file, `${preCompactTurn().join("\n")}\n`);
+
+    const submitted: string[] = [];
+    const agent: AgentInfo = {
+      terminal_id: "tmux:%2",
+      pane_id: "tmux:%2",
+      agent: "claude",
+      name: "claude-noop-compact",
+      agent_status: "idle",
+      agent_session: { source: "tmux:claude", agent: "claude", kind: "id", value: SESSION_ID },
+      workspace_id: "tmux:ws:$0",
+      tab_id: "tmux:tab:@0",
+      focused: true,
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 1,
+      completion_seq: 1,
+      cwd,
+      revision: 1,
+    };
+
+    const adapter: HarnessAdapter = {
+      ...claudeAdapter,
+      resolveTranscript: () =>
+        Promise.resolve({
+          path: file,
+          nativeSessionKey: SESSION_ID,
+          ref: { source: "tmux:claude", agent: "claude", kind: "id", value: SESSION_ID },
+          cwd,
+          pathContext: { home, env: {} },
+          resolved: true,
+        }),
+      openTranscript: (locator) => openClaudeTranscript(locator, { pollMs: 50 }),
+      inspectInput: async () => ({ mode: "backend", pid: 201, instanceId: "201:1" }),
+      submitPrompt: async (_target, text) => {
+        submitted.push(text);
+        return { type: "accepted" };
+      },
+      isOccupant: () => true,
+    };
+
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("s-noop-compact", bindingOf(agent, adapter), {
+      adapter,
+      // Long idle-settle window ensures settlement MUST come from the native receipt, not a fallback timer.
+      transcriptIdleSettleMs: 60_000,
+      listAgents: async () => [structuredClone(agent)],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: agent.pane_id,
+              foreground_process_group_id: 201,
+              tty: "/dev/ttys002",
+              foreground_processes: [{ pid: 201, name: "claude" }],
+            },
+          };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    sessions.push(session);
+
+    const cfg: ProviderSessionConfig = { cwd, env: {}, mcpServers: {}, settings: {}, persist: true };
+    await session.open(cfg, "skip");
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+
+    // 1. First /compact succeeds normally.
+    await session.prompt({
+      clientMessageId: "m-compact-1",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "/compact" }] },
+    });
+    expect(session.state.tracker.activeTurn).not.toBeNull();
+    await appendFile(
+      file,
+      `${[
+        manualCompactBoundary(),
+        compactSummaryRow("b"),
+        compactCaveatRow("summary"),
+        compactCommandRow("caveat", "", "cmd-compact-1"),
+        compactStdoutRow("cmd-compact-1", undefined, "out-compact-1"),
+      ].join("\n")}\n`,
+    );
+    await session.live.reconcile();
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(session.state.outcome).toBe("active");
+
+    // 2. Immediate second /compact (no-op in ~6 ms: backend stays idle, workingSeen stays false, completion_seq unchanged).
+    await session.prompt({
+      clientMessageId: "m-compact-2",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "/compact" }] },
+    });
+    expect(session.state.tracker.activeTurn).not.toBeNull();
+    expect(session.state.workingSeen).toBe(false);
+
+    await appendFile(
+      file,
+      `${[
+        compactCommandRow("out-compact-1", "", "cmd-compact-2"),
+        line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "noop-compact-2",
+          parentUuid: "cmd-compact-2",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          level: "info",
+          isMeta: false,
+          timestamp: "2026-12-24T02:35:34.964Z",
+          commandRun: { command: "compact", args: "" },
+          content: "<local-command-stdout>Not enough messages to compact.</local-command-stdout>",
+        }),
+      ].join("\n")}\n`,
+    );
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(events.filter((e) => e.type === "session.turn" && e.state === "completed")).toHaveLength(2);
+    expect(await session.live.resync()).toMatchObject({ status: "idle", activeTurn: null });
+
+    // 3. Failed local /compact (stderr + failed commandOutcome) also settles immediately without freezing readonly.
+    await session.prompt({
+      clientMessageId: "m-compact-3",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "/compact" }] },
+    });
+    expect(session.state.tracker.activeTurn).not.toBeNull();
+    expect(session.state.workingSeen).toBe(false);
+
+    await appendFile(
+      file,
+      `${[
+        compactCommandRow("noop-compact-2", "", "cmd-compact-3"),
+        line({
+          type: "system",
+          subtype: "local_command",
+          uuid: "fail-compact-3",
+          parentUuid: "cmd-compact-3",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          commandRun: { command: "compact", args: "" },
+          commandOutcome: { kind: "failed" },
+          content: "<local-command-stderr>Error: No messages to compact</local-command-stderr>",
+        }),
+      ].join("\n")}\n`,
+    );
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(events.filter((e) => e.type === "session.turn" && e.state === "failed")).toHaveLength(1);
+
+    // 4. Follow-up normal message delivers and completes cleanly without any refusal or readonly freeze.
+    await session.prompt({
+      clientMessageId: "m-followup",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "Hello after compact" }] },
+    });
+    expect(submitted).toEqual(["/compact", "/compact", "/compact", "Hello after compact"]);
+    expect(session.state.tracker.activeTurn).not.toBeNull();
+
+    await appendFile(
+      file,
+      `${[
+        line({
+          type: "user",
+          uuid: "u-followup",
+          parentUuid: "fail-compact-3",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          message: { role: "user", content: "Hello after compact" },
+        }),
+        line({
+          type: "assistant",
+          uuid: "a-followup",
+          parentUuid: "u-followup",
+          sessionId: SESSION_ID,
+          isSidechain: false,
+          message: {
+            id: "msg-followup",
+            model: "claude-sonnet-4-6",
+            role: "assistant",
+            content: [{ type: "text", text: "Back to normal" }],
+            stop_reason: "end_turn",
+          },
+        }),
+      ].join("\n")}\n`,
+    );
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.tracker.activeTurn).toBeNull();
+    expect(events.filter((e) => e.type === "session.turn" && e.state === "completed")).toHaveLength(3);
   });
 });
