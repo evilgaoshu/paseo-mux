@@ -7,7 +7,13 @@ import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
 import type { PanelChange } from "./panel-change.js";
-import { hasOpenCompletionPopup, locateTmuxPanelChange, screenBehindPopup } from "./panel-popup.js";
+import {
+  hasCodexImageOnlyComposer,
+  hasCodexRunningFooter,
+  hasOpenCompletionPopup,
+  locateTmuxPanelChange,
+  screenBehindPopup,
+} from "./panel-popup.js";
 
 const statusLog = createLogger("status");
 
@@ -284,7 +290,7 @@ export function classifyTmuxScreenStatus(
     return { status: "working", rule: "braille_spinner" };
   }
   if (
-    (kind === "codex" && spinnerLines.some((line) => CODEX_WORKING_RE.test(line))) ||
+    (kind === "codex" && (spinnerLines.some((line) => CODEX_WORKING_RE.test(line)) || hasCodexRunningFooter(clean))) ||
     (kind === "claude" && bottom20Lines.some((line) => CLAUDE_SPINNER_RE.test(line)))
   ) {
     return { status: "working", rule: "working_indicator" };
@@ -304,6 +310,10 @@ export function classifyTmuxScreenStatus(
   if (options.changedSinceLastSample) {
     // If idle footer is explicitly visible, treat a final render flush as idle rather than working.
     if (looksIdle) return { status: "idle", rule: "idle_prompt" };
+    // Pasting an image replaces Codex's idle footer; nothing above its composer changed since an idle sample (#603).
+    if (kind === "codex" && options.panelChange === "inside" && hasCodexImageOnlyComposer(clean)) {
+      return { status: "idle", rule: "idle_prompt" };
+    }
     // An open autocomplete popup hides the spinner and `esc to interrupt` during a running turn, so it only stays
     // idle when the caller proved the change stayed strictly inside the popup/composer of an already-idle pane.
     if (hasPopup && options.panelChange === "inside") {

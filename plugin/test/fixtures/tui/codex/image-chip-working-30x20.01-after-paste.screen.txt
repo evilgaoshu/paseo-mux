@@ -1,0 +1,20 @@
+
+  >_ OpenAI Codex (v0.180.0)
+     /tmp/pmx-workspace
+
+
+› stream-now
+
+
+
+
+
+
+• Working (1s • esc to interr…
+
+──────────────────────────────
+› [Image #1]
+──────────────────────────────
+  gpt-fixture-wider default
+  · /tmp/pmx-workspace ·…
+  tab to queue message

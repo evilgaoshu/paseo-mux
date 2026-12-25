@@ -1851,6 +1851,20 @@
       "metaFile": "claude/slash-config-full-viewport-80x24.meta.json",
       "stepCount": 4,
       "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "image-chips-idle-80x24",
+      "metaFile": "codex/image-chips-idle-80x24.meta.json",
+      "stepCount": 3,
+      "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "image-chip-working-30x20",
+      "metaFile": "codex/image-chip-working-30x20.meta.json",
+      "stepCount": 4,
+      "cliVersion": "codex-cli 0.180.0"
     }
   ],
   "cliVersions": {

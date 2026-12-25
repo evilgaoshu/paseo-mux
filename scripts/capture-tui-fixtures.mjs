@@ -146,6 +146,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  * @typedef {{
  *   label: string;
  *   keys: string[];
+ *   paste?: string;
  *   expectedStatus: "idle" | "working" | "blocked";
  *   expectedDialog: boolean;
  *   expectPaneDead?: boolean;
@@ -4750,6 +4751,87 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         });
       }
 
+      // Pasted images replace Codex's idle footer, and a draft during a turn offers to queue it (#603). The second
+      // pane is narrow enough that a streaming turn shows no spinner and no `esc to interrupt`.
+      const pasteImage = (/** @type {string} */ label, /** @type {RegExp} */ waitFor, expectedStatus = "idle") => ({
+        label,
+        keys: [],
+        paste: "<CWD>/sample.png",
+        expectedStatus: /** @type {"idle" | "working"} */ (expectedStatus),
+        expectedDialog: false,
+        waitFor,
+        settleMs: 100,
+      });
+      for (const [scenario, description, cols, rows, lines] of [
+        ["image-chips-idle-80x24", "Idle after one reply: empty composer -> paste an image -> paste a second one", 80, 24, 2],
+        ["image-chip-working-30x20", "Turn started: spinner -> paste an image -> the reply streams with no spinner -> turn done", 30, 20, 20],
+      ]) {
+        const working = scenario.startsWith("image-chip-working");
+        specs.push({
+          agent: "codex",
+          scenario: String(scenario),
+          description: `${description} (isolated CODEX_HOME + loopback fake API, zero tokens)`,
+          captureMode: "safe",
+          isolatedConfig: true,
+          cols: Number(cols),
+          rows: Number(rows),
+          argv: ["codex", "--no-daemon"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          setup: async ({ cwd, configDir }) => {
+            const server = await startStreamingModelServer(Number(lines), working ? { initialDelayMs: 6000 } : {});
+            statusServers.set(configDir, server.close);
+            await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
+            // A model name this long puts the folder on a status line row of its own, so it is redacted on the narrow pane.
+            const config = path.join(configDir, "config.toml");
+            await fsp.writeFile(config, (await fsp.readFile(config, "utf8")).replace('"gpt-fixture"', '"gpt-fixture-wider"'));
+            await fsp.writeFile(path.join(cwd, "sample.png"), TINY_PNG_BYTES);
+          },
+          teardown: async ({ configDir }) => {
+            await statusServers.get(configDir)?.();
+            statusServers.delete(configDir);
+          },
+          prepareInitial: async (ctx) => {
+            if ((await ctx.waitFor(/^› /m, 30_000)) === null) return null;
+            await ctx.sleep(1500);
+            await ctx.sendText("stream-now");
+            await ctx.sleep(700);
+            await ctx.sendKeys(["Enter"]);
+            if (working) return ctx.waitFor(/• Working[\s\S]*\n› /, 30_000);
+            return ctx.waitFor(/Worked for [\s\S]*\? for shortcuts/, 30_000);
+          },
+          initialExpectedStatus: working ? "working" : "idle",
+          initialExpectedDialog: false,
+          actions: working
+            ? [
+                pasteImage("after-paste", /• Working[\s\S]*› \[Image #1\][\s\S]*tab to queue/, "working"),
+                {
+                  label: "streaming",
+                  // Right at the end of the draft changes nothing: this step waits for a later frame.
+                  keys: ["right"],
+                  expectedStatus: /** @type {const} */ ("working"),
+                  expectedDialog: false,
+                  waitFor: /streamed line 3 [\s\S]*› \[Image #1\][\s\S]*tab to queue/,
+                  waitNotMatch: /• Working|to interrupt/,
+                  settleMs: 0,
+                },
+                {
+                  label: "turn-done",
+                  keys: ["right"],
+                  expectedStatus: /** @type {const} */ ("idle"),
+                  expectedDialog: false,
+                  waitFor: /Worked for[\s\S]*› \[Image #1\]/,
+                  waitNotMatch: /tab to queue|• Working/,
+                  waitTimeoutMs: 60_000,
+                  settleMs: 1000,
+                },
+              ]
+            : [
+                pasteImage("after-paste", /^› \[Image #1\]$/m),
+                pasteImage("after-paste-2", /^› \[Image #1\] \[Image #2\]$/m),
+              ],
+        });
+      }
+
       specs.push({
         agent: "codex",
         scenario: "slash-status-full-viewport-80x24",
@@ -6019,7 +6101,13 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
     for (let i = 0; i < spec.actions.length; i++) {
       const action = spec.actions[i];
       const tmuxKeys = action.keys.map(mapPluginKeyToTmux);
-      await runTmux(["send-keys", "-t", targetPane, "--", ...tmuxKeys]);
+      if (action.paste === undefined) {
+        await runTmux(["send-keys", "-t", targetPane, "--", ...tmuxKeys]);
+      } else {
+        // A bracketed paste instead of keys, as Mux delivers an attached image's path.
+        await runTmuxStdin(["load-buffer", "-b", "pmxseq", "-"], action.paste.replaceAll("<CWD>", resolvedCwd));
+        await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxseq", "-t", targetPane]);
+      }
 
       const nextResult = await waitUntil(
         (plain, dead) => {
@@ -6044,6 +6132,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         index: i + 1,
         label: action.label,
         keys: [...action.keys],
+        ...(action.paste !== undefined ? { paste: action.paste } : {}),
         tmuxKeys,
         screenText: redacted.text,
         redactions: redacted.redactions,
@@ -6314,6 +6403,7 @@ export async function runCaptureToDir(opts, targetDir) {
           index: step.index,
           label: step.label,
           keys: step.keys,
+          ...(step.paste !== undefined ? { paste: step.paste } : {}),
           tmuxKeys: step.tmuxKeys,
           screenFile,
           screenSha256,
