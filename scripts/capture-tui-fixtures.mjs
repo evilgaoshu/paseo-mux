@@ -1721,22 +1721,23 @@ function inputBoxSteps(agent, readyPattern) {
         run: typed(SCROLLED_SINGLE_LINE_TEXT, /↑\s*\d+\s+more.*[\s\S]*_END700/),
       },
       {
-        scenario: "input-scrolled-24k",
-        description: "24 KiB single-line UTF-8 prompt pasted unbracketed in 80x24 Claude (`↑ 207 more`), not submitted",
-        input: "load-buffer + paste-buffer -d -r <LONG_SINGLE_LINE_UTF8_TEXT>",
+        scenario: "input-paste-badge-24k",
+        description: "24 KiB single-line UTF-8 bracketed paste collapsed into one paste badge, not submitted",
+        input: "load-buffer + paste-buffer -p <LONG_SINGLE_LINE_UTF8_TEXT>",
         cols: 80,
         rows: 24,
-        expectedInputBox: { kind: "draft" },
+        expectedInputBox: { kind: "draft", text: "[Pasted text #1]" },
         expectedVerifyPasted: {
           text: LONG_SINGLE_LINE_UTF8_TEXT,
           ok: true,
           stripAnsi: true,
           preBoxText: "",
         },
+        // Mux sends a long prompt as a bracketed paste; an unmarked one can end up as two badges (#583).
         run: async (ctx) => {
           if (!(await ready(ctx))) return null;
-          await ctx.pasteText(LONG_SINGLE_LINE_UTF8_TEXT, false);
-          return ctx.waitFor(/↑\s*\d+\s+more.*[\s\S]*_END_SINGLE/, 20_000);
+          await ctx.pasteText(LONG_SINGLE_LINE_UTF8_TEXT);
+          return ctx.waitFor(/\[Pasted text #1\]/, 20_000);
         },
       },
     );
