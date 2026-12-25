@@ -969,14 +969,17 @@ it("emits a clean Antigravity TUI approval card with shell detail, no history/fo
     },
     { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
   ]);
-  // Option A deduplication: single-line preface + meaningful Reason line; redundant shell boilerplate
-  // and terminal options already represented by buttons are omitted.
+  // Single-line preface, the command, then the meaningful Reason line; shell boilerplate and terminal options
+  // already represented by buttons are omitted.
   expect(card.description).toBe(
     [
       "Persistent choices are saved beyond this session · via screen",
-      "Reason: The command mutates persistent host configuration outside the workspace by switching the active GitHub CLI account in ~/.config/gh/hosts.yml.",
+      "$ gh auth switch --user evilgaoshu\nReason: The command mutates persistent host configuration outside the workspace by switching the active GitHub CLI account in ~/.config/gh/hosts.yml.",
     ].join("\n\n"),
   );
+  // Paseo's notification preview (`title - description`, whitespace collapsed, 220 characters) must name the command,
+  // even though the dialog prints a long Reason above it.
+  expect(`${card.title} - ${card.description}`.replace(/\s+/g, " ").slice(0, 217)).toContain("gh auth switch --user evilgaoshu");
   expect(card.description).not.toContain("Requesting permission for:");
   expect(card.description).not.toContain("Options on terminal:");
   expect(card.description).not.toContain("Thought for 1m 10s");
@@ -1274,7 +1277,7 @@ it("defers transient loading frames through ApprovalController so zero blind car
   const card = permissions(rig.events)[0]!;
   expect(card.title).not.toBe(`${tc.label} needs approval`);
   expect(card.detail).toEqual({ type: "shell", command: tc.command });
-  expect(card.description).not.toContain(tc.command);
+  expect(card.description).toContain(tc.command);
   expect(rows(rig.events)).toEqual([]);
 
   await rig.session.approvals.respond(card.id, { behavior: "allow", selectedActionId: "allow" });
@@ -1354,7 +1357,7 @@ it.each(TUI_BLIND_UPGRADE_ADAPTERS)(
       const realCard = permissions(rig.events)[1]!;
       expect(realCard.id).not.toBe(blindCard.id);
       expect(realCard.detail).toEqual({ type: "shell", command });
-      expect(realCard.description).not.toContain(command);
+      expect(realCard.description).toContain(command);
 
       // Blind card withdrawal row MUST tell the truth — never "Decided in the terminal; details were not retained".
       const withdrawnRow = rows(rig.events).find((row) => row.id === blindCard.id);

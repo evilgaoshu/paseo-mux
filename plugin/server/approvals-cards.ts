@@ -44,8 +44,9 @@ const TRUNCATED_DESCRIPTION_NOTE = "Preview truncated — inspect the full reque
 const REQUESTING_TITLE_RE = /^([^:\n]+):\s*Requesting permission(?:\s+for)?:\s*(.+)$/i;
 const SHELL_REASON_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
 const SHELL_REASON_REQUEST_RE = /^requesting permission(?:\s+for)?:\s*(.*)$/i;
+/** Only the CLIs' stock wording: a question that says more ("… outside the sandbox?") is context and stays. */
 const SHELL_REASON_QUESTION_RE =
-  /^(?:run (?:this|the following) command|execute (?:this|the following) command|allow (?:this )?(?:\S+ )?command|do you want to proceed|would you like to run (?:this|the following) command)\b[^?\n]*\?$/i;
+  /^(?:run (?:this|the following) command|execute (?:this|the following) command|allow (?:this )?command|do you want to proceed|would you like to run (?:this|the following) command)\?$/i;
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -294,10 +295,10 @@ function formatToolCardTitle(entry: PendingApproval, detail: ProviderToolCallDet
 }
 
 /**
- * Strips lines from `reason` that are demonstrably redundant with a `shell` detail block
- * (generic shell header, `Requesting permission for:`, the exact command lines already shown
- * in `$ <command>`, and generic `Run this command?` follow-up questions), while keeping any
- * meaningful context such as `Reason: ...` or command descriptions.
+ * Compacts `reason` next to a `shell` detail block: drops the generic shell header, `Requesting permission for:` and
+ * stock `Run this command?` lines, and puts the command first, ahead of context such as `Reason: ...`.
+ * The command itself must stay in the description: Paseo's push/desktop notification (`title - description`, cut at
+ * 220 characters) and `paseo permit ls` (`description ?? title`) never show `detail`.
  */
 function compactReasonForShellDetail(reason: string, detail: ProviderToolCallDetail | undefined, truncated?: boolean): string {
   if (!reason || truncated || detail?.type !== "shell") return reason;
@@ -309,9 +310,8 @@ function compactReasonForShellDetail(reason: string, detail: ProviderToolCallDet
   if (cmdLines.length === 0) return reason;
 
   const rawLines = reason.replace(/\r\n?/g, "\n").split("\n");
-  const kept: string[] = [];
+  const context: string[] = [];
   let cmdIdx = 0;
-  let matchedCommand = false;
   for (const line of rawLines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -321,25 +321,21 @@ function compactReasonForShellDetail(reason: string, detail: ProviderToolCallDet
       if (!inlineTarget) continue;
       if (cmdLines.length === 1 && inlineTarget === cmdLines[0]) {
         cmdIdx = 1;
-        matchedCommand = true;
         continue;
       }
     }
-    if (cmdIdx < cmdLines.length) {
-      const normalized = trimmed.replace(/^\$\s+/, "");
-      if (normalized === cmdLines[cmdIdx]) {
-        cmdIdx += 1;
-        if (cmdIdx === cmdLines.length) matchedCommand = true;
-        continue;
-      }
+    if (cmdIdx < cmdLines.length && trimmed.replace(/^\$\s+/, "") === cmdLines[cmdIdx]) {
+      cmdIdx += 1;
+      continue;
     }
     if (SHELL_REASON_HEADER_RE.test(trimmed) || SHELL_REASON_QUESTION_RE.test(trimmed)) {
       continue;
     }
-    kept.push(line.trimEnd());
+    context.push(line.trimEnd());
   }
-  if (!matchedCommand) return reason;
-  return kept.join("\n").trim();
+  // Not every command line was found: leave the dialog text as it is.
+  if (cmdIdx < cmdLines.length) return reason;
+  return [`$ ${detail.command}`, ...context].join("\n").trim();
 }
 
 function combineApprovalPreface(
@@ -378,19 +374,22 @@ function buildFullMultiOptionDescription(
     entry.transport === "screen" && !entry.truncated && allowScope === "once" && Boolean(scopePreface);
   const preface = combineApprovalPreface(scopePreface, channelPreface, compactScreenSuffix);
 
+  const displayReason = entry.reason ? compactReasonForShellDetail(entry.reason, detail, entry.truncated) : "";
+
   // Preserve the full untruncated budget gate so oversized requests still fail closed to Allow-once-only.
   const fullOptionsBlock = formatApprovalOptions(entry.options, allowScope, {
     actionableNonOnceIndices: actionPlan.actionableNonOnceIndices,
   });
   const budgetParts: string[] = [];
   if (preface) budgetParts.push(preface);
-  if (entry.reason) budgetParts.push(entry.reason);
+  // Count whichever reason is longer: the dialog's own text, or the compacted one that is rendered.
+  const gateReason = displayReason.length > (entry.reason?.length ?? 0) ? displayReason : entry.reason;
+  if (gateReason) budgetParts.push(gateReason);
   budgetParts.push(fullOptionsBlock);
   if (rawArgs) budgetParts.push(rawArgs);
   if (budgetParts.join(DESCRIPTION_SEPARATOR).length > MAX_DESCRIPTION_CHARS) return null;
 
   // Render deduplicated description: omit redundant shell boilerplate and options already represented by buttons.
-  const displayReason = entry.reason ? compactReasonForShellDetail(entry.reason, detail, entry.truncated) : "";
   const unrepresented =
     allowScope === "once" && isPrimaryAllowHighlighted(entry.options)
       ? findUnrepresentedTerminalOptions(entry.options, actionPlan.actionableNonOnceIndices)

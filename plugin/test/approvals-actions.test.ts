@@ -363,13 +363,36 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     const built = buildPermissionRequest(simpleEntry, { canAttachTerminal: true });
     expect(built.request.title).toBe("Antigravity · Run command");
     expect(built.request.detail).toEqual({ type: "shell", command: "whoami" });
-    expect(built.request.description).toBe("Persistent choices are saved beyond this session · via screen");
+    expect(built.request.description).toBe("Persistent choices are saved beyond this session · via screen\n\n$ whoami");
     expect(built.request.actions!.map((a) => a.label)).toEqual([
       "Allow once",
       "Yes, and always allow in this conversation for commands that start with 'whoami'",
       "Yes, and always allow for commands that start with 'whoami' (Persist to settings.json)",
       "Deny",
     ]);
+  });
+
+  it("keeps the command first in the description and only drops the stock question wording", () => {
+    const cardFor = (question: string) =>
+      buildPermissionRequest(
+        {
+          id: "tui-approval:1:ctx",
+          kind: "tool",
+          toolName: "Codex",
+          title: "Codex: Would you like to run the following command?",
+          reason: ["Command", "Reason: needs network", "$ curl example.test", question].join("\n"),
+          detail: { type: "shell", command: "curl example.test" },
+          allowScope: "once",
+          transport: "screen",
+          createdAt: AT,
+        },
+        { canAttachTerminal: true },
+      ).request.description!;
+    const preface = "Via screen · sends a guarded terminal keystroke.";
+    expect(cardFor("Do you want to proceed?")).toBe(`${preface}\n\n$ curl example.test\nReason: needs network`);
+    for (const question of ["Allow this command to run outside the sandbox?", "Allow unsandboxed command?", "Do you want to proceed on host prod?"]) {
+      expect(cardFor(question)).toBe(`${preface}\n\n$ curl example.test\nReason: needs network\n${question}`);
+    }
   });
 
   it("suppresses ALL non-once actions on subagent hook transport, companion transport, workspace-trust, truncation, non-navigability, or description overflow, while allowing main-thread hook cards with matched options", () => {

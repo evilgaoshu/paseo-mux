@@ -2418,16 +2418,15 @@ esac
       await chmod(filePath, 0o600);
     };
 
-    const countTextOccurrences = async (page: Page, target: string): Promise<number> =>
-      await page.evaluate<number>(
-        `(() => {
-          const target = ${JSON.stringify(target)};
-          let count = 0;
-          for (const el of document.querySelectorAll("*")) {
-            if (el.childElementCount === 0 && (el.textContent || "").trim() === target) count += 1;
-          }
-          return count;
-        })()`,
+    // A DecisionRow is the element whose accessibility label carries the request title; `text` is what it shows.
+    const decisionRows = async (page: Page, title: string): Promise<Array<{ label: string; lines: string[] }>> =>
+      await page.evaluate<Array<{ label: string; lines: string[] }>>(
+        `(() => [...document.querySelectorAll("[aria-label]")]
+          .filter((el) => el.getAttribute("aria-label").includes(${JSON.stringify(title)}))
+          .map((el) => ({
+            label: el.getAttribute("aria-label"),
+            lines: el.innerText.split("\\n").map((line) => line.trim()).filter(Boolean),
+          })))()`,
       );
 
     let mobileContext: BrowserContext | null = null;
@@ -2474,11 +2473,11 @@ esac
       await waitFor(
         "pending hook DecisionRow rendered after Allow",
         async () => {
-          const text = await readPageText(desktopPage);
-          return text.includes("Allow sent to Claude Code via hook") &&
-            text.includes("via hook") &&
-            text.includes("Awaiting confirmation") &&
-            !text.includes("Approved in Paseo")
+          const [row] = await decisionRows(desktopPage, "Claude Code: Allow Bash");
+          return row?.label.startsWith("Allow sent to Claude Code via hook, Awaiting confirmation") &&
+            row.lines.includes("Allow sent to Claude Code via hook") &&
+            row.lines.includes("Awaiting confirmation") &&
+            !row.lines.includes("Approved")
             ? true
             : undefined;
         },
@@ -2489,16 +2488,18 @@ esac
       await waitFor(
         "hook DecisionRow updated in place from pending to confirmed",
         async () => {
-          const text = await readPageText(desktopPage);
-          return text.includes("Approved in Paseo") &&
-            text.includes("Confirmed") &&
-            !text.includes("Allow sent to Claude Code via hook")
+          const [row] = await decisionRows(desktopPage, "Claude Code: Allow Bash");
+          return row?.label.startsWith("Approved in Paseo via hook, Confirmed") &&
+            row.lines.includes("Approved") &&
+            row.lines.includes("Confirmed") &&
+            row.lines.includes("Claude Code · via hook") &&
+            !row.lines.includes("Allow sent to Claude Code via hook")
             ? true
             : undefined;
         },
         15_000,
       );
-      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Bash"), "no duplicate row after confirmation update").toBe(1);
+      expect(await decisionRows(desktopPage, "Claude Code: Allow Bash"), "no duplicate row after confirmation update").toHaveLength(1);
 
       // 2. Live hook approval (Edit) -> click Deny -> contradicting PostToolUse -> contradicted IN PLACE.
       const req2 = sendHookPermissionRequest({
@@ -2529,7 +2530,7 @@ esac
         },
         15_000,
       );
-      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Edit"), "no duplicate row after contradicted update").toBe(1);
+      expect(await decisionRows(desktopPage, "Claude Code: Allow Edit"), "no duplicate row after contradicted update").toHaveLength(1);
 
       // 3. Live hook approval (Write) -> click Allow once -> no PostToolUse -> settles to unconfirmed after 15s window.
       const req3 = sendHookPermissionRequest({
@@ -2559,7 +2560,7 @@ esac
         },
         25_000,
       );
-      expect(await countTextOccurrences(desktopPage, "Claude Code: Allow Write"), "no duplicate row after unconfirmed update").toBe(1);
+      expect(await decisionRows(desktopPage, "Claude Code: Allow Write"), "no duplicate row after unconfirmed update").toHaveLength(1);
 
       // 4. Live hook approval (NotebookEdit) -> click Allow once -> stays pending so all 4 confirmation states are visible together.
       const req4 = sendHookPermissionRequest({
@@ -2633,12 +2634,13 @@ esac
 
       const badgeRects = await mobilePage.evaluate<Array<{ text: string; left: number; right: number; width: number }>>(
         `(() => {
-          const labels = new Set(["via hook", "Confirmed", "Not applied", "Unconfirmed", "Awaiting confirmation"]);
+          const labels = new Set(["Confirmed", "Not applied", "Unconfirmed", "Awaiting confirmation"]);
           const out = [];
           for (const el of document.querySelectorAll("*")) {
             if (el.childElementCount !== 0) continue;
             const text = (el.textContent || "").trim();
-            if (!labels.has(text)) continue;
+            // The transport sits in the muted "<Agent> · via hook" text rather than in a badge of its own.
+            if (!labels.has(text) && !text.endsWith("· via hook")) continue;
             const r = el.getBoundingClientRect();
             if (r.width === 0 || r.height === 0) continue;
             out.push({ text, left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width) });
@@ -2647,6 +2649,7 @@ esac
         })()`,
       );
       expect(badgeRects.length, "visible decision badges on 360px mobile").toBeGreaterThanOrEqual(4);
+      expect(badgeRects.some((rect) => rect.text.endsWith("· via hook")), "visible transport text on 360px mobile").toBe(true);
       for (const rect of badgeRects) {
         expect(rect.left, `360px badge "${rect.text}" left`).toBeGreaterThanOrEqual(0);
         expect(rect.right, `360px badge "${rect.text}" right`).toBeLessThanOrEqual(narrowWidth + 1);

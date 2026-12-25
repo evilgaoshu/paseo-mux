@@ -280,6 +280,18 @@ async function readPageText(page: Page): Promise<string> {
   return await page.evaluate<string>("document.body ? document.body.innerText : ''");
 }
 
+/** True when exactly one settled DecisionRow reads "approved in Paseo via screen", on screen and to a screen reader. */
+async function hasApprovedViaScreenRow(page: Page): Promise<boolean> {
+  return await page.evaluate<boolean>(
+    `(() => {
+      const rows = [...document.querySelectorAll("[aria-label^='Approved in Paseo via screen']")];
+      if (rows.length !== 1) return false;
+      const lines = rows[0].innerText.split("\\n").map((line) => line.trim());
+      return lines.includes("Approved") && lines.includes("Claude Code · via screen");
+    })()`,
+  );
+}
+
 interface WsRpcCounter {
   readonly count: (rpcName: string) => number;
   readonly matching: (rpcName: string) => string[];
@@ -1717,8 +1729,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           const text = await readPageText(mobilePage);
           return allowCount === 0 &&
             !text.includes("How would you like to proceed?") &&
-            text.includes("Approved in Paseo") &&
-            text.includes("via screen")
+            (await hasApprovedViaScreenRow(mobilePage))
             ? true
             : undefined;
         },
@@ -1738,8 +1749,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
           const text = await readPageText(desktopPage);
           return allowCount === 0 &&
             !text.includes("How would you like to proceed?") &&
-            text.includes("Approved in Paseo") &&
-            text.includes("via screen")
+            (await hasApprovedViaScreenRow(desktopPage))
             ? true
             : undefined;
         },
