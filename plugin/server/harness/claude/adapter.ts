@@ -434,6 +434,8 @@ const claudePromptSupport = createTuiPromptSupport({
   nativeKind: "claude",
   detectPanelMarker: hasClaudePanelMarker,
   drawnCursor: true,
+  // Claude Code keeps a paste of up to 800 characters inline.
+  pasteTextOver: 800,
 });
 
 export const claudeAdapter: ClaudeAdapter = {

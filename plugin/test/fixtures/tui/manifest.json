@@ -1503,6 +1503,51 @@
       "cliVersion": "2.1.352 (Claude Code)"
     },
     {
+      "agent": "claude",
+      "scenario": "input-paste-badge-24k",
+      "screenFile": "claude/input-paste-badge-24k.screen.txt",
+      "metaFile": "claude/input-paste-badge-24k.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-paste-split-24k",
+      "screenFile": "claude/input-paste-split-24k.screen.txt",
+      "metaFile": "claude/input-paste-split-24k.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "composer-scrolled-statusline",
+      "screenFile": "claude/composer-scrolled-statusline.screen.txt",
+      "metaFile": "claude/composer-scrolled-statusline.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "composer-scrolled-working",
+      "screenFile": "claude/composer-scrolled-working.screen.txt",
+      "metaFile": "claude/composer-scrolled-working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "composer-scrolled-working-narrow",
+      "screenFile": "claude/composer-scrolled-working-narrow.screen.txt",
+      "metaFile": "claude/composer-scrolled-working-narrow.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
       "agent": "codex",
       "scenario": "input-scrolled-inline",
       "screenFile": "codex/input-scrolled-inline.screen.txt",

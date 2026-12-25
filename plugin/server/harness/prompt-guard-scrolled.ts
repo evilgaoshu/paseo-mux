@@ -1,3 +1,4 @@
+import { BOTTOM_OVERFLOW_RULE_RE, TOP_OVERFLOW_RULE_RE } from "../backend/composer-overflow.js";
 import { computeSgrStateBeforeLine, parseAnsiStyledLine, type NormalizedScreen } from "./prompt-guard-ansi.js";
 import {
   HORIZONTAL_RULE_RE,
@@ -12,12 +13,6 @@ import {
 } from "./prompt-guard-box.js";
 import type { ScrolledComposerInfo, VerifyPastedInputOptions } from "./prompt-guards.js";
 
-/**
- * Private overflow-rule patterns for scrolled TUI composers (opt-in for composer parsing only;
- * intentionally kept out of `HORIZONTAL_RULE_RE` and `approval-anchor.ts`).
- */
-const TOP_OVERFLOW_RULE_RE = /^(\s*)[─━═]{2,}\s*↑\s*(\d+)\s+more(?:\s+lines?)?\s*[─━═]{2,}\s*$/;
-const BOTTOM_OVERFLOW_RULE_RE = /^(\s*)[─━═]{2,}\s*↓\s*(\d+)\s+more(?:\s+lines?)?\s*[─━═]{2,}\s*$/;
 const CURSOR_ONLY_RE = /^\s*[█▏▎▍▌▋▊▉]?\s*$/;
 /** Pinned `!` bash-mode prompt on row 1 of a top-scrolled Claude composer (col 0/1, never 2-space continuation). */
 const PINNED_BASH_PROMPT_RE = /^ ?!(?:[\s\u00a0]|$)(.*)$/;

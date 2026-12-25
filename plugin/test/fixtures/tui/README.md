@@ -26,6 +26,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
 | `claude` | `2.1.353` | `model-picker-*`, `model-switched-session`, `model-switch-confirm` | `idle` (`blocked` for the confirmation) | `/model` picker, `s to use this session only`, `Switch model?` confirmation, `60x15` scrolled list | Loopback fake API |
 | `claude` | `2.1.353` | `background-shell-*`, `statusline-tall*`, `mode-dont-ask` | `idle` (`working`: `statusline-tall-working`) | Footer `· N shell(s)` (`run_in_background`), + `statusLine`; six-row one, `don't ask` (#546) | Loopback fake API |
+| `claude` | `2.1.358` | `composer-scrolled-*` (`-e`, `80x24`, `30x24`) | `idle` (`working`: `*-working*`) | Input box scrolled under `↑ N more`, not submitted (#583) | Same |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
@@ -87,7 +88,7 @@ Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40`
 
 ## Claude Code and Codex Prompt-Box Screens (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 
-Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex --scenarios <all input-* scenarios>` on `linux` using `tmux 3.5a`. Each agent ran in a fresh isolated tmux server, in a throwaway `git init` temp folder with a few dummy files (so `@` has candidates), with an isolated config dir (`CLAUDE_CONFIG_DIR` pre-trusting the folder / `CODEX_HOME` with the folder `trust_level = "trusted"` and the update check off) and a **placeholder API key**. Text was typed with `send-keys -l` or pasted with `paste-buffer -p` (exactly how the tmux backend writes prompts), and **Enter was never pressed**; the tmux server was killed after the capture. `plugin/test/prompt-guards-fixtures.test.ts` runs the parser over every one of them: `parseInputBox` on the ANSI screen (the pre-check), and `verifyPastedInput` on the ANSI-stripped screen (the post-paste check).
+Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex --scenarios <all input-* scenarios>` on `linux` using `tmux 3.5a`. Each agent ran in its own tmux server, in a throwaway `git init` folder with a few dummy files (for `@`), with an isolated config dir (`CLAUDE_CONFIG_DIR` pre-trusting the folder / `CODEX_HOME` with the folder `trust_level = "trusted"` and the update check off) and a **placeholder API key**. Text was typed (`send-keys -l`) or pasted (`paste-buffer -p`), **Enter was never pressed**, and the server was killed afterwards. `plugin/test/prompt-guards-fixtures.test.ts` runs the parser over every one of them: `parseInputBox` on the ANSI screen (the pre-check), and `verifyPastedInput` on the ANSI-stripped screen (the post-paste check). `input-paste-{badge,split}-24k` (`2.1.358`): 24 KiB with `-p` shows one badge, without it sometimes two (#583).
 
 | Scenario | Input | Claude Code `2.1.345` | Codex `codex-cli 0.172.0` |
 | --- | --- | --- | --- |
@@ -166,7 +167,7 @@ Captured on `darwin` at `120x40` across both isolated `tmux` (`capture-pane -e -
 - **Codex session-scoped approval option:** Verified empirically on `codex-cli 0.178.0` under default `--ask-for-approval on-request --sandbox read-only`: even for compound `&&` and `sh -c` shell redirection commands, Codex synthesizes a persistent prefix-rule option (`2. Yes, and don't ask again for commands that start with … (p)`) rather than a session-scoped option. Codex's session-scoped permission/network approval strings sit behind disabled-by-default `under development` / `experimental` feature flags (`request_permissions_tool`, `exec_permission_approvals`, `network_proxy`). Real session-scoped TUI approval options are covered by `claude/approval-write` + `claude/approval-write-nav-deny`, `agy/approval-command` + `agy/approval-command-nav-deny`, and `pi/trust-prompt`.
 - **Antigravity (`agy`) `ctrl+r Review` question page:** Verified on `agy 1.6.4`: multi-question dialogs (`Question 1/2:` → `Question 2/2:`) have no question-answer review tab (`2/2` shows `← Back · enter Submit All · esc Skip`); `ctrl+r` opens the **Artifact Review** panel (`Artifacts` / `No artifacts` / `esc Dismiss`), not a question review screen.
 
-To capture opt-in interactive LLM-backed approval screens and navigation sequences locally when you have valid auth and explicitly want to spend tokens:
+To capture the opt-in LLM-backed screens (valid auth; spends tokens):
 
 ```bash
 node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,agy --scenarios approval-bash,approval-write,approval-command,approval-command-nav-deny
@@ -174,13 +175,13 @@ node scripts/capture-tui-fixtures.mjs --include-prompts --agents claude,codex,ag
 
 ## Checking for Upstream TUI Drift
 
-When any local agent CLI updates, re-run the capture script in `--diff` mode to re-capture into a temporary directory and diff normalized screens (both static fixtures and interactive frame sequences) against the checked-in fixtures (exits non-zero on drift):
+When an agent CLI updates, `--diff` re-captures into a temporary directory and compares normalized screens and sequences (non-zero exit on drift):
 
 ```bash
 node scripts/capture-tui-fixtures.mjs --diff
 ```
 
-To refresh checked-in fixtures after reviewing an intentional upstream UI change:
+To refresh fixtures after an intended UI change:
 
 ```bash
 cd plugin

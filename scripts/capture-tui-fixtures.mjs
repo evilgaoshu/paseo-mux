@@ -897,9 +897,11 @@ function createHostCodexAuthSeed() {
  * Accepts either a single `longCommand` string (legacy `"long"` / `"two"` Bash triggers) or a map of
  * trigger word -> list of `{ name, input }` tool_use blocks.
  * @param {string | Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} planSpec
+ * @param {string} [defaultText]
+ * @param {{ hold?: boolean }} [options] `hold`: stream the text and never finish, so the turn stays running.
  * @returns {Promise<{ baseUrl: string; close: () => Promise<void> }>}
  */
-async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") {
+async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done", options = {}) {
   /** @type {Record<string, ReadonlyArray<{ name: string; input: Record<string, unknown> }>>} */
   const triggerMap =
     typeof planSpec === "string"
@@ -985,10 +987,11 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") 
         { type: "message_stop" },
       );
       res.writeHead(200, { "content-type": "text/event-stream" });
-      for (const ev of events) {
+      // A held stream stops after the text delta: no block or message stop.
+      for (const ev of options.hold ? events.slice(0, 3) : events) {
         res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
       }
-      res.end();
+      if (!options.hold) res.end();
     });
   });
 
@@ -1003,7 +1006,11 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done") 
   }
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve(undefined))),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve(undefined));
+        server.closeAllConnections();
+      }),
   };
 }
 
@@ -1721,22 +1728,23 @@ function inputBoxSteps(agent, readyPattern) {
         run: typed(SCROLLED_SINGLE_LINE_TEXT, /↑\s*\d+\s+more.*[\s\S]*_END700/),
       },
       {
-        scenario: "input-scrolled-24k",
-        description: "24 KiB single-line UTF-8 prompt pasted unbracketed in 80x24 Claude (`↑ 207 more`), not submitted",
-        input: "load-buffer + paste-buffer -d -r <LONG_SINGLE_LINE_UTF8_TEXT>",
+        scenario: "input-paste-badge-24k",
+        description: "24 KiB single-line UTF-8 bracketed paste collapsed into one paste badge, not submitted",
+        input: "load-buffer + paste-buffer -p <LONG_SINGLE_LINE_UTF8_TEXT>",
         cols: 80,
         rows: 24,
-        expectedInputBox: { kind: "draft" },
+        expectedInputBox: { kind: "draft", text: "[Pasted text #1]" },
         expectedVerifyPasted: {
           text: LONG_SINGLE_LINE_UTF8_TEXT,
           ok: true,
           stripAnsi: true,
           preBoxText: "",
         },
+        // Mux sends a long prompt as a bracketed paste; an unmarked one can end up as two badges (#583).
         run: async (ctx) => {
           if (!(await ready(ctx))) return null;
-          await ctx.pasteText(LONG_SINGLE_LINE_UTF8_TEXT, false);
-          return ctx.waitFor(/↑\s*\d+\s+more.*[\s\S]*_END_SINGLE/, 20_000);
+          await ctx.pasteText(LONG_SINGLE_LINE_UTF8_TEXT);
+          return ctx.waitFor(/\[Pasted text #1\]/, 20_000);
         },
       },
     );
@@ -2468,6 +2476,79 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             "Idle composer under `--permission-mode dontAsk`: mode line `⏵⏵ don't ask on` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
             { mode: "dontAsk", statusLine: "printf 'model ctx 10%%\\nlast status row'" },
           ),
+        );
+
+        // An input box that scrolled inside itself (#583): the status classifier must know the idle one and must not take
+        // one typed into during a running turn for idle. Zero tokens (loopback fake API, a stream that never ends).
+        /**
+         * @param {string} scenario
+         * @param {string} description
+         * @param {{ running?: boolean; cols?: number; mode?: string; statusLine?: string }} cfg
+         * @returns {ScenarioSpec}
+         */
+        const claudeScrolledScenario = (scenario, description, cfg) => ({
+          ...claudeBackgroundShellScenario(scenario, `${description} (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)`, "run", 1, /unused/, {
+            argv: ["claude", "--permission-mode", cfg.mode ?? "default"],
+          }),
+          expectedStatus: cfg.running ? "working" : "idle",
+          captureAnsi: true,
+          cols: cfg.cols ?? 80,
+          rows: 24,
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+            await fsp.writeFile(
+              path.join(configDir, "settings.json"),
+              JSON.stringify({
+                // One verb: some of the CLI's own have accents the classifier's unchanged-screen spinner check misses.
+                spinnerVerbs: { mode: "replace", verbs: ["Working"] },
+                ...(cfg.statusLine ? { statusLine: { type: "command", command: cfg.statusLine } } : {}),
+              }),
+            );
+            const srv = await startFakeAnthropicMessagesServer({}, "partial answer", { hold: cfg.running === true });
+            fakeServers.set(configDir, srv.close);
+            return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+          },
+          interact: async ({ sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/Try "|^❯/m, 12_000)) === null) return null;
+            await sleep(3_000);
+            if (cfg.running) {
+              await sendText("run");
+              await sendKeys(["Enter"]);
+              if ((await waitFor(/^\S\s+\S[^\n]*…/m, 15_000)) === null) return null;
+            }
+            await sendText(SCROLLED_SINGLE_LINE_TEXT);
+            if (!cfg.running) return waitForDialog(capture, /↑\s*\d+\s+more/, 20_000);
+            // Take a frame whose spinner glyph an unchanged screen is read by: not every one of the animation is.
+            const deadline = Date.now() + 20_000;
+            while (Date.now() < deadline) {
+              const screen = await capture();
+              const text = screen.replace(/\x1b\[[0-9;]*m/g, "");
+              if (/↑ \d+ more/.test(text) && text.includes("_END700") && /^[·✢✳✶✻✽] Working…/m.test(text)) return screen;
+              await sleep(200);
+            }
+            return null;
+          },
+        });
+        specs.push(
+          claudeScrolledScenario("composer-scrolled-statusline", "Idle input box scrolled under `↑ N more`, above a two-row custom `statusLine`, not submitted", {
+            statusLine: "printf 'model ctx 10%%\\nlast status row'",
+          }),
+          claudeScrolledScenario("composer-scrolled-working", "A scrolled draft typed during a running turn, not submitted", {
+            running: true,
+          }),
+          claudeScrolledScenario("composer-scrolled-working-narrow", "The same in a 30-column pane, where rows wrap and hints are cut short", {
+            running: true,
+            cols: 30,
+            mode: "acceptEdits",
+          }),
         );
 
         // Safe-mode zero-token Claude Code AskUserQuestion TUI fixtures (local loopback fake Anthropic API).

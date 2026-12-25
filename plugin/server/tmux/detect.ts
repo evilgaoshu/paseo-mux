@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { TOP_OVERFLOW_RULE_RE } from "../backend/composer-overflow.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { detectScreenBlockedPrompt, isInteractiveModelPickerScreen, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
@@ -204,11 +205,43 @@ function isTallClaudeFooter(lines: readonly string[], footerLines: readonly stri
   return !lines.some((line) => CLAUDE_ANY_SPINNER_RE.test(line));
 }
 
+/**
+ * Evidence of a running turn around a scrolled input box, broad on purpose: a match only keeps `working`. A row with a
+ * spinner glyph (but not the `✻ Cooked for 5s` left behind), the `●` spinner of `prefersReducedMotion` (which also
+ * starts replies, so it must end at the `…` or its `(…)`), or the elapsed time of a spinner wrapped in a narrow pane.
+ */
+const CLAUDE_BUSY_ROW_RE =
+  /^(?:[·✢✳✶✻✽*]\s+(?!\S+ for \d)\S|[●⏺]\s+\S.*…(?:\s*\(.*)?$)|\((?:\d+h )?(?:\d+m )?\d+s(?: ·|\))/;
+
+/**
+ * The footer under an input box whose first rows, `❯` included, scrolled away under a `↑ N more` rule. A repaint of
+ * such a box read as `working`. Requires the whole picture of an idle Claude Code, as {@link isTallClaudeFooter} does:
+ * both rules of the box, the untruncated mode line as the very last row, and no spinner or cancel hint outside it.
+ */
+function findScrolledComposerFooterLines(lines: readonly string[]): readonly string[] | null {
+  let bottom = lines.length - 1;
+  while (bottom >= 0 && !COMPOSER_RULE_RE.test(lines[bottom]!)) bottom--;
+  const footerLines = lines.slice(bottom + 1);
+  if (bottom < 0 || footerLines.length > MAX_TALL_COMPOSER_FOOTER_LINES) return null;
+  if (!CLAUDE_MODE_LINE_RE.test(footerLines.at(-1) ?? "")) return null;
+  let top = bottom - 1;
+  while (top >= 0 && !COMPOSER_RULE_RE.test(lines[top]!) && !TOP_OVERFLOW_RULE_RE.test(lines[top]!)) top--;
+  const topRule = lines[top] ?? "";
+  // Claude Code's own wording and geometry: `↑ 7 more`, not an `N more lines` marker, as wide as the bottom rule.
+  if (!TOP_OVERFLOW_RULE_RE.test(topRule) || !/ ↑ [1-9]\d* more [─━═]/.test(topRule)) return null;
+  if (topRule.length !== lines[bottom]!.length) return null;
+  // The box itself holds the draft, which may be a bulleted list or quote any of these.
+  const outsideBox = [...lines.slice(0, top), ...footerLines];
+  const busy = outsideBox.some((line) => CLAUDE_BUSY_ROW_RE.test(line) || ESC_CANCEL_FOOTER_RE.test(line));
+  return busy ? null : footerLines;
+}
+
 /** Claude Code's footer under its input box, or `null` when the screen's bottom is not that. */
 function findClaudeFooterLines(cleanScreen: string): readonly string[] | null {
   const lines = bottomNonEmptyLines(cleanScreen, Number.MAX_SAFE_INTEGER);
   const footerLines = findComposerFooterLines(lines);
-  if (footerLines === null || footerLines.length > MAX_TALL_COMPOSER_FOOTER_LINES) return null;
+  if (footerLines === null) return findScrolledComposerFooterLines(lines);
+  if (footerLines.length > MAX_TALL_COMPOSER_FOOTER_LINES) return null;
   if (footerLines.length <= MAX_COMPOSER_FOOTER_LINES) return footerLines;
   return isTallClaudeFooter(lines, footerLines) ? footerLines : null;
 }

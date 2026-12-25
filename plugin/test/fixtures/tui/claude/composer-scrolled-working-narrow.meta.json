@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "composer-scrolled-working-narrow",
+  "description": "The same in a 30-column pane, where rows wrap and hints are cut short (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 30,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "acceptEdits"
+  ],
+  "capturedAt": "2026-12-25T22:26:43.985Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "f329ded04690d43b15660039afc7ae4039a9e76ce6e60b2e450bbd3f1c161275"
+}
