@@ -1,4 +1,5 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { truncateShellOutput } from "../kit/hook-text-sanitize.js";
 import { bounded, extractCodexErrorMessage, nonEmptyString, record } from "./values.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
@@ -89,13 +90,16 @@ function extractCommandString(args: Record<string, unknown> | undefined): string
   return undefined;
 }
 
-function parseOutputText(raw: unknown): { text?: string; exitCode?: number | null; failed: boolean } {
+function parseOutputText(
+  raw: unknown,
+  cut: (value: unknown) => string | undefined,
+): { text?: string; exitCode?: number | null; failed: boolean } {
   if (typeof raw !== "string") {
     const obj = record(raw);
     if (!obj) return { failed: false };
     const meta = record(obj.metadata);
     const rawCode = obj.exit_code ?? meta?.exit_code;
-    const text = bounded(obj.output ?? obj.text ?? obj.stdout);
+    const text = cut(obj.output ?? obj.text ?? obj.stdout);
     const exitCode = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : null;
     return { text, exitCode, failed: (exitCode !== null && exitCode !== 0) || obj.success === false };
   }
@@ -110,7 +114,7 @@ function parseOutputText(raw: unknown): { text?: string; exitCode?: number | nul
         const meta = record(parsed.metadata);
         const rawCode = parsed.exit_code ?? meta?.exit_code;
         const exitCode = typeof rawCode === "number" && Number.isSafeInteger(rawCode) ? rawCode : null;
-        const text = bounded(typeof parsed.output === "string" ? parsed.output : raw);
+        const text = cut(typeof parsed.output === "string" ? parsed.output : raw);
         return { text, exitCode, failed: (exitCode !== null && exitCode !== 0) || parsed.success === false };
       }
     } catch {
@@ -122,19 +126,21 @@ function parseOutputText(raw: unknown): { text?: string; exitCode?: number | nul
   const exitCode = exitMatch ? Number(exitMatch[1]) : null;
   const validExit = exitCode !== null && Number.isSafeInteger(exitCode) ? exitCode : null;
   return {
-    text: bounded(raw),
+    text: cut(raw),
     exitCode: validExit,
     failed: validExit !== null && validExit !== 0,
   };
 }
 
 export function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unknown): { detail: ProviderToolCallDetail; failed: boolean; errorText?: string } {
-  const parsedOutput = parseOutputText(rawOutput);
-  const output = parsedOutput.text;
   const args = record(input);
   const normalized = name.toLowerCase();
+  const isShell = normalized === "shell" || normalized === "shell_command" || normalized === "exec_command" || normalized === "container.exec" || normalized === "bash";
+  const cutOutput = isShell ? (value: unknown) => truncateShellOutput(nonEmptyString(value), TEXT_LIMIT) : bounded;
+  const parsedOutput = parseOutputText(rawOutput, cutOutput);
+  const output = parsedOutput.text;
 
-  if (normalized === "shell" || normalized === "shell_command" || normalized === "exec_command" || normalized === "container.exec" || normalized === "bash") {
+  if (isShell) {
     const command = extractCommandString(args);
     if (command !== undefined) {
       return {
