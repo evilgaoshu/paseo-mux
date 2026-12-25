@@ -8,6 +8,7 @@ import { posixSingleQuote } from "../../backend/shell-quote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
 import { readCodexLatestQuota } from "./quota.js";
 import { codexCatalogCacheKey, codexLaunchArgs, readCodexCatalog } from "./models.js";
 import { CODEX_PERMISSION_MODES } from "./modes.js";
@@ -194,6 +195,7 @@ export const codexAdapter: CodexAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
   pastedImageText: codexPastedImageText,
+  classifyBlockedScreen: createBlockedScreenClassifier(),
   ...createTuiApprovalSupport({ label: "Codex", harness: "codex", allowNonOnceOptionTargets: true }),
   isOccupant: isCodexProcess,
   blockedHint: "Codex needs approval in the terminal — run: <attach command>",

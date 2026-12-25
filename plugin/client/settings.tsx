@@ -338,7 +338,7 @@ function MuxSettingsForm({
         <SettingsCard>
           <SettingsSwitch
             label="Native notifications"
-            hint="Notify when a Mux agent needs approval or finishes a turn while you aren't viewing its chat."
+            hint="Notify when a Mux agent needs approval, has a question or finishes a turn while you aren't viewing its chat."
             value={settings.values.notificationsEnabled ?? true}
             disabled={settings.saving}
             onValueChange={(enabled) => void toggleNotifications(enabled)}

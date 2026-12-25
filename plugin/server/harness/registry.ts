@@ -63,6 +63,7 @@ export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): Agent
       ...(adapter.detectTerminalPanelMarker
         ? { detectTerminalPanelMarker: adapter.detectTerminalPanelMarker.bind(adapter) }
         : {}),
+      ...(adapter.classifyBlockedScreen ? { classifyBlockedScreen: adapter.classifyBlockedScreen.bind(adapter) } : {}),
     });
   }
   const extra: AgentProcessProbe[] = [];

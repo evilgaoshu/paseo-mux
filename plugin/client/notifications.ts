@@ -181,7 +181,12 @@ export function focusedBannerState(input: FocusedBannerInput): FocusedBannerMode
         kind: "present",
         tone: "warning",
         title,
-        body: "Waiting for approval",
+        body:
+          agent.pendingDecision?.kind === "question"
+            ? "Waiting for an answer"
+            : agent.pendingDecision?.kind === "approval"
+              ? "Waiting for approval"
+              : "Waiting for you",
       };
     }
     if (agent.status === "unknown") {

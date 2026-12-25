@@ -639,6 +639,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 └─ Chat notice "Needs approval in the terminal" (`id: "blocked"`, `plugin/server/turns.ts`) missing, or push notification missing/duplicate?
    ├─ Chat notice is intentionally suppressed when interactive approvals are `"on"` (`plugin/server/session.ts`, `plugin/server/approvals.ts`).
    └─ Push notifications (`plugin/server/notifications.ts`) fire on `non-blocked -> blocked`, or after 2 consecutive `blocked` samples for a newly appearing pane in a baselined scope.
+      The wording follows `blocked_on` (OSC 7501 `kind` on `herdr-core` and Rex, the dialog on screen on `tmux`): `needs approval`, `has a question`, or `needs you` when the backend cannot tell. It never changes the key or whether a notification is sent.
 ```
 
 ### How to reproduce

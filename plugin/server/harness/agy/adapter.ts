@@ -5,6 +5,8 @@ import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createAgyTuiDecisionSupport } from "./question-support.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
+import { hasAgyQuestionDialogOnScreen } from "./question-parse.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import { agyCatalogCacheKey, agyLaunchArgs, normalizeAgyModelConfig, readAgyCatalog } from "./models.js";
 import { AGY_PERMISSION_MODES } from "./modes.js";
@@ -294,6 +296,7 @@ export const agyAdapter: AgyAdapter = {
     nativeKind: "agy",
     detectPanelMarker: hasAgyPanelMarker,
   }),
+  classifyBlockedScreen: createBlockedScreenClassifier(hasAgyQuestionDialogOnScreen),
   interruptKeys: ["esc"],
   describeInterruptStillWorking: describeAgyInterruptStillWorking,
   promptWhileWorking: "reject",

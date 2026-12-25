@@ -738,6 +738,6 @@ describe("StatePoller notifications use bound chat title over PS1 (#439)", () =>
     currentAgent = { ...currentAgent, agent_status: "blocked", state_change_seq: 2 };
     await vi.advanceTimersByTimeAsync(1_100);
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.title).toBe("Deploy staging needs approval");
+    expect(sent[0]?.title).toBe("Deploy staging needs you");
   });
 });

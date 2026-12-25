@@ -12,7 +12,7 @@ import {
 } from "../shared/notifications.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { BackendKind } from "../shared/rpc.js";
-import type { AgentSessionRef, AgentStatus } from "./backend/protocol.js";
+import type { AgentSessionRef, AgentStatus, BlockedOn } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
 import { backendKindOfTerminalId, type LivePaneIdentity } from "./finished-unseen-identity.js";
 import { createLogger, extractErrorCode } from "./log.js";
@@ -28,6 +28,8 @@ export interface NotifyPaneInput {
   paneId?: string | null;
   sessionRef: AgentSessionRef | null;
   status: AgentStatus;
+  /** What a `blocked` pane waits for. Wording only: it never affects the key or whether to send. Absent = unknown. */
+  blockedOn?: BlockedOn | null;
   agentKind?: string | null;
   harness?: string | null;
   title?: string | null;
@@ -134,6 +136,20 @@ export function buildNotificationKey(kind: MuxNotificationKind, terminalId: stri
   return `${raw.slice(0, prefixLen)}:${digest}`;
 }
 
+/** Fixed wording only: never question or option text, commands or tool input. */
+const FINISHED_COPY = { suffix: " finished", lead: "Turn completed" };
+const BLOCKED_COPY: Readonly<Record<BlockedOn, { suffix: string; lead: string }>> = {
+  approval: { suffix: " needs approval", lead: "Waiting for approval" },
+  question: { suffix: " has a question", lead: "Waiting for an answer" },
+};
+/** Also true for a sign-in or a dialog that was not recognised. */
+const BLOCKED_UNKNOWN_COPY = { suffix: " needs you", lead: "Waiting for you" };
+
+function notificationCopy(input: NotifyPaneInput, kind: MuxNotificationKind): { suffix: string; lead: string } {
+  if (kind === "finished") return FINISHED_COPY;
+  return input.blockedOn ? BLOCKED_COPY[input.blockedOn] : BLOCKED_UNKNOWN_COPY;
+}
+
 function buildNotificationTitle(input: NotifyPaneInput, kind: MuxNotificationKind): string {
   const label =
     cleanTitle(oneLine(input.title)) ??
@@ -142,7 +158,7 @@ function buildNotificationTitle(input: NotifyPaneInput, kind: MuxNotificationKin
     oneLine(input.agentKind) ??
     oneLine(input.terminalId) ??
     "Mux agent";
-  const suffix = kind === "blocked" ? " needs approval" : " finished";
+  const { suffix } = notificationCopy(input, kind);
   const maxLabelLen = MAX_NOTIFICATION_TITLE_LENGTH - suffix.length;
   return `${truncateText(label, maxLabelLen)}${suffix}`;
 }
@@ -155,7 +171,7 @@ function buildNotificationBody(input: NotifyPaneInput, kind: MuxNotificationKind
   if (folder) parts.push(folder);
   if (tool && tool !== folder) parts.push(tool);
   if (remoteHost) parts.push(remoteHost);
-  const lead = kind === "blocked" ? "Waiting for approval" : "Turn completed";
+  const { lead } = notificationCopy(input, kind);
   const text = parts.length > 0 ? `${lead} in ${parts.join(" · ")}` : lead;
   return truncateText(text, MAX_NOTIFICATION_BODY_LENGTH);
 }

@@ -7,6 +7,7 @@ import {
   type HookEventDirListing,
   type HookStatusReadResult,
 } from "../backend/hook-status.js";
+import { blockedOnOfReport, titleMsgOfReport } from "../backend/osc-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import {
   classifyAuthScreen,
@@ -151,7 +152,8 @@ export function buildInspectedBlock(
   } else {
     customName = persistedName;
   }
-  const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
+  const rawTitle = progStatus?.title?.trim() || titleMsgOfReport(progStatus) || titleRaw || block.label || null;
+  const blockedOn = blockedOnOfReport(progStatus);
   const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
   const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
   const revision = blocks.revisionByBlock.get(paneId) ?? 1;
@@ -215,6 +217,7 @@ export function buildInspectedBlock(
         ...(status === "blocked" && isAuthBlockedReport(progStatus) && state.authScreen !== "prompt"
           ? { blocked_unconfirmed: true }
           : {}),
+        ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
       }

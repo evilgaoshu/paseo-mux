@@ -15,6 +15,7 @@ import {
   isScreenBlockedCandidateKind,
   type AuthScreen,
 } from "../backend/screen-blocked.js";
+import { blockedOnOfReport } from "../backend/osc-status.js";
 import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -694,6 +695,7 @@ export class HerdrCoreSnapshots {
 
     const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
     const title = pickHcTitle(term, name);
+    const blockedOn = blockedOnOfReport(term.status);
     const cwd = term.cwd ?? null;
     const fgCwd = term.foreground?.cwd ?? cwd;
 
@@ -751,6 +753,7 @@ export class HerdrCoreSnapshots {
           ...(status === "blocked" && isAuthBlockedReport(term.status) && authScreen !== "prompt"
             ? { blocked_unconfirmed: true }
             : {}),
+          ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),
           workspace_id: workspaceId,
           tab_id: tabId,
           pane_id: paneId,
