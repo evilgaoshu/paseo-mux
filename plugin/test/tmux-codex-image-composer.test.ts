@@ -6,7 +6,7 @@ import { loadRecordedTuiSequence } from "./support/tui-replay.js";
 const idle = loadRecordedTuiSequence("codex", "image-chips-idle-80x24").steps.map((step) => step.screen);
 const running = loadRecordedTuiSequence("codex", "image-chip-working-30x20").steps.map((step) => step.screen);
 const [empty, oneImage, twoImages] = idle as [string, string, string];
-const [started, queuedUnderSpinner, queuedWhileStreaming, turnDone] = running as [string, string, string, string];
+const [queuedUnderSpinner, queuedWhileStreaming, turnDone] = running as [string, string, string];
 
 /** The status of each screen as the pane shows them in turn. */
 function replay(...screens: string[]) {
@@ -23,7 +23,7 @@ describe("Codex composer holding pasted images on tmux (#603)", () => {
   });
 
   it("reads a running turn with queued images as working, with or without a spinner", () => {
-    expect(replay(started, queuedUnderSpinner, queuedWhileStreaming)).toEqual(["working", "working", "working"]);
+    expect(replay(queuedUnderSpinner, queuedWhileStreaming)).toEqual(["working", "working"]);
     // A narrow pane shows neither a spinner nor `esc to interrupt` while the reply streams, only the queue hint,
     // so an unchanged screen must not settle to idle either.
     expect(queuedWhileStreaming).not.toMatch(/Working|interrupt/);

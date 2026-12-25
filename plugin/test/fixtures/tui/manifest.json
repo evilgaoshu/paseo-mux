@@ -1863,7 +1863,7 @@
       "agent": "codex",
       "scenario": "image-chip-working-30x20",
       "metaFile": "codex/image-chip-working-30x20.meta.json",
-      "stepCount": 4,
+      "stepCount": 3,
       "cliVersion": "codex-cli 0.180.0"
     }
   ],

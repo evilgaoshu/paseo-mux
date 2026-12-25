@@ -20,12 +20,12 @@
     "codex",
     "--no-daemon"
   ],
-  "capturedAt": "2026-12-25T19:11:40.583Z",
+  "capturedAt": "2026-12-25T19:15:11.260Z",
   "platform": "linux",
   "redactions": [
     "temp_cwd"
   ],
-  "sequenceSha256": "1b1d15ce4caa8d01d938a07afee97351da2f5770071a87948be3d6918f9a093f",
+  "sequenceSha256": "97fab4123e99c4c3d28fe7b81fcb18a224a5c7ca8ef205004caf60e0eb0f3602",
   "steps": [
     {
       "index": 0,
@@ -33,7 +33,7 @@
       "keys": null,
       "tmuxKeys": null,
       "screenFile": "codex/image-chips-idle-80x24.00-initial.screen.txt",
-      "screenSha256": "5c683d5fc05b9fc34a0d8b3864fd7b86b136f26f74bdd758095279fefb2e0e57",
+      "screenSha256": "a14e7e4a5d432417e7434b744f51105821807083212f23e6b1d59b19b85b9dc7",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,
@@ -48,7 +48,7 @@
       "paste": "<CWD>/sample.png",
       "tmuxKeys": [],
       "screenFile": "codex/image-chips-idle-80x24.01-after-paste.screen.txt",
-      "screenSha256": "e3fb3bb5146bb4224510f4692e7b91336db6ce0beb627ba9821893dad4527227",
+      "screenSha256": "b98b388480278a5f9d45687f7f0c0f49f14b357a905249c08e5f79b783d0b26b",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,
@@ -63,7 +63,7 @@
       "paste": "<CWD>/sample.png",
       "tmuxKeys": [],
       "screenFile": "codex/image-chips-idle-80x24.02-after-paste-2.screen.txt",
-      "screenSha256": "8d52805b6457992f1555522c5b73e20716e8606d7bd232a87d701fc98340ed14",
+      "screenSha256": "3226c09192c660288f914fd76bb09468a5799f5cb96d84889a822f932fd57c1f",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,

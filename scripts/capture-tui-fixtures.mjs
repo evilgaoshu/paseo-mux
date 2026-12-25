@@ -4754,11 +4754,11 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
 
       // Pasted images replace Codex's idle footer, and a draft during a turn offers to queue it (#603). The second
       // pane is narrow enough that a streaming turn shows no spinner and no `esc to interrupt`.
-      const pasteImage = (/** @type {string} */ label, /** @type {RegExp} */ waitFor, expectedStatus = "idle") => ({
+      const pasteImage = (/** @type {string} */ label, /** @type {RegExp} */ waitFor) => ({
         label,
         keys: [],
         paste: "<CWD>/sample.png",
-        expectedStatus: /** @type {"idle" | "working"} */ (expectedStatus),
+        expectedStatus: /** @type {const} */ ("idle"),
         expectedDialog: false,
         waitFor,
         settleMs: 100,
@@ -4771,7 +4771,7 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         },
         {
           scenario: "image-chip-working-30x20",
-          description: "Turn started: spinner -> paste an image -> the reply streams with no spinner -> turn done",
+          description: "Image pasted under the spinner of a turn -> the reply streams with no spinner -> turn done",
           ...{ cols: 30, rows: 20, lines: 20, working: true },
         },
       ]) {
@@ -4804,14 +4804,17 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
             await ctx.sendText("stream-now");
             await ctx.sleep(700);
             await ctx.sendKeys(["Enter"]);
-            if (working) return ctx.waitFor(/• Working[\s\S]*\n› /, 30_000);
+            if (working) {
+              if ((await ctx.waitFor(/• Working[\s\S]*\n› /, 30_000)) === null) return null;
+              await ctx.pasteText(path.join(ctx.cwd, "sample.png"));
+              return ctx.waitFor(/• Working[\s\S]*› \[Image #1\][\s\S]*tab to queue/, 10_000);
+            }
             return ctx.waitFor(/Worked for [\s\S]*\? for shortcuts/, 30_000);
           },
           initialExpectedStatus: working ? "working" : "idle",
           initialExpectedDialog: false,
           actions: working
             ? [
-                pasteImage("after-paste", /• Working[\s\S]*› \[Image #1\][\s\S]*tab to queue/, "working"),
                 {
                   label: "streaming",
                   // Right at the end of the draft changes nothing: this step waits for a later frame.
@@ -5827,6 +5830,7 @@ async function captureScenarioGroupInIsolatedTmux(groupSpecs, opts) {
  *     index: number;
  *     label: string;
  *     keys: string[] | null;
+ *     paste?: string;
  *     tmuxKeys: string[] | null;
  *     screenText: string;
  *     redactions: string[];

@@ -3,7 +3,7 @@
   "kind": "sequence",
   "agent": "codex",
   "scenario": "image-chip-working-30x20",
-  "description": "Turn started: spinner -> paste an image -> the reply streams with no spinner -> turn done (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "description": "Image pasted under the spinner of a turn -> the reply streams with no spinner -> turn done (isolated CODEX_HOME + loopback fake API, zero tokens)",
   "captureMode": "safe",
   "isolatedConfig": true,
   "cliVersion": "codex-cli 0.180.0",
@@ -20,12 +20,12 @@
     "codex",
     "--no-daemon"
   ],
-  "capturedAt": "2026-12-25T19:12:01.903Z",
+  "capturedAt": "2026-12-25T19:15:32.459Z",
   "platform": "linux",
   "redactions": [
     "temp_cwd"
   ],
-  "sequenceSha256": "a55aadbffb425816c5a48f3d4e01d2361935508b81fc9c145173e63f6949281e",
+  "sequenceSha256": "bd362443f0b814ea10386750f3c99fac6aa384ded3d2d9676d64edd315019351",
   "steps": [
     {
       "index": 0,
@@ -33,7 +33,7 @@
       "keys": null,
       "tmuxKeys": null,
       "screenFile": "codex/image-chip-working-30x20.00-initial.screen.txt",
-      "screenSha256": "7e187dba6ebebe2b53bb6567308fc7c009fcfc0d94e24d39a0af180b2f495fe5",
+      "screenSha256": "307a5df1816b9c1697e428a8f0412de9e8e1312835ca0c49bf3339c904623958",
       "expectedStatus": "working",
       "expectedDialog": false,
       "paneDead": false,
@@ -43,21 +43,6 @@
     },
     {
       "index": 1,
-      "label": "after-paste",
-      "keys": [],
-      "paste": "<CWD>/sample.png",
-      "tmuxKeys": [],
-      "screenFile": "codex/image-chip-working-30x20.01-after-paste.screen.txt",
-      "screenSha256": "87390b4e239b9f7bbe170236441ad8fc7dffd16764cb46a74fc0692712342409",
-      "expectedStatus": "working",
-      "expectedDialog": false,
-      "paneDead": false,
-      "redactions": [
-        "temp_cwd"
-      ]
-    },
-    {
-      "index": 2,
       "label": "streaming",
       "keys": [
         "right"
@@ -65,7 +50,7 @@
       "tmuxKeys": [
         "Right"
       ],
-      "screenFile": "codex/image-chip-working-30x20.02-streaming.screen.txt",
+      "screenFile": "codex/image-chip-working-30x20.01-streaming.screen.txt",
       "screenSha256": "cbd81968cfc5c332da864cb6dcb1a7274dc498a835395704a0f58cfcba0e299a",
       "expectedStatus": "working",
       "expectedDialog": false,
@@ -75,7 +60,7 @@
       ]
     },
     {
-      "index": 3,
+      "index": 2,
       "label": "turn-done",
       "keys": [
         "right"
@@ -83,8 +68,8 @@
       "tmuxKeys": [
         "Right"
       ],
-      "screenFile": "codex/image-chip-working-30x20.03-turn-done.screen.txt",
-      "screenSha256": "0081ad089327d6ea23eb9875d536013dcfcc78d82216883262101b86fccab965",
+      "screenFile": "codex/image-chip-working-30x20.02-turn-done.screen.txt",
+      "screenSha256": "c3e5974252c29016934fc51ed11476ee9d9732c56cc8427734a370bb1cb11fb9",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,

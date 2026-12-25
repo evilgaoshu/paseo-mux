@@ -10,11 +10,11 @@
 
 
 
-• Working (1s • esc to interr…
+• Working (2s • esc to interr…
 
 ──────────────────────────────
-› Ask Codex to do anything
+› [Image #1]
 ──────────────────────────────
   gpt-fixture-wider default
   · /tmp/pmx-workspace ·…
-  ← for agents       ⚠ 1 · f2
+  tab to queue message
