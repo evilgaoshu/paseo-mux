@@ -285,6 +285,50 @@ describe("real captured TUI screen fixtures", () => {
     }
   });
 
+  it("reads a scrolled Claude input box as idle only with no sign of a running turn (#583)", () => {
+    const changed = (screen: string) => classifyTmuxScreenStatus("claude", screen, { changedSinceLastSample: true });
+    const visibleOf = (scenario: string): string => {
+      const fixture = items.find((item) => item.meta.agent === "claude" && item.meta.scenario === scenario);
+      expect(fixture, `missing fixture claude/${scenario}`).toBeDefined();
+      return fixture!.meta.captureArgs.includes("-e") ? stripAnsi(fixture!.screen) : fixture!.screen;
+    };
+    for (const scenario of ["composer-scrolled-statusline", "input-scrolled-inline", "input-scrolled-24k"]) {
+      expect(changed(visibleOf(scenario)), scenario).toEqual({ status: "idle", rule: "idle_prompt" });
+    }
+    for (const scenario of ["composer-scrolled-working", "composer-scrolled-working-narrow"]) {
+      const screen = visibleOf(scenario);
+      expect(changed(screen).status, scenario).toBe("working");
+      // Only the spinner tells these from an idle box: without its row they would be idle.
+      const withoutSpinner = screen.replace(/^\S (?:\S+…).*$/m, "");
+      expect(changed(withoutSpinner), `${scenario} without spinner`).toEqual({ status: "idle", rule: "idle_prompt" });
+    }
+
+    const idle = visibleOf("composer-scrolled-statusline");
+    const banner = (row: string) => idle.replace(/^.*Claude Code.*$/m, row);
+    const notIdle: Record<string, string> = {
+      "no mode line": idle.replace(/^.*manual mode on.*$/m, ""),
+      "cut mode line": idle.replace("manual mode on", "manual mode on · esc t…"),
+      "row under the mode line": idle.replace("manual mode on", "manual mode on\n  notice"),
+      "no top rule": idle.replace(/^.*↑ 8 more.*$/m, ""),
+      "not the `↑ N more` rule": idle.replace("↑ 8 more ─", "↑ 8 more lines ─").replace(/─{7}$/m, "─"),
+      "rules of different widths": idle.replace("↑ 8 more ───", "↑ 8 more "),
+      "no bottom rule": idle.replace(/^─{80}$/m, ""),
+      "interrupt hint": banner("  esc to interrupt"),
+      spinner: banner("✶ Running the tests…"),
+      "ASCII spinner frame": banner("* Ionizing…"),
+      "reduced-motion spinner": banner("● Sock-hopping… (3s · ↓ 4 tokens)"),
+      "wrapped spinner": banner("✶ Running the whole"),
+      "wrapped elapsed time": banner("suite… (1m 3s · ↓ 4 tokens)"),
+    };
+    for (const [name, screen] of Object.entries(notIdle)) {
+      expect(screen, name).not.toBe(idle);
+      expect(changed(screen).status, name).toBe("working");
+    }
+    // The line a finished turn leaves, and a draft that is a bulleted list, are not a running turn.
+    expect(changed(banner("✻ Cooked for 5s")).status).toBe("idle");
+    expect(changed(idle.replace("  seg09", "* seg09…")).status).toBe("idle");
+  });
+
   it("classifies Claude auto/plan/manual/bash/paste idle chrome as idle_prompt while keeping working, blocked, non-composer, and Pi pickers accurate (#409)", () => {
     const visibleOf = (agent: ApprovalHarnessId, scenario: string): string => {
       const fixture = items.find((item) => item.meta.agent === agent && item.meta.scenario === scenario);
