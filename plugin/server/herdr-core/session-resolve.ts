@@ -1,9 +1,7 @@
 import { lstat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { HC_EVENTS_SUBDIR } from "../../shared/persisted-names.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { resolveHookEventsDir } from "../backend/hook-events.js";
 import {
   clearHookSessionRecord,
   DEFAULT_HOOK_AGENTS,
@@ -33,7 +31,6 @@ export interface HcSessionResolveOptions {
   home?: string;
   env?: Readonly<Record<string, string | undefined>>;
   hookStateDir?: string;
-  hookEventsDir?: string;
   hcStateDir?: string;
   session?: string;
   procRoot?: string;
@@ -57,17 +54,6 @@ export function hcHookStateDir(opts: HcSessionResolveOptions = {}): string {
     subdir: "hc-sessions",
     envVar: "PASEO_MUX_HC_STATE_DIR",
     explicitDir: opts.hookStateDir,
-    home: opts.home,
-    env: opts.env,
-  });
-}
-
-/** Directory holding immutable per-event async hook JSON files for local `herdr-core` terminals (`~/.local/state/paseo-mux/hc-events`). */
-export function hcEventsStateDir(opts: HcSessionResolveOptions = {}): string {
-  return resolveHookEventsDir({
-    subdir: HC_EVENTS_SUBDIR,
-    envVar: "PASEO_MUX_HC_EVENTS_DIR",
-    explicitDir: opts.hookEventsDir,
     home: opts.home,
     env: opts.env,
   });

@@ -1,44 +1,16 @@
 import { mapConcurrent } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
-import { deriveHookStatus, type HookDerivedStatus } from "../backend/hook-events.js";
-import {
-  applyLiveBrokerPermission,
-  HookStaleStatusSettleTracker,
-  HookStatusResolutionTracker,
-  isPreferHookStatusEnabled,
-  listHookEventFilesBoundedDetailed,
-  observeHookStatusDecision,
-  readLocalPaneHookStatusDetailed,
-  UNKNOWN_HOOK_STATUS,
-  type ActiveHookPermissionLookup,
-  type HookEventDirListing,
-  type HookStatusReadResult,
-  type HookStatusResolutionOutcome,
-  type PreferHookStatusSetting,
-} from "../backend/hook-status.js";
-import { liveForegroundPids } from "../backend/hook-store.js";
-import { extractAgentRootPid } from "../backend/blocking-subprocess-tree.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
-import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
+import type { AgentInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { resolveLayeredSessionRef } from "../backend/session-ref.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { isShellPs1Title } from "../../shared/labels.js";
-import { remoteHostOf } from "../../shared/remote.js";
-import type { HookStatusResolution } from "../../shared/observability.js";
-import type { HookStatusComparison } from "../../shared/rpc.js";
 import { isPlainShellForeground, isShellProcess } from "../shell.js";
 import { terminalProgramOf } from "../terminal-programs.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
-import { TmuxHookShadowTracker } from "./hook-shadow.js";
-import {
-  listHookEventFiles,
-  readTmuxHookEvents,
-  readTmuxSessionHook,
-  tmuxEventsStateDir,
-  type TmuxHookStoreOptions,
-} from "./hooks.js";
+import { readTmuxSessionHook, type TmuxHookStoreOptions } from "./hooks.js";
 import type { TtyInputMode, TtyInputModeReader } from "./launch-settle.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { PollObserverSnapshot } from "../backend/poll-observer.js";
@@ -107,16 +79,6 @@ export interface TmuxSnapshotStoreDeps {
   /** TTL in ms for cached snapshots (`0` disables caching). */
   ttlMs: number;
   now: () => number;
-  /** Optional injectable local process start-time reader (ms since epoch) for shadow hook validation. */
-  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
-  /** Optional shadow-mode hook comparator (tmux-only, pure observation with zero behavioral effect). */
-  hookShadow?: TmuxHookShadowTracker;
-  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over screen detection. */
-  preferHookStatus?: PreferHookStatusSetting;
-  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
-  hookStatusTimeoutMs?: number;
-  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
-  getActiveHookPermission?: ActiveHookPermissionLookup;
 }
 
 /**
@@ -133,13 +95,6 @@ export class TmuxSnapshotStore {
   private readonly scope?: DisposeScope;
   readonly ttlMs: number;
   private readonly now: () => number;
-  private readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
-  private readonly hookShadow: TmuxHookShadowTracker;
-  private readonly hookResolution = new HookStatusResolutionTracker();
-  private readonly hookStaleSettle = new HookStaleStatusSettleTracker();
-  private readonly preferHookStatus?: PreferHookStatusSetting;
-  private readonly hookStatusTimeoutMs?: number;
-  private readonly getActiveHookPermission?: ActiveHookPermissionLookup;
   private readonly cache: SnapshotCache<TmuxCachedSnapshot>;
   private readonly activityListeners = new Set<() => void>();
 
@@ -153,11 +108,6 @@ export class TmuxSnapshotStore {
     this.scope = deps.scope;
     this.ttlMs = deps.ttlMs;
     this.now = deps.now;
-    this.readProcessStartTimeMs = deps.readProcessStartTimeMs;
-    this.hookShadow = deps.hookShadow ?? new TmuxHookShadowTracker();
-    this.preferHookStatus = deps.preferHookStatus;
-    this.hookStatusTimeoutMs = deps.hookStatusTimeoutMs;
-    this.getActiveHookPermission = deps.getActiveHookPermission;
     this.cache = new SnapshotCache({
       ttlMs: deps.ttlMs,
       now: deps.now,
@@ -191,16 +141,6 @@ export class TmuxSnapshotStore {
     return this.cache.fresh();
   }
 
-  /** Privacy-safe tmux hook-vs-screen shadow comparison counters, or `null` when zero samples recorded. */
-  getHookStatusComparison(): HookStatusComparison | null {
-    return this.hookShadow.snapshot();
-  }
-
-  /** Privacy-safe opt-in hook-first status resolution counters, or `null` when zero evaluations recorded. */
-  getHookStatusResolution(): HookStatusResolution | null {
-    return this.hookResolution.snapshot();
-  }
-
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
   async snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     const { panes, agents, paneOverlayTokens } = await this.get(options, fresh);
@@ -216,71 +156,6 @@ export class TmuxSnapshotStore {
     // The shared fetch runs without a caller-specific signal so one caller aborting cannot cancel another.
     if (!force) return this.cache.get(() => this.captureSnapshot({}), effective);
     return this.cache.bypass(() => this.captureSnapshot(options), effective);
-  }
-
-  /** Whether opt-in hook-first status detection is currently enabled. */
-  isPreferHookStatus(): boolean {
-    return isPreferHookStatusEnabled(this.preferHookStatus);
-  }
-
-  private async readHookStatusForPane(
-    entry: EnrichedPane,
-    dirListing?: HookEventDirListing,
-  ): Promise<HookStatusReadResult> {
-    if (entry.detectedKind === null) {
-      return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "idOrAgentMismatch" };
-    }
-    if (entry.preservedUnknown) {
-      return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "stalePane" };
-    }
-    const sessionId = entry.agentSession?.kind === "id" ? entry.agentSession.value : null;
-    return readLocalPaneHookStatusDetailed({
-      paneId: entry.nsPaneId,
-      expectedAgent: entry.detectedKind,
-      expectedSessionId: sessionId,
-      proc: entry.proc,
-      eventsDir: tmuxEventsStateDir(this.hookStore),
-      home: this.hookStore.home,
-      env: this.hookStore.env,
-      dirListing,
-      readProcessStartTimeMs: this.readProcessStartTimeMs,
-      now: this.now,
-      timeoutMs: this.hookStatusTimeoutMs,
-      getActiveHookPermission: this.getActiveHookPermission,
-    });
-  }
-
-  private recordHookResolution(
-    entry: EnrichedPane,
-    screenStatus: AgentStatus,
-    hookResult?: HookStatusReadResult,
-    hookOutcome?: HookStatusResolutionOutcome,
-  ): void {
-    if (entry.detectedKind === null) return;
-    const context = {
-      paneId: entry.nsPaneId,
-      backend: "tmux" as const,
-      agent: entry.detectedKind,
-      fallbackSource: "screen" as const,
-    };
-    if (remoteHostOf(entry.nsPaneId) !== null) {
-      this.hookResolution.recordFallback("remotePane");
-      observeHookStatusDecision(
-        context,
-        { status: screenStatus, source: "fallback", fallbackReason: "remotePane" },
-        screenStatus,
-      );
-    } else if (entry.preservedUnknown) {
-      this.hookResolution.recordFallback("stalePane");
-      observeHookStatusDecision(
-        context,
-        { status: screenStatus, source: "fallback", fallbackReason: "stalePane" },
-        screenStatus,
-      );
-    } else if (hookOutcome) {
-      this.hookResolution.recordOutcome(hookOutcome);
-      observeHookStatusDecision(context, hookOutcome, screenStatus, hookResult?.hook);
-    }
   }
 
   /**
@@ -302,17 +177,9 @@ export class TmuxSnapshotStore {
       return this.tracker.get(nsPaneId)?.name === target || paneTitleName(raw.title) === target;
     });
     const probes = this.getProbes();
-    const preferHook = this.isPreferHookStatus();
     for (const raw of candidates) {
       const entry = await this.enrichPane(await this.inspectPane(raw, probes, options, false), probes, options);
-      const hookResult =
-        preferHook && entry.detectedKind !== null && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null
-          ? await this.readHookStatusForPane(entry)
-          : undefined;
-      const { agent, screenStatus, hookOutcome } = this.buildPane(entry, hookResult);
-      if (preferHook) {
-        this.recordHookResolution(entry, screenStatus, hookResult, hookOutcome);
-      }
+      const { agent } = this.buildPane(entry);
       if (agent && resolveTmuxAgent([agent], target)) return agent;
     }
     return undefined;
@@ -335,19 +202,7 @@ export class TmuxSnapshotStore {
     if (inspected.proc.foreground_unknown && !raw.paneDead) {
       throw new BackendError("unavailable", `Could not inspect foreground process for tmux pane ${toTmuxPaneId(raw.id)}`);
     }
-    const enriched = await this.enrichPane(inspected, probes, options);
-    const preferHook = this.isPreferHookStatus();
-    const hookResult =
-      preferHook &&
-      enriched.detectedKind !== null &&
-      !enriched.preservedUnknown &&
-      remoteHostOf(enriched.nsPaneId) === null
-        ? await this.readHookStatusForPane(enriched)
-        : undefined;
-    const { agent, screenStatus, hookOutcome } = this.buildPane(enriched, hookResult);
-    if (preferHook) {
-      this.recordHookResolution(enriched, screenStatus, hookResult, hookOutcome);
-    }
+    const { agent } = this.buildPane(await this.enrichPane(inspected, probes, options));
     return agent;
   }
 
@@ -438,19 +293,10 @@ export class TmuxSnapshotStore {
   /** Feeds the pane's screen to the state tracker and builds its `PaneInfo` (and `AgentInfo` when it hosts an agent). */
   private buildPane(
     { raw, nsPaneId, proc, detectedKind, preservedUnknown, screenText, agentSession, sessionUnreadable, launchInputMode }: EnrichedPane,
-    hookResult?: HookStatusReadResult,
-  ): {
-    pane: PaneInfo;
-    agent: AgentInfo | null;
-    screenStatus: AgentStatus;
-    overlayToken: string | null;
-    hookOutcome?: HookStatusResolutionOutcome;
-  } {
+  ): { pane: PaneInfo; agent: AgentInfo | null; overlayToken: string | null } {
     const nsWorkspaceId = toTmuxWorkspaceId(raw.sessionId);
     const nsTabId = toTmuxTabId(raw.windowId);
-    const { state, screenStatus, hookOutcome } = this.tracker.observe(nsPaneId, detectedKind, screenText, {
-      ...(hookResult ? { hookStatusResult: hookResult } : {}),
-      hookStaleSettle: this.hookStaleSettle,
+    const { state } = this.tracker.observe(nsPaneId, detectedKind, screenText, {
       nowMs: this.now(),
       probes: this.getProbes(),
       launch: {
@@ -494,11 +340,11 @@ export class TmuxSnapshotStore {
     };
 
     if (detectedKind === null && !state.launchPending) {
-      return { pane, agent: null, screenStatus, overlayToken: null, ...(hookOutcome ? { hookOutcome } : {}) };
+      return { pane, agent: null, overlayToken: null };
     }
-    // Only from the dialog that is on screen now: a hook report or an unreadable screen does not say what it waits for.
+    // Only from the dialog that is on screen now: an unreadable screen keeps `blocked` but does not say what it waits for.
     const blockedOn =
-      detectedKind !== null && state.status === "blocked" && screenStatus === "blocked" && screenText !== null
+      detectedKind !== null && state.status === "blocked" && screenText !== null
         ? (this.getProbes().classifyBlockedScreen?.(detectedKind, screenText) ?? null)
         : null;
     const agent: AgentInfo = {
@@ -531,14 +377,13 @@ export class TmuxSnapshotStore {
       ...(preservedUnknown ? { stale: true } : {}),
     };
     const overlayToken = `${state.panelOpen ? "1" : "0"}:${state.panelChangeSeq}`;
-    return { pane, agent, screenStatus, overlayToken, ...(hookOutcome ? { hookOutcome } : {}) };
+    return { pane, agent, overlayToken };
   }
 
   private async captureSnapshot(options: RequestOptions): Promise<TmuxCachedSnapshot> {
     const rawPanes = await safeRawListPanes(this.execTmux, options);
     const liveIds = new Set(rawPanes.map((p) => toTmuxPaneId(p.id)));
     this.tracker.prune(liveIds);
-    this.hookStaleSettle.prune(liveIds);
 
     const probes = this.getProbes();
 
@@ -549,32 +394,11 @@ export class TmuxSnapshotStore {
       this.enrichPane(entry, probes, options),
     );
 
-    const preferHook = this.isPreferHookStatus();
-    const hookResultByPaneId = new Map<string, HookStatusReadResult>();
-    if (preferHook) {
-      const eligible = enriched.filter(
-        (entry) => entry.detectedKind !== null && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null,
-      );
-      if (eligible.length > 0) {
-        const dirListing = await listHookEventFilesBoundedDetailed(
-          tmuxEventsStateDir(this.hookStore),
-          this.hookStatusTimeoutMs,
-        );
-        const derivedList = await mapConcurrent(eligible, SNAPSHOT_PANE_CONCURRENCY, (entry) =>
-          this.readHookStatusForPane(entry, dirListing),
-        );
-        for (let i = 0; i < eligible.length; i++) {
-          hookResultByPaneId.set(eligible[i]!.nsPaneId, derivedList[i]!);
-        }
-      }
-    }
-
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const paneOverlayTokens = new Map<string, string>();
     const processByPaneId = new Map<string, PaneProcessInfo>();
     const paneStateByPaneId = new Map<string, TmuxPaneState>();
-    const shadowTargets: Array<{ entry: EnrichedPane; screenStatus: AgentStatus; hookStatus?: HookDerivedStatus }> = [];
     for (const entry of enriched) {
       processByPaneId.set(entry.nsPaneId, entry.proc);
       paneStateByPaneId.set(entry.nsPaneId, {
@@ -584,81 +408,17 @@ export class TmuxSnapshotStore {
         width: entry.raw.width,
         height: entry.raw.height,
       });
-      const hookResult = preferHook ? hookResultByPaneId.get(entry.nsPaneId) : undefined;
-      const { pane, agent, screenStatus, overlayToken, hookOutcome } = this.buildPane(entry, hookResult);
-      if (preferHook) {
-        this.recordHookResolution(entry, screenStatus, hookResult, hookOutcome);
-      }
+      const { pane, agent, overlayToken } = this.buildPane(entry);
       panes.push(pane);
       if (overlayToken !== null) {
         paneOverlayTokens.set(entry.nsPaneId, overlayToken);
       }
       if (agent) {
         agents.push(agent);
-        if (entry.detectedKind === "claude" && !entry.preservedUnknown && remoteHostOf(entry.nsPaneId) === null) {
-          shadowTargets.push({ entry, screenStatus, hookStatus: hookResult?.hook });
-        }
       }
     }
 
     const fetchedAt = this.now();
-    this.hookShadow.prune(liveIds);
-    if (shadowTargets.length > 0) {
-      await this.observeHookShadow(shadowTargets, fetchedAt);
-    }
-
     return { panes, agents, paneOverlayTokens, processByPaneId, paneStateByPaneId, fetchedAt };
-  }
-
-  /**
-   * Shadow-only comparison of validated Claude lifecycle hook events against tmux screen status.
-   * Never mutates `panes`, `agents`, or `tracker`, and never throws.
-   */
-  private async observeHookShadow(
-    targets: ReadonlyArray<{ entry: EnrichedPane; screenStatus: AgentStatus; hookStatus?: HookDerivedStatus }>,
-    observedAt: number,
-  ): Promise<void> {
-    try {
-      const needRead = targets.some((t) => t.hookStatus === undefined);
-      const dirEntries = needRead ? await listHookEventFiles(tmuxEventsStateDir(this.hookStore)) : undefined;
-      await mapConcurrent(targets, SNAPSHOT_PANE_CONCURRENCY, async ({ entry, screenStatus, hookStatus }) => {
-        try {
-          let derived = hookStatus;
-          if (derived === undefined) {
-            const sessionId = entry.agentSession?.kind === "id" ? entry.agentSession.value : null;
-            const livePids = entry.proc.foreground_unknown ? null : liveForegroundPids(entry.proc);
-            const agentRootPid = entry.proc.foreground_unknown ? null : extractAgentRootPid(entry.proc);
-            const events = await readTmuxHookEvents(
-              {
-                rawPaneId: entry.raw.id,
-                expectedAgent: "claude",
-                expectedSessionId: sessionId,
-                livePids,
-                agentRootPid,
-                dirEntries,
-                readProcessStartTimeMs: this.readProcessStartTimeMs,
-                now: this.now,
-              },
-              this.hookStore,
-            );
-            derived = deriveHookStatus(events);
-            derived = await applyLiveBrokerPermission({
-              derived,
-              paneId: entry.nsPaneId,
-              expectedSessionId: sessionId,
-              proc: entry.proc,
-              getActiveHookPermission: this.getActiveHookPermission,
-              readProcessStartTimeMs: this.readProcessStartTimeMs,
-              now: this.now,
-            });
-          }
-          this.hookShadow.observe(entry.nsPaneId, screenStatus, derived, observedAt);
-        } catch {
-          // Shadow-only observation must never interfere with snapshot delivery.
-        }
-      });
-    } catch {
-      // Shadow-only observation must never interfere with snapshot delivery.
-    }
   }
 }

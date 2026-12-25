@@ -1,7 +1,7 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
-import type { BlockingSubprocess, CliVersions, CompanionStatus, HookDecisionStats, HookStatusComparison, HookStatusResolution, ObservabilityDiagnostics, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
+import type { BlockingSubprocess, CliVersions, CompanionStatus, HookDecisionStats, ObservabilityDiagnostics, PaseoUsageGuard, UsageGuardDisableResult } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
 import type { restartAgent } from "./restart.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
@@ -101,14 +101,6 @@ export interface ManagementDeps {
   readBlockingSubprocess?(rootPid: number): Promise<BlockingSubprocess | null>;
   /** Optional override for reading a local OS process instance ID (`pid@start`). */
   readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
-  /** Optional reader for tmux hook-vs-screen shadow comparison counters surfaced in `mux.diagnostics`. */
-  readHookStatusComparison?(): HookStatusComparison | null;
-  /** Optional reader for opt-in hook-first status path & fallback-reason counters surfaced in `mux.diagnostics`. */
-  readHookStatusResolution?(): HookStatusResolution | null;
-  /** Optional logger for daemon plugin logs (`paseo plugin logs paseo-mux`). Omitted in unit tests unless injected. */
-  log?: (message: string) => void;
-  /** Minimum interval (ms) between periodic `hookStatusComparison` summary logs emitted by `StatePoller`. Defaults to 5 minutes. */
-  hookStatusComparisonLogIntervalMs?: number;
   /** Optional reader for synchronous hook approval decision counters surfaced in `mux.diagnostics`. */
   readHookDecisionStats?(): HookDecisionStats | null;
   /** Optional reader for privacy-safe observability counters surfaced in `mux.diagnostics`. */

@@ -106,19 +106,6 @@ export interface HookEventRecord {
   fileName: string;
 }
 
-export interface HookDerivedStatus {
-  /** Inferred agent status from validated hook events, or `"unknown"` when missing/ambiguous. */
-  status: "idle" | "working" | "blocked" | "unknown";
-  latestEvent: HookLifecycleEventName | null;
-  latestEventTs: number | null;
-  /** True only when at least one valid hook event yielded a non-unknown status. */
-  hasData: boolean;
-  /** Active unresolved `PermissionRequest` (including subagent approvals), if any. */
-  activePermission: HookEventRecord | null;
-  /** True when `status: "blocked"` is backed by an active in-memory synchronous hook decision wait. */
-  liveBrokerPermission?: boolean;
-}
-
 export interface ReadHookEventsOptions {
   /** Directory containing immutable per-event JSON files (`tmux-events`, `hc-events`, `rex-events`). */
   eventsDir: string;
@@ -237,69 +224,24 @@ export function resolveHookEventsDir(params: ResolveHookStateDirParams): string 
   return resolveHookStateDir(params);
 }
 
-/** Discriminated result from listing a hook events directory. */
-export type HookEventListingResult =
-  | { readonly ok: true; readonly entries: string[] }
-  | { readonly ok: false; readonly reason: "noEvents" | "parseOrReadError" };
-
-/** Read filenames inside a hook events directory, distinguishing absent directory (`ENOENT`) from I/O errors. */
-export async function listHookEventFilesDetailed(eventsDir: string): Promise<HookEventListingResult> {
+/** Read the filenames inside a hook events directory; returns `[]` when absent or unreadable. */
+async function listHookEventFiles(eventsDir: string): Promise<string[]> {
   try {
-    return { ok: true, entries: await readdir(eventsDir) };
+    return await readdir(eventsDir);
   } catch (error) {
     const errorCode = extractErrorCode(error);
-    if (errorCode === "ENOENT") {
-      return { ok: false, reason: "noEvents" };
+    if (errorCode !== "ENOENT") {
+      observability.recordHookValidationRejection("read_failed");
+      const dir = safeFileName(eventsDir);
+      log.warn(
+        "hook_events_dir_read_failed",
+        { dir, errorCode },
+        { key: `dir_read_failed:${dir}:${errorCode}`, windowMs: HOOK_EVENT_REJECT_RATE_WINDOW_MS, maxInWindow: 1 },
+      );
     }
-    observability.recordHookValidationRejection("read_failed");
-    const dir = safeFileName(eventsDir);
-    log.warn(
-      "hook_events_dir_read_failed",
-      { dir, errorCode },
-      { key: `dir_read_failed:${dir}:${errorCode}`, windowMs: HOOK_EVENT_REJECT_RATE_WINDOW_MS, maxInWindow: 1 },
-    );
-    return { ok: false, reason: "parseOrReadError" };
+    return [];
   }
 }
-
-/** Read the filenames inside a hook events directory once; returns `[]` when absent or unreadable. */
-export async function listHookEventFiles(eventsDir: string): Promise<string[]> {
-  const result = await listHookEventFilesDetailed(eventsDir);
-  return result.ok ? result.entries : [];
-}
-
-/** Primary reason why `readValidatedHookEventsDetailed` returned zero validated events. */
-export type HookEventsEmptyReason =
-  | "noEvents"
-  | "expired"
-  | "sessionMismatch"
-  | "ancestorsMismatch"
-  | "processStartMismatch"
-  | "idOrAgentMismatch"
-  | "parseOrReadError"
-  | "missingSessionId"
-  | "foregroundUnknown"
-  | "remotePane";
-
-/** Result of `readValidatedHookEventsDetailed` with an exact empty reason when zero records validated. */
-export interface ReadValidatedHookEventsResult {
-  readonly events: HookEventRecord[];
-  readonly emptyReason: HookEventsEmptyReason | null;
-}
-
-/** Tie-breaker ranking by furthest validation stage reached for candidates with equal filename timestamps. */
-const REJECTION_STAGE: Readonly<Record<HookEventsEmptyReason, number>> = {
-  noEvents: 0,
-  remotePane: 0,
-  missingSessionId: 0,
-  foregroundUnknown: 0,
-  parseOrReadError: 1,
-  idOrAgentMismatch: 2,
-  sessionMismatch: 3,
-  expired: 4,
-  ancestorsMismatch: 5,
-  processStartMismatch: 6,
-};
 
 /**
  * Strictly parse `ancestors`. Unlike legacy `SessionStart` records, lifecycle event records MUST carry a valid,
@@ -325,26 +267,24 @@ async function safeUnlinkRegular(fullPath: string): Promise<void> {
 }
 
 /**
- * Read and strictly validate hook lifecycle events for one local pane, returning both the validated
- * records and the primary reason when zero records passed validation.
+ * Read and strictly validate hook lifecycle events for one local pane.
+ *
+ * A record is accepted ONLY if ALL hold:
+ * 1. Pane is local (`isLocal === true`) and `record[idField] === expectedId` and `record.agent === expectedAgent`
+ * 2. `record.sessionId === expectedSessionId` (non-empty bound session ID required)
+ * 3. `record.ancestors` is present, valid, and contains a live foreground PID in `livePids`
+ * 4. `record.ts` is strictly after the live foreground process's start time (`ts > processStartMs`) and within TTL
+ *
+ * Records missing `ancestors` are always rejected. Remote panes return `[]` without touching disk or local PIDs.
+ * Returned records are sorted ascending by hook start timestamp (`ts`) and tolerate out-of-order writes and duplicates.
  */
-export async function readValidatedHookEventsDetailed(
-  opts: ReadHookEventsOptions,
-): Promise<ReadValidatedHookEventsResult> {
-  if (!opts.isLocal) return { events: [], emptyReason: "remotePane" };
-  if (!opts.livePids || opts.livePids.size === 0) return { events: [], emptyReason: "foregroundUnknown" };
+export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Promise<HookEventRecord[]> {
+  if (!opts.isLocal || !opts.livePids || opts.livePids.size === 0) return [];
   const expectedSessionId = typeof opts.expectedSessionId === "string" ? opts.expectedSessionId.trim() : "";
-  if (!expectedSessionId) return { events: [], emptyReason: "missingSessionId" };
+  if (!expectedSessionId) return [];
 
-  let entries: readonly string[];
-  if (opts.dirEntries !== undefined) {
-    entries = opts.dirEntries;
-  } else {
-    const listed = await listHookEventFilesDetailed(opts.eventsDir);
-    if (!listed.ok) return { events: [], emptyReason: listed.reason };
-    entries = listed.entries;
-  }
-  if (entries.length === 0) return { events: [], emptyReason: "noEvents" };
+  const entries = opts.dirEntries ?? (await listHookEventFiles(opts.eventsDir));
+  if (entries.length === 0) return [];
 
   const prefixDash = `${opts.filePrefix}-`;
   const nowMs = (opts.now ?? Date.now)();
@@ -374,17 +314,6 @@ export async function readValidatedHookEventsDetailed(
     }
   };
 
-  let primaryRejection: { fileTs: number; reason: HookEventsEmptyReason } | null = null;
-  const noteRejection = (fileTs: number, reason: HookEventsEmptyReason): void => {
-    if (
-      !primaryRejection ||
-      fileTs > primaryRejection.fileTs ||
-      (fileTs === primaryRejection.fileTs && REJECTION_STAGE[reason] > REJECTION_STAGE[primaryRejection.reason])
-    ) {
-      primaryRejection = { fileTs, reason };
-    }
-  };
-
   const candidates: Array<{ name: string; fullPath: string; fileTs: number; tag: "ev" | "perm" }> = [];
   for (const name of entries) {
     if (!name.startsWith(prefixDash)) continue;
@@ -394,17 +323,13 @@ export async function readValidatedHookEventsDetailed(
     if (!Number.isSafeInteger(fileTs) || fileTs <= 0) continue;
     const fullPath = join(opts.eventsDir, name);
     if (nowMs - fileTs > ttlMs) {
-      noteRejection(fileTs, "expired");
       recordRejection("expired_ttl", name);
       if (prune) void safeUnlinkRegular(fullPath);
       continue;
     }
     candidates.push({ name, fullPath, fileTs, tag: match[3] as "ev" | "perm" });
   }
-  if (candidates.length === 0) {
-    const best = primaryRejection as { fileTs: number; reason: HookEventsEmptyReason } | null;
-    return { events: [], emptyReason: best ? best.reason : "noEvents" };
-  }
+  if (candidates.length === 0) return [];
 
   // Cache process start-time lookups within this call (typically 1 PID per pane).
   const startTimeCache = new Map<number, number | null>();
@@ -421,12 +346,10 @@ export async function readValidatedHookEventsDetailed(
     try {
       const stat = await lstat(cand.fullPath);
       if (!stat.isFile()) {
-        noteRejection(cand.fileTs, "parseOrReadError");
         recordRejection("symlink_or_unsafe", cand.name);
         continue;
       }
       if (stat.size > MAX_HOOK_EVENT_FILE_BYTES) {
-        noteRejection(cand.fileTs, "parseOrReadError");
         recordRejection("oversized", cand.name);
         continue;
       }
@@ -434,7 +357,6 @@ export async function readValidatedHookEventsDetailed(
     } catch (error) {
       const errorCode = extractErrorCode(error);
       if (errorCode !== "ENOENT") {
-        noteRejection(cand.fileTs, "parseOrReadError");
         recordRejection("read_failed", cand.name, errorCode);
       }
       continue;
@@ -444,68 +366,56 @@ export async function readValidatedHookEventsDetailed(
     try {
       raw = JSON.parse(text) as unknown;
     } catch {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("parse_error", cand.name);
       continue;
     }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("parse_error", cand.name);
       continue;
     }
     const rec = raw as Record<string, unknown>;
 
     if (rec.v !== 1) {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("parse_error", cand.name);
       continue;
     }
     if (rec[opts.idField] !== opts.expectedId) {
-      noteRejection(cand.fileTs, "idOrAgentMismatch");
       recordRejection("pane_mismatch", cand.name);
       continue;
     }
     if (rec.agent !== opts.expectedAgent) {
-      noteRejection(cand.fileTs, "idOrAgentMismatch");
       recordRejection("agent_mismatch", cand.name);
       continue;
     }
     if (typeof rec.event !== "string" || !HOOK_LIFECYCLE_EVENTS.has(rec.event)) {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("parse_error", cand.name);
       continue;
     }
     if (rec.sessionId !== expectedSessionId) {
-      noteRejection(cand.fileTs, "sessionMismatch");
       recordRejection("session_mismatch", cand.name);
       continue;
     }
     if (typeof rec.ts !== "number" || !Number.isSafeInteger(rec.ts) || rec.ts <= 0) {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("parse_error", cand.name);
       continue;
     }
     if (nowMs - rec.ts > ttlMs) {
-      noteRejection(cand.fileTs, "expired");
       recordRejection("expired_ttl", cand.name);
       if (prune) void safeUnlinkRegular(cand.fullPath);
       continue;
     }
     if (rec.ts > nowMs + HOOK_EVENT_MAX_FUTURE_SKEW_MS) {
-      noteRejection(cand.fileTs, "expired");
       recordRejection("future_skew", cand.name);
       continue;
     }
 
     const ancestors = parseRequiredAncestors(rec.ancestors);
     if (!ancestors) {
-      noteRejection(cand.fileTs, "ancestorsMismatch");
       recordRejection("pid_ancestry_mismatch", cand.name);
       continue;
     }
     const matchedPids = ancestors.filter((pid) => opts.livePids!.has(pid));
     if (matchedPids.length === 0) {
-      noteRejection(cand.fileTs, "ancestorsMismatch");
       recordRejection("pid_ancestry_mismatch", cand.name);
       continue;
     }
@@ -519,17 +429,14 @@ export async function readValidatedHookEventsDetailed(
     try {
       startMs = await getStartTimeMs(checkPid);
     } catch (error) {
-      noteRejection(cand.fileTs, "parseOrReadError");
       recordRejection("read_failed", cand.name, extractErrorCode(error));
       continue;
     }
     if (startMs === null) {
-      noteRejection(cand.fileTs, "processStartMismatch");
       recordRejection("process_start_unknown", cand.name);
       continue;
     }
     if (rec.ts <= startMs) {
-      noteRejection(cand.fileTs, "processStartMismatch");
       recordRejection("predates_process_start", cand.name);
       continue;
     }
@@ -579,10 +486,7 @@ export async function readValidatedHookEventsDetailed(
     valid.push(parsed);
   }
 
-  if (valid.length === 0) {
-    const best = primaryRejection as { fileTs: number; reason: HookEventsEmptyReason } | null;
-    return { events: [], emptyReason: best ? best.reason : "noEvents" };
-  }
+  if (valid.length === 0) return [];
 
   // Sort ascending by hook start timestamp with deterministic event-order & filename tie-breakers.
   valid.sort((a, b) => {
@@ -622,24 +526,7 @@ export async function readValidatedHookEventsDetailed(
     }
   }
 
-  return { events: deduped, emptyReason: null };
-}
-
-/**
- * Read and strictly validate hook lifecycle events for one local pane.
- *
- * A record is accepted ONLY if ALL hold:
- * 1. Pane is local (`isLocal === true`) and `record[idField] === expectedId` and `record.agent === expectedAgent`
- * 2. `record.sessionId === expectedSessionId` (non-empty bound session ID required)
- * 3. `record.ancestors` is present, valid, and contains a live foreground PID in `livePids`
- * 4. `record.ts` is strictly after the live foreground process's start time (`ts > processStartMs`) and within TTL
- *
- * Records missing `ancestors` are always rejected. Remote panes return `[]` without touching disk or local PIDs.
- * Returned records are sorted ascending by hook start timestamp (`ts`) and tolerate out-of-order writes and duplicates.
- */
-export async function readValidatedHookEvents(opts: ReadHookEventsOptions): Promise<HookEventRecord[]> {
-  const result = await readValidatedHookEventsDetailed(opts);
-  return result.events;
+  return deduped;
 }
 
 /**
@@ -710,64 +597,4 @@ export function listPendingHookPermissions(events: readonly HookEventRecord[]): 
   }
   pending.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.fileName.localeCompare(b.fileName)));
   return pending;
-}
-
-/**
- * Derive an agent status from validated, timestamp-sorted hook events.
- * Missing events ALWAYS yield `{ status: "unknown", hasData: false }` — never infer idle, finished, or approved
- * from the absence of events.
- */
-export function deriveHookStatus(events: readonly HookEventRecord[]): HookDerivedStatus {
-  if (events.length === 0) {
-    return { status: "unknown", latestEvent: null, latestEventTs: null, hasData: false, activePermission: null };
-  }
-
-  let mainStatus: "unknown" | "idle" | "working" = "unknown";
-  let latestEvent: HookLifecycleEventName | null = null;
-  let latestEventTs: number | null = null;
-
-  for (const ev of events) {
-    latestEvent = ev.event;
-    latestEventTs = ev.ts;
-    const isMain = !ev.agentId;
-
-    switch (ev.event) {
-      case "UserPromptSubmit":
-        if (isMain) mainStatus = "working";
-        break;
-      case "PostToolUse":
-      case "PostToolUseFailure":
-        if (isMain) mainStatus = "working";
-        break;
-      case "Stop":
-      case "StopFailure":
-      case "Interrupt":
-        if (isMain) mainStatus = "idle";
-        break;
-    }
-  }
-
-  const pending = listPendingHookPermissions(events);
-  if (pending.length > 0) {
-    const newestPerm = pending[pending.length - 1]!;
-    return {
-      status: "blocked",
-      latestEvent: newestPerm.event,
-      latestEventTs: newestPerm.ts,
-      hasData: true,
-      activePermission: newestPerm,
-    };
-  }
-
-  if (mainStatus === "unknown") {
-    return { status: "unknown", latestEvent, latestEventTs, hasData: false, activePermission: null };
-  }
-
-  return {
-    status: mainStatus,
-    latestEvent,
-    latestEventTs,
-    hasData: true,
-    activePermission: null,
-  };
 }

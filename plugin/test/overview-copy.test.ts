@@ -116,8 +116,6 @@ const UI_LABELS = [
   "Native notifications",
   "Approvals",
   "Hook approval wait (seconds)",
-  "Experimental",
-  "Hook-first status detection (Experimental)",
   "Diagnostics",
   "Health check",
   "Run check",

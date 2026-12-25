@@ -155,11 +155,7 @@ export class ObservabilityStore {
   private approvalHookFallbacksByReason = new Map<string, number>();
   private approvalHookConfirmations = { confirmed: 0, unconfirmed: 0, contradicted: 0 };
 
-  private hookStatusApplied = 0;
-  private hookStatusFallbacks = 0;
-  private hookStatusFallbacksByReason = new Map<string, number>();
   private hookValidationRejections = new Map<string, number>();
-  private hookSustainedDisagreements = new Map<string, number>();
 
   recordDelivery(outcome: DeliveryOutcome, reason?: string): void {
     switch (outcome) {
@@ -293,23 +289,8 @@ export class ObservabilityStore {
     this.approvalHookConfirmations[outcome] += 1;
   }
 
-  recordHookStatusApplied(): void {
-    this.hookStatusApplied += 1;
-  }
-
-  recordHookStatusFallback(reason?: string): void {
-    this.hookStatusFallbacks += 1;
-    if (reason !== undefined) {
-      incrementBoundedCodeMap(this.hookStatusFallbacksByReason, reason);
-    }
-  }
-
   recordHookValidationRejection(reason: string): void {
     incrementBoundedCodeMap(this.hookValidationRejections, reason);
-  }
-
-  recordHookSustainedDisagreement(category: string): void {
-    incrementBoundedCodeMap(this.hookSustainedDisagreements, category);
   }
 
   reset(): void {
@@ -364,11 +345,7 @@ export class ObservabilityStore {
     this.approvalHookFallbacks = 0;
     this.approvalHookFallbacksByReason.clear();
     this.approvalHookConfirmations = { confirmed: 0, unconfirmed: 0, contradicted: 0 };
-    this.hookStatusApplied = 0;
-    this.hookStatusFallbacks = 0;
-    this.hookStatusFallbacksByReason.clear();
     this.hookValidationRejections.clear();
-    this.hookSustainedDisagreements.clear();
   }
 
   snapshot(live?: ObservabilityLiveInput): ObservabilityDiagnostics | undefined {
@@ -510,23 +487,9 @@ export class ObservabilityStore {
       out.approvals = approvals;
     }
 
-    const hasHookStatus =
-      this.hookStatusApplied > 0 ||
-      this.hookStatusFallbacks > 0 ||
-      this.hookStatusFallbacksByReason.size > 0 ||
-      this.hookValidationRejections.size > 0 ||
-      this.hookSustainedDisagreements.size > 0;
-    if (hasHookStatus) {
-      const fallbacksByReason = mapToRecord(this.hookStatusFallbacksByReason);
-      const validationRejections = mapToRecord(this.hookValidationRejections);
-      const sustainedDisagreements = mapToRecord(this.hookSustainedDisagreements);
-      const hookStatus: HookStatusStats = {
-        applied: this.hookStatusApplied,
-        fallbacks: this.hookStatusFallbacks,
-        ...(fallbacksByReason ? { fallbacksByReason } : {}),
-        ...(validationRejections ? { validationRejections } : {}),
-        ...(sustainedDisagreements ? { sustainedDisagreements } : {}),
-      };
+    const validationRejections = mapToRecord(this.hookValidationRejections);
+    if (validationRejections) {
+      const hookStatus: HookStatusStats = { validationRejections };
       out.hookStatus = hookStatus;
     }
 

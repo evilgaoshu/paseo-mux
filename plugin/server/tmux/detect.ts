@@ -1,13 +1,5 @@
 import { createHash } from "node:crypto";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
-import type { HookDerivedStatus } from "../backend/hook-events.js";
-import {
-  resolveHookFirstStatus,
-  resolveHookFirstStatusWithOutcome,
-  type HookStaleStatusSettleTracker,
-  type HookStatusReadResult,
-  type HookStatusResolutionOutcome,
-} from "../backend/hook-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { detectScreenBlockedPrompt, isInteractiveModelPickerScreen, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
 import { stripAnsi } from "../backend/shell-quote.js";
@@ -317,8 +309,6 @@ function isRecognisedPassivePanel(kind: string, cleanScreen: string, probes: Age
 export interface TrackedPaneState {
   agent: TmuxDetectedAgentKind | null;
   status: AgentStatus;
-  /** Pure screen-detected status (independent of hook-first overrides), used as fallback on transient `capture-pane` failure. */
-  screenStatus: AgentStatus;
   /** True when the last readable idle screen positively matched a passive terminal panel (e.g. `/config`, `/model`). */
   panelOpen: boolean;
   /** Monotonic counter incremented when `panelOpen` toggles, so fast close->reopen cycles notify poll observers. */
@@ -364,7 +354,6 @@ export class TmuxStateTracker {
     this.states.set(paneId, {
       agent: null,
       status: "unknown",
-      screenStatus: "unknown",
       panelOpen: false,
       panelChangeSeq: 0,
       screenHash: null,
@@ -387,7 +376,6 @@ export class TmuxStateTracker {
     const next: TrackedPaneState = {
       agent: existing?.agent ?? null,
       status: "unknown",
-      screenStatus: "unknown",
       panelOpen: false,
       panelChangeSeq: existing?.panelChangeSeq ?? 0,
       screenHash: existing?.screenHash ?? null,
@@ -410,7 +398,6 @@ export class TmuxStateTracker {
   markPromptSubmitted(paneId: string): void {
     const existing = this.states.get(paneId);
     if (!existing) return;
-    existing.screenStatus = "working";
     if (existing.status !== "working") {
       existing.status = "working";
       existing.stateChangeSeq++;
@@ -429,7 +416,7 @@ export class TmuxStateTracker {
     probes: AgentProbeTable = getDefaultAgentProbes(),
   ): void {
     const existing = this.states.get(paneId);
-    if (!existing || existing.agent === null || existing.screenStatus !== "idle") return;
+    if (!existing || existing.agent === null || existing.status !== "idle") return;
     const clean = stripAnsi(screenText);
     const classified = classifyTmuxScreenStatus(existing.agent, clean, { probes });
     const nextPanelOpen =
@@ -448,9 +435,6 @@ export class TmuxStateTracker {
     agent: TmuxDetectedAgentKind | null,
     screenText: string | null,
     options?: {
-      hookStatus?: HookDerivedStatus;
-      hookStatusResult?: HookStatusReadResult;
-      hookStaleSettle?: HookStaleStatusSettleTracker;
       nowMs?: number;
       /** Read only while the pane is launching; without it a pending launch stays pending. */
       launch?: LaunchObservation;
@@ -459,8 +443,6 @@ export class TmuxStateTracker {
     },
   ): {
     state: TrackedPaneState;
-    screenStatus: AgentStatus;
-    hookOutcome?: HookStatusResolutionOutcome;
     agentChanged: boolean;
     statusChanged: boolean;
     previousAgent: TmuxDetectedAgentKind | null;
@@ -474,15 +456,15 @@ export class TmuxStateTracker {
     const changedSinceLastSample =
       prev !== undefined && prev.screenHash !== null && screenHash !== null && prev.screenHash !== screenHash;
 
-    let screenStatus: AgentStatus;
-    let screenRule: string;
+    let status: AgentStatus;
+    let rule: string;
     let panelOpen: boolean;
     let screenBehindPopup: string | null = null;
     const probes = options?.probes ?? getDefaultAgentProbes();
-    const prevIdle = prev?.agent === agent && prev.screenStatus === "idle" ? prev : null;
+    const prevIdle = prev?.agent === agent && prev.status === "idle" ? prev : null;
     if (agent === null) {
-      screenStatus = "unknown";
-      screenRule = "no_agent";
+      status = "unknown";
+      rule = "no_agent";
       panelOpen = false;
     } else if (screenText !== null) {
       // Only a pane that was idle can change inside its panel without that being a turn.
@@ -496,10 +478,10 @@ export class TmuxStateTracker {
         ...(panelChange ? { panelChange } : {}),
         probes,
       });
-      screenStatus = classified.status;
-      screenRule = classified.rule;
-      if (screenStatus === "idle") screenBehindPopup = screenBehindCodexPopup(agent, prevIdle, screenText);
-      if (screenStatus !== "idle") {
+      status = classified.status;
+      rule = classified.rule;
+      if (status === "idle") screenBehindPopup = screenBehindCodexPopup(agent, prevIdle, screenText);
+      if (status !== "idle") {
         panelOpen = false;
       } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample && !prev.panelRecheck) {
         panelOpen = prev.panelOpen;
@@ -507,60 +489,16 @@ export class TmuxStateTracker {
         panelOpen = isRecognisedPassivePanel(agent, stripAnsi(screenText), probes);
       }
     } else if (prev?.agent === agent) {
-      screenStatus = prev.screenStatus;
-      screenRule = "screen_unreadable_preserved";
+      // A transient `capture-pane` failure keeps `blocked`/`working` (also after `markPromptSubmitted()`), so it never
+      // advances `completionSeq`.
+      status = prev.status;
+      rule = "screen_unreadable_preserved";
       panelOpen = prev.panelOpen;
       screenBehindPopup = prev.screenBehindPopup;
     } else {
-      screenStatus = "unknown";
-      screenRule = "screen_unreadable_unknown";
+      status = "unknown";
+      rule = "screen_unreadable_unknown";
       panelOpen = false;
-    }
-
-    // When `capture-pane` fails (`screenText === null`), preserve `prev.status` whenever no validated hook status
-    // is available so a double read failure (capture-pane + hook error/timeout) or a transient capture-pane failure
-    // after `markPromptSubmitted()` never downgrades `blocked`/`working` to a stale `prev.screenStatus` or advances
-    // `completionSeq`. When validated hook data IS present, resolve against `prev.screenStatus` so a prior
-    // hook-`blocked` does not latch after the hook clears while a genuine screen-`blocked` remains protected.
-    const fallbackStatus: AgentStatus =
-      agent !== null && screenText === null && prev?.agent === agent ? prev.status : screenStatus;
-
-    let hookOutcome: HookStatusResolutionOutcome | undefined;
-    let status: AgentStatus;
-    let rule: string = screenRule;
-    if (agent !== null && options?.hookStatusResult) {
-      const hookHasStatus =
-        options.hookStatusResult.hook.hasData && options.hookStatusResult.hook.status !== "unknown";
-      const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
-      const fallbackPositiveIdle =
-        screenText !== null && !changedSinceLastSample && screenStatus === "idle" && screenRule === "idle_prompt";
-      hookOutcome = resolveHookFirstStatusWithOutcome(
-        baseStatus,
-        options.hookStatusResult,
-        options.hookStaleSettle
-          ? {
-              settleTracker: options.hookStaleSettle,
-              paneId,
-              fallbackPositiveIdle,
-              nowMs: options.nowMs,
-            }
-          : undefined,
-      );
-      status = hookOutcome.status;
-      if (hookOutcome.source === "hook" && status !== baseStatus) {
-        rule = "hook_first";
-      }
-    } else if (agent !== null && options?.hookStatus) {
-      options.hookStaleSettle?.delete(paneId);
-      const hookHasStatus = options.hookStatus.hasData && options.hookStatus.status !== "unknown";
-      const baseStatus = hookHasStatus ? screenStatus : fallbackStatus;
-      status = resolveHookFirstStatus(baseStatus, options.hookStatus);
-      if (hookHasStatus && status !== baseStatus) {
-        rule = "hook_first";
-      }
-    } else {
-      options?.hookStaleSettle?.delete(paneId);
-      status = fallbackStatus;
     }
 
     const agentChanged = previousAgent !== agent;
@@ -607,7 +545,6 @@ export class TmuxStateTracker {
     const state: TrackedPaneState = {
       agent,
       status,
-      screenStatus,
       panelOpen,
       panelChangeSeq,
       screenHash: screenHash ?? prev?.screenHash ?? null,
@@ -627,8 +564,6 @@ export class TmuxStateTracker {
 
     return {
       state,
-      screenStatus,
-      ...(hookOutcome ? { hookOutcome } : {}),
       agentChanged,
       statusChanged,
       previousAgent,

@@ -2,12 +2,6 @@ import { displayTitle } from "../shared/labels.js";
 import type { StatePollerMode } from "../shared/observability.js";
 import { sessionRefOf } from "./binding.js";
 import type { StateStamper } from "./activity.js";
-import {
-  formatHookStatusComparisonSummary,
-  formatHookStatusResolutionSummary,
-  sanitizeHookStatusComparison,
-  sanitizeHookStatusResolution,
-} from "./diagnostics.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import { livePaneIdentities } from "./finished-unseen-identity.js";
 import type { AdapterResolver } from "./harness/resolve.js";
@@ -22,8 +16,6 @@ const log = createLogger("poller");
 export const DEFAULT_STATE_POLL_LEASE_MS = 60_000;
 /** How often the low-frequency background loop samples backends for notifications when no client is watching. */
 export const DEFAULT_BACKGROUND_STATE_POLL_MS = 30_000;
-/** Minimum interval between periodic `hookStatusComparison` summary logs emitted by `StatePoller`. */
-export const DEFAULT_HOOK_STATUS_COMPARISON_LOG_INTERVAL_MS = 5 * 60 * 1000;
 
 type PollMode = "none" | "foreground" | "background";
 
@@ -82,11 +74,6 @@ export function createStatePoller({
   const statePollLeaseMs = Math.max(0, deps.statePollLeaseMs ?? DEFAULT_STATE_POLL_LEASE_MS);
   const rawBackgroundMs = deps.backgroundStatePollMs ?? DEFAULT_BACKGROUND_STATE_POLL_MS;
   const backgroundStatePollMs = Number.isFinite(rawBackgroundMs) ? Math.max(0, rawBackgroundMs) : DEFAULT_BACKGROUND_STATE_POLL_MS;
-  const rawComparisonLogIntervalMs =
-    deps.hookStatusComparisonLogIntervalMs ?? DEFAULT_HOOK_STATUS_COMPARISON_LOG_INTERVAL_MS;
-  const comparisonLogIntervalMs = Number.isFinite(rawComparisonLogIntervalMs)
-    ? Math.max(0, rawComparisonLogIntervalMs)
-    : DEFAULT_HOOK_STATUS_COMPARISON_LOG_INTERVAL_MS;
 
   let localStopped = false;
   const stopController = new AbortController();
@@ -97,70 +84,9 @@ export function createStatePoller({
   let lastOverviewAt: number | null = null;
   let activeLeases = 0;
   let lastSampleSignature: string | null = null;
-  let lastComparisonLogAt: number | null = null;
-  let lastComparisonLogSummary: string | null = null;
-  let lastResolutionLogAt: number | null = null;
-  let lastResolutionLogSummary: string | null = null;
   let inFlightSample: Promise<void> | null = null;
   let inFlightMode: "foreground" | "background" | null = null;
   let backgroundSyncSeq = 0;
-
-  const maybeLogHookStatusComparison = (observedAt: number): void => {
-    if (!deps.log || !deps.readHookStatusComparison || stopped()) return;
-    let rawComparison;
-    try {
-      rawComparison = deps.readHookStatusComparison();
-    } catch {
-      return;
-    }
-    const sanitized = sanitizeHookStatusComparison(rawComparison);
-    if (!sanitized) return;
-    if ((sanitized.totalObservations ?? 0) === 0 && sanitized.transientSkew === 0) return;
-    const summary = formatHookStatusComparisonSummary(sanitized);
-    if (summary === lastComparisonLogSummary) return;
-    if (
-      lastComparisonLogAt !== null &&
-      observedAt >= lastComparisonLogAt &&
-      observedAt - lastComparisonLogAt < comparisonLogIntervalMs
-    ) {
-      return;
-    }
-    lastComparisonLogAt = observedAt;
-    lastComparisonLogSummary = summary;
-    try {
-      deps.log(summary);
-    } catch {
-      // Never allow a logger failure to disrupt state sampling.
-    }
-  };
-
-  const maybeLogHookStatusResolution = (observedAt: number): void => {
-    if (!deps.log || !deps.readHookStatusResolution || stopped()) return;
-    let rawResolution;
-    try {
-      rawResolution = deps.readHookStatusResolution();
-    } catch {
-      return;
-    }
-    const sanitized = sanitizeHookStatusResolution(rawResolution);
-    if (!sanitized) return;
-    const summary = formatHookStatusResolutionSummary(sanitized);
-    if (summary === lastResolutionLogSummary) return;
-    if (
-      lastResolutionLogAt !== null &&
-      observedAt >= lastResolutionLogAt &&
-      observedAt - lastResolutionLogAt < comparisonLogIntervalMs
-    ) {
-      return;
-    }
-    lastResolutionLogAt = observedAt;
-    lastResolutionLogSummary = summary;
-    try {
-      deps.log(summary);
-    } catch {
-      // Never allow a logger failure to disrupt state sampling.
-    }
-  };
 
   const canEverBackgroundPoll = (): boolean =>
     !stopped() &&
@@ -323,8 +249,6 @@ export function createStatePoller({
           );
         }
       }
-      maybeLogHookStatusComparison(at);
-      maybeLogHookStatusResolution(at);
     } catch (err) {
       if (stopped() || stopController.signal.aborted) return;
       // Backend is down or busy: keep the stamps and unseen state; a restart shows up on the next good sample.

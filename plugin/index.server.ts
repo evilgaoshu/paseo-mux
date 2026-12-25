@@ -41,7 +41,6 @@ export default function contribute(server: PluginServerContext) {
     settings,
     env,
     probes: defaultAgentProbes,
-    getActiveHookPermission: (paneId, sessionId) => hookBroker.getActivePermission(paneId, sessionId),
   });
   const readSettings = () => registry.readSettings();
   const socketPath = async () => MULTI_BACKEND_SCOPE;
@@ -216,9 +215,6 @@ export default function contribute(server: PluginServerContext) {
     rexFocusArgs,
     tmuxClient: () => registry.getTmuxClient(),
     tmuxAttachArgs,
-    readHookStatusComparison: () => registry.getHookStatusComparison(),
-    readHookStatusResolution: () => registry.getHookStatusResolution(),
-    log: env.VITEST ? undefined : (message) => console.log(message),
     readHookDecisionStats: () => hookBroker.stats(),
     readObservabilityDiagnostics: (live) =>
       observability.snapshot({

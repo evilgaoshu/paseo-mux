@@ -68,7 +68,10 @@ export const CHAT_CLOSE_PANEL_RPC_NAME = "mux.chat.close-panel";
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */
 export const MUX_SETTINGS_ID = "mux-connection";
-/** Experimental setting key controlling hook-first status detection (defaults to `false`). */
-export const PREFER_HOOK_STATUS_SETTING_KEY = "preferHookStatus";
 /** Provider id of the removed screen-sample chats. Kept registered (`server/retired-provider.ts`) so Paseo can still open them, read-only. */
 export const RETIRED_PROVIDER_ID = "mux-generic";
+/**
+ * Setting keys that older versions stored under `MUX_SETTINGS_ID`. The schema drops them on read; never reuse one
+ * for something else, because an old value may still be on disk.
+ */
+export const RETIRED_SETTING_KEYS = ["preferHookStatus"] as const;

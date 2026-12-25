@@ -1,14 +1,5 @@
 import { buildLocalProcessIdentity, buildRemoteProcessIdentity } from "../backend/process-identity.js";
-import type { HookStatusResolution } from "../../shared/observability.js";
 import { remoteHostOf } from "../../shared/remote.js";
-import {
-  HookStatusResolutionTracker,
-  listHookEventFilesBoundedDetailed,
-  observeHookStatusDecision,
-  readLocalPaneHookStatusDetailed,
-  resolveHookFirstStatusWithOutcome,
-  type HookEventDirListing,
-} from "../backend/hook-status.js";
 import {
   detectScreenBlockedPrompt,
   isAuthBlockedReport,
@@ -43,7 +34,7 @@ import {
   toHcTabId,
   toHcWorkspaceId,
 } from "./ids.js";
-import { hcEventsStateDir, resolveHcSessionRef } from "./session-resolve.js";
+import { resolveHcSessionRef } from "./session-resolve.js";
 import { DEFAULT_REQUEST_TIMEOUT_MS, HC_ABORT_MESSAGE } from "./transport.js";
 import {
   buildProcessInfo,
@@ -78,7 +69,6 @@ export class HerdrCoreSnapshots {
   private readonly addresses: HcAddressState;
   private readonly scope?: DisposeScope;
   private readonly snapshotCache: SnapshotCache<HerdrCoreSnapshot>;
-  private readonly hookResolution = new HookStatusResolutionTracker();
   private spacesCache: { spaces: HcSpaceDoc[]; version: number | null; fetchedAt: number } | null = null;
   private spacesGeneration = 0;
   private spacesInFlight: Promise<HcSpaceDoc[]> | null = null;
@@ -171,11 +161,6 @@ export class HerdrCoreSnapshots {
   /** Return the cached snapshot, fresh or stale, without issuing any RPC. */
   peek(): HerdrCoreSnapshot | null {
     return this.snapshotCache.peek();
-  }
-
-  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
-  getHookStatusResolution(): HookStatusResolution | null {
-    return this.hookResolution.snapshot();
   }
 
   /**
@@ -473,30 +458,19 @@ export class HerdrCoreSnapshots {
       for (const key of this.addresses.revisionByAddr.keys()) {
         if (!liveAddrs.has(key)) this.addresses.revisionByAddr.delete(key);
       }
-      for (const key of this.addresses.statusByAddr.keys()) {
-        if (!liveAddrs.has(key)) this.addresses.statusByAddr.delete(key);
-      }
       for (const [key, entry] of this.addresses.pendingLaunches) {
         if (!liveAddrs.has(key) || nowMs - entry.startedAt >= 60_000) {
           this.addresses.pendingLaunches.delete(key);
         }
       }
-      this.addresses.pruneHookSettle(liveAddrs);
     }
     const panes: PaneInfo[] = [];
     const agents: AgentInfo[] = [];
     const spaces = new Map<string, string>();
     const tabs = new Map<string, string>();
     const terminalsByPaneId = new Map<string, HcTerminal>();
-    const hookDirListing =
-      this.config.preferHookStatus() && terminals.some((t) => !isRemoteHcAddress(t.address))
-        ? await listHookEventFilesBoundedDetailed(
-            hcEventsStateDir(this.config.sessionResolveOpts),
-            this.config.hookStatusTimeoutMs,
-          )
-        : undefined;
     const mappedList = await mapConcurrent(terminals, SNAPSHOT_TERMINAL_CONCURRENCY, (term) =>
-      this.mapTerminal(term, hookDirListing),
+      this.mapTerminal(term),
     );
     for (let i = 0; i < terminals.length; i++) {
       const term = terminals[i]!;
@@ -544,7 +518,6 @@ export class HerdrCoreSnapshots {
 
   async mapTerminal(
     term: HcTerminal,
-    hookDirListing?: HookEventDirListing,
   ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
@@ -557,11 +530,11 @@ export class HerdrCoreSnapshots {
     const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
     const isRemote = isRemoteHcAddress(term.address);
-    let fallbackStatus: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    let status: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
     let authScreen: AuthScreen | null | undefined;
     if (
       agentKind !== null &&
-      fallbackStatus === "unknown" &&
+      status === "unknown" &&
       term.reported !== true &&
       term.state !== "finished" &&
       !isRemote &&
@@ -569,7 +542,7 @@ export class HerdrCoreSnapshots {
       isScreenBlockedCandidateKind(agentKind)
     ) {
       if (await this.probeUnreportedScreenBlocked(term.address, agentKind)) {
-        fallbackStatus = "blocked";
+        status = "blocked";
       }
     } else if (
       agentKind !== null &&
@@ -581,7 +554,7 @@ export class HerdrCoreSnapshots {
     ) {
       // CLIs report `blocked`/`auth` while verifying saved credentials by themselves (`⣷ Signing in...`).
       authScreen = await probeHcAuthScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
-      if (authScreen === "in_progress") fallbackStatus = "working";
+      if (authScreen === "in_progress") status = "working";
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
@@ -598,100 +571,13 @@ export class HerdrCoreSnapshots {
         )
       : null;
 
-    let status: AgentStatus = fallbackStatus;
     const validTs = (value: unknown): number | null =>
       typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-    let statusChangedMs: number | null = validTs(term.status_ms);
-    let stateChangeSeq = turn;
+    const statusChangedMs: number | null = validTs(term.status_ms);
     // herdr-core counts a turn once its report leaves `working`, which is only when the last background shell exits.
     const endedTurns = classifyHcStatusState(term.status).rule === "osc_working_shells_only" ? turn + 1 : turn;
-    let completionSeq: number | null = (status === "idle" || status === "done") && endedTurns > 0 ? endedTurns : null;
-    let revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
-
-    const preferHook = this.config.preferHookStatus();
-    if (preferHook && agentKind !== null) {
-      const hookDecisionCtx = {
-        paneId,
-        backend: "herdr-core" as const,
-        agent: agentKind,
-        fallbackSource: "osc" as const,
-      };
-      if (isRemote || remoteHostOf(paneId) !== null) {
-        this.addresses.clearHookSettleState(term.address);
-        this.hookResolution.recordFallback("remotePane");
-        observeHookStatusDecision(
-          hookDecisionCtx,
-          { status: fallbackStatus, source: "fallback", fallbackReason: "remotePane" },
-          fallbackStatus,
-        );
-      } else if (proc.foreground_unknown) {
-        this.addresses.clearHookSettleState(term.address);
-        this.hookResolution.recordFallback("foregroundUnknown");
-        observeHookStatusDecision(
-          hookDecisionCtx,
-          { status: fallbackStatus, source: "fallback", fallbackReason: "foregroundUnknown" },
-          fallbackStatus,
-        );
-        const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
-        if (floored) {
-          stateChangeSeq = floored.stateChangeSeq;
-          completionSeq = floored.completionSeq;
-        }
-      } else {
-        const expectedSessionId = agentSession?.kind === "id" ? agentSession.value : null;
-        const hookResult = await readLocalPaneHookStatusDetailed({
-          paneId,
-          expectedAgent: agentKind,
-          expectedSessionId,
-          proc,
-          eventsDir: hcEventsStateDir(this.config.sessionResolveOpts),
-          home: this.config.sessionResolveOpts.home,
-          env: this.config.sessionResolveOpts.env,
-          dirListing: hookDirListing,
-          readProcessStartTimeMs: this.config.readProcessStartTimeMs,
-          now: this.config.now,
-          timeoutMs: this.config.hookStatusTimeoutMs,
-          getActiveHookPermission: this.config.getActiveHookPermission,
-        });
-        const fallbackPositiveIdle = this.addresses.evaluateFallbackPositiveIdle(
-          term.address,
-          hookResult.hook,
-          fallbackStatus,
-          turn,
-          statusChangedMs,
-        );
-        const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult, {
-          settleTracker: this.addresses.hookStaleSettle,
-          paneId,
-          fallbackPositiveIdle,
-          nowMs: this.config.now(),
-        });
-        this.hookResolution.recordOutcome(outcome);
-        observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
-        status = outcome.status;
-        if (outcome.source === "hook") {
-          statusChangedMs = validTs(hookResult.hook?.latestEventTs);
-        }
-        const tracked = this.addresses.observeStatus(term.address, status, turn, { fallbackStatus });
-        stateChangeSeq = tracked.stateChangeSeq;
-        completionSeq = tracked.completionSeq;
-        if (tracked.statusChanged) {
-          revision = Math.max(revision + 1, stateChangeSeq + 1);
-          this.addresses.revisionByAddr.set(term.address, revision);
-        }
-      }
-    } else if (agentKind !== null) {
-      this.addresses.clearHookSettleState(term.address);
-      // If hook-first status was previously active on this terminal and toggled back OFF, floor seqs so they never
-      // regress and sync tracked status to `fallbackStatus` so re-enabling cannot spuriously bump `completion_seq`.
-      const floored = this.addresses.syncFallbackStatus(term.address, fallbackStatus, turn);
-      if (floored) {
-        stateChangeSeq = floored.stateChangeSeq;
-        completionSeq = floored.completionSeq;
-      }
-    } else {
-      this.addresses.clearHookSettleState(term.address);
-    }
+    const completionSeq: number | null = (status === "idle" || status === "done") && endedTurns > 0 ? endedTurns : null;
+    const revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
     const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
     const title = pickHcTitle(term, name);
@@ -760,7 +646,7 @@ export class HerdrCoreSnapshots {
           focused: false,
           launch_pending: false,
           interactive_ready: status === "idle" || status === "done",
-          state_change_seq: stateChangeSeq,
+          state_change_seq: turn,
           completion_seq: completionSeq,
           cwd,
           foreground_cwd: fgCwd,

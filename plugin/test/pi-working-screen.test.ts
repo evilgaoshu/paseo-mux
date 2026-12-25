@@ -284,7 +284,6 @@ describe("Pi working-screen detection (real Pi 1.8.0–1.10.0 fixtures)", () => 
       "pi",
       fastReplyIdle.replace("OK: p2b-turn1", "OK: p2b-turn2").replace("↑10 ↓12", "↑20 ↓24"),
     );
-    expect(second.screenStatus).toBe("idle");
     expect(second.state.status).toBe("idle");
     expect(second.statusChanged).toBe(false);
   });
