@@ -328,7 +328,6 @@ beforeEach(() => {
       compactTimeline: true,
       notificationsEnabled: true,
       hookApprovalWaitSeconds: DEFAULT_HOOK_APPROVAL_WAIT_SECONDS,
-      preferHookStatus: false,
       remoteHostAliases: {},
     },
     save: vi.fn(async () => true),

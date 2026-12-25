@@ -80,6 +80,7 @@ export interface ParsedClaudeTranscript {
   readonly fallbackModel?: string;
   readonly totalCostUsd?: number;
   readonly mode?: string | null;
+  readonly modeRecords?: number;
   readonly modelContextWindows?: ReadonlyMap<string, number>;
 }
 
@@ -335,6 +336,7 @@ export function parseClaudeTranscript(
   let fallbackModel: string | undefined;
   let totalCostUsd: number | undefined;
   let mode: string | null | undefined;
+  let modeRecords = 0;
   const modelContextWindows = new Map<string, number>();
 
   const allNodes: ClaudeEntry[] = [];
@@ -364,11 +366,13 @@ export function parseClaudeTranscript(
     }
     if (type === "permission-mode") {
       mode = normalizeClaudePermissionMode(value.permissionMode);
+      modeRecords += 1;
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
     if (type === "user" && value.permissionMode !== undefined) {
       mode = normalizeClaudePermissionMode(value.permissionMode);
+      modeRecords += 1;
     }
 
     const uuid = string(value.uuid);
@@ -394,6 +398,7 @@ export function parseClaudeTranscript(
     title,
     fallbackModel,
     totalCostUsd,
+    ...(modeRecords > 0 ? { modeRecords } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(modelContextWindows.size > 0 ? { modelContextWindows } : {}),
   };
@@ -404,6 +409,7 @@ export interface ClaudeTranscriptState {
   fallbackModel?: string;
   totalCostUsd?: number;
   mode?: string | null;
+  modeRecords?: number;
   modelContextWindows: Map<string, number>;
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
@@ -492,11 +498,13 @@ export function foldClaudeTranscriptLinesIncremental(
     }
     if (type === "permission-mode") {
       state.mode = normalizeClaudePermissionMode(value.permissionMode);
+      state.modeRecords = (state.modeRecords ?? 0) + 1;
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;
     if (type === "user" && value.permissionMode !== undefined) {
       state.mode = normalizeClaudePermissionMode(value.permissionMode);
+      state.modeRecords = (state.modeRecords ?? 0) + 1;
     }
 
     const uuid = string(value.uuid);

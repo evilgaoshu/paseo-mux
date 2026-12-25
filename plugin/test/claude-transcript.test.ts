@@ -6,6 +6,7 @@ import { EMPTY_SUMMARY } from "../server/activity.js";
 import { foldClaudeTranscriptLines } from "../server/harness/claude/activity.js";
 import { openClaudeTranscript, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import { diffTimeline, emptyTimelineState } from "../server/timeline.js";
 
 let dir: string;
 beforeEach(async () => {
@@ -976,5 +977,126 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
     } finally {
       reader.close();
     }
+  });
+
+  it("collapses consecutive transient api_error retry notifications in place across changing request IDs", async () => {
+    const projectDir = join(dir, "projects", encodeClaudeCwd("/repo"));
+    const sessionId = "retry-collapse-session";
+    const file = join(projectDir, `${sessionId}.jsonl`);
+    await mkdir(projectDir, { recursive: true });
+
+    const rateLimit = (reqId: string) =>
+      `429 {"error":{"type":"429","message":"Temporarily rate-limited (request id: ${reqId})"},"type":"error"}`;
+    const overloaded = '529 {"error":{"type":"overloaded_error","message":"Overloaded"},"type":"error"}';
+
+    const sequence = [
+      line({ type: "user", uuid: "u1", parentUuid: null, timestamp: "2026-10-01T10:00:00.000Z", message: { role: "user", content: "Ship it" } }),
+      line({
+        type: "system",
+        subtype: "api_error",
+        uuid: "r1",
+        parentUuid: "u1",
+        retryAttempt: 1,
+        maxRetries: 10,
+        error: { message: rateLimit("req-111") },
+        timestamp: "2026-10-01T10:00:01.000Z",
+      }),
+      line({
+        type: "system",
+        subtype: "api_error",
+        uuid: "r2",
+        parentUuid: "r1",
+        retryAttempt: 2,
+        maxRetries: 10,
+        error: { message: rateLimit("req-222") },
+        timestamp: "2026-10-01T10:00:02.000Z",
+      }),
+      line({
+        type: "system",
+        subtype: "api_error",
+        uuid: "r3",
+        parentUuid: "r2",
+        retryAttempt: 3,
+        maxRetries: 10,
+        error: { message: rateLimit("req-333") },
+        timestamp: "2026-10-01T10:00:04.000Z",
+      }),
+      // Different error detail starts a new notification instead of hiding the change.
+      line({
+        type: "system",
+        subtype: "api_error",
+        uuid: "r4",
+        parentUuid: "r3",
+        retryAttempt: 4,
+        maxRetries: 10,
+        error: { message: overloaded },
+        timestamp: "2026-10-01T10:00:08.000Z",
+      }),
+      // Exhausted retries emit a separate error item.
+      line({
+        type: "system",
+        subtype: "api_error",
+        uuid: "r-final",
+        parentUuid: "r4",
+        retryAttempt: 10,
+        maxRetries: 10,
+        error: { message: overloaded },
+        timestamp: "2026-10-01T10:01:00.000Z",
+      }),
+    ];
+
+    const namespace = `claude:${sessionId}`;
+    const full = parseClaudeSnapshot(sequence, namespace);
+    expect(full.items).toEqual([
+      { type: "user_message", id: `${namespace}:["u1","user",0]`, messageId: "u1", text: "Ship it" },
+      {
+        type: "notification",
+        id: `${namespace}:["r1","api-retry",0]`,
+        level: "warning",
+        message: `API retry (attempts 1–3/10): ${rateLimit("req-333")}`,
+      },
+      {
+        type: "notification",
+        id: `${namespace}:["r4","api-retry",0]`,
+        level: "warning",
+        message: overloaded,
+      },
+      {
+        type: "error",
+        id: `${namespace}:["r-final","api-error",0]`,
+        message: overloaded,
+      },
+    ]);
+    expect(full.timestamps[`${namespace}:["r1","api-retry",0]`]).toBe("2026-10-01T10:00:01.000Z");
+
+    // Incremental tail folding + diffTimeline upserts r1 in place with the same id and stays parity-identical.
+    await writeFile(file, "");
+    const reader = openClaudeTranscript({ path: file, nativeSessionKey: sessionId }, { pollMs: 20 });
+    const diffState = emptyTimelineState();
+    const r1Updates: string[] = [];
+    try {
+      const prefix: string[] = [];
+      for (const entryLine of sequence) {
+        prefix.push(entryLine);
+        await appendFile(file, `${entryLine}\n`);
+        const inc = await reader.snapshot();
+        expect(inc.items).toEqual(parseClaudeSnapshot(prefix, namespace, inc.updatedAt).items);
+        const rows = diffTimeline(inc, diffState, {}, {
+          onEntry: (entryId, entry) => { diffState.set(entryId, entry); },
+        });
+        for (const row of rows) {
+          if (row.item.type === "notification" && row.item.id === `${namespace}:["r1","api-retry",0]`) {
+            r1Updates.push(row.item.message);
+          }
+        }
+      }
+    } finally {
+      reader.close();
+    }
+    expect(r1Updates).toEqual([
+      rateLimit("req-111"),
+      `API retry (attempts 1–2/10): ${rateLimit("req-222")}`,
+      `API retry (attempts 1–3/10): ${rateLimit("req-333")}`,
+    ]);
   });
 });

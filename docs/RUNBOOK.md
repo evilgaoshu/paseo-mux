@@ -17,8 +17,6 @@ Collect these three artefacts first:
    - `sessionHooks[id]`: `{ state: "not_installed" | "current" | "outdated" | "unknown", available }`
    - `paseoUsageGuard`: `{ configPath, usageEnabled, safe, warning }`
    - `cliVersions`, `compatWarnings`
-   - `hookStatusComparison` (local tmux + Claude shadow counters only)
-   - `hookStatusResolution` (opt-in `preferHookStatus` hit/fallback counters with `fallbackReasons` and `byBackend` totals)
    - `hookDecisions` (live synchronous hook approval broker counters: `active`, `admitted`, `allowed`, `denied`, `fallbacks`, `cancelled`, `expired`, `disconnected`, `uncertain`, `capacityRejected`; omitted when all zero)
    - `observability` (privacy-safe aggregate counters and bounded summaries, omitted when empty; schema in `plugin/shared/observability.ts`, store in `plugin/server/observability.ts`): `delivery`, `sessions` (including up to 10 `recentFreezes` with allowlisted `{ at, paneId, adapter, reason }`), `dedup`, `sessionRef`, `transcript`, `unseen`, `approvals`, and `hookStatus`
    - `agents[]`: `{ paneId, inputReady, inputMode: "companion" | "degraded" | "readonly" | null, blockingSubprocess?: { command, elapsedSec } }` plus optional allowlisted metadata fields (`agent`, `status`, `plain`, `pid`, `tty`, `finishedUnseen`, `sessionRefLayer`)
@@ -29,7 +27,7 @@ Collect these three artefacts first:
      - `debug` output is opt-in via `PASEO_MUX_DEBUG` (`1`, `true`, `*`, or a comma-separated list of the 13 subsystem names: `approvals`, `backend`, `dedup`, `hook-decision`, `hook-status`, `notify`, `poller`, `prompt`, `session`, `session-ref`, `status`, `transcript`, `unseen`).
      - Built-in per-key rate limiting (default `60_000 ms` window, `5` per window, `512` keys) suppresses repetitive bursts and appends `suppressed=<N>` on the next allowed emission.
      - Hard privacy guard: strips ANSI/control characters, caps string values to 80 chars, redacts forbidden field keys (prompts, screen text, commands, transcripts, tokens, secrets, etc.) to `[redacted]`, and extracts error codes via `extractErrorCode` (never raw `err.message`).
-   - **Periodic/on-demand summary lines & legacy `console.*` lines:** `StatePoller` (every 5 min when changed, `plugin/server/rpc-state-poll.ts`) and `mux.diagnostics` (`plugin/server/rpc-overview.ts`) also emit single-line `[paseo-mux] hookStatusComparison: ...` and `[paseo-mux] hookStatusResolution: ...` summaries via `console.log` when samples exist. Three legacy `console.*` lines also remain in `plugin/server/`:
+   - **Legacy `console.*` lines:** Three legacy `console.*` lines remain in `plugin/server/`:
      - `plugin/server/metadata-mirror.ts`: `[paseo-mux] failed to mirror agent metadata for <agentId>: <detail>` (`console.warn`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> invoked (<adapter.id>)` (`console.log`)
      - `plugin/server/rpc-quota.ts`: `[mux-harness] <rpcName> (<adapter.id>) failed: <detail>` (`console.error`)
@@ -86,6 +84,7 @@ Prompt failed
 │  ├─ Message says "Terminal input shows \"...\", which may be an unsent draft or ... grey suggestion"
 │  │  └─ `herdr-core` one-line refusal whose style could not be read; `[paseo-mux:prompt]` `event=draft_style_observed` logs the verdict (`plugin/server/harness/prompt-guard-observe.ts`, `plugin/server/herdr-core/paint.ts`)
 │  ├─ Message says "Terminal input already has a draft..." / "...shell/bash mode..." / "...open completion menu..." / "Prompt ends with \"@...\"" / "Prompt starts with \"!\"" / "Prompt contains a control character"
+│  │  └─ On `herdr-core`, `event=draft_style_observed` with `reason=draft` means the one-line text was proven to be typed; `not_dim` / `unknown` never refuse an ordinary message
 │  │  └─ Pre-send TUI box check or lexical guard (`plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`, `plugin/server/harness/pi/adapter.ts`)
 │  ├─ Message says "Local image and file attachments cannot be sent to a remote terminal pane"
 │  │  └─ Remote pane attachment guard (`plugin/server/prompt.ts`)
@@ -149,7 +148,7 @@ Prompt failed
 ### Start here
 
 1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session]` lines (plus uncaught exceptions or `[paseo-mux] failed to mirror agent metadata`):
-   - `level=warn event=session_frozen` — fields: `paneId`, `terminalId`, `adapter`, `reason` (`remote_unsupported`, `session_changed`, `agent_kind_changed`, `wrong_provider`, `agent_unavailable`, `missing_session_ref`, `transcript_unresolvable`, `occupant_replaced`, `pid_or_tty_changed`, `input_identity_changed`, `already_claimed`, `transcript_oversized`, `transcript_unsafe`, `conversation_branched`, `agent_restarted`, or an `InputValidationFreezeError` code), `prevPid`, `nextPid`, `ttyChanged`, `instanceChanged`, `refChanged`, `hasRef`
+   - `level=warn event=session_frozen` — fields: `paneId`, `terminalId`, `adapter`, `reason` (`remote_unsupported`, `session_changed`, `agent_kind_changed`, `agent_unavailable`, `missing_session_ref`, `transcript_unresolvable`, `occupant_replaced`, `pid_or_tty_changed`, `input_identity_changed`, `already_claimed`, `transcript_oversized`, `transcript_unsafe`, `conversation_branched`, `agent_restarted`, or an `InputValidationFreezeError` code), `prevPid`, `nextPid`, `ttyChanged`, `instanceChanged`, `refChanged`, `hasRef`
    - `level=warn event=session_disconnected` (rate-limited per terminal + reason) — fields: `paneId`, `terminalId`, `adapter`, `reasonCode` (`extractErrorCode(err)`, `observer_disconnected`, `events_lost`, `pane_moved`)
    - `level=info event=session_reconnected` — fields: `paneId`, `terminalId`, `adapter`
    - `level=warn event=foreground_unknown` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`
@@ -187,8 +186,8 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 ├─ "This <label> agent is already open in another conversation"
 │  └─ Another live Paseo chat already holds the claim for this pane (`plugin/server/session.ts`)
 │
-├─ "This pane is handled by another provider"
-│  └─ Pane resolved to a different `mux-*` adapter on initial validation (`plugin/server/session.ts`)
+├─ "This chat is read-only"
+│  └─ Chat of the removed `mux-generic` provider; not a freeze (`plugin/server/retired-provider.ts`)
 │
 ├─ "<label> agent unavailable" ("The bound agent is no longer present or recovery is ambiguous...")
 │  └─ Bound terminal vanished and recovery by `sessionRef` found 0 or >1 matching agents, or the chat never held an `occupant` (`plugin/server/session.ts`)
@@ -197,7 +196,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 │  └─ Remote pane whose backend does not support remote process identity (`buildRemoteProcessIdentity` returns `supported: false` in `plugin/server/backend/process-identity.ts`; frozen in `plugin/server/session.ts`)
 │
 ├─ "History unavailable"
-│  └─ Missing `sessionRef` for non-lazy `native-ref` adapter, `resolveTranscript` returned `null` on open, or deferred reader failed (`plugin/server/session.ts`, `plugin/server/live-session.ts`) → also see Section 5
+│  └─ Missing `sessionRef` for a non-lazy adapter, `resolveTranscript` returned `null` on open, or deferred reader failed (`plugin/server/session.ts`, `plugin/server/live-session.ts`) → also see Section 5
 │
 ├─ "The <label> transcript is too large for Mux to follow" / "The <label> transcript cannot be read safely"
 │  └─ Transcript exceeded caps (>64 MiB / 50k lines or >4 MiB line) or failed `O_NOFOLLOW` / symlink / regular-file check (`plugin/server/live-session.ts`, `plugin/server/harness/transcript-unreadable.ts`, `plugin/server/file-tail.ts`)
@@ -229,7 +228,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 
 ## 3. Approval card shows only `[Deny]`, or `Allow` is refused
 
-TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource` and synchronous hook approval decisions on Claude `>= 2.1.332`), `codex`, and `agy`. `pi` and `generic` *(Experimental)* do not implement `snapshotApprovals`/`resolveApproval`.
+TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource` and synchronous hook approval decisions on Claude `>= 2.1.332`), `codex`, and `agy`. `pi` does not implement `snapshotApprovals`/`resolveApproval`.
 
 ### Start here
 
@@ -431,7 +430,7 @@ Overview pane list is wrong
 
 ## 5. History not loaded (session not identified / unresolved)
 
-`claude`, `codex`, `agy`, and `pi` all use `binding: "native-ref"`, `sessionRefTiming: "lazy"`, `turnEvidence: "transcript"`. A pane can open with `sessionRef === null` in `"status"` mode and lazily adopt its native `sessionRef` on turn 1 (`commitValidated` in `plugin/server/session.ts` → `attachDeferredReader` in `plugin/server/live-session.ts`).
+`claude`, `codex`, `agy`, and `pi` all use `sessionRefTiming: "lazy"`, `turnEvidence: "transcript"`. A pane can open with `sessionRef === null` in `"status"` mode and lazily adopt its native `sessionRef` on turn 1 (`commitValidated` in `plugin/server/session.ts` → `attachDeferredReader` in `plugin/server/live-session.ts`).
 
 ### Start here
 
@@ -492,8 +491,8 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ Partial/missing tail rows without freeze
 │     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are skipped (`plugin/server/harness/jsonl-tail.ts`; logs rate-limited `transcript_jsonl_parse_errors` `count=<N>` without raw line text and increments `observability.transcript.parseErrors`).
 │
-└─ Generic adapter *(Experimental)* (`plugin/server/harness/generic/adapter.ts`)
-   └─ Uses `binding: "pane"` and `openScreenReader` (screen sample only — never loads native transcript history).
+└─ Chat of the removed `mux-generic` provider (`plugin/server/retired-provider.ts`)
+   └─ Shows only the rows Paseo already stored; it never reads the pane.
 ```
 
 #### Transcript & bind-history logs and diagnostics (`[paseo-mux:transcript]`)
@@ -509,7 +508,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
   - `transcript_path_unsafe` (`warn`, rate-limited): `{ adapter: "pi", reason: "unsafe_file_path" | "unsafe_session_root" }` (`pi/session-path.ts`)
   - `transcript_oversized` (`warn`, rate-limited): `{ adapter: "pi" }` (`pi/session-path.ts`)
   - `transcript_resolve_failed` (`warn`, rate-limited): `{ adapter: "pi", reason: "bad_header" | "duplicate_session_id" | "unexpected_error", errno? }` (`pi/session-path.ts`)
-  - `deferred_reader_attach_failed` (`warn`, rate-limited): `{ paneId, terminalId, adapter, mode: "pane" | "lazy_ref", backendErrorCode }` (`plugin/server/live-session.ts`)
+  - `deferred_reader_attach_failed` (`warn`, rate-limited): `{ paneId, terminalId, adapter, mode: "lazy_ref", backendErrorCode }` (`plugin/server/live-session.ts`)
   - `bind_history_ready` (`info`): `{ terminalId, flushed }` (`plugin/server/rpc-reconnect.ts`)
   - `bind_history_fallback_flushed` (`warn`): `{ paneId, terminalId, adapter, delayMs }` (`plugin/server/session.ts`)
 - **Diagnostics counters (`mux.diagnostics` → `observability.transcript`):**
@@ -564,19 +563,12 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
      - `warn event=notification_send_failed kind=<blocked|finished> terminalId=<id> errorCode=<code>` (rate-limited)
    - **`[paseo-mux:status]`** (`plugin/server/tmux/detect.ts`, `plugin/server/herdr-core/observer.ts`, `plugin/server/rex/core.ts`):
      - `debug event=tmux_status_classified|hc_status_classified|rex_status_classified paneId=<id> prevStatus=<...> status=<...> rule=<static_rule_id>` (logged on status transitions only, rate-limited; never logs screen lines or matched text)
-   - **`[paseo-mux:hook-status]`** (`plugin/server/backend-registry.ts`, `plugin/server/backend/hook-status.ts`, `plugin/server/backend/hook-events.ts`, `plugin/server/tmux/hook-shadow.ts`; all emitted on `stdout`, transition-cached and/or rate-limited over 60 s windows; zero `toolInput`, commands, screen text, prompts, session IDs, or raw event JSON):
-     - `info event=prefer_hook_status_config phase=<startup|changed> enabled=<bool> backendMode=<mode>` (optional `previous=<bool>`) and `info event=prefer_hook_status_invalidated enabled=<bool> invalidatedClients=<N>`
-     - `info event=hook_applied paneId=<id> backend=<tmux|herdr-core|rex> hookStatus=<status> fallbackStatus=<status> fallbackSource=<screen|osc> eventKind=<event|none>` (optional `agent=<kind>`)
-     - `info|warn event=hook_fallback paneId=<id> backend=<tmux|herdr-core|rex> reason=<noEvents|expired|sessionMismatch|ancestorsMismatch|processStartMismatch|idOrAgentMismatch|parseOrReadError|timeout|missingSessionId|foregroundUnknown|stalePane|remotePane|fallbackBlockedGuard|derivedUnknown> fallbackStatus=<status> fallbackSource=<screen|osc>` (optional `agent=<kind>`; `warn` for mismatch/error/timeout/blocked-guard/foreground-unknown reasons)
-     - `warn event=hook_status_read_timeout|hook_status_read_failed paneId=<id> agent=<kind> timeoutMs=<ms>|errorCode=<code>` and `warn event=hook_events_list_timeout|hook_events_list_failed dir=<basename> timeoutMs=<ms>|errorCode=<code>`
+   - **`[paseo-mux:hook-status]`** (`plugin/server/backend/hook-events.ts`; emitted on `stdout`, rate-limited over 60 s windows; zero `toolInput`, commands, screen text, prompts, session IDs, or raw event JSON):
      - `warn event=hook_event_rejected` (`debug` for `expired_ttl`, 1/min per pane+reason): `paneId`, `agent`, `reason` (`symlink_or_unsafe` / `oversized` / `parse_error` / `expired_ttl` / `future_skew` / `pane_mismatch` / `agent_mismatch` / `session_mismatch` / `pid_ancestry_mismatch` / `predates_process_start` / `process_start_unknown` / `read_failed`), `file` (sanitized basename), optional `errorCode`; plus `warn event=hook_events_dir_read_failed dir=<basename> errorCode=<code>` (non-`ENOENT` only)
-     - `info|warn event=shadow_sustained_disagreement` (1/min per pane+category; `info` for `group=known` [`postApprovalRunning`], `warn` for `group=disagreement`): `paneId`, `group`, `category` (`hookBlockedScreenIdle` / `hookWorkingScreenIdle` / `hookWorkingScreenBlocked` / `hookIdleScreenWorking` / `hookIdleScreenBlocked` / `postApprovalRunning` / `other`), `hookStatus`, `fallbackStatus`, `eventKind`, `streakPolls`, `elapsedMs`; plus `debug event=shadow_transient_skew paneId=<id> category=<group:key> streakPolls=<N>`
 2. Check `mux.diagnostics`:
    - `observability.unseen`: `pollerMode` (`"foreground" | "background" | "stopped"`), `activeViewerLeases`, `activeSubscriptionLeases`, `unseenCount`, `negativeCacheHits`, `negativeCacheSize`, and `triggers.{statusCompleted, seqCompleted, assistantCompleted, markTurnCompleted}`.
-   - `observability.hookStatus` (omitted when all counters are zero): `{ applied, fallbacks, fallbacksByReason?, validationRejections?, sustainedDisagreements? }` (bounded to 32 allowlisted codes per map).
-   - `hookStatusResolution` (opt-in `preferHookStatus` aggregate counters): `{ total, hookHit, fallback, fallbackReasons, byBackend?: { tmux?, herdrCore?, rex? } }`.
+   - `observability.hookStatus` (omitted when empty): `{ validationRejections? }`, hook event records refused by validation, by reason (bounded to 32 allowlisted codes).
    - `agents[]`: per-pane `status` and `finishedUnseen` alongside `paneId`, `inputReady`, `inputMode`, `blockingSubprocess`, `agent`, `plain`, `pid`, and `tty`.
-   - `hookStatusComparison` (local `tmux` + Claude only; omitted if 0 samples or tmux inactive): `agreements`, `noData`, `transientSkew`, `knownDivergences.postApprovalRunning`, `disagreements.{total, hookBlockedScreenIdle, hookWorkingScreenIdle, hookWorkingScreenBlocked, hookIdleScreenWorking, hookIdleScreenBlocked, other}`.
    - `backends.<name>.{available, error}`
    - `sessionHooks.claude.state`
 3. Inspect persisted unseen state on disk: `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/finished-unseen.json` (`plugin/shared/persisted-names.ts`, `plugin/server/finished-unseen.ts`).
@@ -613,10 +605,9 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 ```
 `Needs you` badge is wrong
 ├─ Backend is `tmux`
-│  ├─ Check `diagnostics.hookStatusComparison.disagreements` (local Claude with optional hooks installed; sustained requires >=2 polls and >=1500 ms, `plugin/server/tmux/hook-shadow.ts`):
-│  │  ├─ `hookIdleScreenBlocked` / `hookWorkingScreenBlocked` rising → screen scraper false positive.
-│  │  │  Check `detectTmuxScreenStatus` and `looksLikeSelectionMenu` (`plugin/server/tmux/detect.ts`): ANY cursor glyph `[❯›>▶➤→]` on `\d+[.)]` with >=2 numbered options in the bottom 12 lines classifies `"blocked"` (e.g. `/model`, `/resume`, or numbered output with a leading arrow).
-│  │  └─ `hookBlockedScreenIdle` rising → screen scraper missed an approval dialog (likely upstream CLI wording/UI drift; run `node scripts/capture-tui-fixtures.mjs --diff`).
+│  ├─ Capture `tmux capture-pane -p -t <pane>` and check `detectTmuxScreenStatus` and `looksLikeSelectionMenu` (`plugin/server/tmux/detect.ts`):
+│  │  ├─ False positive: ANY cursor glyph `[❯›>▶➤→]` on `\d+[.)]` with >=2 numbered options in the bottom 12 lines classifies `"blocked"` (e.g. `/model`, `/resume`, or numbered output with a leading arrow).
+│  │  └─ Missed approval dialog: likely upstream CLI wording/UI drift; run `node scripts/capture-tui-fixtures.mjs --diff`.
 │  └─ Non-Claude agent (`codex`, `agy`, `pi`): capture `tmux capture-pane -p -t <pane>` and test against per-agent bottom-line rules in `plugin/server/tmux/detect.ts`.
 │
 ├─ Backend is `herdr-core`
@@ -625,20 +616,13 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 ├─ Backend is `Rex` *(Experimental)*
 │  └─ Status comes from OSC 7501 `program_status` (`mapRexProgramStatus`, `plugin/server/rex/parse.ts`). Note: `state === "error"` with a truthy `status.kind` ALSO maps to `"blocked"`.
 │
-├─ Opt-in hook-first status (`preferHookStatus`, default `false` under **Settings → Plugins → Mux → Experimental → Hook-first status detection (Experimental)**)
-│  ├─ Before enabling: check `diagnostics.hookStatusComparison` (or **Settings → Plugins → Mux → Diagnostics → Run check → Configuration → Hook status comparison**):
-│  │  ├─ Verify `comparedSamples > 0` and high `agreementRatePct` (Health Check marks `>= 95%` green, `< 95%` warning), low `noData`, and zero unexplained sustained `disagreements.*`.
-│  │  └─ `knownDivergences.postApprovalRunning` and `transientSkew` (<2 polls or <1500 ms) are expected and do not count as disagreements.
-│  └─ After enabling: check `diagnostics.hookStatusResolution` (`hookHit`/`total`, `fallbackReasons.*`, `byBackend.{tmux,herdrCore,rex}`), `observability.hookStatus`, and `[paseo-mux:hook-status]` logs (`hook_applied`, `hook_fallback`, `hook_event_rejected`):
-│     ├─ `fallbackBlockedGuard` rising → hook reported `idle`/`working` while screen/OSC reported `blocked`; safety invariant kept `blocked` (never downgrades `blocked`).
-│     └─ `noEvents` / `expired` / `missingSessionId` / `ancestorsMismatch` / `processStartMismatch` / `timeout` (500 ms read cap) → inspect `hook_event_rejected` and verify hooks are current and agents were restarted after install (`plugin/server/backend/hook-status.ts`, `plugin/server/backend/hook-events.ts`).
-│
 ├─ Overview shows `Needs you` badge, but no `pendingDecision` preview?
 │  └─ `pendingDecision` (`plugin/server/rpc-overview.ts`) is populated ONLY for local, non-plain, `blocked` panes with an open, active, connected `MuxHarnessSession` whose `approvals.currentPendingDecision()` is non-null.
 │
 └─ Chat notice "Needs approval in the terminal" (`id: "blocked"`, `plugin/server/turns.ts`) missing, or push notification missing/duplicate?
    ├─ Chat notice is intentionally suppressed when interactive approvals are `"on"` (`plugin/server/session.ts`, `plugin/server/approvals.ts`).
    └─ Push notifications (`plugin/server/notifications.ts`) fire on `non-blocked -> blocked`, or after 2 consecutive `blocked` samples for a newly appearing pane in a baselined scope.
+      The wording follows `blocked_on` (OSC 7501 `kind` on `herdr-core` and Rex, the dialog on screen on `tmux`): `needs approval`, `has a question`, or `needs you` when the backend cannot tell. It never changes the key or whether a notification is sent.
 ```
 
 ### How to reproduce
@@ -658,7 +642,6 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 - `plugin/test/background-notifications.test.ts`
 - `plugin/test/poll-lease-and-health-cache.test.ts`
 - `plugin/test/claude-hook-events.test.ts`
-- `plugin/test/hook-first-status.test.ts`
 - `plugin/test/observability-hook-status.test.ts`
 - `plugin/test/tmux-process-detect.test.ts`
 - `plugin/test/cross-host-viewer.test.ts`

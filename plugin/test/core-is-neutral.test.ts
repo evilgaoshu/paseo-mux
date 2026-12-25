@@ -21,6 +21,7 @@ import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 const HARNESS_CORE_FILES = [
   "types.ts",
   "subagent-types.ts",
+  "past-session-types.ts",
   "config-types.ts",
   "resolve.ts",
   "jsonl-tail.ts",
@@ -34,6 +35,7 @@ const HARNESS_CORE_FILES = [
   "tui-approval-nav.ts",
   "tui-approval-resolve.ts",
   "tui-menu-nav.ts",
+  "tui-mode-cycle.ts",
 ] as const;
 
 const config: ProviderSessionConfig = {

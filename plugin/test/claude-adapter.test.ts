@@ -89,7 +89,6 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     expect(claudeAdapter.settingKey).toBe("enableClaude");
     expect(claudeAdapter.nativeKinds).toEqual(["claude"]);
     expect(claudeAdapter.muxIntegration).toBe("claude");
-    expect(claudeAdapter.binding).toBe("native-ref");
     expect(claudeAdapter.sessionRefTiming).toBe("lazy");
     expect(claudeAdapter.turnEvidence).toBe("transcript");
     expect(claudeAdapter.interruptKeys).toEqual(["esc"]);

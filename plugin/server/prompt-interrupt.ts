@@ -353,7 +353,7 @@ export class PromptInterruptController {
           return;
         }
       }
-      const keys = fallbackKeys ?? session.adapter.interruptKeysFor?.(agent.agent) ?? session.adapter.interruptKeys;
+      const keys = fallbackKeys ?? session.adapter.interruptKeys;
       if (!keys.length) {
         session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
           id: "interrupt-unavailable", severity: "warning", title: "Stop is not available for this agent",

@@ -2,12 +2,14 @@ import type { ProviderConfigChanges } from "@getpaseo/plugin/server/provider";
 import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { PaneReadResultSchema, type AgentInfo } from "./backend/protocol.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
-import type { ConfigureTransport, HarnessAdapter, HarnessModel } from "./harness/types.js";
+import { validateModeChange } from "./config-mode.js";
+import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec } from "./harness/types.js";
 
 export interface ResolvedConfigureCapabilities {
   readonly model: boolean;
   readonly thinking: boolean;
   readonly transport: ConfigureTransport | null;
+  readonly syncAfterReset?: false;
 }
 
 export function supportsLiveReadConfig(adapter: HarnessAdapter): boolean {
@@ -21,7 +23,10 @@ export function configureCapabilitiesOf(adapter: HarnessAdapter): ResolvedConfig
     const model = Boolean(declared.model);
     const thinking = Boolean(declared.thinking);
     if (!model && !thinking) return { model: false, thinking: false, transport: null };
-    return { model, thinking, transport: declared.transport ?? (supportsLiveReadConfig(adapter) ? "companion" : "tui-slash") };
+    return {
+      model, thinking, transport: declared.transport ?? (supportsLiveReadConfig(adapter) ? "companion" : "tui-slash"),
+      ...(declared.syncAfterReset === false ? { syncAfterReset: false } : {}),
+    };
   }
   return supportsLiveReadConfig(adapter)
     ? { model: true, thinking: true, transport: "companion" }
@@ -39,6 +44,7 @@ export function supportsConfigure(adapter: HarnessAdapter): boolean {
 export function validateConfigureChanges(
   changes: ProviderConfigChanges,
   caps: ResolvedConfigureCapabilities,
+  modes: PermissionModesSpec | null = null,
 ): { code: string; message: string } | null {
   if (
     (changes.providerOptions && Object.hasOwn(changes.providerOptions, MUX_BACKEND_OPTION)) ||
@@ -46,9 +52,7 @@ export function validateConfigureChanges(
   ) {
     return { code: "unsupported", message: "The terminal backend cannot be changed after a session has opened" };
   }
-  if (changes.mode !== undefined) {
-    return { code: "unsupported", message: "The permission mode of a running terminal session can only be changed in the terminal" };
-  }
+  if (changes.mode !== undefined) return validateModeChange(changes, modes);
   const hasModel = changes.model !== undefined;
   const hasThinking = changes.thinkingOption !== undefined;
   const hasOther = Object.keys(changes.settings ?? {}).length > 0 || Object.keys(changes.providerOptions ?? {}).length > 0;

@@ -470,6 +470,7 @@ describe("Area 6 observability: createMuxNotifier", () => {
       "canary-folder-payroll-99",
       "canary-sync-err-detail",
       "canary-async-err-detail",
+      "Waiting for you",
       "Waiting for approval",
       "Turn completed",
     ]) {
@@ -531,23 +532,14 @@ describe("Area 6 observability: all 3 sibling backend status classifiers", () =>
     expect(cap.lines().length).toBe(countAfterFirst + 1);
     expect(cap.lines().at(-1)).toContain("[paseo-mux:status] level=debug event=tmux_status_classified paneId=tmux:%1 prevStatus=working status=idle rule=idle_prompt");
 
-    // Hook-first override logs rule=hook_first while preserving screenStatus
-    const hookRes = tracker.observe("tmux:%1", "claude", `${screenCanary}\nDone.\n❯ `, {
-      hookStatus: { status: "blocked", latestEvent: "PermissionRequest", latestEventTs: 1000, hasData: true, activePermission: null },
-    });
-    expect(hookRes.screenStatus).toBe("idle");
-    expect(hookRes.state.status).toBe("blocked");
-    expect(cap.lines().at(-1)).toContain("[paseo-mux:status] level=debug event=tmux_status_classified paneId=tmux:%1 prevStatus=idle status=blocked rule=hook_first");
-
     expect(cap.lines().join("\n")).not.toContain(screenCanary);
     expect(auditPluginLogs(cap.entries)).toEqual([]);
   });
 
-  it("logs rex_status_classified only on transitions and marks hook_first overrides", () => {
+  it("logs rex_status_classified only on transitions", () => {
     const cap = captureConsoleLogs();
     const config = resolveRexCoreConfig({
       execRex: async () => ({ stdout: "", stderr: "" }),
-      preferHookStatus: true,
     });
     const blocks = new RexBlockRegistry();
     const baseState = {
@@ -571,20 +563,9 @@ describe("Area 6 observability: all 3 sibling backend status classifiers", () =>
     buildInspectedBlock({ config, blocks }, baseState);
     expect(cap.lines()).toHaveLength(1);
 
-    // Transition to idle, then hook-first override to working
+    // Transition to idle
     buildInspectedBlock({ config, blocks }, { ...baseState, progStatus: { app: "claude", state: "idle" } });
     expect(cap.lines().at(-1)).toContain("[paseo-mux:status] level=debug event=rex_status_classified paneId=rex:block:blk-1 prevStatus=blocked status=idle rule=osc_idle");
-
-    buildInspectedBlock(
-      { config, blocks },
-      { ...baseState, progStatus: { app: "claude", state: "idle" } },
-      undefined,
-      {
-        hook: { status: "working", latestEvent: "UserPromptSubmit", latestEventTs: 2000, hasData: true, activePermission: null },
-        fallbackReason: null,
-      },
-    );
-    expect(cap.lines().at(-1)).toContain("[paseo-mux:status] level=debug event=rex_status_classified paneId=rex:block:blk-1 prevStatus=idle status=working rule=hook_first");
     expect(auditPluginLogs(cap.entries)).toEqual([]);
   });
 

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "model-switched-session",
+  "description": "Idle composer after `s` (use this session only) on Haiku (isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model, Down, s",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-25T06:57:43.000Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "341c9cb6390cec911b8f002a171c8bde99d24e66405ebeba2bd44150fa0af02d"
+}

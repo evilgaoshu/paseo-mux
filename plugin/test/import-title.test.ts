@@ -7,17 +7,20 @@ import { MuxHarnessSession } from "../server/session.js";
 import { bindingOf, parseBinding, persistenceOf, type Binding } from "../server/binding.js";
 import { discoverSessions } from "../server/discovery.js";
 import { createResolver } from "../server/harness/resolve.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter, BackendRequestFn } from "../server/harness/types.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { chatTitle } from "../shared/labels.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { makeFakeAdapter } from "./fake-harness.js";
 
 const pane = (overrides: Partial<AgentInfo> = {}): AgentInfo => ({
   terminal_id: "t1", pane_id: "w3N:p1", agent: "claude", name: null, agent_status: "done", agent_session: null,
   workspace_id: "w", tab_id: "t", focused: true, screen_detection_skipped: true, state_labels: {}, tokens: {},
   launch_pending: false, interactive_ready: true, state_change_seq: 0, completion_seq: null, cwd: "/work", revision: 0, ...overrides });
+
+/** An agent whose native session was not reported (yet), so the import has no transcript to name it after. */
+const fakeAdapter: HarnessAdapter = { ...makeFakeAdapter(undefined, { nativeKinds: ["claude"] }), sessionRefTiming: "lazy" };
 
 const sessions: MuxHarnessSession[] = [];
 const dirs: string[] = [];
@@ -57,10 +60,10 @@ const userRows = (events: ProviderEvent[]) => events.flatMap((e) => e.type === "
 const tabTitle = (events: ProviderEvent[]) => userRows(events)[0]?.split("\n")[0];
 const NOTE = "(Title added by the Mux plugin on import. Nothing was sent to the pane.)";
 
-describe("mux-generic import title", () => {
+describe("import title of an agent with no readable transcript", () => {
   it("names an agent pane after its terminal title, after session.opened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const events = await open(genericAdapter, bindingOf(agent, genericAdapter), [agent]);
+    const events = await open(fakeAdapter, bindingOf(agent, fakeAdapter), [agent]);
     expect(userRows(events)).toEqual([`Pong reply request\n${NOTE}`]);
     const opened = events.findIndex((e) => e.type === "session.opened");
     const row = events.findIndex((e) => e.type === "timeline.item" && e.item.type === "user_message");
@@ -70,41 +73,41 @@ describe("mux-generic import title", () => {
 
   it("uses the same title as the Import session list", async () => {
     const agent = pane();
-    const [listed] = await discoverSessions(genericAdapter, [agent], { type: "sessions", requestId: "r", limit: 5 },
-      { resolver: createResolver([genericAdapter]) });
-    const events = await open(genericAdapter, parseBinding(listed.persistence, genericAdapter), [agent]);
-    expect(listed.title).toBe("Generic · pane w3N:p1");
+    const [listed] = await discoverSessions(fakeAdapter, [agent], { type: "sessions", requestId: "r", limit: 5 },
+      { resolver: createResolver([fakeAdapter]) });
+    const events = await open(fakeAdapter, parseBinding(listed.persistence, fakeAdapter), [agent]);
+    expect(listed.title).toBe("Fake · pane w3N:p1");
     expect(tabTitle(events)).toBe(listed.title);
   });
 
   it("names a plain shell pane after its agent name or pane, never its live terminal title", async () => {
     const titled = pane({ agent: null, agent_status: "unknown", terminal_title: "mysql -pSecret", terminal_title_stripped: "mysql -pSecret" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(titled, genericAdapter), [titled]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(fakeAdapter, bindingOf(titled, fakeAdapter), [titled]))).toBe("Fake · pane w3N:p1");
     const named = pane({ agent: null, agent_status: "unknown", name: "dev-shell", terminal_title: "curl -H 'Authorization: Bearer x'" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(named, genericAdapter), [named]))).toBe("dev-shell");
+    expect(tabTitle(await open(fakeAdapter, bindingOf(named, fakeAdapter), [named]))).toBe("dev-shell");
     const bare = pane({ agent: null, agent_status: "unknown" });
-    expect(tabTitle(await open(genericAdapter, bindingOf(bare, genericAdapter), [bare]))).toBe("Generic · pane w3N:p1");
+    expect(tabTitle(await open(fakeAdapter, bindingOf(bare, fakeAdapter), [bare]))).toBe("Fake · pane w3N:p1");
   });
 
   it("still names a chat whose pane is gone, and re-emits the persisted title row identically on resume without querying listAgents again", async () => {
-    const events = await open(genericAdapter, bindingOf(pane(), genericAdapter), []);
-    expect(tabTitle(events)).toBe("Generic agent");
+    const events = await open(fakeAdapter, bindingOf(pane(), fakeAdapter), []);
+    expect(tabTitle(events)).toBe("Fake agent");
     const opened = events.find((e) => e.type === "session.opened");
     expect(opened?.type).toBe("session.opened");
     if (opened?.type !== "session.opened" || !opened.persistence) throw new Error("expected persistence");
-    const persisted = parseBinding(opened.persistence, genericAdapter);
+    const persisted = parseBinding(opened.persistence, fakeAdapter);
     expect(persisted.occupant).toBeUndefined();
     expect(persisted.importTitled).toBe(true);
     expect(persisted.importTitle).toEqual({
       id: "mux-import-title:t1",
-      text: `Generic agent\n${NOTE}`,
+      text: `Fake agent\n${NOTE}`,
     });
     // Resuming with the persisted binding re-emits the exact persisted synthetic title row so Paseo's
     // provider-history reconciliation stays consistent (no `agent.provider_history.diverged`), without calling listAgents again.
     let listCalls = 0;
     const resumeEvents: ProviderEvent[] = [];
     const resumed = new MuxHarnessSession("s2", persisted, {
-      adapter: genericAdapter,
+      adapter: fakeAdapter,
       listAgents: async () => { listCalls += 1; return []; },
       request,
       subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -113,20 +116,20 @@ describe("mux-generic import title", () => {
     });
     sessions.push(resumed);
     await resumed.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
-    expect(userRows(resumeEvents)).toEqual([`Generic agent\n${NOTE}`]);
+    expect(userRows(resumeEvents)).toEqual([`Fake agent\n${NOTE}`]);
     // Only validateAgent calls listAgents once; persisted importTitle must not add a second call.
     expect(listCalls).toBe(1);
   });
 
   it.each(["skip", "replay-live"] as const)("adds no row when history is %s (create, bind)", async (history) => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    expect(userRows(await open(genericAdapter, bindingOf(agent, genericAdapter), [agent], history))).toEqual([]);
+    expect(userRows(await open(fakeAdapter, bindingOf(agent, fakeAdapter), [agent], history))).toEqual([]);
   });
 
   it("adds no row when a conversation that already has an occupant is reopened", async () => {
     const agent = pane({ terminal_title_stripped: "Pong reply request" });
-    const binding: Binding = { ...bindingOf(agent, genericAdapter), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
-    expect(userRows(await open(genericAdapter, binding, [agent]))).toEqual([]);
+    const binding: Binding = { ...bindingOf(agent, fakeAdapter), occupant: { pid: 200, tty: "/dev/ttys001", instanceId: "i" } };
+    expect(userRows(await open(fakeAdapter, binding, [agent]))).toEqual([]);
   });
 });
 

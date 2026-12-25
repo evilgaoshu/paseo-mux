@@ -75,7 +75,6 @@ describe("agyAdapter contract & process identity", () => {
     expect(agyAdapter.settingKey).toBe("enableAgy");
     expect(agyAdapter.nativeKinds).toEqual(["agy"]);
     expect(agyAdapter.muxIntegration).toBe("antigravity-cli");
-    expect(agyAdapter.binding).toBe("native-ref");
     expect(agyAdapter.sessionRefTiming).toBe("lazy");
     expect(agyAdapter.turnEvidence).toBe("transcript");
     expect(agyAdapter.launch?.kind).toBe("agy");

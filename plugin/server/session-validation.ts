@@ -21,6 +21,10 @@ import { messageOf, type MuxOriginOptionValue } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { createLogger, extractErrorCode } from "./log.js";
 
+/** Remote panes have no **Open current chat** button, so the Mux screen is always named too. */
+const SESSION_CHANGED_NOTICE =
+  "The old conversation is frozen. To continue in the current one, tap Open current chat above the chat input, or open the agent from the Mux screen. Do not import it through the native provider: that creates a second process.";
+
 const log = createLogger("session");
 
 export interface SessionValidatorHooks {
@@ -109,10 +113,9 @@ export class SessionValidator {
     const agents = await session.deps.listAgents(session.signal, binding.terminalId || undefined);
     if (!session.current(generation) || session.state.outcome !== "active") return null;
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
-    const nativeRef = session.adapter.binding === "native-ref";
     const awaitingLazyRef = session.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
-    const refDiffers = Boolean(agent) && nativeRef && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
+    const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
     // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session.
     const refUnknown = refDiffers && binding.sessionRef !== null && agent?.agent_session_unreadable === true;
     const deferredSwitch =
@@ -123,7 +126,7 @@ export class SessionValidator {
       session.freeze(
         changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession
-          ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process."
+          ? SESSION_CHANGED_NOTICE
           : "The bound foreground agent changed; no input will be sent to its replacement.",
         {
           reason: changedSession ? "session_changed" : "agent_kind_changed",
@@ -133,21 +136,10 @@ export class SessionValidator {
       );
       return null;
     }
-    // First validation of a binding (an import or bind never validated): new-work routing decides the adapter.
-    // An existing occupant binding keeps `adapterAcceptsKind`, so a saved fallback chat survives a later detection.
-    if (agent && !binding.occupant && session.deps.routesNewWork && !session.deps.routesNewWork(agent.agent)) {
-      if (stale()) return this.committed;
-      session.freeze(
-        `This pane is handled by another provider`,
-        `The terminal backend detects ${agent.agent ? `a ${agent.agent} agent` : "another agent"} in this pane, so ${session.adapter.label} will not drive it. This conversation is read-only; import the pane again to use the matching provider.`,
-        { reason: "wrong_provider", paneId: agent.pane_id },
-      );
-      return null;
-    }
     if (!agent) {
-      // Recovery by native ref only exists for native-ref bindings with a known ref; a null ref cannot disambiguate panes.
+      // Recovery by native ref needs a known ref; a null ref cannot disambiguate panes.
       // Never cross host boundaries (local <-> remote or remote host A <-> remote host B).
-      const matches = nativeRef && binding.sessionRef !== null
+      const matches = binding.sessionRef !== null
         ? agents.filter((candidate) =>
           remoteHostOf(candidate.terminal_id) === bindingRemoteHost &&
           remoteHostOf(candidate.pane_id) === bindingRemoteHost &&
@@ -166,7 +158,7 @@ export class SessionValidator {
       }
       agent = matches[0];
     }
-    if (nativeRef && !binding.sessionRef && !session.lazySessionRef) {
+    if (!binding.sessionRef && !session.lazySessionRef) {
       if (stale()) return this.committed;
       session.freeze(
         "History unavailable",
@@ -367,7 +359,7 @@ export class SessionValidator {
       if (stale()) return this.committed;
       session.freeze(
         "The native session changed",
-        "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process.",
+        SESSION_CHANGED_NOTICE,
         { reason: "session_changed", paneId: agent.pane_id, refChanged: true },
       );
       return null;

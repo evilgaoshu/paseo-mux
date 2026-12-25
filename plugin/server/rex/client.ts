@@ -13,7 +13,6 @@ import {
   type StartAgentParams,
 } from "../backend/pane-backend.js";
 import { runBestEffortGuardedSendKeys } from "../backend/guarded-write.js";
-import type { HookStatusResolution } from "../../shared/observability.js";
 import { DisposeScope } from "../backend/dispose-scope.js";
 import { SharedObserverHub } from "../backend/observer-hub.js";
 import { createPollObserver, type PollObserverSnapshot } from "../backend/poll-observer.js";
@@ -131,16 +130,6 @@ export class RexClient implements PaneBackend {
       // Like tmux: session refs come from hook files, PID refs and argv, never from a live in-terminal resume record.
       liveSessionRef: false,
     };
-  }
-
-  /** Drop cached local snapshots so the next read observes updated runtime settings immediately. */
-  invalidateSnapshots(): void {
-    this.snapshots.invalidate();
-  }
-
-  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
-  getHookStatusResolution(): HookStatusResolution | null {
-    return this.config.hookResolution.snapshot();
   }
 
   /** Terminate all active event subscriptions and abort any in-flight or background Rex commands. Idempotent. */

@@ -281,10 +281,6 @@ function classifyCodexPermissionProfile(profile: unknown, cwd: unknown): CodexSa
     return isCanonicalReadOnlyEntry(fs.entries[0]) ? "read-only" : null;
   }
 
-  if (fs.entries.length !== MATERIALIZED_WORKSPACE_TOKENS.size) {
-    return null;
-  }
-
   const normalizedCwd = normalizeComparablePath(cwd);
   const protectedPaths = normalizedCwd
     ? new Map<string, string>(
@@ -295,7 +291,8 @@ function classifyCodexPermissionProfile(profile: unknown, cwd: unknown): CodexSa
   const tokens = new Set<string>();
   for (const entry of fs.entries) {
     const token = classifyWorkspaceEntry(entry, normalizedCwd, protectedPaths);
-    if (!token || tokens.has(token)) return null;
+    if (!token) return null;
+    // A repeat means the same as one entry: 0.177.4 lists the protected `.codex` folder twice.
     tokens.add(token);
   }
 

@@ -19,6 +19,8 @@ if (process.argv.includes("--version") || process.argv.includes("-v")) {
  *   screen-status detection and guarded split-paste prompt verification work end-to-end.
  * - Emits OSC 7501 (`\x1b]7501;app=claude:state=<idle|working>\x1b\\`) so `herdr-core` natively
  *   tracks agent kind and status transitions.
+ * - Draws Claude's mode line and cycles it on Shift+Tab in the order of the real CLI (Manual, Accept edits, Plan,
+ *   Bypass only when launched in it, Auto). Like the real CLI, an idle switch is not written to the transcript.
  * - Supports deterministic file-gated turns (`HOLD:<gateName> ...` waits for `<gateDir>/<gateName>.release`),
  *   mid-turn steer queueing, `/clear` and `/new` in-process session rotation, and `EXIT_NOW` exit.
  */
@@ -58,6 +60,17 @@ let escFlushTimer = null;
 const queuedSteers = [];
 let activeTimer = null;
 let activeApproval = null;
+const launchMode = process.argv[process.argv.indexOf("--permission-mode") + 1 || process.argv.length] || "default";
+const modeCycle = ["default", "acceptEdits", "plan", ...(launchMode === "bypassPermissions" ? [launchMode] : []), "auto"];
+const modeLines = {
+  default: "⏸ manual mode on · ",
+  acceptEdits: "⏵⏵ accept edits on (shift+tab to cycle) · ",
+  plan: "⏸ plan mode on (shift+tab to cycle) · ",
+  bypassPermissions: "⏵⏵ bypass permissions on (shift+tab to cycle) · ",
+  auto: "⏵⏵ auto mode on (shift+tab to cycle) · ",
+};
+let mode = modeCycle.includes(launchMode) ? launchMode : "default";
+let modeCycled = false;
 const runningHookProcs = new Set();
 
 function logEvent(event) {
@@ -351,6 +364,7 @@ function appendJsonl(entry) {
 function appendUserMessage(text) {
   appendJsonl({
     type: "user",
+    ...(modeCycled ? { permissionMode: mode } : {}),
     message: {
       role: "user",
       content: text,
@@ -421,7 +435,7 @@ function render() {
   lines.push(RULE);
   lines.push(`❯ ${draft}`);
   lines.push(RULE);
-  lines.push(working ? "esc to interrupt" : "? for shortcuts");
+  lines.push(`  ${modeLines[mode]}${working ? "esc to interrupt" : "? for shortcuts"}`);
   process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
 }
 
@@ -1051,6 +1065,11 @@ function processInputChunk(chunk) {
               activeApproval.selectedOptionIdx = (activeApproval.selectedOptionIdx ?? 0) - 1;
               render();
             }
+          } else if (seq === "[Z") {
+            mode = modeCycle[(modeCycle.indexOf(mode) + 1) % modeCycle.length];
+            modeCycled = true;
+            logEvent({ event: "mode_cycled", mode, working });
+            render();
           }
         }
       } else if (buf.startsWith("O") && buf.length >= 2) {

@@ -20,7 +20,6 @@ export const OVERVIEW_ACTION_SCOPE = "mux-overview";
 export const KEYBINDING_OPEN_MUX = "Mod+Shift+M";
 export const KEYBINDING_JUMP_NEXT_BLOCKED = "Mod+Shift+J";
 export const KEYBINDING_REFRESH_OVERVIEW = "R";
-export const KEYBINDING_REFRESH_QUOTA = "Mod+Shift+U";
 
 let lastBlockedTerminalId: string | null = null;
 let jumpNonceCounter = 0;
@@ -213,10 +212,6 @@ export function registerMuxActionsAndKeybindings(client: PluginClientContext): P
           action: ACTION_REFRESH_OVERVIEW,
           combo: KEYBINDING_REFRESH_OVERVIEW,
           when: { scope: OVERVIEW_ACTION_SCOPE },
-        }),
-        client.addKeybinding({
-          action: ACTION_REFRESH_QUOTA,
-          combo: KEYBINDING_REFRESH_QUOTA,
         }),
       );
     }

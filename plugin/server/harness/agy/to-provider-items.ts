@@ -1,5 +1,12 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import {
+  advanceCollapsedRetry,
+  canMergeCollapsedRetry,
+  formatCollapsedRetryMessage,
+  normalizeRetryErrorKey,
+  type CollapsedRetryRun,
+} from "../kit/retry-collapse.js";
+import {
   applyManageSubagentsResult,
   mapAgyInvokeSubagentDetail,
   parseCreatedAgySubagentId,
@@ -47,6 +54,7 @@ const AGY_SEARCH_ISO_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\
 const AGY_SEARCH_SUMMARY_HEADER_RE = /^The search for .+ returned the following summary:\s*$/;
 const AGY_SEARCH_SOURCE_LINE_RE = /^\[\d+\]\s+\[([^\]]*)\]\((\S+)\)\s*$/;
 const AGY_SEARCH_NOTE_FOOTER_RE = /^Note:\s+Source URLs\b/i;
+const AGY_API_RETRY_ERROR_RE = /^API error \(attempt (\d+)\):\s*([\s\S]+)$/;
 
 function parseAgyTodoSteps(rawSteps: unknown): TodoEntry[] | null {
   let rawList: readonly unknown[];
@@ -405,6 +413,7 @@ export interface AgyTimelineState {
   readonly backgroundTasks: Map<string, PendingAgyToolCall>;
   readonly subagentSpawns: Map<string, MutableAgySubagentSpawn>;
   readonly stepOccurrences: Map<number, number>;
+  lastApiRetry?: CollapsedRetryRun;
 }
 
 export function createAgyTimelineState(namespace: string): AgyTimelineState {
@@ -464,6 +473,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
 
     switch (entry.type) {
       case "USER_INPUT": {
+        state.lastApiRetry = undefined;
         pendingQueue.clear();
         const cleaned = cleanAgyUserContent(entry.content);
         const mediaFallback =
@@ -484,6 +494,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         break;
       }
       case "PLANNER_RESPONSE": {
+        state.lastApiRetry = undefined;
         if (entry.thinking) {
           const text = bounded(entry.thinking, TEXT_LIMIT);
           if (text) emit({ type: "reasoning", id: id("thinking"), text });
@@ -541,6 +552,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         break;
       }
       case "GENERIC": {
+        state.lastApiRetry = undefined;
         const pending = pendingQueue.take(entry.toolCallId);
         const isCanceled = isAgyCanceledStatus(entry.status);
         const isFailed = !isCanceled && (entry.status === "ERROR" || entry.status === "INVALID" || Boolean(entry.error));
@@ -630,6 +642,45 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
       }
       case "ERROR_MESSAGE": {
         pendingQueue.clear();
+        const retryMatch = AGY_API_RETRY_ERROR_RE.exec(entry.error);
+        if (retryMatch) {
+          const attempt = Number(retryMatch[1]);
+          const detail = retryMatch[2]!.trim();
+          if (Number.isSafeInteger(attempt) && attempt >= 1 && detail.length > 0) {
+            const compareKey = normalizeRetryErrorKey(detail);
+            if (canMergeCollapsedRetry(state.lastApiRetry, items.length - 1, compareKey, attempt)) {
+              advanceCollapsedRetry(state.lastApiRetry, attempt);
+              const message = bounded(
+                formatCollapsedRetryMessage("API error", state.lastApiRetry, detail),
+                ERROR_LIMIT,
+              );
+              if (message) {
+                items[state.lastApiRetry.position] = {
+                  type: "error",
+                  id: state.lastApiRetry.id,
+                  message,
+                };
+              }
+              break;
+            }
+            const message = bounded(entry.error, ERROR_LIMIT);
+            if (message) {
+              const itemId = id("error");
+              const position = items.length;
+              emit({ type: "error", id: itemId, message });
+              state.lastApiRetry = {
+                position,
+                id: itemId,
+                compareKey,
+                startAttempt: attempt,
+                endAttempt: attempt,
+                count: 1,
+              };
+            }
+            break;
+          }
+        }
+        state.lastApiRetry = undefined;
         const message = bounded(entry.error, ERROR_LIMIT);
         if (message) emit({ type: "error", id: id("error"), message });
         break;

@@ -43,13 +43,9 @@ import type {
   WorkspaceCreatedResult,
   WorkspaceListResult,
 } from "../backend/protocol.js";
-import type { HookStatusResolution } from "../../shared/observability.js";
-import type { HookStatusComparison } from "../../shared/rpc.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
-import type { ActiveHookPermissionLookup } from "../backend/hook-status.js";
 import { TmuxStateTracker } from "./detect.js";
 import { readTtyInputMode, type TtyInputModeReader } from "./launch-settle.js";
-import type { TmuxHookShadowTracker } from "./hook-shadow.js";
 import { listTmuxHookIntegrations, type TmuxHookStoreOptions } from "./hooks.js";
 import {
   isTmuxId,
@@ -107,16 +103,6 @@ export interface TmuxClientOptions {
   inspectProcess?: TmuxProcessInspector;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
-  /** Injectable local process start-time reader (ms since epoch) for tmux hook shadow validation. */
-  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
-  /** Injectable shadow-mode hook status comparator (for tests). */
-  hookShadow?: TmuxHookShadowTracker;
-  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over screen detection for status. */
-  preferHookStatus?: boolean | (() => boolean);
-  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
-  hookStatusTimeoutMs?: number;
-  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
-  getActiveHookPermission?: ActiveHookPermissionLookup;
   /** Partial deps forwarded to the default Linux `/proc` / `ps` inspector. */
   processDeps?: Partial<ProcessInspectDeps>;
   /** Injectable terminal input mode reader (default `stty`), used while an agent is launching. */
@@ -196,11 +182,6 @@ export class TmuxClient implements PaneBackend {
       scope: this.scope,
       ttlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_TMUX_SNAPSHOT_CACHE_TTL_MS),
       now: options.now ?? Date.now,
-      readProcessStartTimeMs: options.readProcessStartTimeMs,
-      hookShadow: options.hookShadow,
-      preferHookStatus: options.preferHookStatus,
-      hookStatusTimeoutMs: options.hookStatusTimeoutMs,
-      getActiveHookPermission: options.getActiveHookPermission,
     });
     this.processes = new TmuxPaneProcesses({
       execTmux: this.execTmux,
@@ -248,11 +229,6 @@ export class TmuxClient implements PaneBackend {
       liveSessionRef: false,
       requireRecognisedInputBox: false,
     };
-  }
-
-  /** Drop cached snapshots so the next read observes updated runtime settings immediately. */
-  invalidateSnapshots(): void {
-    this.snapshots.invalidate();
   }
 
   /** Stop all active polling subscriptions and abort any in-flight tmux commands. Idempotent. */
@@ -588,16 +564,6 @@ export class TmuxClient implements PaneBackend {
   /** Capture full pane + detected-agent state in one coherent pass (short TTL + single-flight cached unless `fresh`). */
   snapshotState(options: RequestOptions = {}, fresh = false): Promise<PollObserverSnapshot> {
     return this.snapshots.snapshotState(options, fresh);
-  }
-
-  /** Privacy-safe tmux hook-vs-screen shadow comparison counters, or `null` before any observation. */
-  getHookStatusComparison(): HookStatusComparison | null {
-    return this.snapshots.getHookStatusComparison();
-  }
-
-  /** Privacy-safe opt-in hook-first status resolution counters, or `null` before any evaluation. */
-  getHookStatusResolution(): HookStatusResolution | null {
-    return this.snapshots.getHookStatusResolution();
   }
 }
 

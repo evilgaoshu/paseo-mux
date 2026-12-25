@@ -28,6 +28,8 @@ export interface FakeAnthropicApi {
   /** Names of `hold:` turns whose request the CLI has since aborted. */
   readonly abortedHolds: ReadonlySet<string>;
   readonly startedHolds: ReadonlySet<string>;
+  /** Model the CLI asked for in its latest main-conversation request. */
+  lastModel(): string | undefined;
   close(): Promise<void>;
 }
 
@@ -82,6 +84,7 @@ function answerFor(messages: ApiMessage[]): Answer {
 
 export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
   let conversation: ApiMessage[] = [];
+  let lastModel: string | undefined;
   let counter = 0;
   const startedHolds = new Set<string>();
   const abortedHolds = new Set<string>();
@@ -108,7 +111,10 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
       // Side requests (titles, summaries) carry no tools and are not part of the conversation.
       const suggestion = isSuggestionRequest(body.messages);
       const main = !suggestion && (body.tools?.length ?? 0) > 0;
-      if (main) conversation = body.messages;
+      if (main) {
+        conversation = body.messages;
+        lastModel = body.model;
+      }
       const answer: Answer = suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
       const id = `${++counter}`;
       setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
@@ -161,6 +167,7 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     userTexts: () => conversation.flatMap(typedTexts),
     startedHolds,
+    lastModel: () => lastModel,
     abortedHolds,
     close: () =>
       new Promise((resolve) => {

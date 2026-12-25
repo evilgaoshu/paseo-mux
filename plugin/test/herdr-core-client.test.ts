@@ -2703,6 +2703,50 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
   });
 });
 
+describe("what a blocked terminal waits for (OSC 7501 kind)", () => {
+  it("sets blocked_on for local and remote terminals without reading the screen, and keeps the message out of the title", async () => {
+    const term = (address: string, status: Record<string, unknown>) => ({
+      address,
+      pid: 100,
+      cwd: "/repo",
+      state: "live",
+      turn: 1,
+      reported: true,
+      labels: { "herdr.space": "default", "herdr.tab": "main" },
+      status: { app: "claude-code", state: "blocked", ...status },
+      foreground: { pid: 101, name: "claude", argv: ["claude"], cwd: "/repo" },
+    });
+    let reads = 0;
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          term("t1", { kind: "question", msg: "answer: Which database? (SQLite · Postgres)" }),
+          term("homelab/t2", { kind: "question", msg: "answer: Which database? (SQLite · Postgres)" }),
+          term("homelab/t3", { kind: "permission", msg: "approve Bash: rm -rf canary-dir" }),
+          term("t4", { msg: "waiting for something" }),
+        ],
+        machines: [],
+      }))
+      .on("terminal.read", () => {
+        reads++;
+        return { text: "", complete: true, how: "screen" };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    try {
+      const { agents } = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(agents.map((a) => [a.terminal_id, a.agent_status, a.blocked_on, a.title])).toEqual([
+        ["hc:t1", "blocked", "question", null],
+        ["hc:homelab/t2", "blocked", "question", null],
+        ["hc:homelab/t3", "blocked", "approval", null],
+        ["hc:t4", "blocked", undefined, null],
+      ]);
+      expect(reads).toBe(0);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
 describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
   const SPINNER = " ⣷  Signing in...";
   const BANNER = " Welcome to the Antigravity CLI. You are currently not signed in.";

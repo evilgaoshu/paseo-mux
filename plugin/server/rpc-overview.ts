@@ -6,7 +6,7 @@ import { sessionRefOf } from "./binding.js";
 import { displayTitle, isShellPs1Title } from "../shared/labels.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { probeRexBinaryStatus } from "./cli-versions.js";
-import { buildDiagnostics, formatHookStatusComparisonSummary, formatHookStatusResolutionSummary, type DiagnosticsInput } from "./diagnostics.js";
+import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
 import { processInstanceId } from "./backend/process-instance.js";
@@ -305,6 +305,7 @@ export async function buildOverviewSnapshot(
             paneId: agent.pane_id,
             sessionRef,
             status: agent.agent_status,
+            blockedOn: agent.blocked_on ?? null,
             agentKind: agent.agent ?? null,
             harness: adapter?.label ?? agent.display_agent ?? null,
             title: displayTitle(agent, bound?.owner.title),
@@ -439,7 +440,7 @@ export async function buildOverviewSnapshot(
                     plain,
                     agentKind: plain ? null : (agent.agent ?? null),
                     sessionRef: plain ? null : sessionRefOf(agent),
-                    ...(plain ? { isShell: program?.isShell ?? false, program: program?.name ?? null } : {}),
+                    ...(plain ? { isShell: program?.isShell ?? false, program: program?.processName ?? null } : {}),
                     pid: fgPid,
                     processInstanceId: isLocal && fgPid !== null ? (localInstanceIds.get(fgPid) ?? null) : null,
                     shellPid,
@@ -739,8 +740,6 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
         agentBaselines[adapter.id] = adapter.cliVersion.verifiedBaseline;
       }
     }
-    const hookStatusComparison = deps.readHookStatusComparison?.() ?? undefined;
-    const hookStatusResolution = deps.readHookStatusResolution?.() ?? undefined;
     const hookDecisions = deps.readHookDecisionStats?.() ?? undefined;
     const unseenSummary = finishedUnseen.diagnosticsSummary();
     const liveObservability: ObservabilityLiveInput = {
@@ -753,7 +752,7 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       },
     };
     const observability = deps.readObservabilityDiagnostics?.(liveObservability) ?? undefined;
-    const diagnostics = buildDiagnostics({
+    return buildDiagnostics({
       pluginVersion: PLUGIN_VERSION,
       nodeVersion: process.version,
       piEnabled,
@@ -766,27 +765,10 @@ export function registerDiagnosticsRpc(server: Pick<PluginServerContext, "handle
       ...(backends ? { backends } : {}),
       ...(cliVersions ? { cliVersions } : {}),
       ...(Object.keys(agentBaselines).length > 0 ? { agentBaselines } : {}),
-      ...(hookStatusComparison ? { hookStatusComparison } : {}),
-      ...(hookStatusResolution ? { hookStatusResolution } : {}),
       ...(hookDecisions ? { hookDecisions } : {}),
       ...(observability ? { observability } : {}),
       agents,
       home: home(),
     });
-    if (diagnostics.hookStatusComparison) {
-      try {
-        deps.log?.(formatHookStatusComparisonSummary(diagnostics.hookStatusComparison));
-      } catch {
-        // Never allow a logger failure to break `mux.diagnostics`.
-      }
-    }
-    if (diagnostics.hookStatusResolution) {
-      try {
-        deps.log?.(formatHookStatusResolutionSummary(diagnostics.hookStatusResolution));
-      } catch {
-        // Never allow a logger failure to break `mux.diagnostics`.
-      }
-    }
-    return diagnostics;
   });
 }

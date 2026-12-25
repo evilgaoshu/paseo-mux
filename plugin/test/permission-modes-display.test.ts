@@ -315,6 +315,19 @@ describe("Codex live permission mode parsing", () => {
     expect(parseCodexSnapshot([tcReadOnly, tcAutoReview, tcModelOnly], { namespace: "codex:s1" }).mode).toBe("auto-review");
     expect(parseCodexSnapshot([tcReadOnly, tcAutoReview, tcUnrecognized], { namespace: "codex:s1" }).mode).toBeNull();
 
+    // Every record that names a mode counts, even a repeated one: a mode switch waits for a newer record (#589).
+    const settings = JSON.stringify({
+      type: "event_msg",
+      payload: { type: "thread_settings_applied", thread_settings: JSON.parse(tcReadOnly).payload },
+    });
+    const counted = [tcModelOnly, tcReadOnly, settings, settings, tcAutoReview];
+    expect(parseCodexSnapshot(counted, { namespace: "codex:s1" })).toMatchObject({ mode: "auto-review", modeRecords: 4 });
+    expect(parseCodexSnapshot([tcModelOnly], { namespace: "codex:s1" }).modeRecords).toBeUndefined();
+    const counter = createCodexIncrementalParser({ namespace: "codex:s1" });
+    const countState = counter.createState({ path: "/tmp/rollout.jsonl" });
+    for (const [index, line] of counted.entries()) counter.fold(countState, [line], index, { path: "/tmp/rollout.jsonl" });
+    expect(counter.toSnapshot(countState, { path: "/tmp/rollout.jsonl" })).toMatchObject({ mode: "auto-review", modeRecords: 4 });
+
     // Incremental parser parity
     const inc = createCodexIncrementalParser({ namespace: "codex:s1" });
     const state = inc.createState({ path: "/tmp/rollout.jsonl" });
@@ -447,7 +460,8 @@ describe("Codex live permission mode parsing", () => {
           network: "restricted",
           file_system: {
             type: "restricted",
-            entries: [...materializedWorkspaceEntries("/work/app")].reverse(),
+            // 0.177.4 lists the protected `.codex` folder twice (#589).
+            entries: [...materializedWorkspaceEntries("/work/app"), materializedWorkspaceEntries("/work/app").find((e) => e.path.path === "/work/app/.codex")].reverse(),
           },
         },
         active_permission_profile: { id: ":workspace" },

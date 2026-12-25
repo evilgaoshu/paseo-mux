@@ -6,7 +6,7 @@
 
 **Full Agent Chats + Live Terminals for your multiplexer panes — on desktop and phone.**
 
-A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting with and controlling Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi), generic agents, and plain terminals running in **herdr-core**, **[Rex](https://superlogical.ai/rex)**, or **tmux** panes.
+A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting with and controlling Claude Code, Codex, Antigravity (`agy`), [Pi](https://github.com/earendil-works/pi), and plain terminals running in **herdr-core**, **[Rex](https://superlogical.ai/rex)**, or **tmux** panes.
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -45,9 +45,9 @@ Runs all three simultaneously (`Auto` mode) with deterministic cross-backend ded
 <td width="33%" valign="top">
 
 ### 2. All Major CLI Agents
-**`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / Others`**
+**`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi`**
 
-Dedicated adapters read native JSONL transcripts with tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Codex live session-scoped model switching, and Pi live model & thinking controls — plus **Generic (Mux · Experimental)** discovery for additional CLI agents (`omp`, `opencode`, `gemini`, `aider`).
+Dedicated adapters read native JSONL transcripts with tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Claude Code and Codex live session-scoped model switching, and Pi live model & thinking controls. Other CLI agents (`omp`, `opencode`, `gemini`, `aider`) are listed as terminals.
 
 </td>
 <td width="33%" valign="top">
@@ -97,21 +97,21 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 
 ### Agents
 
-| | Claude Code | Codex | Antigravity | Pi | Generic<br>(Experimental) |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Full transcript with tool calls | ✅ | ✅ | ✅ | ✅ | Screen samples |
-| **+ New** from Paseo | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Images and files | ✅ | ✅ | ✅ | As file paths | As file paths |
-| Steer a running turn | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Approval cards | ✅ | ✅ | ✅ | In terminal | In terminal |
-| Question cards | Single-choice | In terminal | Read-only | In terminal | In terminal |
-| Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ | ❌ |
-| Switch model live | ❌ | ✅ local | ❌ | 🧩 local | ❌ |
-| Switch thinking live | ❌ | ❌ | ❌ | 🧩 local | ❌ |
-| Plan quota | 🪝 | ✅ | On request | ❌ | ❌ |
+| | Claude Code | Codex | Antigravity | Pi |
+|---|:---:|:---:|:---:|:---:|
+| Full transcript with tool calls | ✅ | ✅ | ✅ | ✅ |
+| **+ New** from Paseo | ✅ | ✅ | ✅ | ✅ |
+| Images and files | ✅ | ✅ | ✅ | As file paths |
+| Steer a running turn | ✅ | ✅ | ✅ | ✅ |
+| Stop | ✅ | ✅ | ✅ | ✅ |
+| Approval cards | ✅ | ✅ | ✅ | In terminal |
+| Question cards | Single-choice | In terminal | Read-only | In terminal |
+| Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ |
+| Switch model live | ✅ local | ✅ local | ❌ | 🧩 local |
+| Switch thinking live | ❌ | ❌ | ❌ | 🧩 local |
+| Plan quota | 🪝 | ✅ | On request | ❌ |
 
-🪝 needs [session hooks](#what-needs-hooks) · 🧩 needs the [Pi input companion](#pi-input-companion) · Generic covers `omp`, `opencode`, `gemini` and `aider`
+🪝 needs [session hooks](#what-needs-hooks) · 🧩 needs the [Pi input companion](#pi-input-companion) · Other CLI agents (`omp`, `opencode`, `gemini`, `aider`) are listed as terminals, without chat
 
 ### Backends
 
@@ -120,9 +120,9 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Chat, approvals, Stop, **+ New** | ✅ | ✅ | ✅ |
 | Live terminal in Paseo | ✅ | ✅ | ❌ |
 | Remote hosts | ❌ | ✅ | ❌ |
-| Catches a leftover one-line draft before sending | ✅ | ❌ | ✅ |
+| Catches a leftover one-line draft before sending | ✅ | ✅ [(limits)](#known-limitations) | ✅ |
 
-> **Experimental** means usable, but with narrower coverage and less stability. **Rex** is supported for the core scenarios, and bugs there get fixed. **Generic** is feature-frozen and gets security fixes only.
+> **Experimental** means usable, but with narrower coverage and less stability. **Rex** is supported for the core scenarios, and bugs there get fixed.
 
 ---
 
@@ -148,28 +148,28 @@ You can use both side by side.
 |---|:---:|:---:|---|
 | **Where the agent runs** | | | |
 | Chat and your own terminal drive the same process | ❌ | ✅ | |
-| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process |
+| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process; Mux resumes one in a pane with **+ New** |
 | Open the agent's live terminal in Paseo | ❌ | 🟡 | `tmux` and `herdr-core`; Rex is chat only |
-| Start a new agent from Paseo | ✅ | ✅ | Mux: **+ New**; not for Generic |
+| Start a new agent from Paseo | ✅ | ✅ | Mux: **+ New** |
 | **Chat** | | | |
 | History, tool calls, diffs, plans | ✅ | ✅ | Mux reads the agent's own transcript |
 | Replies stream token by token | ✅ | ❌ | Mux shows each message once the agent records it |
-| Images and files | ✅ | 🟡 | Mux: local panes only; Pi and Generic receive file paths |
+| Images and files | ✅ | 🟡 | Mux: local panes only; Pi receives file paths |
 | Slash commands and Stop | ✅ | ✅ | |
 | Steer a running turn | 🟡 | ✅ | Built-in Antigravity takes follow-ups after the turn ends |
 | Rewind the conversation | 🟡 | ❌ | Built-in: Claude Code, Codex, Pi. With Mux, rewind in the terminal |
 | Subagents track | 🟡 | 🟡 | Built-in: Claude Code, Codex, Antigravity. Mux: local Claude Code and Antigravity (read-only) |
 | **Control** | | | |
 | Pick model, thinking and permission mode at launch | ✅ | ✅ | Pi has no permission modes |
-| Change model mid-chat | ✅ | 🟡 | Mux: local Codex; local Pi with its [companion](#pi-input-companion) |
+| Change model mid-chat | ✅ | 🟡 | Mux: local Claude Code (in a cached conversation it asks you to confirm in the terminal) and Codex; local Pi with its [companion](#pi-input-companion) |
 | Change thinking mid-chat | ✅ | 🟡 | Mux: local Pi with its companion |
-| Change permission mode mid-chat | ✅ | ❌ | With Mux, change it in the terminal |
+| Change permission mode mid-chat | ✅ | 🟡 | Mux: local Claude Code started with a permission mode, and local Codex after its first message, while idle; never to Bypass or Full Access |
 | Approve or deny from Paseo | ✅ | ✅ | Mux: Claude Code, Codex, Antigravity, through the terminal's own dialog |
 | Approve without touching the terminal | ✅ | 🪝 | Mux: Claude Code only |
 | Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code single-choice questions that are fully visible; Antigravity shows read-only question cards (answered in the terminal) |
 | Paseo tools and MCP servers added by Paseo | ✅ | ❌ | With Mux, the agent uses its own MCP config |
 | **Usage and overview** | | | |
-| Context usage | ✅ | ✅ | Not for Generic |
+| Context usage | ✅ | ✅ | |
 | Plan quota | ✅ | 🟡 | Mux: Codex automatic, Antigravity on request, Claude Code 🪝. Built-in polling reads your CLI credentials, so [turn it off](#2-disable-paseos-built-in-usage-polling) |
 | One screen for every pane, backend and host | ❌ | ✅ | Groups, filters, **Needs you**, **Finished** |
 
@@ -188,7 +188,6 @@ You can use both side by side.
 | The full `Bash` command on approval cards | Claude Code `>= 2.1.75` | Only what fits on the terminal screen |
 | Approvals sent straight to Claude, with no keystrokes | Claude Code `>= 2.1.332`, for `Bash`, `Edit`, `Write`, `NotebookEdit` | A guarded keystroke in the terminal dialog |
 | Proof that a hook decision took effect (**Confirmed** / **Unconfirmed** / **Not applied**) | Claude Code `>= 2.1.332` | Not shown |
-| Status from agent events instead of the screen (**Experimental**, off by default) | Claude Code `>= 2.1.75` | Status read from the screen |
 
 **Install:** **Mux → Hooks → Install hooks → Confirm install**, then restart running agents. Mux lists every file first, keeps your own hooks and `statusLine`, and never changes hooks by itself. **Remove hooks** undoes it. Details: [Session hooks](docs/USAGE.md#session-hooks-optional).
 
@@ -212,14 +211,13 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 
 | Area | Limitation | What to do |
 |---|---|---|
-| **`herdr-core`** | One-line drafts left in the terminal are not caught before sending, and typing mid-send can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
+| **`herdr-core`** | A leftover one-line draft is refused only when Mux can tell it from a grey hint: not while the agent is working or draws without color. Anything typed after the check can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#what-needs-hooks). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
 | **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
-| **Antigravity** | Question screens render as read-only question cards in Paseo (no `Allow once` or `Deny`); quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | Answer questions in the terminal; `/refresh-quota` or `Mod+Shift+U` for quota. [Shortcuts](docs/USAGE.md#keyboard-shortcuts) |
+| **Antigravity** | Question screens render as read-only question cards in Paseo (no `Allow once` or `Deny`); quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | Answer questions in the terminal; `/refresh-quota` or **Refresh Antigravity quota** in Command Center for quota |
 | **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#pi-input-companion), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
-| **Generic** (Experimental) | One screen sample per turn, attach only | Open **Terminal** for the full output. [More](docs/USAGE.md#generic-experimental-screen-samples) |
 | **Approvals** | Allow is left out when the dialog is cut off, unrecognised, or has no one-time option. If the screen changes first, nothing is sent | Answer in the terminal, or tap **Deny**. [More](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
 | **Attachments** | Images, files and text only, and not on remote panes | Send other assets as a file path |
 | **Remote panes** (`herdr-core`) | Chat needs Paseo with this plugin on the remote host; no **+ New** or Restart from here; first history takes about 5 s | Use **Map host**. [More](docs/USAGE.md#remote-hosts-herdr-core) |
@@ -306,7 +304,7 @@ To remove only optional session hooks while keeping the plugin installed, use **
 ![paseo-mux layered architecture: Paseo Client, Server Core, Composite PaneBackend, and Backends](docs/images/architecture-diagram.svg)
 
 - **Neutral core (`plugin/server/`)** — Agent-agnostic binding validation, `TurnTracker`, idempotent prompt delivery, TUI approval parsing, and single-flight snapshot caching.
-- **Harness adapters (`plugin/server/harness/`)** — Isolated adapters for `claude`, `codex`, `agy`, `pi`, and `generic`.
+- **Harness adapters (`plugin/server/harness/`)** — Isolated adapters for `claude`, `codex`, `agy`, and `pi`.
 - **Composite backend (`plugin/server/backend/`)** — Runs `herdr-core`, `Rex`, and `tmux` together with deterministic deduplication and prefix routing (`hc:`, `rex:`, `tmux:`).
 
 ---

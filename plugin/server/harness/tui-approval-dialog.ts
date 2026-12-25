@@ -11,6 +11,8 @@ import {
   locateApprovalDialog,
   type UpperDialogContext,
 } from "../backend/approval-anchor.js";
+import type { BlockedOn } from "../backend/protocol.js";
+import { stripAnsi } from "../backend/shell-quote.js";
 import { normalizeUpperDialogLinesForKey } from "./approval-key-normalize.js";
 import {
   addsToAffirmative,
@@ -352,6 +354,20 @@ export function hasApprovalDialogOnScreen(plainScreen: string): boolean {
   const lines = plainScreen.replace(/\r\n?/g, "\n").split("\n").map((line) => line.trimEnd());
   const anchor = locateApprovalDialog(lines);
   return anchor !== null && anchor.verdict !== "superseded";
+}
+
+/**
+ * Build an adapter's `classifyBlockedScreen`. The question check runs first: a question can start like an approval
+ * (`Do you want to …?`).
+ */
+export function createBlockedScreenClassifier(
+  hasQuestionDialog?: (screenText: string) => boolean,
+): (screenText: string) => BlockedOn | null {
+  return (screenText) => {
+    const plain = stripAnsi(screenText);
+    if (hasQuestionDialog?.(plain)) return "question";
+    return hasApprovalDialogOnScreen(plain) ? "approval" : null;
+  };
 }
 
 export function parseDialog(screenText: string, label: string, harness?: ApprovalHarnessId): ParsedDialog {

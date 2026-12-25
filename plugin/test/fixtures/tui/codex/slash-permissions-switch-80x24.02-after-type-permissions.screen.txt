@@ -1,0 +1,23 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.180.0)[0m
+     [2m/tmp/pmx-workspace[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mstream-now
+
+[39m[49m
+[2m• [0mstreamed line 1 of the answer
+
+  streamed line 2 of the answer
+
+[2m  Worked for 1s • 09:50
+[0m
+
+
+
+
+[1;7m› /permissions  [0;7mchoose what Codex is allowed to do[1m
+[0m[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m /permissions
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m · [38;2;249;226;175mstream-now[39m

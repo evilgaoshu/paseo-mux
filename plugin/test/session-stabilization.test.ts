@@ -117,7 +117,7 @@ it("freezes the old native identity and rejects input after /new without mixing 
   expect(persistenceOf(session.state.binding)).toEqual(old);
   expect(events.filter((event) => event.type === "timeline.item")).toEqual([]);
   expect(events.filter((event) => event.type === "session.notice")).toMatchObject([
-    { notice: { title: "The native session changed", description: expect.stringContaining("Import session") } },
+    { notice: { title: "The native session changed", description: expect.stringContaining("tap Open current chat above the chat input, or open the agent from the Mux screen") } },
   ]);
 });
 

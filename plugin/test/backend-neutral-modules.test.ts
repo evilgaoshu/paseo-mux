@@ -309,26 +309,19 @@ describe("shared neutral backend modules (#25 F)", () => {
   });
 
   describe("agent-probes.ts & session-ref.ts", () => {
-    it("builds default probe table from harness registry with dedicated + allowlisted generic probes and rejects unknown app hints", () => {
+    it("builds default probe table from harness registry and rejects app hints of programs without an adapter", () => {
       const table = buildAgentProbeTable(harnesses);
       expect(table.entries.map((e) => e.kind)).toEqual([
         "pi",
         "claude",
         "codex",
         "agy",
-        "omp",
-        "opencode",
-        "gemini",
-        "aider",
       ]);
       expect(table.mapAppHint("Antigravity-CLI")).toBe("agy");
       expect(table.mapAppHint("claude-code")).toBe("claude");
-      expect(table.mapAppHint("omp")).toBe("omp");
-      expect(table.mapAppHint("oh-my-pi")).toBe("omp");
-      expect(table.mapAppHint("opencode")).toBe("opencode");
-      expect(table.mapAppHint("open-code")).toBe("opencode");
-      expect(table.mapAppHint("gemini")).toBe("gemini");
-      expect(table.mapAppHint("aider")).toBe("aider");
+      for (const app of ["omp", "oh-my-pi", "opencode", "open-code", "gemini", "aider"]) {
+        expect(table.mapAppHint(app), app).toBeNull();
+      }
       expect(table.mapAppHint("bash")).toBeNull();
       expect(table.mapAppHint("vim")).toBeNull();
       expect(table.mapAppHint("forged-app")).toBeNull();

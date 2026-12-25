@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
 import { muxChatClosePanelRpc, muxChatResyncRpc, muxHooksRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
+import { muxChatCurrentOpenRpc, muxChatCurrentRpc } from "../shared/current-chat.js";
 import { muxSettings } from "../shared/settings.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as hookSocketPath from "../server/hook-socket-path.mjs";
@@ -64,15 +65,25 @@ describe("persisted on-disk names", () => {
     expect(names.CHAT_RESYNC_RPC_NAME).toBe("mux.chat.resync");
     expect(muxChatClosePanelRpc.name).toBe(names.CHAT_CLOSE_PANEL_RPC_NAME);
     expect(names.CHAT_CLOSE_PANEL_RPC_NAME).toBe("mux.chat.close-panel");
+    expect(muxChatCurrentRpc.name).toBe(names.CHAT_CURRENT_RPC_NAME);
+    expect(names.CHAT_CURRENT_RPC_NAME).toBe("mux.chat.current");
+    expect(muxChatCurrentOpenRpc.name).toBe(names.CHAT_CURRENT_OPEN_RPC_NAME);
+    expect(names.CHAT_CURRENT_OPEN_RPC_NAME).toBe("mux.chat.current.open");
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 
-  it("settings id and preferHookStatus key match persisted-names constants and default to false", () => {
+  it("settings id matches the persisted-names constant", () => {
     expect(names.MUX_SETTINGS_ID).toBe("mux-connection");
     expect(muxSettings.id).toBe(names.MUX_SETTINGS_ID);
-    expect(names.PREFER_HOOK_STATUS_SETTING_KEY).toBe("preferHookStatus");
-    expect(muxSettings.schema.parse({})[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(false);
-    expect(muxSettings.schema.parse({ preferHookStatus: true })[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(true);
-    expect(muxSettings.schema.parse({ preferHookStatus: false })[names.PREFER_HOOK_STATUS_SETTING_KEY]).toBe(false);
+  });
+
+  it("loads settings saved with a retired key, drops that key, and keeps the user's other values (#409)", () => {
+    expect(names.RETIRED_SETTING_KEYS).toEqual(["preferHookStatus"]);
+    for (const stored of [true, false, "garbage"]) {
+      const parsed = muxSettings.schema.parse({ preferHookStatus: stored, compactTimeline: false, rexBin: "/opt/rex" });
+      expect(parsed).toMatchObject({ compactTimeline: false, rexBin: "/opt/rex" });
+      for (const key of names.RETIRED_SETTING_KEYS) expect(parsed).not.toHaveProperty(key);
+    }
+    for (const key of names.RETIRED_SETTING_KEYS) expect(muxSettings.schema.parse({})).not.toHaveProperty(key);
   });
 });

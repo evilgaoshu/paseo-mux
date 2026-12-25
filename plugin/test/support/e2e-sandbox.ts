@@ -96,6 +96,28 @@ function posixShellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** Shell that sandbox Rex blocks run on macOS, whatever the account's login shell is. Every macOS ships it. */
+const REX_MACOS_SANDBOX_SHELL = "/bin/zsh";
+
+/**
+ * Writes a `dscl` stub that answers Rex's login-shell query (`dscl . -read /Users/<user> UserShell`) with
+ * `REX_MACOS_SANDBOX_SHELL` and passes every other call to the real tool.
+ */
+async function writeLoginShellDsclStub(stubDir: string): Promise<void> {
+  await mkdir(stubDir, { recursive: true });
+  const stubPath = join(stubDir, "dscl");
+  const script = [
+    "#!/bin/sh",
+    'if [ "$#" -eq 4 ] && [ "$2" = "-read" ] && [ "$4" = "UserShell" ]; then',
+    `  echo "UserShell: ${REX_MACOS_SANDBOX_SHELL}"`,
+    "  exit 0",
+    "fi",
+    'exec /usr/bin/dscl "$@"',
+  ];
+  await writeFile(stubPath, `${script.join("\n")}\n`, "utf8");
+  await chmod(stubPath, 0o755);
+}
+
 export interface IsolatedRexShellEnvOptions {
   /** Base environment for `rex server run` (not mutated). */
   baseEnv: NodeJS.ProcessEnv;
@@ -112,15 +134,16 @@ export interface IsolatedRexShellEnvOptions {
 /**
  * Prepares an isolated shell environment for a sandbox `rex server run` process (#584).
  *
- * On macOS, Rex launches interactive blocks via `/usr/bin/login -flp <user> /bin/zsh` (interactive login shell)
- * and command blocks (`rex run -- <cmd>`) through the user's login shell without interactive config (non-interactive
- * login shell). Both reset `HOME` to the host account and run `/etc/zprofile` (`/usr/libexec/path_helper`), which
- * moves `/opt/homebrew/bin` and system directories ahead of sandbox `PATH` entries; interactive blocks also load
- * host `~/.zshrc` (clobbering terminal titles via `precmd`) and `/etc/zshrc_$TERM_PROGRAM`.
+ * On macOS, Rex 1.0.1 ignores `SHELL` and asks `dscl` (found on the server's `PATH`) for the account's login shell.
+ * Interactive blocks (`rex new`) start it through `/usr/bin/login -flp <user>`, which resets `HOME` to the host
+ * account; command blocks (`rex run -- <cmd>`) start it directly as a non-interactive login shell. Both run the system
+ * profile (`/usr/libexec/path_helper`), which moves `/opt/homebrew/bin` and system directories ahead of sandbox `PATH`
+ * entries; interactive blocks also load the host's own startup files (clobbering terminal titles via `precmd`).
  *
- * Pointing `ZDOTDIR` at a dedicated sandbox directory with `.zprofile`, `.zshrc`, and `.shrc` blocks host startup
- * files, restores sandbox `HOME`, and prepends `pathPrefixDirs` AFTER `/etc/zprofile` (`path_helper`) runs in
- * both interactive (`rex new`) and non-interactive (`rex run`) login shells.
+ * Only zsh can be pointed away from the host `HOME` through the environment: a login bash (GitHub's macOS runners) reads
+ * the host `~/.bash_profile` and never looks at `ZDOTDIR`. So a `dscl` stub makes Rex pick zsh for any account, and
+ * `ZDOTDIR` points at sandbox `.zprofile` / `.zshrc` files that restore `HOME` and prepend `pathPrefixDirs` AFTER
+ * `path_helper` runs. Account settings and host dotfiles are never touched.
  */
 export async function prepareIsolatedRexShellEnv(
   options: IsolatedRexShellEnvOptions,
@@ -149,8 +172,10 @@ export async function prepareIsolatedRexShellEnv(
     }
   }
   const rcContent = `${rcLines.join("\n")}\n`;
+  const dsclStubDir = join(zdotDir, "bin");
 
   await Promise.all([
+    writeLoginShellDsclStub(dsclStubDir),
     writeFile(join(zdotDir, ".zprofile"), rcContent, "utf8"),
     writeFile(join(zdotDir, ".zshrc"), rcContent, "utf8"),
     writeFile(join(zdotDir, ".shrc"), rcContent, "utf8"),
@@ -164,10 +189,8 @@ export async function prepareIsolatedRexShellEnv(
   env.ZDOTDIR = zdotDir;
   env.ENV = join(zdotDir, ".shrc");
   env.SHELL_SESSIONS_DISABLE = "1";
-  if (pathPrefixDirs.length > 0) {
-    const prefix = pathPrefixDirs.join(delimiter);
-    env.PATH = env.PATH ? `${prefix}${delimiter}${env.PATH}` : prefix;
-  }
+  // The stub goes after `pathPrefixDirs`, so `binDir` stays first on PATH, and before the host's `/usr/bin/dscl`.
+  env.PATH = [...pathPrefixDirs, dsclStubDir, ...(env.PATH ? [env.PATH] : [])].join(delimiter);
   if (extraExports) {
     for (const [key, value] of Object.entries(extraExports)) {
       env[key] = value;

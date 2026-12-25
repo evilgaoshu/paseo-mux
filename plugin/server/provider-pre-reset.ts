@@ -145,7 +145,6 @@ async function runPreReset(
     if (
       !freshRef &&
       launched.freshProcess &&
-      ctx.adapter.binding === "native-ref" &&
       ctx.adapter.sessionRefTiming === "lazy"
     ) {
       // Lazy-ref adapters (e.g. agy, codex, claude without hooks) legitimately report no sessionRef at turn 0: record

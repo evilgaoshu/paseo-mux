@@ -16,7 +16,7 @@ import {
   stripAnsi,
 } from "../backend/shell-quote.js";
 import { isPlainShellForeground, isShellProcess } from "../shell.js";
-import { detectTmuxAgentKind, detectTmuxScreenStatus, type TmuxStateTracker } from "./detect.js";
+import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from "./ids.js";
 import type { TmuxProcessInspector } from "./process.js";
 import { isNoServerError, safeRawListPanes, tmuxPaneWriteBlockReason, type TmuxExecFn } from "./exec.js";
@@ -576,11 +576,7 @@ export class TmuxPaneIo {
       () => null,
     );
     if (liveScreen && detectTmuxAgentKind(proc, probes) === agent.agent) {
-      // When hook-first status is enabled, classify the live screen read-only without mutating tracker state
-      // so the pre-write screen check never flips hook-driven status/seq counters back and forth.
-      const liveStatus = this.snapshots.isPreferHookStatus()
-        ? detectTmuxScreenStatus(liveKind, liveScreen.read.text)
-        : this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
+      const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
       if (liveStatus === "blocked") {
         throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
       }

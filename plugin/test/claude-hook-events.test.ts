@@ -15,7 +15,6 @@ import {
   upsertClaudeLikeHookConfig,
 } from "../scripts/install-tmux-hooks.mjs";
 import {
-  deriveHookStatus,
   HOOK_EVENT_TTL_MS,
   listPendingHookPermissions,
   readValidatedHookEvents,
@@ -28,14 +27,8 @@ import {
   readLocalProcessStartTimeMs,
 } from "../server/backend/process-start-time.js";
 import { parsePsTableOutput } from "../server/backend/ps-table-cache.js";
-import type { PaneProcessInfo } from "../server/backend/protocol.js";
-import { buildDiagnostics, type DiagnosticsInput } from "../server/diagnostics.js";
 import { computeHookToolInputHash } from "../server/harness/claude/hook-confirmation.js";
-import { createTmuxClient } from "../server/tmux/client.js";
-import { TMUX_FIELD_SEP, type TmuxExecFn } from "../server/tmux/exec.js";
-import { TmuxHookShadowTracker } from "../server/tmux/hook-shadow.js";
 import { cleanupHooksIfPluginRemoved } from "../server/uninstall-cleanup.js";
-import { diagnosticsSchema } from "../shared/rpc.js";
 
 let dir: string;
 beforeEach(async () => {
@@ -1219,12 +1212,7 @@ describe("process start time parsing and strict event validation", () => {
       now: () => nowMs,
     });
     expect(events.map((e) => e.event)).toEqual(["UserPromptSubmit", "PermissionRequest", "PostToolUse"]);
-    expect(deriveHookStatus(events)).toMatchObject({
-      status: "working",
-      latestEvent: "PostToolUse",
-      hasData: true,
-      activePermission: null,
-    });
+    expect(listPendingHookPermissions(events)).toEqual([]);
 
     // Give fire-and-forget best-effort unlinks a tick to settle
     await new Promise((r) => setTimeout(r, 20));
@@ -1234,14 +1222,8 @@ describe("process start time parsing and strict event validation", () => {
     expect(existsSync(outsideTarget)).toBe(true);
   });
 
-  it("derives unknown on empty events (never idle/finished/approved) and handles subagent permissions accurately", () => {
-    expect(deriveHookStatus([])).toEqual({
-      status: "unknown",
-      latestEvent: null,
-      latestEventTs: null,
-      hasData: false,
-      activePermission: null,
-    });
+  it("keeps a subagent permission pending until that subagent resolves it or the main turn ends", () => {
+    expect(listPendingHookPermissions([])).toEqual([]);
 
     const mk = (event: HookEventRecord["event"], ts: number, agentId?: string): HookEventRecord => ({
       v: 1,
@@ -1256,27 +1238,16 @@ describe("process start time parsing and strict event validation", () => {
       fileName: `pane-7-${ts}-ev-100-00000000.json`,
     });
 
-    // Main working + subagent PermissionRequest -> blocked
-    const subBlocked = deriveHookStatus([mk("UserPromptSubmit", 1000), mk("PermissionRequest", 1100, "sub-1")]);
-    expect(subBlocked.status).toBe("blocked");
-    expect(subBlocked.activePermission?.agentId).toBe("sub-1");
-
-    // Subagent PostToolUse clears subagent permission -> back to working
-    expect(
-      deriveHookStatus([
-        mk("UserPromptSubmit", 1000),
-        mk("PermissionRequest", 1100, "sub-1"),
-        mk("PostToolUse", 1200, "sub-1"),
-      ]).status,
-    ).toBe("working");
-
-    // Subagent Stop does NOT mark main agent idle
-    expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("Stop", 1300, "sub-1")]).status).toBe("working");
-
-    // Main Stop / StopFailure / Interrupt -> idle
-    expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("Stop", 1400)]).status).toBe("idle");
-    expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("StopFailure", 1400)]).status).toBe("idle");
-    expect(deriveHookStatus([mk("UserPromptSubmit", 1000), mk("Interrupt", 1400)]).status).toBe("idle");
+    const asked = [mk("UserPromptSubmit", 1000), mk("PermissionRequest", 1100, "sub-1")];
+    expect(listPendingHookPermissions(asked).map((perm) => perm.agentId)).toEqual(["sub-1"]);
+    // Another subagent's Stop leaves it pending; its own PostToolUse or Stop clears it.
+    expect(listPendingHookPermissions([...asked, mk("Stop", 1200, "sub-2")])).toHaveLength(1);
+    expect(listPendingHookPermissions([...asked, mk("PostToolUse", 1200, "sub-1")])).toEqual([]);
+    expect(listPendingHookPermissions([...asked, mk("Stop", 1200, "sub-1")])).toEqual([]);
+    // The end of the main turn clears every scope.
+    for (const end of ["Stop", "StopFailure", "Interrupt"] as const) {
+      expect(listPendingHookPermissions([...asked, mk(end, 1400)])).toEqual([]);
+    }
   });
 
   it("does not double-consume a sibling PermissionRequest across repeated readValidatedHookEvents polls", async () => {
@@ -1337,364 +1308,7 @@ describe("process start time parsing and strict event validation", () => {
   });
 });
 
-describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavior change", () => {
-  it("distinguishes agreements, noData, transient skew, known postApprovalRunning divergence, and sustained disagreements by category", () => {
-    const tracker = new TmuxHookShadowTracker({ minSustainedPolls: 2, minSustainedMs: 1500 });
-    expect(tracker.snapshot()).toBeNull();
-
-    const noData = deriveHookStatus([]);
-    const mkDerived = (
-      status: "idle" | "working" | "blocked",
-      latestEvent: HookEventRecord["event"],
-    ) => ({ status, latestEvent, latestEventTs: 1000, hasData: true, activePermission: null });
-
-    // No data + agreement
-    tracker.observe("tmux:%1", "idle", noData, 0);
-    tracker.observe("tmux:%1", "working", mkDerived("working", "UserPromptSubmit"), 2000);
-
-    // 1-poll transient skew (hook=working, screen=idle at t=4000, then agrees at t=6000) -> NOT a sustained disagreement
-    tracker.observe("tmux:%1", "idle", mkDerived("working", "UserPromptSubmit"), 4000);
-    tracker.observe("tmux:%1", "idle", mkDerived("idle", "Stop"), 6000);
-
-    // Burst polls within <1500ms do NOT count as sustained yet
-    tracker.observe("tmux:%1", "working", mkDerived("blocked", "PermissionRequest"), 8000);
-    tracker.observe("tmux:%1", "working", mkDerived("blocked", "PermissionRequest"), 8500);
-    expect(tracker.snapshot()?.knownDivergences.postApprovalRunning).toBe(0);
-
-    // Third poll crosses >= 1500ms -> counted as known normal divergence (postApprovalRunning), NOT disagreement!
-    tracker.observe("tmux:%1", "working", mkDerived("blocked", "PermissionRequest"), 9600);
-    expect(tracker.snapshot()?.knownDivergences.postApprovalRunning).toBe(1);
-    expect(tracker.snapshot()?.disagreements.total).toBe(0);
-
-    // Sustained real disagreement: hook=working vs screen=idle across >= 2 polls & >= 1500ms
-    tracker.observe("tmux:%2", "idle", mkDerived("working", "PostToolUse"), 10_000);
-    tracker.observe("tmux:%2", "idle", mkDerived("working", "PostToolUse"), 12_000);
-
-    // Sustained real disagreement: hook=idle vs screen=blocked (e.g. /model picker)
-    tracker.observe("tmux:%3", "blocked", mkDerived("idle", "Stop"), 10_000);
-    tracker.observe("tmux:%3", "blocked", mkDerived("idle", "Stop"), 12_000);
-
-    expect(tracker.snapshot()).toEqual({
-      totalObservations: 11,
-      comparedSamples: 4,
-      agreementRateBps: 5000,
-      agreementRatePct: 50,
-      agreements: 2,
-      noData: 1,
-      transientSkew: 1,
-      knownDivergences: { postApprovalRunning: 1 },
-      disagreements: {
-        total: 2,
-        hookBlockedScreenIdle: 0,
-        hookWorkingScreenIdle: 1,
-        hookWorkingScreenBlocked: 0,
-        hookIdleScreenWorking: 0,
-        hookIdleScreenBlocked: 1,
-        other: 0,
-      },
-    });
-  });
-
-  it("computes floored integer agreementRateBps and agreementRatePct (never rounding 99.9% up to 100%) and omits rates when comparedSamples is 0", () => {
-    const mkDerived = (status: "idle" | "working" | "blocked", latestEvent: HookEventRecord["event"]) => ({
-      status,
-      latestEvent,
-      latestEventTs: 1000,
-      hasData: true,
-      activePermission: null,
-    });
-
-    // 999 agreements + 1 sustained disagreement = 1000 compared -> 9990 bps, 99% (never 100%)
-    const tracker = new TmuxHookShadowTracker({ minSustainedPolls: 2, minSustainedMs: 1500 });
-    for (let i = 0; i < 999; i++) {
-      tracker.observe("tmux:%1", "working", mkDerived("working", "UserPromptSubmit"), i * 1000);
-    }
-    tracker.observe("tmux:%1", "idle", mkDerived("working", "PostToolUse"), 2_000_000);
-    tracker.observe("tmux:%1", "idle", mkDerived("working", "PostToolUse"), 2_002_000);
-
-    expect(tracker.snapshot()).toMatchObject({
-      totalObservations: 1001,
-      comparedSamples: 1000,
-      agreementRateBps: 9990,
-      agreementRatePct: 99,
-      agreements: 999,
-      disagreements: { total: 1, hookWorkingScreenIdle: 1 },
-    });
-
-    // Exact 100% agreement -> 10000 bps, 100%
-    const perfect = new TmuxHookShadowTracker();
-    perfect.observe("tmux:%1", "idle", mkDerived("idle", "Stop"), 0);
-    expect(perfect.snapshot()).toMatchObject({
-      totalObservations: 1,
-      comparedSamples: 1,
-      agreementRateBps: 10000,
-      agreementRatePct: 100,
-    });
-
-    // Zero compared samples (noData only) -> omits agreementRateBps and agreementRatePct
-    const noDataOnly = new TmuxHookShadowTracker();
-    noDataOnly.observe("tmux:%1", "idle", deriveHookStatus([]), 0);
-    const noDataSnap = noDataOnly.snapshot()!;
-    expect(noDataSnap.totalObservations).toBe(1);
-    expect(noDataSnap.comparedSamples).toBe(0);
-    expect(noDataSnap.agreementRateBps).toBeUndefined();
-    expect(noDataSnap.agreementRatePct).toBeUndefined();
-  });
-
-  it("buildDiagnostics allowlists ONLY integer counters for hookStatusComparison, rejects spoofed rates/floats, and strips any stray sensitive fields", () => {
-    const out = buildDiagnostics({
-      pluginVersion: "1.0.0",
-      piEnabled: true,
-      backend: { connected: true, version: "tmux 3.5a", error: null },
-      companion: { state: "current" },
-      agents: [],
-      hookStatusComparison: {
-        totalObservations: 1, // spoofed below sum (10 + 2 + 3 + 2 = 17)
-        comparedSamples: 999, // spoofed
-        agreementRateBps: 10000, // spoofed
-        agreementRatePct: 100, // spoofed
-        agreements: 10,
-        noData: 2,
-        transientSkew: 1,
-        knownDivergences: {
-          postApprovalRunning: 3,
-          ...({ secretCommand: "rm -rf /secret" } as object),
-        },
-        disagreements: {
-          total: 2,
-          hookBlockedScreenIdle: 1,
-          hookWorkingScreenIdle: 1,
-          hookWorkingScreenBlocked: 0,
-          hookIdleScreenWorking: 0,
-          hookIdleScreenBlocked: 0,
-          other: 0,
-          ...({ sessionId: SESSION_A, prompt: "secret prompt", path: "/Users/alice/secret" } as object),
-        },
-        ...({ paneId: "tmux:%7", rawCmd: "curl secret" } as object),
-      } as DiagnosticsInput["hookStatusComparison"],
-    });
-    expect(diagnosticsSchema.parse(out).hookStatusComparison).toEqual({
-      totalObservations: 17,
-      comparedSamples: 12,
-      agreementRateBps: 8333,
-      agreementRatePct: 83,
-      agreements: 10,
-      noData: 2,
-      transientSkew: 1,
-      knownDivergences: { postApprovalRunning: 3 },
-      disagreements: {
-        total: 2,
-        hookBlockedScreenIdle: 1,
-        hookWorkingScreenIdle: 1,
-        hookWorkingScreenBlocked: 0,
-        hookIdleScreenWorking: 0,
-        hookIdleScreenBlocked: 0,
-        other: 0,
-      },
-    });
-    const serialized = JSON.stringify(out);
-    for (const leaked of ["rm -rf", SESSION_A, "secret prompt", "/Users/alice", "tmux:%7", "curl secret"]) {
-      expect(serialized).not.toContain(leaked);
-    }
-
-    // Floats and negative values are coerced to 0; comparedSamples === 0 omits spoofed derived rates
-    const zeroed = buildDiagnostics({
-      pluginVersion: "1.0.0",
-      piEnabled: true,
-      backend: { connected: true, version: "tmux 3.5a", error: null },
-      companion: { state: "current" },
-      agents: [],
-      hookStatusComparison: {
-        totalObservations: 4.5,
-        comparedSamples: 50,
-        agreementRateBps: 9999,
-        agreementRatePct: 99,
-        agreements: 3.7,
-        noData: -2,
-        transientSkew: Number.NaN,
-        knownDivergences: { postApprovalRunning: 1.2 },
-        disagreements: {
-          total: 2.5,
-          hookBlockedScreenIdle: 0,
-          hookWorkingScreenIdle: 0,
-          hookWorkingScreenBlocked: 0,
-          hookIdleScreenWorking: 0,
-          hookIdleScreenBlocked: 0,
-          other: 0,
-        },
-      } as DiagnosticsInput["hookStatusComparison"],
-    });
-    expect(zeroed.hookStatusComparison).toEqual({
-      totalObservations: 0,
-      comparedSamples: 0,
-      agreements: 0,
-      noData: 0,
-      transientSkew: 0,
-      knownDivergences: { postApprovalRunning: 0 },
-      disagreements: {
-        total: 0,
-        hookBlockedScreenIdle: 0,
-        hookWorkingScreenIdle: 0,
-        hookWorkingScreenBlocked: 0,
-        hookIdleScreenWorking: 0,
-        hookIdleScreenBlocked: 0,
-        other: 0,
-      },
-    });
-  });
-
-  it("produces 100% identical TmuxClient agent_status, state_change_seq, completion_seq, and keystroke delivery with vs without conflicting hook event records", async () => {
-    const procStartMs = 1_700_000_000_000;
-    const stateDirWith = join(dir, "with-sessions");
-    const eventsDirWith = join(dir, "with-events");
-    const stateDirWithout = join(dir, "without-sessions");
-    const eventsDirWithout = join(dir, "without-events");
-
-    // Seed SessionStart hook in both so both resolve the same sessionId
-    for (const sdir of [stateDirWith, stateDirWithout]) {
-      await mkdir(sdir, { recursive: true });
-      await writeFile(
-        join(sdir, "pane-1.json"),
-        JSON.stringify({
-          paneId: "%1",
-          agent: "claude",
-          kind: "id",
-          value: SESSION_A,
-          pid: 4001,
-          ancestors: [4001, 3000, 100],
-          updatedAt: new Date(procStartMs + 500).toISOString(),
-        }),
-      );
-    }
-
-    // Seed CONFLICTING hook events ONLY in `eventsDirWith` (hook says PermissionRequest/blocked while screen cycles idle -> working -> idle!)
-    await writeEventFile(eventsDirWith, `pane-1-${procStartMs + 1000}-perm-4002-12345678.json`, {
-      v: 1,
-      paneId: "%1",
-      agent: "claude",
-      event: "PermissionRequest",
-      sessionId: SESSION_A,
-      ts: procStartMs + 1000,
-      pid: 4002,
-      ancestors: [4002, 3000, 100],
-      toolName: "Bash",
-      toolInput: { command: "echo hi" },
-    });
-
-    const screens = [
-      "❯ \n? for shortcuts\n",
-      "⠋ Working...\nesc to interrupt\n",
-      "⠋ Still working...\nesc to interrupt\n",
-      "❯ \n? for shortcuts\n",
-      "❯ \n? for shortcuts\n",
-    ];
-    const paneRow = [
-      "%1", "$0", "work", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/1", "claude", "0", "0", "0", "120", "40", "claude",
-    ].join(TMUX_FIELD_SEP);
-
-    const makeHarness = (stateDir: string, eventsDir: string) => {
-      let screenIdx = 0;
-      let clockMs = procStartMs + 5000;
-      const sentCommands: string[][] = [];
-      const execTmux: TmuxExecFn = async (args) => {
-        if (args[0] === "list-panes") return { stdout: `${paneRow}\n`, stderr: "" };
-        if (args[0] === "capture-pane") {
-          const text = screens[Math.min(screenIdx, screens.length - 1)]!;
-          return { stdout: text, stderr: "" };
-        }
-        sentCommands.push([...args]);
-        return { stdout: "", stderr: "" };
-      };
-      const inspectProcess = async (): Promise<PaneProcessInfo> => ({
-        pane_id: "tmux:%1",
-        shell_pid: 100,
-        foreground_process_group_id: 3000,
-        tty: "/dev/pts/1",
-        foreground_processes: [
-          { pid: 3000, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" },
-        ],
-      });
-      const client = createTmuxClient({
-        execTmux,
-        inspectProcess,
-        hookStore: { stateDir, eventsDir },
-        snapshotCacheTtlMs: 0,
-        promptEnterDelayMs: 0,
-        now: () => clockMs,
-        readProcessStartTimeMs: async () => procStartMs,
-      });
-      return {
-        client,
-        sentCommands,
-        advance(nextScreen: number, deltaMs = 2000) {
-          screenIdx = nextScreen;
-          clockMs += deltaMs;
-        },
-      };
-    };
-
-    const withHooks = makeHarness(stateDirWith, eventsDirWith);
-    const withoutHooks = makeHarness(stateDirWithout, eventsDirWithout);
-
-    try {
-      for (let i = 0; i < screens.length; i++) {
-        withHooks.advance(i, 2000);
-        withoutHooks.advance(i, 2000);
-        const snapWith = await withHooks.client.snapshotState();
-        const snapWithout = await withoutHooks.client.snapshotState();
-        // ZERO behavior change: exact equality of panes & agents (status, state_change_seq, completion_seq, revision, interactive_ready)
-        expect(snapWith).toEqual(snapWithout);
-      }
-
-      // Prompt delivery also behaves identically even though hook records say PermissionRequest/blocked!
-      const promptWith = await withHooks.client.agentPrompt({ target: "tmux:%1", text: "hello", expectedPid: 3000 });
-      const promptWithout = await withoutHooks.client.agentPrompt({ target: "tmux:%1", text: "hello", expectedPid: 3000 });
-      expect(promptWith).toEqual(promptWithout);
-      expect(withHooks.sentCommands).toEqual(withoutHooks.sentCommands);
-
-      // Shadow comparison counters WERE recorded cleanly on `withHooks`, and `noData` on `withoutHooks`
-      expect(withHooks.client.getHookStatusComparison()).toEqual({
-        totalObservations: 5,
-        comparedSamples: 1,
-        agreementRateBps: 0,
-        agreementRatePct: 0,
-        agreements: 0,
-        noData: 0,
-        transientSkew: 1,
-        knownDivergences: { postApprovalRunning: 1 },
-        disagreements: {
-          total: 1,
-          hookBlockedScreenIdle: 1,
-          hookWorkingScreenIdle: 0,
-          hookWorkingScreenBlocked: 0,
-          hookIdleScreenWorking: 0,
-          hookIdleScreenBlocked: 0,
-          other: 0,
-        },
-      });
-      expect(withoutHooks.client.getHookStatusComparison()).toEqual({
-        totalObservations: 5,
-        comparedSamples: 0,
-        agreements: 0,
-        noData: 5,
-        transientSkew: 0,
-        knownDivergences: { postApprovalRunning: 0 },
-        disagreements: {
-          total: 0,
-          hookBlockedScreenIdle: 0,
-          hookWorkingScreenIdle: 0,
-          hookWorkingScreenBlocked: 0,
-          hookIdleScreenWorking: 0,
-          hookIdleScreenBlocked: 0,
-          other: 0,
-        },
-      });
-    } finally {
-      withHooks.client.dispose();
-      withoutHooks.client.dispose();
-    }
-  });
-
+describe("toolInputHash correlation", () => {
   it("emits session-salted toolInputHash matching TypeScript computeHookToolInputHash on PostToolUse/PostToolUseFailure without leaking tool_input (#387)", async () => {
     const scriptPath = join(dir, HOOK_SCRIPT_NAME);
     await writeFile(
@@ -1856,12 +1470,6 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     const pendingParallel = listPendingHookPermissions(parallelEvents);
     expect(pendingParallel).toHaveLength(1);
     expect(pendingParallel[0]?.toolInputHash).toBe(hashA);
-    expect(deriveHookStatus(parallelEvents)).toMatchObject({
-      status: "blocked",
-      latestEvent: "PermissionRequest",
-      latestEventTs: 1100,
-      hasData: true,
-    });
 
     // 2. When two same-tool PermissionRequests are queued, PostToolUse pops ONLY the matching hash (even if second).
     const twoQueued = [
@@ -1874,13 +1482,12 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     expect(afterMatchB).toHaveLength(1);
     expect(afterMatchB[0]?.toolInputHash).toBe(hashA);
 
-    // 3. Matching PostToolUse / PostToolUseFailure DOES pop the pending PermissionRequest -> back to "working".
+    // 3. Matching PostToolUse / PostToolUseFailure DOES pop the pending PermissionRequest.
     const resolvedByMatch = [
       ...parallelEvents,
       mk("PostToolUse", 1300, { toolName: "Bash", toolInputHash: hashA, toolUseId: "toolu_a" }),
     ];
     expect(listPendingHookPermissions(resolvedByMatch)).toEqual([]);
-    expect(deriveHookStatus(resolvedByMatch)).toMatchObject({ status: "working", latestEvent: "PostToolUse" });
 
     // 4. Legacy fallback: missing toolInputHash on either PermissionRequest or PostToolUse still pops by toolName.
     expect(
@@ -1972,7 +1579,6 @@ describe("tmux shadow comparison, diagnostics privacy allowlist, and zero behavi
     const pendingAfterOther = listPendingHookPermissions(eventsAfterOther);
     expect(pendingAfterOther).toHaveLength(1);
     expect(pendingAfterOther[0]?.toolInputHash).toBe(hashA);
-    expect(deriveHookStatus(eventsAfterOther)).toMatchObject({ status: "blocked", latestEvent: "PermissionRequest" });
 
     // Matching PostToolUse(Bash, rm -rf /tmp/target) unlinks permAFile and sets prunedPerm: true.
     expect(

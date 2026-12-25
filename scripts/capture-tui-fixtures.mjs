@@ -4081,6 +4081,64 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         ),
       );
 
+      // Shift+Tab permission-mode cycles on an idle session (issue #589). No prompt is ever sent. Claude Code refuses
+      // to start in Bypass as root, so capture `mode-cycle-bypass` as a normal user.
+      for (const cycle of [
+        { scenario: "mode-cycle", launch: "default", settings: {}, modes: ["accept edits", "plan mode", "auto mode", "manual mode"] },
+        {
+          scenario: "mode-cycle-no-auto",
+          launch: "default",
+          settings: { permissions: { disableAutoMode: "disable" } },
+          modes: ["accept edits", "plan mode", "manual mode"],
+        },
+        {
+          scenario: "mode-cycle-bypass",
+          launch: "bypassPermissions",
+          settings: { skipDangerousModePermissionPrompt: true },
+          modes: ["auto mode", "manual mode", "accept edits", "plan mode", "bypass permissions"],
+        },
+      ]) {
+        specs.push({
+          agent: "claude",
+          scenario: cycle.scenario,
+          description: `Idle Shift+Tab permission-mode cycle under --permission-mode ${cycle.launch}: ${cycle.modes.join(" -> ")} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, zero tokens)`,
+          captureMode: "safe",
+          captureAnsi: true,
+          isolatedConfig: true,
+          gitInit: true,
+          argv: ["claude", "--permission-mode", cycle.launch],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(path.join(configDir, "settings.json"), JSON.stringify(cycle.settings));
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+          },
+          initialExpectedStatus: "idle",
+          initialExpectedDialog: false,
+          initialWaitFor: /^\s*(?:⏸|⏵⏵) .+ on\b/m,
+          actions: cycle.modes.map((mode, index) => ({
+            label: `after-shift-tab-${index + 1}`,
+            keys: ["shift+tab"],
+            expectedStatus: /** @type {const} */ ("idle"),
+            expectedDialog: false,
+            waitFor: new RegExp(`^\\s*(?:⏸|⏵⏵) ${mode} on\\b`, "m"),
+            settleMs: 600,
+          })),
+        });
+      }
+
       // Safe-mode zero-token tool-approval arrow-navigation sequences (issue #440) using the local loopback
       // fake Anthropic Messages API + isolated CLAUDE_CONFIG_DIR. Dialogs are always dismissed with Esc.
       {
@@ -4514,6 +4572,56 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         waitFor,
         settleMs: 1000,
       });
+      // The `/permissions` menu used to switch the permission mode (issue #589), after one loopback turn. The cursor
+      // wraps round both ends and never lands on Full Access.
+      for (const [cols, rows] of [[120, 40], [80, 24]]) {
+        const onOption = (/** @type {number} */ index) => new RegExp(`^› ${index}\\. [\\s\\S]*enter select · esc back`, "m");
+        specs.push({
+          agent: "codex",
+          scenario: `slash-permissions-switch-${cols}x${rows}`,
+          description:
+            "Idle `/permissions` mode switch after one reply: open (Ask for approval) -> Up (wraps to Read Only) -> Enter -> reopen (Read Only) -> Down (wraps to Ask for approval) -> Down (Approve for me) -> Enter (ANSI; isolated CODEX_HOME + loopback fake API, zero tokens)",
+          captureMode: "safe",
+          captureAnsi: true,
+          isolatedConfig: true,
+          cols,
+          rows,
+          argv: ["codex", "--no-daemon", "-a", "on-request", "-s", "workspace-write"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          setup: async ({ cwd, configDir }) => {
+            const server = await startStreamingModelServer(2);
+            statusServers.set(configDir, server.close);
+            await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
+          },
+          teardown: async ({ configDir }) => {
+            await statusServers.get(configDir)?.();
+            statusServers.delete(configDir);
+          },
+          prepareInitial: async (ctx) => {
+            if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+            await ctx.sendText("stream-now");
+            await ctx.sleep(700);
+            await ctx.sendKeys(["Enter"]);
+            return ctx.waitFor(/Worked for [\s\S]*\? for shortcuts/, 30_000);
+          },
+          initialExpectedStatus: "idle",
+          initialExpectedDialog: false,
+          actions: [
+            statusStep("after-type-slash", ["/"], /^› \/model\b/m),
+            statusStep("after-type-permissions", ["permissions"], /^› \/permissions\s+\S/m),
+            statusStep("after-open", ["enter"], onOption(1)),
+            statusStep("after-up", ["up"], onOption(4)),
+            statusStep("after-choose-read-only", ["enter"], /requested: Read Only[\s\S]*\? for shortcuts/),
+            statusStep("after-type-slash-2", ["/"], /^› \/permissions\b/m),
+            statusStep("after-type-permissions-2", ["permissions"], /^› \/permissions\s+\S/m),
+            statusStep("after-reopen", ["enter"], onOption(4)),
+            statusStep("after-down", ["down"], onOption(1)),
+            statusStep("after-down-2", ["down"], onOption(2)),
+            statusStep("after-choose-approve-for-me", ["enter"], /requested: Approve for me[\s\S]*\? for shortcuts/),
+          ],
+        });
+      }
+
       specs.push({
         agent: "codex",
         scenario: "slash-status-full-viewport-80x24",

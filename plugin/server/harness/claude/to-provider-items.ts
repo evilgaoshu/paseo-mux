@@ -1,4 +1,11 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import {
+  advanceCollapsedRetry,
+  canMergeCollapsedRetry,
+  formatCollapsedRetryMessage,
+  normalizeRetryErrorKey,
+  type CollapsedRetryRun,
+} from "../kit/retry-collapse.js";
 import type { ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
 import {
   buildClaudePlanToolItem,
@@ -147,6 +154,7 @@ export interface ClaudeTimelineState {
   tasks: ClaudeTaskTracker;
   turnActive: boolean;
   lastEntryWasRejectedToolResult: boolean;
+  lastApiRetry?: CollapsedRetryRun;
 }
 
 export function createClaudeTimelineState(
@@ -187,6 +195,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     if (entry.type === "system") {
       const subtype = string(entry.raw.subtype);
       if (subtype === "compact_boundary") {
+        state.lastApiRetry = undefined;
         const meta = record(entry.raw.compactMetadata) ?? record(entry.raw.compact_metadata);
         const preTokens = count(meta?.preTokens ?? meta?.pre_tokens);
         const rawTrigger = string(meta?.trigger);
@@ -199,22 +208,60 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
           ...(preTokens !== undefined ? { preTokens } : {}),
         });
       } else if (subtype === "away_summary") {
+        state.lastApiRetry = undefined;
         // Written between turns while the user is away: display only, it neither starts nor ends a turn.
         const recap = bounded(string(entry.raw.content)?.replace(RECAP_CONFIG_HINT_RE, ""), 2000)?.trim();
         if (recap) emit({ type: "notification", id: id("recap"), level: "info", message: `Recap: ${recap}` });
       } else if (subtype === "turn_duration") {
+        state.lastApiRetry = undefined;
         state.turnActive = false;
         state.lastEntryWasRejectedToolResult = false;
       } else if (subtype === "api_error") {
         const message = apiErrorMessage(entry) ?? "Claude Code API error.";
+        const rawRetryAttempt = typeof entry.raw.retryAttempt === "number" ? entry.raw.retryAttempt : undefined;
+        const rawMaxRetries = typeof entry.raw.maxRetries === "number" ? entry.raw.maxRetries : undefined;
         const isTransientRetry =
           entry.raw.isRetry === true ||
-          (typeof entry.raw.retryAttempt === "number" &&
-            typeof entry.raw.maxRetries === "number" &&
-            entry.raw.retryAttempt < entry.raw.maxRetries);
+          (rawRetryAttempt !== undefined && rawMaxRetries !== undefined && rawRetryAttempt < rawMaxRetries);
+        const retryAttempt =
+          rawRetryAttempt !== undefined && Number.isSafeInteger(rawRetryAttempt) && rawRetryAttempt >= 1
+            ? rawRetryAttempt
+            : undefined;
+        const maxRetries =
+          rawMaxRetries !== undefined && Number.isSafeInteger(rawMaxRetries) && rawMaxRetries >= 1
+            ? rawMaxRetries
+            : undefined;
         if (isTransientRetry) {
-          emit({ type: "notification", id: id("api-retry"), level: "warning", message });
+          const compareKey = normalizeRetryErrorKey(message);
+          if (canMergeCollapsedRetry(state.lastApiRetry, items.length - 1, compareKey, retryAttempt)) {
+            advanceCollapsedRetry(state.lastApiRetry, retryAttempt, maxRetries);
+            const collapsed = bounded(
+              formatCollapsedRetryMessage("API retry", state.lastApiRetry, message),
+              2000,
+            );
+            if (collapsed) {
+              items[state.lastApiRetry.position] = {
+                type: "notification",
+                id: state.lastApiRetry.id,
+                level: "warning",
+                message: collapsed,
+              };
+            }
+          } else {
+            const itemId = id("api-retry");
+            const position = items.length;
+            emit({ type: "notification", id: itemId, level: "warning", message });
+            state.lastApiRetry = {
+              position,
+              id: itemId,
+              compareKey,
+              ...(retryAttempt !== undefined ? { startAttempt: retryAttempt, endAttempt: retryAttempt } : {}),
+              ...(maxRetries !== undefined ? { maxRetries } : {}),
+              count: 1,
+            };
+          }
         } else {
+          state.lastApiRetry = undefined;
           state.turnActive = false;
           state.lastEntryWasRejectedToolResult = false;
           emit({ type: "error", id: id("api-error"), message });
@@ -230,11 +277,13 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       }
       const text = extractUserPromptText(entry);
       if (text) {
+        state.lastApiRetry = undefined;
         const messageId = string(attachment?.source_uuid) ?? entry.id;
         emitUser(id("queued-user"), messageId, text);
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
       } else if (isClaudeTaskNotificationEntry(entry)) {
+        state.lastApiRetry = undefined;
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
       }
@@ -242,6 +291,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     }
 
     if (entry.type === "user") {
+      state.lastApiRetry = undefined;
       const message = record(entry.raw.message);
       const content = message?.content;
       const toolUseResult = record(entry.raw.toolUseResult);
@@ -438,6 +488,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     }
 
     if (entry.type === "assistant") {
+      state.lastApiRetry = undefined;
       state.lastEntryWasRejectedToolResult = false;
       const message = record(entry.raw.message);
       const blocks = Array.isArray(message?.content) ? message.content : [];

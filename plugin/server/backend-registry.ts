@@ -1,17 +1,11 @@
 import type { z } from "zod";
-import type { HookStatusResolution } from "../shared/observability.js";
-import type { HookStatusComparison } from "../shared/rpc.js";
 import type { BackendMode, muxSettings } from "../shared/settings.js";
 import type { AgentProbeTable } from "./backend/agent-probes.js";
 import { createCompositeBackend, type CompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
-import { mergeHookStatusResolutionStats, type ActiveHookPermissionLookup } from "./backend/hook-status.js";
 import { BackendError, ClientRetiredError } from "./backend/types.js";
 import { createHerdrCoreClient } from "./herdr-core/client.js";
-import { createLogger } from "./log.js";
 import { createRexClient } from "./rex/client.js";
 import { createTmuxClient } from "./tmux/client.js";
-
-const log = createLogger("hook-status");
 
 /** Default debounce window (ms) for coalescing rapid `settings.subscribe()` bursts before retiring clients. */
 export const DEFAULT_SETTINGS_RECONCILE_DEBOUNCE_MS = 100;
@@ -30,17 +24,7 @@ export interface SettingsSource<TValues = MuxSettingsValues> {
 export type DisposableBackendClient = PaneBackendClient & {
   dispose(reason?: BackendError): void;
   retireOverviewResources?(): void;
-  invalidateSnapshots?(): void;
-  getHookStatusComparison?(): HookStatusComparison | null;
-  getHookStatusResolution?(): HookStatusResolution | null;
 };
-
-export interface BackendClientRuntimeOptions {
-  /** Live getter for the experimental `preferHookStatus` setting (defaults to `false`). */
-  readonly preferHookStatus: () => boolean;
-  /** Optional agent-neutral lookup for active synchronous hook permission waits. */
-  readonly getActiveHookPermission?: ActiveHookPermissionLookup;
-}
 
 export interface BackendRegistryOptions {
   settings: SettingsSource<MuxSettingsValues>;
@@ -49,12 +33,10 @@ export interface BackendRegistryOptions {
   debounceMs?: number;
   onInvalidate?: () => void;
   onSettingsChange?: () => void;
-  /** Optional agent-neutral lookup for active synchronous hook permission waits (wired into tmux and herdr-core). */
-  getActiveHookPermission?: ActiveHookPermissionLookup;
   /** Optional factories for tests; default to the real driver constructors. */
-  createHerdrCore?: (socketPath: string, runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
-  createRex?: (rexBin: string, runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
-  createTmux?: (runtime: BackendClientRuntimeOptions) => DisposableBackendClient;
+  createHerdrCore?: (socketPath: string) => DisposableBackendClient;
+  createRex?: (rexBin: string) => DisposableBackendClient;
+  createTmux?: () => DisposableBackendClient;
 }
 
 export interface BackendRegistry {
@@ -78,10 +60,6 @@ export interface BackendRegistry {
   onInvalidate(listener: () => void): () => void;
   /** Subscribe to any reconciled settings change (including harness flags, default launch backend, and notifications). */
   onSettingsChange(listener: () => void): () => void;
-  /** Read privacy-safe tmux hook-vs-screen shadow comparison counters from an already-active tmux client without starting one. */
-  getHookStatusComparison(): HookStatusComparison | null;
-  /** Read privacy-safe opt-in hook-first status resolution counters across already-active backends without starting any inactive backend. */
-  getHookStatusResolution(): HookStatusResolution | null;
   /** Idempotent shutdown: clears timers, unsubscribes settings, and disposes all active & retired clients. */
   stop(): void;
 }
@@ -132,49 +110,26 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
   const probes = options.probes;
   const debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_SETTINGS_RECONCILE_DEBOUNCE_MS);
 
-  let preferHookStatus = false;
-  let initializedPreferHookStatus = false;
-  const runtimeOptions: BackendClientRuntimeOptions = {
-    preferHookStatus: () => preferHookStatus,
-    ...(options.getActiveHookPermission ? { getActiveHookPermission: options.getActiveHookPermission } : {}),
-  };
-
   const createHerdrCore: (socketPath: string) => DisposableBackendClient =
-    options.createHerdrCore !== undefined
-      ? (socketPath) => options.createHerdrCore!(socketPath, runtimeOptions)
-      : (socketPath) =>
-          createHerdrCoreClient({
-            ...(socketPath ? { socketPath } : {}),
-            env,
-            ...(probes ? { probes } : {}),
-            preferHookStatus: runtimeOptions.preferHookStatus,
-            ...(runtimeOptions.getActiveHookPermission
-              ? { getActiveHookPermission: runtimeOptions.getActiveHookPermission }
-              : {}),
-          });
+    options.createHerdrCore ??
+    ((socketPath) =>
+      createHerdrCoreClient({
+        ...(socketPath ? { socketPath } : {}),
+        env,
+        ...(probes ? { probes } : {}),
+      }));
 
   const createRex: (rexBin: string) => DisposableBackendClient =
-    options.createRex !== undefined
-      ? (rexBin) => options.createRex!(rexBin, runtimeOptions)
-      : (rexBin) =>
-          createRexClient({
-            ...(rexBin ? { rexBin } : {}),
-            env,
-            ...(probes ? { probes } : {}),
-            preferHookStatus: runtimeOptions.preferHookStatus,
-          });
+    options.createRex ??
+    ((rexBin) =>
+      createRexClient({
+        ...(rexBin ? { rexBin } : {}),
+        env,
+        ...(probes ? { probes } : {}),
+      }));
 
   const createTmux: () => DisposableBackendClient =
-    options.createTmux !== undefined
-      ? () => options.createTmux!(runtimeOptions)
-      : () =>
-          createTmuxClient({
-            ...(probes ? { probes } : {}),
-            preferHookStatus: runtimeOptions.preferHookStatus,
-            ...(runtimeOptions.getActiveHookPermission
-              ? { getActiveHookPermission: runtimeOptions.getActiveHookPermission }
-              : {}),
-          });
+    options.createTmux ?? (() => createTmuxClient({ ...(probes ? { probes } : {}) }));
 
   let stopped = false;
   let hasSubscribedPush = false;
@@ -256,26 +211,7 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     const nextSettingsKey = serializeSettingsValues(values);
     const settingsChanged = lastSettingsKey !== null && lastSettingsKey !== nextSettingsKey;
     lastSettingsKey = nextSettingsKey;
-    const nextPreferHookStatus = values.preferHookStatus === true;
-    const prevPreferHookStatus = preferHookStatus;
-    const preferHookStatusChanged = nextPreferHookStatus !== preferHookStatus;
-    preferHookStatus = nextPreferHookStatus;
     const nextConfig = normalizeBackendConfig(values);
-    if (!initializedPreferHookStatus) {
-      initializedPreferHookStatus = true;
-      log.info("prefer_hook_status_config", {
-        phase: "startup",
-        enabled: preferHookStatus,
-        backendMode: nextConfig.mode,
-      });
-    } else if (preferHookStatusChanged) {
-      log.info("prefer_hook_status_config", {
-        phase: "changed",
-        previous: prevPreferHookStatus,
-        enabled: preferHookStatus,
-        backendMode: nextConfig.mode,
-      });
-    }
     const useHerdrCore = nextConfig.mode === "auto" || nextConfig.mode === "herdr-core";
     const useRex = nextConfig.mode === "auto" || nextConfig.mode === "rex";
     const useTmux = nextConfig.mode === "auto" || nextConfig.mode === "tmux";
@@ -316,20 +252,6 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
 
     for (const entry of toRetire) {
       retireEntry(entry);
-    }
-
-    if (preferHookStatusChanged) {
-      let invalidatedClients = 0;
-      for (const entry of [activeHc, activeRex, activeTmux, ...retiredPinned]) {
-        if (entry?.client.invalidateSnapshots) {
-          entry.client.invalidateSnapshots();
-          invalidatedClients += 1;
-        }
-      }
-      log.info("prefer_hook_status_invalidated", {
-        enabled: preferHookStatus,
-        invalidatedClients,
-      });
     }
 
     if (invalidated) {
@@ -624,16 +546,6 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     retiredPinned.clear();
   };
 
-  const getHookStatusComparison = (): HookStatusComparison | null =>
-    activeTmux?.client.getHookStatusComparison?.() ?? null;
-
-  const getHookStatusResolution = (): HookStatusResolution | null =>
-    mergeHookStatusResolutionStats({
-      tmux: activeTmux?.client.getHookStatusResolution?.(),
-      herdrCore: activeHc?.client.getHookStatusResolution?.(),
-      rex: activeRex?.client.getHookStatusResolution?.(),
-    });
-
   return {
     readSettings,
     getHerdrCoreClient,
@@ -643,8 +555,6 @@ export function createBackendRegistry(options: BackendRegistryOptions): BackendR
     pin,
     onInvalidate,
     onSettingsChange,
-    getHookStatusComparison,
-    getHookStatusResolution,
     stop,
   };
 }

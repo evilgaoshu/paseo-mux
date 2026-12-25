@@ -31,7 +31,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 | ID | Backend | Agent / Pane | Client | Risk & Rationale |
 |---|---|---|---|---|
 | **M1** | `tmux` | **Claude Code** (`claude`) | Desktop + Mobile | Primary TUI + ANSI capture (`ansiScreenRead: true`), paste → verify → Enter, `pane.guarded_send_keys` (`guardedWrite`), `terminalAttach: true`, scoped approval cards (`Allow once` / `Trust folder` / `Deny`), JSONL transcript tailing, optional Claude lifecycle hooks (`install-tmux-hooks.mjs --optional`), and Desktop ↔ Mobile **Finished** sync. |
-| **M2** | `herdr-core` | **Codex** (`codex`) | Desktop | Plain-text `terminal.read` (`ansiScreenRead: false` — atomic `agent.prompt` / `terminal.send` delivery without post-paste ANSI verification, single-line draft caveat), `terminalAttach: true` (`herdr-core attach`), Unix socket transport, rollout transcript tailing, and local OSC 7577 daemon-mode Codex session resolution (contrast with `tmux` requiring `codex --no-daemon` or launch via **+ New**). |
+| **M2** | `herdr-core` | **Codex** (`codex`) | Desktop | Plain-text `terminal.read` (`ansiScreenRead: false` — atomic `agent.prompt` / `terminal.send` delivery without post-paste ANSI verification, single-line drafts checked with one styled look), `terminalAttach: true` (`herdr-core attach`), Unix socket transport, rollout transcript tailing, and local OSC 7577 daemon-mode Codex session resolution (contrast with `tmux` requiring `codex --no-daemon` or launch via **+ New**). |
 | **M3** | `tmux` | **Pi** (`pi`) | Desktop | Pi input companion Unix socket (`paseo-mux-pi-input.ts`: native `submit`, `steer` queue with **Queued (`N`)** pill, native `abort`, live **Model** / thinking controls) **and** degraded fallback when the companion is absent/unloaded (best-effort visible-screen draft check + `Esc` stop). |
 | **M4** | `tmux` or `herdr-core` | **Plain shell** (`zsh` / `bash`) | Desktop | Bare-shell refusal safety invariant: listed under **Terminals** (not as a bindable agent), opens only as a Paseo terminal (`Terminal` / **Open in terminal**), offers no **Chat** / **Attach a chat** action, and Mux never types into a bare shell; also covers freeze-on-exit-to-shell safety (Scenario 8). |
 | **M5** | `tmux` | **Claude Code** (`claude`) | Mobile | Compact viewport layout (default **Status** grouping vs Desktop's **Project** grouping, row tap + **⋯** sheet actions, no inline **Chat**/**Terminal** buttons), approval card readability on narrow screens, foreground-unlocked active-viewer lease (no 5-minute idle timeout), and cross-device **Finished** badge clearing. |
@@ -41,8 +41,8 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 | ID | Backend | Agent / Pane | Client | Priority & Rationale |
 |---|---|---|---|---|
 | **M6** | `Rex` | **Claude Code** (`claude`) or **Codex** (`codex`) | Desktop | Lower-priority / secondary backend: exercises connect-only discovery (`--autostart=false`), VT capture (`ansiScreenRead: true`), block-based IDs (`rex:block:<uuid>`), paste → verify → Enter + `guardedWrite`, and **`terminalAttach: false`** (verifies **Terminal**, **Open in terminal**, and the composer **Terminal** pill are hidden while **⋯** exposes a copyable `rex` focus command). |
-| **M7** | `tmux` or `herdr-core` | **Antigravity** (`agy`) | Desktop | Exercises `agy` TUI parsing, `agy` transcript tailing, approval cards, and explicit on-demand quota refresh (`/refresh-quota` or `Mod+Shift+U` / **Refresh Antigravity quota**). Run whenever `plugin/server/harness/agy/` or `plugin/server/quota.ts` changes, and before every release. |
-| **M8** | `tmux` or `herdr-core` | **Generic** (`omp`, `opencode`, `gemini`, or `aider`) | Desktop | Lower-priority / attach-only adapter: exercises allowlisted generic process probes (`plugin/server/harness/generic/probes.ts`), pane-only binding (`binding: "pane"`), screen-sample timeline (no transcript, no launch/restart/approval cards), and refusal to treat unknown programs as agents. Run whenever `plugin/server/harness/generic/` or pane binding changes, and before every release. |
+| **M7** | `tmux` or `herdr-core` | **Antigravity** (`agy`) | Desktop | Exercises `agy` TUI parsing, `agy` transcript tailing, approval cards, and explicit on-demand quota refresh (`/refresh-quota` or **Refresh Antigravity quota** in Command Center). Run whenever `plugin/server/harness/agy/` or `plugin/server/quota.ts` changes, and before every release. |
+| **M8** | `tmux` or `herdr-core` | None (`omp`, `opencode`, `gemini`, or `aider`) | Desktop | CLIs without a chat adapter are ordinary terminals (`plugin/server/terminal-programs.ts`), and an old **Generic** chat opens read-only (`plugin/server/retired-provider.ts`). Run whenever agent detection or either file changes. |
 
 > **Cross-backend dedup sanity check (`[Tokens: NO]`):** When both `herdr-core` and `tmux` (or `Rex` and `tmux`) see the same local process with a non-null TTY under **Backend mode** `Auto (herdr-core + Rex + tmux)`, confirm it appears once (preferring `herdr-core` > `Rex` > `tmux`) rather than duplicating, and confirm no pane silently disappears.
 
@@ -68,7 +68,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 
 ### Scenario 1 — Attach/bind to an already-running agent and load history
 
-**Token spend:** `[Tokens: NO]` when attaching to an agent that already has prior turns in its transcript (or a Generic pane / plain shell). `[Tokens: YES]` only if you need to run 1 short turn in the terminal first to seed history.
+**Token spend:** `[Tokens: NO]` when attaching to an agent that already has prior turns in its transcript (or a plain shell). `[Tokens: YES]` only if you need to run 1 short turn in the terminal first to seed history.
 
 **Steps:**
 1. Outside Paseo (directly in `tmux`, `herdr-core`, or `Rex`), start an agent (e.g. `claude`, `codex --no-daemon` in `tmux` or standard `codex` in `herdr-core`/`Rex`, or `pi`) in a project directory and ensure it has at least one prior user/assistant exchange. Record its PID (`ps` / **⋯** sheet `Process` row).
@@ -76,13 +76,13 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 3. Confirm the running agent appears under the expected project/backend section with the right harness icon and status (`Idle`).
 4. Click the row (or **Chat** on Desktop, or **⋯ → Attach a chat**) to attach a Paseo chat to the live process.
 5. *(Plain-shell safety check, M4)* Also locate a plain shell pane (`zsh`/`bash`), verify it appears under the **Terminals** status pill, and inspect its row actions and **⋯** sheet.
-6. *(Optional Generic check, M8)* Start one allowlisted generic CLI (`omp`, `opencode`, `gemini`, or `aider`) in a pane and attach a chat from **Mux**.
+6. *(Optional, M8)* Start `omp`, `opencode`, `gemini`, or `aider` in a pane.
 
 **Expected results:**
 - [ ] No new agent process is spawned; the pane's PID and `processInstanceId` stay unchanged.
 - [ ] The Paseo chat opens bound to the existing pane and replays prior conversation history (triggered via `mux.chat.ready`) without duplicating messages.
 - [ ] For **Codex** started without `--no-daemon` in `tmux` (where OSC 7577 is unavailable), Mux displays the deterministic warning (`This terminal backend can't report Codex's session ID to Paseo…`); for `codex --no-daemon` (or standard `codex` in local `herdr-core` / default `Rex`), replies and history appear normally.
-- [ ] For **Generic** (M8), the chat shows a fenced screen sample (not a transcript) with no launch/restart/approval controls.
+- [ ] For M8, the pane is a terminal row with its program name and **Terminal**, with no **Chat**, status, restart or approval controls.
 - [ ] For a **plain shell** (M4), no **Chat** or **Attach a chat** action exists; only **Terminal** / **Open in terminal** (on `tmux`/`herdr-core`) is offered, and Mux never types into the shell.
 
 ---
@@ -92,13 +92,13 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 #### 2a. Pre-send safety refusals (`[Tokens: NO]`)
 
 **Steps:**
-1. *(Draft guard — `tmux` / `Rex`)* Open the live terminal of an idle Claude or Codex pane and type an unsent draft (e.g. `draft text`) **without** pressing Enter. From the bound Paseo chat, try sending `hello`.
+1. *(Draft guard — all backends)* Open the live terminal of an idle Claude or Codex pane and type an unsent draft (e.g. `draft text`) **without** pressing Enter. From the bound Paseo chat, try sending `hello`.
 2. Clear the terminal input box.
 3. *(Lexical pre-check — all backends)* From the bound Paseo chat (Claude, Codex, or Antigravity), try sending `!pwd`, then try sending `check @foo`.
-4. *(Note for `herdr-core`)* Because `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), single-line drafts cannot be distinguished from placeholder hints for plain prompts; if testing draft refusal with a plain prompt on `herdr-core`, test a **multi-line** draft, bash mode, or an open completion menu instead. A slash command checks the style with one watch-only look: with Claude Code showing its grey suggestion after a reply, `/clear` goes through; with the same words typed by hand, it is refused.
+4. *(Note for `herdr-core`)* `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), so the style of single-line text is checked with one watch-only look. With `NO_COLOR` set for the agent, a plain prompt still goes out over a single-line draft. With Claude Code showing its grey suggestion after a reply, `/clear` and a plain prompt go through; with the same words typed by hand, both are refused.
 
 **Expected results:**
-- [ ] Step 1 (`tmux` / `Rex`) refuses with zero bytes written to the terminal and shows `Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo.` The terminal still holds only `draft text`.
+- [ ] Step 1 refuses with zero bytes written to the terminal and shows `Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo.` The terminal still holds only `draft text`.
 - [ ] Step 3 refuses both prompts before any bytes are written (`Prompt starts with "!", which switches …` and `Prompt ends with "@…", which can open …`). Nothing appears in the terminal.
 - [ ] Zero model tokens were consumed.
 
@@ -146,7 +146,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 4. *(Optional `tmux` copy-mode safety check, `[Tokens: NO]`)* In a `tmux` pane, enter copy-mode (`Ctrl-b [`) and trigger **Stop** from Paseo; then exit copy-mode (`q`).
 
 **Expected results:**
-- [ ] Paseo re-verifies the foreground process and sends **one** `Esc` (Claude/Codex/Antigravity/Generic, or Pi degraded fallback) or calls companion `abort` (Pi with companion).
+- [ ] Paseo re-verifies the foreground process and sends **one** `Esc` (Claude/Codex/Antigravity, or Pi degraded fallback) or calls companion `abort` (Pi with companion).
 - [ ] On Claude Code, a single `Esc` interrupts the turn without ever auto-resending a second `Esc` (Claude's rewind UI must **not** open).
 - [ ] The agent stops its turn and remains running in its pane (same PID; chat does **not** freeze).
 - [ ] If an agent ignores the interrupt and stays `Working`, Mux shows the `Interrupt has not ended the turn` warning rather than blindly resending `Esc`.
@@ -253,7 +253,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 **Expected results:**
 - [ ] When the agent exits to a bare shell or is replaced by another process/PID, the Paseo chat permanently freezes **read-only** and shows the warning notice `The bound agent was replaced` (`The foreground process is not the bound harness; input is disabled.` or `The foreground process identity changed; no input will be sent to the replacement.`).
 - [ ] Zero bytes can be sent from the frozen chat to the bare shell or replacement process; prior chat history remains readable.
-- [ ] Starting a new agent in that pane requires opening it fresh from the **Mux** screen (the old chat stays frozen).
+- [ ] A new agent in that pane needs a new chat: tap **Open current chat** in the frozen chat, or open it from the **Mux** screen (the old chat stays frozen). While the pane runs a bare shell or is closed, **Open current chat** is not shown.
 - [ ] When `/new` or `/resume` changes the native session (step 4), the chat freezes read-only with `The native session changed`.
 - [ ] *(Negative check)* Transient backend hiccups must **not** freeze the chat — they show `Disconnected from …`, pause input with zero bytes written, and resume automatically when the backend responds.
 

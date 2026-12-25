@@ -4,7 +4,7 @@ import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { formatBackendChoiceLabel } from "../../shared/experimental.js";
-import { availableLaunchBackends, backendSupportsTerminalAttach, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
+import { availableLaunchBackends, backendSupportsTerminalAttach, muxChatReadyRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
 import { createMuxTerminal, launchMuxAgent, openNewPane, type NewAgentResult } from "../actions.js";
 import { cancelPendingTerminalFocus, openWorkspaceTerminal } from "../terminal-focus.js";
 import { FolderField } from "../folder-field.js";
@@ -16,6 +16,7 @@ import type { FlatAgent } from "../view.js";
 import type { SectionNewTarget } from "../view-sections.js";
 import { useResolveHome } from "./hooks.js";
 import { LaunchConfigSections, useLaunchConfig } from "./new-sheet-launch-config.js";
+import { ResumeSection, useResumeSession } from "./new-sheet-resume.js";
 import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
 import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
@@ -102,6 +103,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const toast = useToast();
   const createWorkspace = useRpc(muxWorkspaceCreateRpc);
   const createPane = useRpc(muxPaneCreateRpc);
+  const chatReady = useRpc(muxChatReadyRpc);
   const resolvedInitialWorkspaceId =
     initialTarget?.kind === "workspace" ? initialTarget.workspaceId : initialWorkspaceId;
   const initial = workspaces.find((workspace) => workspace.id === resolvedInitialWorkspaceId) ?? null;
@@ -204,6 +206,9 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const agentBlocked = blockedReason !== null;
   const catalogCwd = workspace && workspace.remoteMachines.length === 0 && workspace.cwd?.trim() ? workspace.cwd.trim() : undefined;
   const launchConfig = useLaunchConfig(paseo, agent && !agentBlocked ? agent.provider : null, catalogCwd);
+  const resumeFolder = catalogCwd ?? (where.kind === "folder" && !validateFolder(folder) ? folder.trim() : null);
+  const resume = useResumeSession(agent && !agentBlocked ? agent.provider : null, resumeFolder);
+  const resumed = resume.pick ? { resume: { id: resume.pick.id, ready: chatReady } } : {};
   const effectiveTargetBackend: BackendKind | null = (() => {
     if (workspace && usesSelectedWorkspace) return workspaceBackend;
     if (showBackendSelector && activeBackend !== "auto") return activeBackend;
@@ -229,7 +234,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
       ? shortPath(folder.trim())
       : null;
   const completionMessage = agent
-    ? (place ? `Started ${agent.label} in ${place}` : `Started ${agent.label}`)
+    ? `${resume.pick ? "Resumed" : "Started"} ${agent.label}${place ? ` in ${place}` : ""}`
     : canAttachTerminal
       ? (place ? `Opened terminal in ${place}` : "Opened terminal")
       : (place ? `Created pane in ${place}` : "Created Rex pane");
@@ -244,6 +249,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
             title: title ?? workspaceText(workspace),
             workspaceId: workspace.id,
             ...launchConfig.picks,
+            ...resumed,
           });
         }
         return openNewPane(paseo, await createPane({ workspaceId: workspace.id }), workspace.cwd, title ?? workspaceText(workspace), resolveHome);
@@ -256,6 +262,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           ...(title ? { title } : {}),
           ...(targetBackend ? { backend: targetBackend } : {}),
           ...launchConfig.picks,
+          ...resumed,
         });
       }
       return createMuxTerminal(paseo, targetCwd, async (cwd) => {
@@ -320,7 +327,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     if (localError) setLocalError(null);
   }, [localError]);
 
-  const verb = agent ? `Start ${agent.label}` : canAttachTerminal ? "Open terminal" : "Create pane";
+  const verb = agent ? `${resume.pick ? "Resume" : "Start"} ${agent.label}` : canAttachTerminal ? "Open terminal" : "Create pane";
   const startLabel = starting
     ? (agent ? `Starting ${agent.label}…` : canAttachTerminal ? "Opening…" : "Creating…")
     : needsChoice
@@ -513,6 +520,10 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
           </View>
         ) : null}
       </SheetSection>
+
+      {agent && !agentBlocked ? (
+        <ResumeSection resume={resume} agentLabel={agent.label} starting={starting} onClose={onClose} navigation={navigation} theme={theme} styles={styles} />
+      ) : null}
 
       {agent && !agentBlocked ? (
         <LaunchConfigSections config={launchConfig} starting={starting} theme={theme} styles={styles} />

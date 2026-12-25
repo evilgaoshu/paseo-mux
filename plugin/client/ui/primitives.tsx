@@ -4,7 +4,7 @@ import type { PluginSvgIcon } from "@getpaseo/plugin";
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind } from "../../shared/rpc.js";
-import { harnessBadgeSpec, statusFilterIconName, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
+import { harnessBadgeSpec, statusFilterIconName, terminalProgramIcon, type HarnessBadgeSpec, type StatusFilterId, type StatusTone } from "../helpers.js";
 import { backendIconSvg } from "../helpers-backend.js";
 import type { OverviewGroupBy, SortDirection, StatusSectionBucket } from "../view.js";
 import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
@@ -344,10 +344,10 @@ export function HostBadge({ host, remote, styles, theme }: { host: string; remot
 const ProviderIcon: typeof PaseoUi.ProviderIcon | undefined = (PaseoUi as Partial<typeof PaseoUi>).ProviderIcon;
 
 function renderHarnessBadgeSpec(spec: HarnessBadgeSpec, styles: Styles, theme: Theme) {
-  const color = spec.color ?? theme.colors.foregroundMuted;
+  const color = spec.color;
   return (
     <View style={styles.harnessBadge} accessibilityLabel={spec.label}>
-      {ProviderIcon && spec.provider ? (
+      {ProviderIcon ? (
         <ProviderIcon provider={spec.provider} size={14} color={theme.colors.foregroundMuted} />
       ) : spec.glyph ? (
         <Text style={[styles.harnessGlyph, { color }]} accessibilityElementsHidden importantForAccessibility="no">{spec.glyph}</Text>
@@ -360,16 +360,26 @@ function renderHarnessBadgeSpec(spec: HarnessBadgeSpec, styles: Styles, theme: T
 
 /**
  * Framed 24pt harness icon shown between the status glyph and the session title: Paseo's official icon for the provider,
- * drawn muted as Paseo's own lists do, or a coloured Lucide icon where the host has no provider icons.
+ * drawn muted as Paseo's own lists do, or a coloured Lucide icon where the host has no provider icons. A terminal row
+ * shows the terminal glyph, or its program's icon when Paseo has one.
  */
 export function HarnessBadge({ agent, styles, theme }: {
-  agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null };
+  agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null; isShell?: boolean; program?: string | null };
   styles: Styles;
   theme: Theme;
 }) {
   const spec = harnessBadgeSpec(agent);
-  if (!spec) return null;
-  return renderHarnessBadgeSpec(spec, styles, theme);
+  if (spec) return renderHarnessBadgeSpec(spec, styles, theme);
+  const program = terminalProgramIcon(agent);
+  return (
+    <View style={styles.harnessBadge} accessibilityElementsHidden importantForAccessibility="no">
+      {ProviderIcon && program ? (
+        <ProviderIcon provider={program} size={14} color={theme.colors.foregroundMuted} />
+      ) : (
+        <Icon name="Terminal" size={14} color={theme.colors.foregroundMuted} />
+      )}
+    </View>
+  );
 }
 
 /** Framed 24pt icon for an `agent` group section header (harness icon, or a terminal glyph for plain `Terminals`). */

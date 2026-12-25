@@ -6,9 +6,9 @@ import { bindingOf, persistenceOf } from "../server/binding.js";
 import { discoverSessions } from "../server/discovery.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { createResolver } from "../server/harness/resolve.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
 import { pickHcTitle } from "../server/herdr-core/parse.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -560,7 +560,7 @@ describe("mux.overview title resolution across herdr-core and tmux (#439)", () =
 });
 
 describe("Import discovery & session import title consistency (#439)", () => {
-  it("skips PS1 terminal titles in discoverSessions and MuxHarnessSession import title row while keeping plain-shell secret guard", async () => {
+  it("skips PS1 terminal titles in discoverSessions and MuxHarnessSession import title row and never lists a plain shell", async () => {
     const store = new FakeTranscript();
     store.set([{ id: "u1", kind: "user", text: "hi" }]);
     const adapter = makeFakeAdapter(store);
@@ -586,10 +586,11 @@ describe("Import discovery & session import title consistency (#439)", () => {
     // Overview (unbound) agrees with the Import session list.
     expect(displayTitle(ps1Agent, null)).toBe("paseo-import1");
 
+    const lazyAdapter: HarnessAdapter = { ...adapter, sessionRefTiming: "lazy" };
     // MuxHarnessSession synthetic import title row also skips PS1 and matches Import list.
     const events: ProviderEvent[] = [];
-    const session = new MuxHarnessSession("s-import", bindingOf(ps1Agent, genericAdapter), {
-      adapter: genericAdapter,
+    const session = new MuxHarnessSession("s-import", bindingOf(ps1Agent, lazyAdapter), {
+      adapter: lazyAdapter,
       listAgents: async () => [ps1Agent],
       request: mockBackendRequest(async (method) => {
         if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t-import", text: "$ " } };
@@ -622,7 +623,7 @@ describe("Import discovery & session import title consistency (#439)", () => {
       "paseo-import1",
     );
 
-    // Plain shell pane with a non-PS1 secret title still never leaks terminal title into Import list.
+    // Plain shell pane with a non-PS1 secret title is no agent, so Import never lists it.
     const plainShell = makeAgent({
       terminal_id: "hc:t-shell",
       pane_id: "hc:t-shell",
@@ -633,13 +634,13 @@ describe("Import discovery & session import title consistency (#439)", () => {
       terminal_title_stripped: "curl -H 'Authorization: Bearer secret'",
       agent_session: null,
     });
-    const [shellListed] = await discoverSessions(
-      genericAdapter,
+    const shellListed = await discoverSessions(
+      adapter,
       [plainShell],
       { type: "sessions", requestId: "r2", limit: 5 },
-      { resolver: createResolver([genericAdapter]) },
+      { resolver: createResolver([adapter]) },
     );
-    expect(shellListed?.title).toBe("Generic · pane hc:t-shell");
+    expect(shellListed).toEqual([]);
   });
 });
 
@@ -738,6 +739,6 @@ describe("StatePoller notifications use bound chat title over PS1 (#439)", () =>
     currentAgent = { ...currentAgent, agent_status: "blocked", state_change_seq: 2 };
     await vi.advanceTimersByTimeAsync(1_100);
     expect(sent).toHaveLength(1);
-    expect(sent[0]?.title).toBe("Deploy staging needs approval");
+    expect(sent[0]?.title).toBe("Deploy staging needs you");
   });
 });

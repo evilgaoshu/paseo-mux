@@ -30,13 +30,12 @@
    3. Live process-bound OSC 7577 resume state (`herdr-core` / `Rex`).
    4. Launch-time foreground `argv` resume flags.
    5. Local Layer-3 PID session-ID reader (`readPidSessionId`: open file descriptor / lock-file inspection for Claude, Codex, `agy`).
-2. **Claude optional lifecycle hooks (`plugin/scripts/install-tmux-hooks.mjs`, `plugin/server/backend/hook-events.ts`, `plugin/server/tmux/hook-shadow.ts`, `plugin/server/harness/claude/hook-approval-detail.ts`)**:
+2. **Claude optional lifecycle hooks (`plugin/scripts/install-tmux-hooks.mjs`, `plugin/server/backend/hook-events.ts`, `plugin/server/harness/claude/hook-approval-detail.ts`)**:
    - Explicitly installed via `node plugin/scripts/install-tmux-hooks.mjs --optional` (the plugin runtime never edits `~/.claude/settings.json`).
    - Registers synchronous `SessionStart` plus version-gated `async: true` hooks (`UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop` on Claude `>= 2.1.75`; `StopFailure` on `>= 2.1.78`; `Interrupt` on `>= 2.1.335`; fails closed to `SessionStart` only if `claude --version` is unavailable or unparsable).
    - Writes one immutable `0600` JSON file atomically per event into `0700` `${XDG_STATE_HOME:-~/.local/state}/paseo-mux/{tmux,hc,rex}-events/`. Only `PermissionRequest` may store `toolInput` (8 KiB cap; `toolInputTruncated: true` on overflow; pruned on resolution).
    - Validated via 4 strict rules (`readValidatedHookEvents`): local pane ID match, bound `sessionId` match, non-empty `ancestors` containing a live foreground PID, and `ts > processStartMs` within 30 min TTL (+60 s clock-skew cap).
-   - Consumed in two places:
-     - **Tmux shadow comparison** (`server/tmux/snapshot.ts` → `server/tmux/hook-shadow.ts`): pure observation-only comparison against screen status, reporting integer-only counters in `mux.diagnostics` (`hookStatusComparison`). Currently hardcodes `entry.detectedKind === "claude"` in `TmuxSnapshotStore.captureSnapshot` and `expectedAgent: "claude"` in `observeHookShadow`.
+   - Consumed for approvals only:
      - **Approval card enrichment** (`server/harness/claude/hook-approval-detail.ts` → `server/harness/tui-approvals.ts`): injected into `createTuiApprovalSupport` via the already agent-neutral `TuiApprovalHookDetailSource` interface. Display-only enrichment for `Bash` when exactly 1 unhandled `PermissionRequest` matches the live screen command; never relaxes cut-off/truncation Allow refusal.
 3. **Pi in-process companion (`plugin/harness-extension/pi.ts`, `plugin/server/harness/pi/input.ts`)**:
    - Full local Unix-socket IPC (`<tmpdir>/pi-input-<pid>/sock`) running inside the Pi TUI process for `inspect`, `submit`, `steer`, `configure`, and `abort`.
@@ -275,11 +274,13 @@ readonly hookLifecycle?: HookLifecycleCapability;
   - `codexAdapter` can inject `createCodexHookApprovalDetailSource()` (inside `server/harness/codex/hook-approval-detail.ts`) into `createTuiApprovalSupport({ label: "Codex", harness: "codex", hookDetailSource })` once live verification confirms Codex's `PermissionRequest` `tool_name` and `tool_input` format.
   - `agyAdapter` intentionally does **not** pass a `hookDetailSource` (no `PermissionRequest` event exists in `agy`).
 - **Unified event normalization in hook script (`plugin/scripts/install-tmux-hooks.mjs`)**:
-  - Keep the on-disk v1 schema in `server/backend/hook-events.ts` unchanged (`UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, `Interrupt`) so `readValidatedHookEvents` and `deriveHookStatus` require zero agent-specific logic:
+  - Keep the on-disk v1 schema in `server/backend/hook-events.ts` unchanged (`UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `StopFailure`, `Interrupt`) so `readValidatedHookEvents` and `listPendingHookPermissions` require zero agent-specific logic:
     - **Codex** maps 1:1 on `UserPromptSubmit`, `PermissionRequest`, `PostToolUse`, `Stop`, `Interrupt` (recording `agent: "codex"`, `sessionId: payload.session_id`, optional `agentId: payload.agent_id`).
     - **Antigravity (`agy`)** (if Phase 1b is adopted) maps:
       - `PreInvocation` → `UserPromptSubmit` **only** when `payload.invocationNum === 0` and not a subagent (`!rootConversationId || rootConversationId === conversationId`). (For `invocationNum > 0`, skip event-file write completely to keep synchronous hook latency minimal.)
       - `Stop` → `Stop` (when `terminationReason === "NO_TOOL_CALL"` or `"TERMINAL_STEP_TYPE"` or `"INJECTED_RESPONSE"`), `Interrupt` (when `"USER_CANCELED"`), or `StopFailure` (when `"ERROR"`, `"MAX_INVOCATIONS"`, `"MAX_FORCED_INVOCATIONS"`, `"MAX_TOKEN_BUDGET_EXCEEDED"`, `"TERMINAL_CUSTOM_HOOK"`).
+
+> **Update (#409):** the tmux shadow comparison and the hook-first status path were removed after sampling, so the shadow-comparison items here and in §6.3 no longer apply.
 
 ### 6.3 Phased Rollout Plan
 
@@ -414,7 +415,6 @@ Executed locally against `codex-cli 0.177.3` (model `gpt-6-luna`, `-c model_reas
 - `plugin/shared/persisted-names.ts`
 - `plugin/server/backend/hook-events.ts`
 - `plugin/server/backend/session-ref.ts`
-- `plugin/server/tmux/hook-shadow.ts`
 - `plugin/server/tmux/snapshot.ts`
 - `plugin/server/harness/types.ts`
 - `plugin/server/harness/tui-approvals.ts`

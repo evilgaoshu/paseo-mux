@@ -3,7 +3,6 @@ import type { PaneProcessInfo, PaneProcessInfoProcess } from "../server/backend/
 import { agyAdapter, isAgyProcess } from "../server/harness/agy/adapter.js";
 import { claudeAdapter, isClaudeProcess } from "../server/harness/claude/adapter.js";
 import { codexAdapter, isCodexProcess } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { isPiProcess, piAdapter } from "../server/harness/pi/adapter.js";
 
 function makePaneInfo(
@@ -27,16 +26,14 @@ describe("harness isOccupant characterization (pre-kit extraction)", () => {
     expect(codexAdapter.isOccupant).toBe(isCodexProcess);
     expect(agyAdapter.isOccupant).toBe(isAgyProcess);
     expect(piAdapter.isOccupant).toBe(isPiProcess);
-    expect(typeof genericAdapter.isOccupant).toBe("function");
   });
 
-  describe("foreground leader resolution across all 5 adapters", () => {
+  describe("foreground leader resolution across all adapters", () => {
     const adapters: Array<[string, { isOccupant: (info: PaneProcessInfo) => boolean }, Partial<PaneProcessInfoProcess> & { name: string }]> = [
       ["claude", claudeAdapter, { name: "claude", argv0: "claude", argv: ["claude"] }],
       ["codex", codexAdapter, { name: "codex", argv0: "codex", argv: ["codex"] }],
       ["agy", agyAdapter, { name: "agy", argv0: "agy", argv: ["agy"] }],
       ["pi", piAdapter, { name: "pi", argv0: "pi", argv: ["pi"] }],
-      ["generic", genericAdapter, { name: "grok", argv0: "grok", argv: ["grok"] }],
     ];
 
     it.each(adapters)("%s rejects null/undefined/0 pgid, empty list, or non-leader pid", (_id, adapter, validProc) => {
@@ -47,7 +44,7 @@ describe("harness isOccupant characterization (pre-kit extraction)", () => {
       expect(adapter.isOccupant(makePaneInfo({ ...validProc, pid: 999 }, { foreground_process_group_id: 100 }))).toBe(false);
     });
 
-    it("preserves .some() (claude/codex/pi) vs .find() (agy/generic) when duplicate leader pids appear", () => {
+    it("preserves .some() (claude/codex/pi) vs .find() (agy) when duplicate leader pids appear", () => {
       const dupes = (match: PaneProcessInfoProcess): PaneProcessInfo => ({
         pane_id: "pane-1",
         foreground_process_group_id: 100,
@@ -57,9 +54,8 @@ describe("harness isOccupant characterization (pre-kit extraction)", () => {
       expect(isClaudeProcess(dupes({ pid: 100, name: "claude", argv0: "claude", argv: ["claude"] }))).toBe(true);
       expect(isCodexProcess(dupes({ pid: 100, name: "codex", argv0: "codex", argv: ["codex"] }))).toBe(true);
       expect(isPiProcess(dupes({ pid: 100, name: "pi", argv0: "pi", argv: ["pi"] }))).toBe(true);
-      // agy and generic use `.find`, so the first pid===pgid entry wins.
+      // agy uses `.find`, so the first pid===pgid entry wins.
       expect(isAgyProcess(dupes({ pid: 100, name: "agy", argv0: "agy", argv: ["agy"] }))).toBe(false);
-      expect(genericAdapter.isOccupant(dupes({ pid: 100, name: "grok", argv0: "grok", argv: ["grok"] }))).toBe(false);
     });
   });
 
@@ -94,15 +90,11 @@ describe("harness isOccupant characterization (pre-kit extraction)", () => {
       expect(isPiProcess(makePaneInfo({ name: "node", argv0: "", argv: ["", "/opt/bin/pi"] }))).toBe(true);
     });
 
-    it("agy and generic split on '/' only, then strip a single leading '-'", () => {
+    it("agy splits on '/' only, then strips a single leading '-'", () => {
       expect(isAgyProcess(makePaneInfo({ name: "other", argv0: "-agy" }))).toBe(true);
       expect(isAgyProcess(makePaneInfo({ name: "other", argv0: "/usr/bin/-agy" }))).toBe(true);
       expect(isAgyProcess(makePaneInfo({ name: "other", argv0: "-/usr/bin/agy" }))).toBe(true);
       expect(isAgyProcess(makePaneInfo({ name: "other", argv0: "C:\\tools\\agy" }))).toBe(false);
-
-      expect(genericAdapter.isOccupant(makePaneInfo({ name: "-zsh" }))).toBe(false);
-      expect(genericAdapter.isOccupant(makePaneInfo({ name: "/bin/-zsh" }))).toBe(false);
-      expect(genericAdapter.isOccupant(makePaneInfo({ name: "C:\\Windows\\zsh" }))).toBe(true);
     });
   });
 
@@ -210,23 +202,6 @@ describe("harness isOccupant characterization (pre-kit extraction)", () => {
       // argv[0] is ignored when argv0 is non-empty.
       expect(isPiProcess(makePaneInfo({ name: "other", argv0: "wrapper", argv: ["pi"] }))).toBe(false);
       expect(isPiProcess(makePaneInfo({ name: "PI", argv0: "PI" }))).toBe(false);
-    });
-
-    it("generic uses denylist on [name, argv0] (shells + login/tmux/screen/zellij) and ignores argv", () => {
-      const denied = [
-        "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "csh", "tcsh", "nu", "pwsh", "xonsh", "elvish",
-        "login", "tmux", "screen", "zellij",
-      ];
-      for (const prog of denied) {
-        expect(genericAdapter.isOccupant(makePaneInfo({ name: prog, argv0: "agent" })), `name=${prog}`).toBe(false);
-        expect(genericAdapter.isOccupant(makePaneInfo({ name: "agent", argv0: `/usr/bin/${prog}` })), `argv0=${prog}`).toBe(false);
-      }
-      // argv[0] is not inspected by generic.
-      expect(genericAdapter.isOccupant(makePaneInfo({ name: "agent", argv0: "agent", argv: ["zsh"] }))).toBe(true);
-      // Arbitrary non-denylisted programs (including Object.prototype property names) are accepted.
-      for (const allowed of ["grok", "aider", "2.1.337", "constructor", "toString", "__proto__"]) {
-        expect(genericAdapter.isOccupant(makePaneInfo({ name: allowed, argv0: null })), allowed).toBe(true);
-      }
     });
   });
 

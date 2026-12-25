@@ -395,25 +395,17 @@ export function codexSessionCreatedAtMs(ref: { readonly kind: string; readonly v
   return match ? Number.parseInt(`${match[1]}${match[2]}`, 16) : null;
 }
 
-/**
- * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
- * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
- * - Thread writer lock files under `<codexHome>/thread-writer-locks/<id>.lock`
- *
- * Inspects both `$CODEX_HOME` (when set) and default `~/.codex` to stay resilient to daemon/pane env
- * mismatches. Uses `/proc/<pid>/fd/*` on Linux (or explicit `procRoot`) and `/usr/sbin/lsof -nP -Fn -p <pid>`
- * on macOS (`darwin`). Throws {@link SessionRefUnreadableError} when open-file inspection is unsupported or unreadable.
- */
-export async function readCodexPidSessionId(
-  pid: number,
-  ctx: CodexPathContext & {
-    procRoot?: string;
-    platform?: NodeJS.Platform;
-    listOpenFiles?: (pid: number) => Promise<string[] | null>;
-  } = {},
-): Promise<string | null> {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+type CodexPidContext = CodexPathContext & {
+  procRoot?: string;
+  platform?: NodeJS.Platform;
+  listOpenFiles?: (pid: number) => Promise<string[] | null>;
+};
 
+/**
+ * Every Codex session a live process has open, by session id: a rollout file or a thread writer lock. A shared Codex
+ * daemon can have several. Throws {@link SessionRefUnreadableError} when its open files can't be read.
+ */
+async function openCodexSessions(pid: number, ctx: CodexPidContext): Promise<Map<string, CodexPidCandidate>> {
   const bases = codexHomeBases(ctx);
   const [rolloutPrefixes, lockPrefixes] = await Promise.all([
     collectRootPrefixes(bases, ["sessions", "archived_sessions"]),
@@ -476,6 +468,29 @@ export async function readCodexPidSessionId(
     }
   }
 
+  return candidates;
+}
+
+/** Ids of every session `pid` has open; see {@link openCodexSessions}. */
+export async function readCodexPidSessionIds(pid: number, ctx: CodexPidContext = {}): Promise<string[]> {
+  return [...(await openCodexSessions(pid, ctx)).keys()];
+}
+
+/**
+ * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
+ * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
+ * - Thread writer lock files under `<codexHome>/thread-writer-locks/<id>.lock`
+ *
+ * Inspects both `$CODEX_HOME` (when set) and default `~/.codex` to stay resilient to daemon/pane env
+ * mismatches. Uses `/proc/<pid>/fd/*` on Linux (or explicit `procRoot`) and `/usr/sbin/lsof -nP -Fn -p <pid>`
+ * on macOS (`darwin`). Throws {@link SessionRefUnreadableError} when open-file inspection is unsupported or unreadable.
+ */
+export async function readCodexPidSessionId(
+  pid: number,
+  ctx: CodexPidContext = {},
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const candidates = await openCodexSessions(pid, ctx);
   if (candidates.size === 0) return null;
   if (candidates.size === 1) return candidates.keys().next().value ?? null;
 

@@ -5,6 +5,8 @@ import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createAgyTuiDecisionSupport } from "./question-support.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
+import { hasAgyQuestionDialogOnScreen } from "./question-parse.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import { agyCatalogCacheKey, agyLaunchArgs, normalizeAgyModelConfig, readAgyCatalog } from "./models.js";
 import { AGY_PERMISSION_MODES } from "./modes.js";
@@ -23,6 +25,7 @@ import {
   sanitizeAgySessionId,
   type AgyPathContext,
 } from "./paths.js";
+import { agyPastSessions } from "./past-sessions.js";
 import {
   createAgyTimelineState,
   foldAgyTimeline,
@@ -226,7 +229,6 @@ export const agyAdapter: AgyAdapter = {
   readPidSessionId: (pid, ctx) => readAgyPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",
   muxIntegration: "antigravity-cli",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: "Antigravity history and replies are hidden in this chat",
@@ -245,6 +247,7 @@ export const agyAdapter: AgyAdapter = {
   getCatalogCacheKey: (options) => agyCatalogCacheKey(options),
   cliVersion: { command: "agy", args: ["--version"], verifiedBaseline: "1.5.25" },
   resumeArgs: agyResumeArgs,
+  pastSessions: agyPastSessions,
   sessionRoots: (ctx) => agySessionRoots(ctx),
   resolveSessionFile: (ref, ctx) =>
     resolveAgyTranscriptPath(ref, { home: ctx.home, env: ctx.env }, { requireExists: true, signal: ctx.signal }),
@@ -294,6 +297,7 @@ export const agyAdapter: AgyAdapter = {
     nativeKind: "agy",
     detectPanelMarker: hasAgyPanelMarker,
   }),
+  classifyBlockedScreen: createBlockedScreenClassifier(hasAgyQuestionDialogOnScreen),
   interruptKeys: ["esc"],
   describeInterruptStillWorking: describeAgyInterruptStillWorking,
   promptWhileWorking: "reject",

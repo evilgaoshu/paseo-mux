@@ -9,11 +9,11 @@ import type {
 } from "../../shared/decision.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
+import type { PastSessionCapable } from "./past-session-types.js";
 import type { ParentSubagentSpawn, SubagentSupport } from "./subagent-types.js";
 
 export type {
-  DiscoveredSubagent,
-  ParentSubagentSpawn,
+  DiscoveredSubagent, ParentSubagentSpawn,
   SubagentDiscoveryContext,
   SubagentSupport,
   SubagentTerminalStatus,
@@ -38,11 +38,8 @@ export type TurnEvidence = "transcript" | "status";
 /** How a harness receives attached image file paths: native TUI bracketed paste (all-in-one or one-by-one) or inline text. */
 export type ImagePasteMode = "bracketed-line" | "bracketed-each" | "text";
 
-/** How a session binds to its agent: a native session ref, or the pane itself. */
-export type BindingMode = "native-ref" | "pane";
-
 /**
- * When the backend populates `agent_session` for a `native-ref` adapter:
+ * When the backend populates `agent_session`:
  * - `"immediate"` (default): `agent_session` is expected at open; a missing ref freezes the chat.
  * - `"lazy"`: `agent_session` may initially be `null` (e.g. a hook that fires on the first prompt turn). The session
  *   stays active using the backend status evidence until the first non-null `agent_session` arrives on the bound terminal,
@@ -132,7 +129,7 @@ export interface PaneObservation {
 export interface TranscriptLocator {
   path: string;
   nativeSessionKey: string;
-  /** Live pane view for pane-bound sessions; adapters must not persist the locator. */
+  /** Live pane view; adapters must not persist the locator. */
   pane?: PaneObservation;
 }
 export interface TranscriptUsage {
@@ -205,8 +202,6 @@ export interface HarnessCommand {
 export type TranscriptUnreadableReason = "oversized" | "unsafe";
 
 export interface TranscriptSnapshot {
-  /** A sampled pane screen: live rows are emitted once per observed turn end, never as mutable upserts. */
-  screen?: { itemId: string; fresh: boolean };
   items: ProviderTimelineItem[];
   timestamps: Readonly<Record<string, string>>;
   /** Full recorded text, by item id, of the user rows whose displayed `text` was cut; used only to match submitted prompts. */
@@ -232,6 +227,8 @@ export interface TranscriptSnapshot {
    * - `null`: transcript explicitly recorded an unrecognized/custom mode or policy combo (clears any seeded/stale mode).
    */
   readonly mode?: string | null;
+  /** How many permission-mode records the transcript holds, so a newer record can be told from the same old one. */
+  readonly modeRecords?: number;
   /** Token usage and active context-window fill derived from the transcript. */
   usage?: TranscriptUsage;
   /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */
@@ -278,13 +275,10 @@ export type {
   ConfigureResult,
   ConfigureTarget,
   ConfigureTransport,
+  ModeSwitchResult,
+  ModeSwitchSupport,
 } from "./config-types.js";
-import type {
-  ConfigureCapabilities,
-  ConfigureContext,
-  ConfigureResult,
-  ConfigureTarget,
-} from "./config-types.js";
+import type { ConfigureCapabilities, ConfigureContext, ConfigureResult, ConfigureTarget, ModeSwitchSupport } from "./config-types.js";
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
 export type ApprovalAllowScope = "once" | "trust" | "none";
@@ -545,11 +539,11 @@ export type InProcessResetConfirmation =
 export type RestoredPromptOutcome = "cleared" | "kept" | "unknown" | "unsupported";
 export interface InputTarget {
   pid: number;
-  /** Null only when the adapter's binding mode is "pane". */
+  /** Null only while a lazy session ref has not been reported yet. */
   ref: AgentSessionRef | null;
   /** The backend's `agent` kind for the bound pane as last validated (null = none detected). */
   agentKind?: string | null;
-  /** Present for pane-bound sessions; process info as last validated. */
+  /** The bound pane; process info as last validated. */
   pane?: { paneId: string; terminalId: string; process: PaneProcessInfo };
   /** Backend-supplied process identity from `pane.process_identity` when available (avoids local `/proc` reads). */
   processIdentity?: PaneProcessIdentityResult;
@@ -602,12 +596,10 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter {
+export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;
-  /** Display-only flag marking an experimental adapter in provider registration (never changes provider ID or runtime behavior). */
-  readonly experimental?: boolean;
   /** Plugin setting key that enables/disables new work for this adapter; absent = always enabled. */
   readonly settingKey?: HarnessSettingKey;
   /** Plugin-directory-relative path to a self-contained SVG; Paseo shows it beside this harness's chats and import rows. */
@@ -619,12 +611,10 @@ export interface HarnessAdapter {
     readonly installUrl?: string;
     readonly updateUrl?: string;
   };
-  /** The backend `agent` values this adapter claims for new work; "any" = the fallback adapter. */
-  readonly nativeKinds: readonly string[] | "any";
+  /** The backend `agent` values this adapter claims. */
+  readonly nativeKinds: readonly string[];
   /** Optional: extra OSC/status app names (e.g. `"claude-code"`, `"antigravity-cli"`) normalized to this adapter's native kind. */
   readonly appHints?: readonly string[];
-  /** Optional: explicit process & app-hint probes contributed by a fallback (`nativeKinds: "any"`) adapter. */
-  readonly processProbes?: readonly AgentProcessProbe[];
   /** Optional: local Layer-3 PID-to-session-ID reader injected into backend drivers via `AgentProbeTable`. */
   readPidSessionId?(pid: number, ctx?: AgentPidSessionContext): Promise<string | null>;
   /** Optional: local Layer-3 PID-to-session-ref reader when a harness supplies a typed ref (`path` or `id`). */
@@ -670,9 +660,7 @@ export interface HarnessAdapter {
   ): Promise<InProcessResetConfirmation>;
   /** Optional: allowlisted CLI version probe surfaced in `mux.diagnostics`. */
   readonly cliVersion?: CliVersionProbeSpec;
-  /** How sessions bind to their agent: a native session ref, or the pane itself. */
-  readonly binding: BindingMode;
-  /** When `agent_session` arrives for a `native-ref` binding; defaults to `"immediate"`. */
+  /** When `agent_session` arrives; defaults to `"immediate"`. */
   readonly sessionRefTiming?: SessionRefTiming;
   /**
    * Optional warning notice emitted once when a `sessionRefTiming: "lazy"` session finishes a turn while its
@@ -729,11 +717,6 @@ export interface HarnessAdapter {
    */
   unwrapRecordedPrompt?(recorded: string, submitted: { pastedImages: number }): string;
   readonly interruptKeys: readonly string[];
-  /**
-   * Optional: keys that stop a turn of a pane whose backend `agent` kind is `kind`, for an adapter that serves several
-   * kinds. Absent = `interruptKeys`. An empty list means Stop is refused for that kind (no key is sent).
-   */
-  interruptKeysFor?(kind: string | null | undefined): readonly string[];
   /**
    * Optional: stop the running turn through the harness's own identity-checked channel. Replaces the interrupt keys
    * for this adapter's agents (a shell binding keeps its keys). One attempt, never retried.

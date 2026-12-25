@@ -359,7 +359,7 @@ describe("rawListSessionLayout / rawListWindows local error propagation (#320)",
     const initialAgents = await listPaneTargets(request, { terminalId: "rex:block:b-1" });
     expect(initialAgents).toHaveLength(1);
 
-    const baseAdapter = makeFakeAdapter(undefined, { id: "claude", binding: "native-ref" });
+    const baseAdapter = makeFakeAdapter(undefined, { id: "claude" });
     const adapter = {
       ...baseAdapter,
       isOccupant: (proc: PaneProcessInfo) => proc.foreground_processes.some((p) => p.name === "claude"),

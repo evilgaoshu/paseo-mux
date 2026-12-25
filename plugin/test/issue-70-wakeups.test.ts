@@ -439,12 +439,11 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     const stream = controlledSubscription();
     const baseAdapter = makeFakeAdapter(undefined, {
       id: "claude",
-      binding: "pane",
       turnEvidence: "status",
-      paneReader: () => "hi",
     });
     const adapter = {
       ...baseAdapter,
+      sessionRefTiming: "lazy" as const,
       isOccupant: (proc: PaneProcessInfo) => proc.foreground_processes.some((p) => p.name === "claude"),
       inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}@start` }),
     };
@@ -582,9 +581,10 @@ describe("Issue #70 Item 1: cross-pane wakeup isolation & live identity validati
     const liveAgents = await listPaneTargets(request, { terminalId: "rex:block:b1" });
     expect(liveAgents[0]!.agent_session?.value).toBe("session-new");
 
-    const baseAdapter = makeFakeAdapter(undefined, { id: "claude", binding: "native-ref" });
+    const baseAdapter = makeFakeAdapter(undefined, { id: "claude" });
     const adapter = {
       ...baseAdapter,
+      sessionRefTiming: "lazy" as const,
       isOccupant: (proc: PaneProcessInfo) => proc.foreground_processes.some((p) => p.name === "claude"),
       inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `${pid}@instance` }),
     };

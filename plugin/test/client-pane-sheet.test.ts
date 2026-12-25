@@ -734,8 +734,8 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
     expect(collectElements(plainDesktopTree, (el) => el.type === Button).map((b) => [b.props?.label, b.props?.kind])).toEqual([
       ["Close pane", "outline"],
     ]);
-    // Modal header icon for plain shell is the framed Terminal icon.
-    expect(collectElements(lastModalProps?.icon, (el) => el.type === "Icon" && el.props?.name === "Terminal")).toHaveLength(1);
+    // A plain row's badge draws the terminal glyph (or its program's icon).
+    expect((lastModalProps?.icon as ElementNode | undefined)?.type).toBe(HarnessBadge);
 
     resetHooks();
     const plainCompactTree = await renderPaneSheet({ item: plainShellItem, remoteHosts: unmatchedHosts, navigation: nav, compact: true });
@@ -766,12 +766,12 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
       ]),
     );
 
-    // 1. Target host has paseo-mux installed, but an older version that doesn't register mux-generic yet -> show update command.
+    // 1. Target host has paseo-mux installed, but an older version that doesn't register mux-codex yet -> show update command.
     const unsupportedProviderItem = flatItem(
       piAgent("hc:homelab/t8", {
-        kind: "opencode",
-        harness: "opencode",
-        provider: "mux-generic",
+        kind: "codex",
+        harness: "Codex",
+        provider: "mux-codex",
         attach: { command: "hc", args: ["attach", "homelab/t8"] },
         attachCommand: "",
         cwd: "/home/yue/repo/quipu",
@@ -780,7 +780,7 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
     const unsupportedTree = await renderPaneSheet({ item: unsupportedProviderItem, remoteHosts: olderTargetHosts, navigation: nav, compact: true });
     const unsupportedCard = collectElements(unsupportedTree, (el) => el.type === "View" && el.props?.accessibilityRole === "alert")[0];
     expect(unsupportedCard).toBeDefined();
-    expect(textContent(unsupportedCard)).toContain("Paseo host homelab-box does not register mux-generic yet");
+    expect(textContent(unsupportedCard)).toContain("Paseo host homelab-box does not register mux-codex yet");
     expect(textContent(unsupportedCard)).toContain(PASEO_MUX_INSTALL_COMMAND);
     expect(collectElements(unsupportedCard, (el) => el.type === Button && el.props?.accessibilityLabel === "Copy setup command")).toHaveLength(1);
     expect(
@@ -920,9 +920,9 @@ describe("PaneSheet cross-host herdr-core banners and degradation hints", () => 
     const cases: Array<{ name: string; item: ReturnType<typeof flatItem>; status: TestRemoteMachineStatus; expected: string }> = [
       {
         name: "ready, provider not registered",
-        item: rexItem("/repo", "mux-generic"),
+        item: rexItem("/repo", "mux-codex"),
         status: readyTarget,
-        expected: "Paseo host homelab-box does not register mux-generic yet. Update paseo-mux on homelab to attach a chat here.",
+        expected: "Paseo host homelab-box does not register mux-codex yet. Update paseo-mux on homelab to attach a chat here.",
       },
       {
         name: "ready, no working folder",
@@ -1620,21 +1620,21 @@ describe("PaneSheet close-identity verification UX", () => {
     expect(disabledCloseAnyway?.props?.disabled).toBe(true);
   });
 
-  it("labels Generic and Rex meta badges as Experimental in PaneSheet while keeping stable adapters and backends unlabelled", async () => {
-    const genericRex = flatItem(
+  it("labels the Rex meta badge as Experimental in PaneSheet while keeping adapters and stable backends unlabelled", async () => {
+    const rexItem = flatItem(
       piAgent("rex:block:exp-1", {
         paneId: "rex:block:exp-1",
         backend: "rex",
-        kind: "opencode",
-        harness: "Generic",
-        provider: "mux-generic",
+        kind: "codex",
+        harness: "Codex",
+        provider: "mux-codex",
         attach: null,
         attachCommand: "rex focus -b exp-1",
       }),
     );
-    const tree = await renderPaneSheet({ item: genericRex, compact: true });
+    const tree = await renderPaneSheet({ item: rexItem, compact: true });
     const badges = collectElements(tree, (el) => el.type === Badge).map((b) => b.props?.label);
-    expect(badges).toContain("Generic (Experimental)");
+    expect(badges).toContain("Codex");
     expect(badges).toContain("Rex (Experimental)");
 
     resetHooks();

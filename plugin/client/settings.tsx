@@ -142,12 +142,6 @@ function MuxSettingsForm({
     },
     [saveImmediate],
   );
-  const togglePreferHookStatus = useCallback(
-    async (preferHookStatus: boolean) => {
-      await saveImmediate({ preferHookStatus });
-    },
-    [saveImmediate],
-  );
   const changeBackendMode = useCallback(
     async (backendMode: BackendMode) => {
       await saveImmediate({ backendMode });
@@ -338,7 +332,7 @@ function MuxSettingsForm({
         <SettingsCard>
           <SettingsSwitch
             label="Native notifications"
-            hint="Notify when a Mux agent needs approval or finishes a turn while you aren't viewing its chat."
+            hint="Notify when a Mux agent needs approval, has a question or finishes a turn while you aren't viewing its chat."
             value={settings.values.notificationsEnabled ?? true}
             disabled={settings.saving}
             onValueChange={(enabled) => void toggleNotifications(enabled)}
@@ -351,17 +345,6 @@ function MuxSettingsForm({
         dangerStyle={danger}
         onSave={saveHookApprovalWait}
       />
-      <SettingsSection title="Experimental">
-        <SettingsCard>
-          <SettingsSwitch
-            label="Hook-first status detection (Experimental)"
-            hint="Prefer validated local lifecycle hook events over terminal screen detection for agent status, falling back to screen detection when events are missing, expired, or invalid. Requires optional hooks installed."
-            value={settings.values.preferHookStatus ?? false}
-            disabled={settings.saving}
-            onValueChange={(enabled) => void togglePreferHookStatus(enabled)}
-          />
-        </SettingsCard>
-      </SettingsSection>
       <SessionHooksSection theme={theme} compact={compact} />
       {settings.values.enablePi ? <PiCompanion theme={theme} compact={compact} /> : null}
       <CopyDiagnostics theme={theme} compact={compact} />

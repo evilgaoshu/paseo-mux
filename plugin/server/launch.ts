@@ -1,6 +1,6 @@
 import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./backend/pane-backend.js";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter } from "./harness/types.js";
+import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, normalize, sep } from "node:path";
@@ -10,7 +10,8 @@ import { isDefinitePreWriteStartError } from "./signal-guard.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import { supportsApprovals } from "./approvals.js";
-import { MUX_BACKEND_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
+import { ResumeError, resolveResumeTarget, type PastSessionDeps, type ResumeTarget } from "./past-sessions.js";
+import { MUX_BACKEND_OPTION, MUX_RESUME_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { launchBackendSchema, type BackendKind } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
@@ -44,6 +45,8 @@ export interface LaunchDeps {
   checkDirectory?: (path: string) => Promise<void>;
   /** Injected for tests; default fs.promises.realpath. Used only when reported and requested paths differ as strings. */
   realpath?: (path: string) => Promise<string>;
+  /** Tests: host paths and process table used to check a session before it is resumed. */
+  resume?: PastSessionDeps & { host?: HarnessHostContext };
   /** Effective `backendMode` setting (default `"auto"`). `defaultLaunchBackend` only applies when `backendMode === "auto"`. */
   backendMode?: BackendMode;
   /** Configured default target backend when `backendMode === "auto"` (default `"auto"`). */
@@ -89,7 +92,7 @@ export interface LaunchResult {
 export class LaunchError extends Error {
   constructor(
     message: string,
-    readonly code: "invalid_cwd" | "cwd_mismatch" | "start_rejected" | "exited" | "not_ready" | "timeout" | "aborted" | "unreachable",
+    readonly code: "invalid_cwd" | "cwd_mismatch" | "start_rejected" | "exited" | "not_ready" | "timeout" | "aborted" | "unreachable" | "resume_refused",
     readonly resources?: { workspaceId: string; tabId: string; paneId: string; terminalId: string; agentName?: string },
   ) {
     super(message);
@@ -103,6 +106,8 @@ type Created = { workspaceId: string; tabId: string; paneId: string; terminalId:
 const START_TIMEOUT_MS = 30_000;
 const DEADLINE_SLACK_MS = 1_000;
 const POLL_MS = 150;
+/** How long a ready agent may report no session, or another one, before a resume is taken as failed (or not checkable). */
+const RESUMED_REF_GRACE_MS = 5_000;
 const BUSY_RETRY_MS = 150;
 const BUSY_WINDOW_MS = 2_000;
 const GHOST_MS = 1_500;
@@ -187,6 +192,10 @@ export async function launchAgent(
   let agentName: string | undefined;
   /** True once an agent.start request has been sent that might have taken effect. */
   let startAttempted = false;
+  /** The saved session to resume, or null for a new one. Reserved until this launch ends. */
+  let resume: ResumeTarget | null = null;
+  /** Nothing is left that could still open the session unseen: the agent is up, was never started, or exited. */
+  let startSettled = true;
 
   const call = <M extends BackendMethod>(method: M, params?: BackendParams[M]): Promise<BackendResults[M]> =>
     deps.request(method, params, { signal });
@@ -201,6 +210,7 @@ export async function launchAgent(
     return agentName && attach ? `${base}; attach with: ${attach}` : base;
   };
   const fail = (code: LaunchError["code"], message: string): LaunchError => {
+    if (code === "start_rejected" || code === "exited") startSettled = true;
     const place = where(code);
     return new LaunchError(place ? `${message} (${place})` : message, code, resources());
   };
@@ -269,6 +279,11 @@ export async function launchAgent(
       throw new LaunchError(`Working directory does not exist, is not a directory, or is not accessible: ${cwd} (${describe(error)})`, "invalid_cwd");
     }
     if (signal.aborted) throw abortedError();
+    const resumeOption = config.providerOptions?.[MUX_RESUME_OPTION];
+    if (resumeOption !== undefined && resumeOption !== null) {
+      resume = await resolveResumeTarget(adapter, resumeOption, cwd, { ...deps.resume, request: deps.request, signal, realpath });
+      launchArgs = [...resume.args, ...launchArgs];
+    }
 
     // 1b. Parse optional launch routing overrides (`muxWorkspaceId` / `muxBackend`) and `defaultLaunchBackend`.
     const rawWorkspaceOpt = config.providerOptions?.[MUX_WORKSPACE_OPTION];
@@ -414,9 +429,20 @@ export async function launchAgent(
     let startOk = false;
     let startedAt = now();
     for (;;) {
+      if (!startAttempted && resume) {
+        // Someone may have opened the session while the pane was being created.
+        try {
+          await resume.verify();
+        } catch (error) {
+          await cleanup();
+          created = undefined;
+          throw signal.aborted ? abortedError() : error;
+        }
+      }
       agentName = name;
       startedAt = now();
       startAttempted = true;
+      startSettled = false;
       try {
         AgentStartedResultSchema.parse(
           await call("agent.start", {
@@ -434,6 +460,7 @@ export async function launchAgent(
         if (error instanceof BackendError && error.code === "agent_pane_busy") {
           if (now() - paneCreatedAt < BUSY_WINDOW_MS) {
             startAttempted = false; // rejected before anything was typed
+            startSettled = true;
             await sleep(BUSY_RETRY_MS);
             if (signal.aborted) {
               await cleanup();
@@ -477,6 +504,20 @@ export async function launchAgent(
       cwd,
       sessionRef: info.agent_session ? { kind: info.agent_session.kind, value: info.agent_session.value } satisfies AgentSessionRef : null,
     });
+
+    let refMissingSince: number | null = null;
+    /**
+     * The result for a ready agent. A resume first waits for the agent to report the requested session: null = keep
+     * polling. An agent that reports none in time is returned as it is; one in another session is an error.
+     */
+    const readyResult = (info: AgentInfo): LaunchResult | null => {
+      const result = resultOf(info);
+      if (!resume || (result.sessionRef && resume.matches(result.sessionRef))) return result;
+      refMissingSince ??= now();
+      if (now() - refMissingSince < RESUMED_REF_GRACE_MS) return null;
+      if (!result.sessionRef) return result;
+      throw fail("not_ready", `${adapter.label} started, but opened a different session than the one you picked`);
+    };
 
     const getAgent = async (key: string): Promise<AgentInfo | null> => {
       let reply: unknown;
@@ -522,6 +563,7 @@ export async function launchAgent(
     for (;;) {
       if (signal.aborted) throw abortedError();
       const tick = now();
+      let ready: LaunchResult | null = null;
       let byName: AgentInfo | null | undefined;
       try {
         byName = await getAgent(name);
@@ -543,9 +585,9 @@ export async function launchAgent(
           if (!allowBlocked || byName.agent !== kind) {
             throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
           }
-          if (await occupantReady()) return resultOf(byName);
+          if (await occupantReady()) ready = readyResult(byName);
         } else if (readyOf(byName) && (await occupantReady())) {
-          return resultOf(byName);
+          ready = readyResult(byName);
         }
 
         if (byName.launch_pending && !byName.agent && !agentEverSet) {
@@ -600,14 +642,18 @@ export async function launchAgent(
               if (!allowBlocked) {
                 throw fail("not_ready", `Agent ${name} is blocked waiting for input before it is ready`);
               }
-              if (await occupantReady()) return resultOf(byPane);
+              if (await occupantReady()) ready = readyResult(byPane);
             } else if (readyOf(byPane) && (await occupantReady())) {
-              return resultOf(byPane);
+              ready = readyResult(byPane);
             }
           }
         }
       }
 
+      if (ready) {
+        startSettled = true;
+        return ready;
+      }
       if (now() >= deadline) {
         throw fail(
           "timeout",
@@ -619,6 +665,10 @@ export async function launchAgent(
   } catch (error) {
     if (error instanceof LaunchError) throw error;
     if (signal.aborted) throw abortedError();
+    if (error instanceof ResumeError) throw new LaunchError(error.message, "resume_refused");
     throw fail(startAttempted ? "not_ready" : "start_rejected", `Unexpected launch failure: ${describe(error)}`);
+  } finally {
+    // After an unclear start the command may still run, so nobody else may start this session yet.
+    resume?.release(!startSettled);
   }
 }

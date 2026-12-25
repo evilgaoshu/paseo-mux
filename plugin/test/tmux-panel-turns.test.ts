@@ -348,3 +348,28 @@ describe("Codex /status over a full viewport (#603)", () => {
     expect(observeAll([composer(...shown), covered, composer("› ask", "  line 1"), status(...shown)]).statuses.at(-1)).toBe("working");
   });
 });
+
+describe("tmux status while capture-pane fails", () => {
+  it("keeps the last status, so an unreadable screen never ends a turn", async () => {
+    for (const name of ["claude/working", "claude/approval-bash"]) {
+      const tracker = new TmuxStateTracker();
+      const before = tracker.observe("tmux:%1", "claude", await read(name)).state;
+      expect(["working", "blocked"], name).toContain(before.status);
+      const after = tracker.observe("tmux:%1", "claude", null).state;
+      expect(after, name).toMatchObject({
+        status: before.status,
+        stateChangeSeq: before.stateChangeSeq,
+        completionSeq: before.completionSeq,
+      });
+    }
+  });
+
+  it("keeps a just-submitted prompt working until the screen can be read again", async () => {
+    const tracker = new TmuxStateTracker();
+    const idle = tracker.observe("tmux:%1", "claude", "\u276f \n? for shortcuts\n").state;
+    expect(idle.status).toBe("idle");
+    tracker.markPromptSubmitted("tmux:%1");
+    const after = tracker.observe("tmux:%1", "claude", null).state;
+    expect(after).toMatchObject({ status: "working", completionSeq: null });
+  });
+});

@@ -479,6 +479,14 @@ describe("remoteBoundIndex and remoteMuxProviders", () => {
       ]),
     ).toEqual({ available: new Set(), listed: true, unavailableReason: "No terminal backend is reachable" });
 
+    // The retired provider always reports itself available so its old chats open; it never makes a host usable.
+    expect(
+      summarizeRemoteMuxProviders([
+        { provider: "mux-generic", available: true },
+        { provider: "mux-claude", available: false, error: "No terminal backend is reachable" },
+      ]),
+    ).toEqual({ available: new Set(), listed: true, unavailableReason: "No terminal backend is reachable" });
+
     // Partly available: usable providers are kept (the host is ready); the reason is informational only.
     const partial = summarizeRemoteMuxProviders([
       { provider: "mux-agy", available: true },
@@ -745,7 +753,7 @@ describe("rowActions with cross-host herdr-core targets", () => {
 
     // Plain shell pane on online mux-capable remote host
     expect(
-      rowActions(makePane({ plain: true, kind: null, harness: null, provider: "mux-generic" }), muxCapableOpts),
+      rowActions(makePane({ plain: true, kind: null, harness: null, provider: null }), muxCapableOpts),
     ).toEqual({
       openAgent: null,
       openTerminal: true,

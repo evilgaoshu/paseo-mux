@@ -8,6 +8,7 @@ import { posixSingleQuote } from "../../backend/shell-quote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
 import { readCodexLatestQuota } from "./quota.js";
 import { codexCatalogCacheKey, codexLaunchArgs, readCodexCatalog } from "./models.js";
 import { CODEX_PERMISSION_MODES } from "./modes.js";
@@ -16,6 +17,7 @@ import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../typ
 import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
 import { createCodexConfigureSupport } from "./configure.js";
+import { createCodexModeSwitchSupport } from "./mode-switch.js";
 import { hasCodexPanelMarker } from "./panel-markers.js";
 import {
   codexSessionCreatedAtMs,
@@ -27,6 +29,7 @@ import {
   resolveCodexSessionFile,
   type CodexPathContext,
 } from "./paths.js";
+import { codexPastSessions } from "./past-sessions.js";
 import { createCodexIncrementalParser } from "./transcript.js";
 import { CODEX_UNRESOLVED_SESSION_TITLE, predictCodexUnresolvableSessionRef } from "./session-prediction.js";
 
@@ -155,7 +158,6 @@ export const codexAdapter: CodexAdapter = {
   readPidSessionId: (pid, ctx) => readCodexPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",
   muxIntegration: "codex",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: CODEX_UNRESOLVED_SESSION_TITLE,
@@ -176,6 +178,7 @@ export const codexAdapter: CodexAdapter = {
   confirmInProcessReset: confirmCodexNewConversation,
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
+  pastSessions: codexPastSessions,
   listCommands: listCodexCommands,
   classifySlashInput: classifyCodexSlashInput,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),
@@ -189,11 +192,13 @@ export const codexAdapter: CodexAdapter = {
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   ...codexPromptSupport,
   ...createCodexConfigureSupport(codexPromptSupport.submitPrompt),
+  ...createCodexModeSwitchSupport(codexPromptSupport.submitPrompt),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
   pastedImageText: codexPastedImageText,
+  classifyBlockedScreen: createBlockedScreenClassifier(),
   ...createTuiApprovalSupport({ label: "Codex", harness: "codex", allowNonOnceOptionTargets: true }),
   isOccupant: isCodexProcess,
   blockedHint: "Codex needs approval in the terminal — run: <attach command>",

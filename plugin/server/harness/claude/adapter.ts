@@ -10,12 +10,16 @@ import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
+import { hasClaudeQuestionDialogOnScreen } from "./ask-user-question-parse.js";
 import { createClaudeTuiDecisionSupport } from "./ask-user-question-support.js";
 import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } from "./context-window.js";
+import { createClaudeConfigureSupport } from "./configure.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
+import { createClaudeModeSwitchSupport } from "./mode-switch.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
   HarnessAdapter,
@@ -39,6 +43,7 @@ import {
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
+import { claudePastSessions } from "./past-sessions.js";
 import {
   buildClaudePlanToolItem,
   readConfinedClaudePlanFile,
@@ -149,6 +154,7 @@ export function parseClaudeSnapshot(
     ...(observation.model ? { model: observation.model } : {}),
     ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
     ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+    ...(parsed.modeRecords !== undefined ? { modeRecords: parsed.modeRecords } : {}),
     ...(observation.usage ? { usage: observation.usage } : {}),
   };
 }
@@ -261,6 +267,7 @@ export function createClaudeIncrementalParser(
         ...(observation.model ? { model: observation.model } : {}),
         ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
         ...(state.transcript.mode !== undefined ? { mode: state.transcript.mode } : {}),
+        ...(state.transcript.modeRecords !== undefined ? { modeRecords: state.transcript.modeRecords } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
@@ -421,6 +428,14 @@ type ClaudeAdapter = HarnessAdapter & {
   listCommands(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly ClaudeCommand[]>;
 };
 
+const claudePromptSupport = createTuiPromptSupport({
+  harness: "claude",
+  label: "Claude Code",
+  nativeKind: "claude",
+  detectPanelMarker: hasClaudePanelMarker,
+  drawnCursor: true,
+});
+
 export const claudeAdapter: ClaudeAdapter = {
   id: "claude",
   label: "Claude Code",
@@ -433,7 +448,6 @@ export const claudeAdapter: ClaudeAdapter = {
   readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
   pidSessionStrategy: "pgrp-first",
   muxIntegration: "claude",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: "Claude Code history and replies are hidden in this chat",
@@ -446,11 +460,13 @@ export const claudeAdapter: ClaudeAdapter = {
     args: (config: ProviderSessionConfig): string[] => claudeLaunchArgs(config),
   },
   permissionModes: CLAUDE_PERMISSION_MODES,
+  ...createClaudeModeSwitchSupport({ isOccupant: isClaudeProcess, detectPanelMarker: hasClaudePanelMarker }),
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   getCatalogCacheKey: (options) => claudeCatalogCacheKey(options),
   inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"], verifiedBaseline: "2.1.332" },
   resumeArgs,
+  pastSessions: claudePastSessions,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),
   foldTranscriptLines: foldClaudeTranscriptLines,
@@ -519,13 +535,9 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   openTranscript: (locator) => openClaudeTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({
-    harness: "claude",
-    label: "Claude Code",
-    nativeKind: "claude",
-    detectPanelMarker: hasClaudePanelMarker,
-    drawnCursor: true,
-  }),
+  ...claudePromptSupport,
+  ...createClaudeConfigureSupport(claudePromptSupport.submitPrompt),
+  classifyBlockedScreen: createBlockedScreenClassifier(hasClaudeQuestionDialogOnScreen),
   parseBackgroundShellCount: parseClaudeBackgroundShellCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],

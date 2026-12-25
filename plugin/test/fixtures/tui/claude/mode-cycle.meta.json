@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "mode-cycle",
+  "description": "Idle Shift+Tab permission-mode cycle under --permission-mode default: accept edits -> plan mode -> auto mode -> manual mode (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, zero tokens)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-25T07:04:31.028Z",
+  "platform": "linux",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "6eb7530c57dd589759b250f2a1a690db02f2286776b253c3f91f544cdf3db68e",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/mode-cycle.00-initial.screen.txt",
+      "screenSha256": "d8bbd80b49b79a2d13d17eaf7d0f5d30cf6ee816d3831ce1c10179f4662ba6a4",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-shift-tab-1",
+      "keys": [
+        "shift+tab"
+      ],
+      "tmuxKeys": [
+        "BTab"
+      ],
+      "screenFile": "claude/mode-cycle.01-after-shift-tab-1.screen.txt",
+      "screenSha256": "0fdccab32066ebf80cfb5551fd563ee8de760f3da8d8aeeae797f3fb2a43eac5",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-shift-tab-2",
+      "keys": [
+        "shift+tab"
+      ],
+      "tmuxKeys": [
+        "BTab"
+      ],
+      "screenFile": "claude/mode-cycle.02-after-shift-tab-2.screen.txt",
+      "screenSha256": "1f8b9e5e987239bce0e809c228eb5c13aa0fa5e364a38d91cfda43107c72f4eb",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-shift-tab-3",
+      "keys": [
+        "shift+tab"
+      ],
+      "tmuxKeys": [
+        "BTab"
+      ],
+      "screenFile": "claude/mode-cycle.03-after-shift-tab-3.screen.txt",
+      "screenSha256": "3c5795cfe3bfacdae2183a776999e1b7dd540fb272a426bd9195e95b7ef2e412",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 4,
+      "label": "after-shift-tab-4",
+      "keys": [
+        "shift+tab"
+      ],
+      "tmuxKeys": [
+        "BTab"
+      ],
+      "screenFile": "claude/mode-cycle.04-after-shift-tab-4.screen.txt",
+      "screenSha256": "0cc2b94491a264f5158ecdd09a03445c32eb31d54b7156581499b42fb89aea83",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

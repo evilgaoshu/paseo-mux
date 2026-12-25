@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "model-switch-confirm",
+  "description": "`Switch model?` confirmation after `s` on Fable while the conversation is cached (isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model, Down, s, hello, /model, Up, Up, s",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-25T06:57:52.000Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "cf34e7708a48916228f243d947fa084e54347d8c9d0e0178c1ccae95e406326d"
+}

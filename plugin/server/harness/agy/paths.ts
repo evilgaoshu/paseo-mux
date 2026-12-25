@@ -407,30 +407,18 @@ export function clearAgyLsofCache(): void {
   sharedAgyLsofCache.clear();
 }
 
-/**
- * Resolve an active Antigravity CLI conversation ID directly from a live process's open
- * lock file descriptors (`<agyDataDir>/presence/<id>.lock`):
- * - Linux (or explicit `procRoot`): reads `/proc/<pid>/fd/*` symlinks
- * - macOS (`darwin`): queries `/usr/sbin/lsof -nP -Fn -p <pid>`
- *
- * Zero-hook, PID-exact fallback: works on turn 1 even for plain-text turns with zero tool
- * invocations (where `PreInvocation` hooks never fire). Throws {@link SessionRefUnreadableError} when
- * open-file inspection is unsupported or unreadable.
- */
-export async function readAgyPidSessionId(
-  pid: number,
-  ctx: AgyPathContext & {
-    procRoot?: string;
-    platform?: NodeJS.Platform;
-    listOpenFiles?: (pid: number) => Promise<string[] | null>;
-    /** Bypass the macOS `lsof` cache and force a fresh lookup. */
-    fresh?: boolean;
-    /** Injectable macOS `lsof` cache instance (for deterministic tests). */
-    lsofCache?: AgyLsofCache;
-  } = {},
-): Promise<string | null> {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+type AgyPidContext = AgyPathContext & {
+  procRoot?: string;
+  platform?: NodeJS.Platform;
+  listOpenFiles?: (pid: number) => Promise<string[] | null>;
+  /** Bypass the macOS `lsof` cache and force a fresh lookup. */
+  fresh?: boolean;
+  /** Injectable macOS `lsof` cache instance (for deterministic tests). */
+  lsofCache?: AgyLsofCache;
+};
 
+/** Every conversation whose presence lock `pid` holds, as id -> lock path. Throws when its open files can't be read. */
+async function heldAgyPresenceLocks(pid: number, ctx: AgyPidContext): Promise<Map<string, string>> {
   const presenceDir = join(resolve(agyDataDir(ctx)), "presence");
   const realPresenceDir = await realpath(presenceDir).catch(() => null);
   const prefixes = [presenceDir.endsWith(sep) ? presenceDir : presenceDir + sep];
@@ -463,6 +451,30 @@ export async function readAgyPidSessionId(
     found.set(id, normTarget);
   }
 
+  return found;
+}
+
+/** Ids of every conversation `pid` has open, by its presence locks. Throws {@link SessionRefUnreadableError} when unreadable. */
+export async function readAgyPidSessionIds(pid: number, ctx: AgyPidContext = {}): Promise<string[]> {
+  return [...(await heldAgyPresenceLocks(pid, ctx)).keys()];
+}
+
+/**
+ * Resolve an active Antigravity CLI conversation ID directly from a live process's open
+ * lock file descriptors (`<agyDataDir>/presence/<id>.lock`):
+ * - Linux (or explicit `procRoot`): reads `/proc/<pid>/fd/*` symlinks
+ * - macOS (`darwin`): queries `/usr/sbin/lsof -nP -Fn -p <pid>`
+ *
+ * Zero-hook, PID-exact fallback: works on turn 1 even for plain-text turns with zero tool
+ * invocations (where `PreInvocation` hooks never fire). Throws {@link SessionRefUnreadableError} when
+ * open-file inspection is unsupported or unreadable.
+ */
+export async function readAgyPidSessionId(
+  pid: number,
+  ctx: AgyPidContext = {},
+): Promise<string | null> {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const found = await heldAgyPresenceLocks(pid, ctx);
   if (found.size === 0) return null;
   if (found.size === 1) return found.keys().next().value ?? null;
 

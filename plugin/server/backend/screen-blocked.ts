@@ -11,7 +11,8 @@ const CLAUDE_PICKER_RULE_RE = /^\s*(?:[│┃║]\s*)?[─━═▔]{4,}\s*$/;
 const CLAUDE_MODEL_HEADER_RE = /^select\s+model$/i;
 const CLAUDE_MODEL_EFFORT_ROW_RE = /\beffort\b.*←\/→\s+to\s+adjust/i;
 const CLAUDE_APPROVAL_ONLY_HINT_RE = /\b(?:tab\s+to\s+amend|enter\s+to\s+confirm)\b/i;
-const CODEX_MODEL_HEADER_RE = /^select\s+model(?:\s+and\s+effort)?$/i;
+/** `/permissions` shares the footer of `/model`; both are panels the user opened, not requests from the agent. */
+const CODEX_MODEL_HEADER_RE = /^(?:select\s+model(?:\s+and\s+effort)?|update\s+model\s+permissions)$/i;
 const CODEX_EFFORT_HEADER_RE = /^(?:select\s+reasoning\s+level\s+for\s+\S.*|advanced\s+reasoning)$/i;
 const CODEX_MODEL_FOOTER_RE = /^enter\s+select\s*·\s*esc\s+back$/i;
 const CODEX_EFFORT_FOOTER_RE = /^enter\s+default\s*·\s*s\s+session\s*·\s*esc\s+back$/i;

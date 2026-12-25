@@ -490,22 +490,6 @@ const HARNESS_CONTRACT_SPECS: Readonly<Record<string, HarnessContractSpec>> = {
       maxCommandFiles: 128,
     },
   },
-
-  generic: {
-    occupant: {
-      validLeaders: [
-        { name: "grok", argv0: "grok", argv: ["grok"] },
-        { name: "2.1.314", argv0: "claude", argv: ["claude"] },
-        { name: "constructor", argv0: null },
-      ],
-      invalidLeaders: [
-        { name: "zsh", argv0: "-zsh", argv: ["-zsh"] },
-        { name: "3.1.0", argv0: "/bin/bash" },
-        { name: "tmux", argv0: "tmux" },
-        { name: "login", argv0: "login" },
-      ],
-    },
-  },
 };
 
 describe("harness contract suite guards", () => {
@@ -533,22 +517,23 @@ describe("harness contract suite guards", () => {
     };
 
     expect(() => runHarnessContractTests(fake, { occupant: baseOccupant })).toThrow(/pathSafety/);
+    const pathSafety = {} as NonNullable<HarnessContractSpec["pathSafety"]>;
     expect(() =>
       runHarnessContractTests(
-        { ...fake, binding: "pane", turnEvidence: "status" },
-        { occupant: baseOccupant },
+        { ...fake, turnEvidence: "status" },
+        { occupant: baseOccupant, pathSafety },
       ),
     ).toThrow(/resumeArgs/);
     expect(() =>
       runHarnessContractTests(
-        { ...fake, binding: "pane", resumeArgs: undefined, listCommands: undefined },
-        { occupant: baseOccupant },
+        { ...fake, resumeArgs: undefined, listCommands: undefined },
+        { occupant: baseOccupant, pathSafety },
       ),
     ).toThrow(/incrementalTranscript/);
     expect(() =>
       runHarnessContractTests(
-        { ...fake, binding: "pane", turnEvidence: "status", resumeArgs: undefined },
-        { occupant: baseOccupant },
+        { ...fake, turnEvidence: "status", resumeArgs: undefined },
+        { occupant: baseOccupant, pathSafety },
       ),
     ).toThrow(/commandScanning/);
   });

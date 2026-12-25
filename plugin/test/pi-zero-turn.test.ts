@@ -1643,7 +1643,6 @@ describe("7. agent.provider_history.diverged root-cause guards", () => {
       ...makeFakeAdapter(new FakeTranscript()),
       id: "strict-native",
       nativeKinds: ["strict-native"],
-      binding: "native-ref",
       sessionRefTiming: "immediate",
     };
     const resolver = createResolver([nonLazyAdapter, piAdapter]);

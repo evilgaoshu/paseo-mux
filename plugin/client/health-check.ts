@@ -1,13 +1,10 @@
-import { isExperimentalBackend, isExperimentalHarness } from "../shared/experimental.js";
-import {
-  HOOK_STATUS_FALLBACK_REASONS,
-  type BackendHealthReason,
-  type BackendKind,
-  type CompanionStatus,
-  type Diagnostics,
-  type HookStatusComparison,
-  type HookStatusResolution,
-  type SessionHookStatus,
+import { isExperimentalBackend } from "../shared/experimental.js";
+import type {
+  BackendHealthReason,
+  BackendKind,
+  CompanionStatus,
+  Diagnostics,
+  SessionHookStatus,
 } from "../shared/rpc.js";
 import {
   backendModeLabel,
@@ -88,7 +85,6 @@ export interface HealthCheckSessionHookItem {
 export interface HealthCheckAgentRow {
   readonly id: string;
   readonly label: string;
-  readonly experimental: boolean;
   readonly enabled: boolean;
   readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "danger" | "muted">;
@@ -99,7 +95,7 @@ export interface HealthCheckAgentRow {
 }
 
 export interface HealthCheckConfigurationItem {
-  readonly id: "paseo-usage-polling" | "hook-status-comparison" | "hook-status-resolution";
+  readonly id: "paseo-usage-polling";
   readonly label: string;
   readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "muted">;
@@ -363,18 +359,6 @@ function collectAgentIds(diagnostics: Diagnostics): string[] {
     if (!NON_AGENT_DEPENDENCIES.has(warning.dependency)) ids.add(warning.dependency);
   }
 
-  if (ids.has("generic")) {
-    const hasCliVersion = Boolean(
-      diagnostics.cliVersions?.agents && Object.hasOwn(diagnostics.cliVersions.agents, "generic"),
-    );
-    const hasCompanion = Boolean(diagnostics.companions && Object.hasOwn(diagnostics.companions, "generic"));
-    const hasSessionHook = Boolean(diagnostics.sessionHooks && Object.hasOwn(diagnostics.sessionHooks, "generic"));
-    const hasCompatWarning = warningsForDependency(diagnostics, "generic").length > 0;
-    if (!hasCliVersion && !hasCompanion && !hasSessionHook && !hasCompatWarning) {
-      ids.delete("generic");
-    }
-  }
-
   const knownRank = (id: string): number => {
     const idx = KNOWN_AGENT_ORDER.indexOf(id as (typeof KNOWN_AGENT_ORDER)[number]);
     return idx === -1 ? KNOWN_AGENT_ORDER.length : idx;
@@ -385,8 +369,7 @@ function collectAgentIds(diagnostics: Diagnostics): string[] {
 function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
   const agentsVersions = diagnostics.cliVersions?.agents;
   return collectAgentIds(diagnostics).map((id): HealthCheckAgentRow => {
-    const label = id === "generic" ? "Generic" : (KNOWN_AGENT_LABELS[id] ?? id);
-    const experimental = isExperimentalHarness(id);
+    const label = KNOWN_AGENT_LABELS[id] ?? id;
     const enabled =
       diagnostics.enabledHarnesses && Object.hasOwn(diagnostics.enabledHarnesses, id)
         ? Boolean(diagnostics.enabledHarnesses[id])
@@ -398,7 +381,6 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
       return {
         id,
         label,
-        experimental,
         enabled: false,
         statusLabel: "Disabled",
         tone: "muted",
@@ -448,7 +430,6 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
     return {
       id,
       label,
-      experimental,
       enabled: true,
       statusLabel,
       tone,
@@ -458,132 +439,6 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
       sessionHook,
     };
   });
-}
-
-function safeNonNegInt(value: unknown): number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
-}
-
-function buildHookStatusComparisonItem(raw: HookStatusComparison): HealthCheckConfigurationItem {
-  const agreements = safeNonNegInt(raw.agreements);
-  const noData = safeNonNegInt(raw.noData);
-  const transientSkew = safeNonNegInt(raw.transientSkew);
-  const postApprovalRunning = safeNonNegInt(raw.knownDivergences?.postApprovalRunning);
-  const categories = [
-    ["hookBlockedScreenIdle", safeNonNegInt(raw.disagreements?.hookBlockedScreenIdle)],
-    ["hookWorkingScreenIdle", safeNonNegInt(raw.disagreements?.hookWorkingScreenIdle)],
-    ["hookWorkingScreenBlocked", safeNonNegInt(raw.disagreements?.hookWorkingScreenBlocked)],
-    ["hookIdleScreenWorking", safeNonNegInt(raw.disagreements?.hookIdleScreenWorking)],
-    ["hookIdleScreenBlocked", safeNonNegInt(raw.disagreements?.hookIdleScreenBlocked)],
-    ["other", safeNonNegInt(raw.disagreements?.other)],
-  ] as const;
-  const categorySum = categories.reduce((sum, [, count]) => sum + count, 0);
-  const totalDisagreements = Math.max(safeNonNegInt(raw.disagreements?.total), categorySum);
-  const comparedSamples = agreements + totalDisagreements;
-  const agreementRateBps =
-    comparedSamples > 0
-      ? Number((BigInt(agreements) * 10_000n) / BigInt(comparedSamples))
-      : undefined;
-
-  let statusLabel: string;
-  let tone: HealthCheckConfigurationItem["tone"];
-  if (comparedSamples === 0 || agreementRateBps === undefined) {
-    statusLabel = "No compared samples";
-    tone = "muted";
-  } else {
-    const tenths = Math.floor(agreementRateBps / 10);
-    const whole = Math.floor(tenths / 10);
-    const tenth = tenths % 10;
-    statusLabel = tenth === 0 ? `${whole}% match` : `${whole}.${tenth}% match`;
-    tone = agreementRateBps >= 9500 ? "success" : "warning";
-  }
-
-  const nonZeroDisagreements = categories
-    .filter(([, count]) => count > 0)
-    .map(([key, count]) => `${key}=${count}`);
-  const detailParts = [
-    comparedSamples > 0
-      ? `${comparedSamples} compared (${agreements} agreed, ${totalDisagreements} disagreed)`
-      : "0 compared",
-    `noData ${noData}`,
-    `transientSkew ${transientSkew}`,
-    `postApprovalRunning ${postApprovalRunning}`,
-  ];
-  if (nonZeroDisagreements.length > 0) {
-    detailParts.push(`disagreements: ${nonZeroDisagreements.join(", ")}`);
-  }
-
-  return {
-    id: "hook-status-comparison",
-    label: "Hook status comparison",
-    statusLabel,
-    tone,
-    detail: detailParts.join(" · "),
-    action: null,
-  };
-}
-
-const HOOK_STATUS_RESOLUTION_BACKENDS = ["tmux", "herdrCore", "rex"] as const;
-
-function buildHookStatusResolutionItem(raw: HookStatusResolution): HealthCheckConfigurationItem {
-  const hookHit = safeNonNegInt(raw.hookHit);
-  const reasons = HOOK_STATUS_FALLBACK_REASONS.map(
-    (reason) => [reason, safeNonNegInt(raw.fallbackReasons?.[reason])] as const,
-  );
-  const fallback = reasons.reduce((sum, [, count]) => sum + count, 0);
-  const total = hookHit + fallback;
-  const hitRateBps = total > 0 ? Number((BigInt(hookHit) * 10_000n) / BigInt(total)) : undefined;
-
-  let statusLabel: string;
-  let tone: HealthCheckConfigurationItem["tone"];
-  if (total === 0 || hitRateBps === undefined) {
-    statusLabel = "No samples";
-    tone = "muted";
-  } else {
-    const tenths = Math.floor(hitRateBps / 10);
-    const whole = Math.floor(tenths / 10);
-    const tenth = tenths % 10;
-    const pctText = tenth === 0 ? `${whole}%` : `${whole}.${tenth}%`;
-    statusLabel = `${pctText} hit (${hookHit}/${total})`;
-    tone = hitRateBps >= 9500 ? "success" : "warning";
-  }
-
-  const hitWord = hookHit === 1 ? "hit" : "hits";
-  const fallbackWord = fallback === 1 ? "fallback" : "fallbacks";
-  const detailParts = [`${hookHit} ${hitWord}, ${fallback} ${fallbackWord}`];
-
-  const nonZeroReasons = reasons
-    .filter(([, count]) => count > 0)
-    .map(([reason, count]) => `${reason}=${count}`);
-  if (nonZeroReasons.length > 0) {
-    detailParts.push(`fallbacks: ${nonZeroReasons.join(", ")}`);
-  }
-
-  if (raw.byBackend && typeof raw.byBackend === "object") {
-    const backendParts: string[] = [];
-    for (const backend of HOOK_STATUS_RESOLUTION_BACKENDS) {
-      const counts = raw.byBackend[backend];
-      if (!counts || typeof counts !== "object") continue;
-      const bh = safeNonNegInt(counts.hookHit);
-      const bf = safeNonNegInt(counts.fallback);
-      const bt = bh + bf;
-      if (bt > 0) {
-        backendParts.push(`${backend}=${bh}/${bt}`);
-      }
-    }
-    if (backendParts.length > 0) {
-      detailParts.push(`backends: ${backendParts.join(", ")}`);
-    }
-  }
-
-  return {
-    id: "hook-status-resolution",
-    label: "Hook-first status",
-    statusLabel,
-    tone,
-    detail: detailParts.join(" · "),
-    action: null,
-  };
 }
 
 /**
@@ -667,12 +522,6 @@ export function buildHealthCheckReport(diagnostics: Diagnostics): HealthCheckRep
             action: "disable",
           },
   ];
-  if (diagnostics.hookStatusComparison) {
-    configuration.push(buildHookStatusComparisonItem(diagnostics.hookStatusComparison));
-  }
-  if (diagnostics.hookStatusResolution) {
-    configuration.push(buildHookStatusResolutionItem(diagnostics.hookStatusResolution));
-  }
 
   return { environment, backends, agents, configuration };
 }

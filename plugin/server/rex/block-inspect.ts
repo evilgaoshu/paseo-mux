@@ -1,12 +1,5 @@
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import {
-  observeHookStatusDecision,
-  readLocalPaneHookStatusDetailed,
-  resolveHookFirstStatusWithOutcome,
-  UNKNOWN_HOOK_STATUS,
-  type HookEventDirListing,
-  type HookStatusReadResult,
-} from "../backend/hook-status.js";
+import { blockedOnOfReport, titleMsgOfReport } from "../backend/osc-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import {
   classifyAuthScreen,
@@ -17,11 +10,11 @@ import {
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
+import { isTerminalProgramForeground } from "../terminal-programs.js";
 import { blockCallJsonResult, blockCallPwdResult, blockCallTitleResult, enrichLocalProcess } from "./block-call.js";
 import { resolveBlockSessionRef } from "./block-session-ref.js";
 import { captureRexViaFormat } from "./capture.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
-import { rexEventsStateDir } from "./hooks.js";
 import { toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   asRecord,
@@ -53,7 +46,8 @@ export interface RexBlockInspectDeps {
 /**
  * Detect the coding agent kind occupying a Rex block.
  * A plain interactive shell always yields `null` regardless of stale or forged OSC 7501 `status.app`;
- * shell wrappers (`sh -c ...`, wrapper scripts) still fall through to `probes.mapAppHint(statusApp)`.
+ * shell wrappers (`sh -c ...`, wrapper scripts) still fall through to `probes.mapAppHint(statusApp)`, except when the
+ * leader is a known program without a chat adapter, whose pane must stay a terminal whatever the hint says.
  */
 export function detectRexAgentKind(
   proc: PaneProcessInfo,
@@ -61,42 +55,13 @@ export function detectRexAgentKind(
   probes: AgentProbeTable,
 ): string | null {
   if (isPlainShellForeground(proc)) return null;
-  return probes.detectFromProcess(proc) ?? probes.mapAppHint(statusApp);
-}
-
-/** Read validated local lifecycle hook status (with fallback reason) for a non-stale local Rex block when `preferHookStatus` is enabled. */
-export async function resolveRexLocalHookStatus(
-  config: RexCoreConfig,
-  state: Pick<RexBlockInspectState, "block" | "agentKind" | "agentSession" | "proc" | "stale">,
-  dirListing?: HookEventDirListing,
-): Promise<HookStatusReadResult | undefined> {
-  if (!config.preferHookStatus()) return undefined;
-  if (state.agentKind === null || state.stale) return undefined;
-  if (state.proc.foreground_unknown) {
-    return { hook: UNKNOWN_HOOK_STATUS, fallbackReason: "foregroundUnknown" };
-  }
-  const paneId = toRexPaneId(state.block.id);
-  const expectedSessionId = state.agentSession?.kind === "id" ? state.agentSession.value : null;
-  return readLocalPaneHookStatusDetailed({
-    paneId,
-    expectedAgent: state.agentKind,
-    expectedSessionId,
-    proc: state.proc,
-    eventsDir: rexEventsStateDir(config.hookOpts),
-    home: config.hookOpts.home,
-    env: config.hookOpts.env,
-    dirListing,
-    readProcessStartTimeMs: config.readProcessStartTimeMs,
-    now: config.now,
-    timeoutMs: config.hookStatusTimeoutMs,
-  });
+  return probes.detectFromProcess(proc) ?? (isTerminalProgramForeground(proc) ? null : probes.mapAppHint(statusApp));
 }
 
 export function buildInspectedBlock(
   deps: Pick<RexBlockInspectDeps, "config" | "blocks">,
   state: RexBlockInspectState,
   startWriteEpoch?: number,
-  hookResult?: HookStatusReadResult,
 ): InspectedRexBlock {
   const { config, blocks } = deps;
   const { block, pwd, titleRaw, progStatus, proc, agentKind, agentSession } = state;
@@ -109,32 +74,7 @@ export function buildInspectedBlock(
     state.authScreen === "in_progress" && rawClassified.status === "blocked"
       ? { status: "working" as const, rule: "osc_auth_in_progress" }
       : rawClassified;
-  const fallbackStatus: AgentStatus = classified.status;
-  let status: AgentStatus = fallbackStatus;
-  let hookOverrode = false;
-  if (agentKind !== null && config.preferHookStatus()) {
-    const hookDecisionCtx = {
-      paneId,
-      backend: "rex" as const,
-      agent: agentKind,
-      fallbackSource: "osc" as const,
-    };
-    if (state.stale) {
-      config.hookResolution.recordFallback("stalePane");
-      observeHookStatusDecision(
-        hookDecisionCtx,
-        { status: fallbackStatus, source: "fallback", fallbackReason: "stalePane" },
-        fallbackStatus,
-      );
-    } else if (hookResult) {
-      const outcome = resolveHookFirstStatusWithOutcome(fallbackStatus, hookResult);
-      config.hookResolution.recordOutcome(outcome);
-      observeHookStatusDecision(hookDecisionCtx, outcome, fallbackStatus, hookResult.hook);
-      status = outcome.status;
-      hookOverrode = outcome.source === "hook" && status !== fallbackStatus;
-    }
-  }
-  const statusRule = hookOverrode ? "hook_first" : classified.rule;
+  const status: AgentStatus = classified.status;
 
   const persistedName = rexBlockLabelName(block.label, block.id);
   let customName: string | null;
@@ -151,7 +91,8 @@ export function buildInspectedBlock(
   } else {
     customName = persistedName;
   }
-  const rawTitle = progStatus?.title?.trim() || progStatus?.msg?.trim() || titleRaw || block.label || null;
+  const rawTitle = progStatus?.title?.trim() || titleMsgOfReport(progStatus) || titleRaw || block.label || null;
+  const blockedOn = blockedOnOfReport(progStatus);
   const cwd = pwd ?? proc.foreground_processes[0]?.cwd ?? null;
   const fgCwd = proc.foreground_processes[0]?.cwd ?? cwd;
   const revision = blocks.revisionByBlock.get(paneId) ?? 1;
@@ -196,7 +137,7 @@ export function buildInspectedBlock(
 
   const seqState = blocks.blockStates.observe(paneId, status, startWriteEpoch, {
     stale: Boolean(state.stale),
-    rule: statusRule,
+    rule: classified.rule,
   });
   const seqs = { state_change_seq: seqState.stateChangeSeq, completion_seq: seqState.completionSeq };
 
@@ -215,6 +156,7 @@ export function buildInspectedBlock(
         ...(status === "blocked" && isAuthBlockedReport(progStatus) && state.authScreen !== "prompt"
           ? { blocked_unconfirmed: true }
           : {}),
+        ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
       }
@@ -346,6 +288,5 @@ export async function inspectRexBlock(
     stale,
     consecutiveFailures: failures,
   };
-  const hookResult = await resolveRexLocalHookStatus(config, nextState, inspectOptions.hookDirListing);
-  return buildInspectedBlock(deps, nextState, startWriteEpoch, hookResult);
+  return buildInspectedBlock(deps, nextState, startWriteEpoch);
 }

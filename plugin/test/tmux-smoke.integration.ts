@@ -29,6 +29,7 @@ import { createTmuxClient, parseTmuxPaneId, parseTmuxWorkspaceId } from "../serv
 import { createTmuxProcessInspector } from "../server/tmux/process.js";
 import { readTtyInputMode } from "../server/tmux/launch-settle.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 import {
   launchTmuxReplayPane,
   loadRecordedTuiSequence,
@@ -883,6 +884,15 @@ describe("TmuxClient real tmux integration smoke", () => {
       client.dispose();
     }
   }, 20_000);
+
+  it("delivers one guarded shift+tab as a back-tab, and none for a stale screen or another PID (#589)", async () => {
+    const client = createTmuxClient({ hookStore: { stateDir: join(smokeRoot, "hooks-shift-tab"), home: smokeRoot, env: {} }, observerPollMs: 100 });
+    try {
+      await expectGuardedShiftTab(client, workDir);
+    } finally {
+      client.dispose();
+    }
+  }, 30_000);
 
   it("refuses restartAgent on direct-launch and sh -c wrapper tmux panes while keeping the process and pane alive", async () => {
     const claudeDir = join(workDir, "claude");

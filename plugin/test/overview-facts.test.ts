@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TranscriptSummaryCache } from "../server/activity.js";
 import type { PaneBackendClient } from "../server/backend/composite.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { muxOverviewRpc, muxPaneSeenRpc } from "../shared/rpc.js";
 import { FinishedUnseenStore } from "../server/finished-unseen.js";
@@ -74,7 +73,7 @@ describe("panes with no agent", () => {
     const transcripts = new TranscriptSummaryCache();
     const readWithin = transcripts.readWithin.bind(transcripts);
     transcripts.readWithin = (path, ...rest) => { reads.push(path); return readWithin(path, ...rest); };
-    const { overview } = setup({ harnesses: [piAdapter, genericAdapter], transcripts, env: { HOME: "/home/u", PATH: "/bin" } });
+    const { overview } = setup({ harnesses: [piAdapter], transcripts, env: { HOME: "/home/u", PATH: "/bin" } });
     const rows = agents(await overview());
     expect(rows.map((row) => row.paneId)).toEqual(["p1", "p2"]);
     const [first, shell] = rows;
@@ -94,7 +93,7 @@ describe("panes with no agent", () => {
       const paneId = (req.params as { pane_id: string }).pane_id;
       s.end(JSON.stringify(paneId === "p1" ? { id: req.id, result: processInfo("p1", "vim") } : { id: req.id, error: { code: "pane_not_found", message: "gone" } }) + "\n");
     });
-    const rows = agents(await setup({ harnesses: [piAdapter, genericAdapter] }).overview());
+    const rows = agents(await setup({ harnesses: [piAdapter] }).overview());
     expect(rows[0]).toMatchObject({ plain: true, program: "vim", isShell: false });
     expect(rows[1]).toMatchObject({ plain: true, program: null, isShell: false });
   });

@@ -1,4 +1,5 @@
 import { stripAnsi } from "../../backend/shell-quote.js";
+import { parseClaudeModelNotice } from "./model-picker.js";
 import { record, string, type ClaudeEntry, type Row } from "./transcript.js";
 
 const TASK_NOTIFICATION_PREFIX_RE = /^<task-notification(?:\s*\/?>|\s)/;
@@ -224,6 +225,12 @@ function extractLocalCommandRawText(entry: ClaudeEntry): string | undefined {
     return string(entry.raw.content);
   }
   return undefined;
+}
+
+/** Model (and effort, when named) that a `/model` receipt says the session now runs; `null` for every other entry. */
+export function claudeModelSwitchReceipt(entry: ClaudeEntry): { modelId: string | null; effort: string | null } | null {
+  const stdout = LOCAL_COMMAND_STDOUT_RE.exec(extractLocalCommandRawText(entry)?.trim() ?? "");
+  return stdout ? parseClaudeModelNotice(stdout[1]!) : null;
 }
 
 /**

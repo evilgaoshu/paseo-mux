@@ -18,7 +18,6 @@ import { OpenSessions } from "../server/bound-sessions.js";
 import { foldAgyTranscriptLines } from "../server/harness/agy/activity.js";
 import { foldClaudeTranscriptLines } from "../server/harness/claude/activity.js";
 import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import type {
   ApprovalSnapshot,
   Decision,
@@ -866,7 +865,7 @@ describe("buildOverviewSnapshot integration: pendingDecision, lastReply, remote/
         readSettings: async () => ({ piEnabled: true }),
         connect: async () => ({ version: "1.0.0" }),
         request: backendRequest,
-        harnesses: [approvalAdapter, genericAdapter],
+        harnesses: [approvalAdapter],
         openSessions,
         sessionRoots: () => [dir],
         companionStatus: async () => ({ state: "current" }),
@@ -886,7 +885,7 @@ describe("buildOverviewSnapshot integration: pendingDecision, lastReply, remote/
     const fetchOverview = async () =>
       muxOverviewRpc.output.parse(await handlers.get("mux.overview")!({ noAutoStart: true }, { paseo }));
 
-    // 1. Active blocked bound session exposes pendingDecision and lastReply; unbound/remote/generic/plain stay null with zero screen reads.
+    // 1. Active blocked bound session exposes pendingDecision and lastReply; unbound/remote/plain stay null with zero screen reads.
     const first = await fetchOverview();
     const rows1 = first.workspaces[0]!.tabs[0]!.agents;
     const byTerminal = (id: string) => rows1.find((row) => row.terminalId === id)!;

@@ -20,7 +20,6 @@ Adapters:
 - [ ] `codex` —
 - [ ] `agy` —
 - [ ] `pi` —
-- [ ] `generic` —
 
 ## Safety invariants touched
 

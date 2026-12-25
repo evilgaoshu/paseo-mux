@@ -64,9 +64,18 @@ export const SESSION_HOOKS_RPC_NAME = "mux.hooks";
 export const CHAT_RESYNC_RPC_NAME = "mux.chat.resync";
 /** RPC name for closing an interactive terminal panel/overlay via one guarded Esc (`mux.chat.close-panel`). */
 export const CHAT_CLOSE_PANEL_RPC_NAME = "mux.chat.close-panel";
+/** RPC name for asking whether a read-only chat's pane now runs an agent to continue with (`mux.chat.current`). */
+export const CHAT_CURRENT_RPC_NAME = "mux.chat.current";
+/** RPC name for opening the chat of the agent that runs in a read-only chat's pane now (`mux.chat.current.open`). */
+export const CHAT_CURRENT_OPEN_RPC_NAME = "mux.chat.current.open";
 /** Filename prefix for backups created before updating Paseo's `config.json`. */
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */
 export const MUX_SETTINGS_ID = "mux-connection";
-/** Experimental setting key controlling hook-first status detection (defaults to `false`). */
-export const PREFER_HOOK_STATUS_SETTING_KEY = "preferHookStatus";
+/** Provider id of the removed screen-sample chats. Kept registered (`server/retired-provider.ts`) so Paseo can still open them, read-only. */
+export const RETIRED_PROVIDER_ID = "mux-generic";
+/**
+ * Setting keys that older versions stored under `MUX_SETTINGS_ID`. The schema drops them on read; never reuse one
+ * for something else, because an old value may still be on disk.
+ */
+export const RETIRED_SETTING_KEYS = ["preferHookStatus"] as const;

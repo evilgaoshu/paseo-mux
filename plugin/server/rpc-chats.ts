@@ -53,6 +53,46 @@ export interface MuxChat {
   requiresAttention?: boolean;
 }
 
+type PaseoAgentEntry = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
+
+const adaptersByProvider = (harnesses: readonly HarnessAdapter[]): ReadonlyMap<string, HarnessAdapter> =>
+  new Map(harnesses.map((adapter) => [`mux-${adapter.id}`, adapter]));
+
+/** The mux chat behind one Paseo agent; null when it is archived, native, or has a foreign or corrupt binding. */
+function muxChatOf(agent: PaseoAgentEntry, byProvider: ReadonlyMap<string, HarnessAdapter>): MuxChat | null {
+  const adapter = byProvider.get(agent.provider);
+  const persistence = adapter && !agent.archivedAt ? decodePluginPersistence(agent.persistence) : null;
+  if (!adapter || !persistence) return null;
+  try {
+    const binding = parseBinding({ version: persistence.version, data: persistence.data as never }, adapter);
+    const outcome = readMetadataOutcome(
+      (agent as { metadata?: Record<string, unknown> | null }).metadata,
+      binding.terminalId,
+      adapter.id,
+    );
+    return {
+      agentId: agent.id, terminalId: binding.terminalId, harness: adapter.label,
+      harnessId: adapter.id, sessionRef: binding.sessionRef,
+      title: agent.title ?? null, cwd: agent.cwd,
+      lastActivityAt: activityTime(agent.lastUserMessageAt, agent.updatedAt),
+      ...(binding.occupant
+        ? { occupant: { pid: binding.occupant.pid, tty: binding.occupant.tty, instanceId: binding.occupant.instanceId } }
+        : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(typeof agent.requiresAttention === "boolean" ? { requiresAttention: agent.requiresAttention } : {}),
+    };
+  } catch {
+    // Foreign or corrupt persistence: ignore.
+    return null;
+  }
+}
+
+/** One chat read by id (no list scan); null when it is archived or not a mux chat. Throws when Paseo can't answer. */
+export async function readMuxChat(paseo: PaseoApi, harnesses: readonly HarnessAdapter[], agentId: string): Promise<MuxChat | null> {
+  const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+  return agent ? muxChatOf(agent, adaptersByProvider(harnesses)) : null;
+}
+
 /** Every unarchived Paseo chat owned by one of the registered harness providers. */
 export async function muxChats(
   paseo: PaseoApi,
@@ -61,39 +101,17 @@ export async function muxChats(
 ): Promise<MuxChat[]> {
   // Keyed by agent id: a list whose order shifts between pages can return one chat twice; the newest copy wins.
   const chats = new Map<string, MuxChat>();
-  const byProvider = new Map(harnesses.map((adapter) => [`mux-${adapter.id}`, adapter]));
+  const byProvider = adaptersByProvider(harnesses);
   let cursor: string | undefined;
   for (let page = 0; page < 50; page++) {
     if (options?.signal?.aborted) break;
     const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } });
     if (options?.signal?.aborted) break;
     for (const { agent } of result.entries) {
-      const adapter = byProvider.get(agent.provider);
-      const persistence = adapter && !agent.archivedAt ? decodePluginPersistence(agent.persistence) : null;
-      if (!adapter || !persistence) continue;
-      try {
-        const binding = parseBinding({ version: persistence.version, data: persistence.data as never }, adapter);
-        const outcome = readMetadataOutcome(
-          (agent as { metadata?: Record<string, unknown> | null }).metadata,
-          binding.terminalId,
-          adapter.id,
-        );
-        const chat: MuxChat = {
-          agentId: agent.id, terminalId: binding.terminalId, harness: adapter.label,
-          harnessId: adapter.id, sessionRef: binding.sessionRef,
-          title: agent.title ?? null, cwd: agent.cwd,
-          lastActivityAt: activityTime(agent.lastUserMessageAt, agent.updatedAt),
-          ...(binding.occupant
-            ? { occupant: { pid: binding.occupant.pid, tty: binding.occupant.tty, instanceId: binding.occupant.instanceId } }
-            : {}),
-          ...(outcome ? { outcome } : {}),
-          ...(typeof agent.requiresAttention === "boolean" ? { requiresAttention: agent.requiresAttention } : {}),
-        };
-        const seen = chats.get(chat.agentId);
-        if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
-      } catch {
-        // Foreign or corrupt persistence: ignore.
-      }
+      const chat = muxChatOf(agent, byProvider);
+      if (!chat) continue;
+      const seen = chats.get(chat.agentId);
+      if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
     }
     if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
     cursor = result.pageInfo.nextCursor;
@@ -109,7 +127,7 @@ function activityTime(userMessageAt: string | null | undefined, updatedAt: strin
   return userMessageAt && timestamp(userMessageAt) > timestamp(updatedAt) ? userMessageAt : updatedAt;
 }
 
-/** The foreground process of terminals hosting a pane-mode chat that bound a process; `null` when the backend could not say. */
+/** The foreground process of terminals hosting a chat that bound a process; `null` when the backend could not say. */
 export type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
 
 
@@ -184,13 +202,11 @@ export function liveChat(
   }
   const agent = agents.get(chat.terminalId);
   if (!agent) return undefined;
-  // An existing binding keeps its adapter even after the pane is later detected as another
-  // kind; a pane-mode binding additionally does not pin a native session ref.
   const adapter = resolver.byId(chat.harnessId);
   if (!adapter || !adapterAcceptsKind(adapter, agent.agent)) return undefined;
   const awaitingLazyRef =
-    adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
-  if (adapter.binding === "native-ref" && !awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
+    adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
+  if (!awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
   // When no open active session holds the pane claim, drop bindings whose foreground process was replaced
   // or whose recorded input identity cannot match the live input mode. (An active open session is reconciled
   // with uncached validation before releasing `paneClaims`, so a stale cached snapshot never drops a live owner.)

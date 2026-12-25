@@ -174,8 +174,8 @@ export function assertContractSpecCompleteness(adapter: HarnessAdapter, spec: Ha
   if (spec.occupant.invalidLeaders.length === 0) {
     throw new Error(`Harness "${adapter.id}" contract spec must provide at least one occupant.invalidLeaders fixture`);
   }
-  if (adapter.binding === "native-ref" && !spec.pathSafety) {
-    throw new Error(`Harness "${adapter.id}" has binding="native-ref" and must provide spec.pathSafety`);
+  if (!spec.pathSafety) {
+    throw new Error(`Harness "${adapter.id}" must provide spec.pathSafety`);
   }
   if (adapter.resumeArgs && !spec.resumeArgs) {
     throw new Error(`Harness "${adapter.id}" implements resumeArgs and must provide spec.resumeArgs`);

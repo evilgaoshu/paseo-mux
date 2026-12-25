@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodePluginPersistence, muxChats } from "../server/rpc-chats.js";
+import { holdSession } from "../server/past-sessions.js";
 import { RestartError } from "../server/restart.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
@@ -266,6 +267,15 @@ it("restarts through the injected routine and refuses an agent that is gone", as
   await expect(call(muxAgentRestartRpc, { terminalId: "t-gone", paneId: "p9" }, list([]))).rejects.toThrow(/no longer running/);
 });
 
+it("keeps the session from being resumed by + New while its agent restarts", async () => {
+  seed();
+  const ref = { kind: "path", value: "/s/a.jsonl" } as const;
+  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { source: "herdr:pi", agent: "pi", ...ref } }] });
+  const { call } = setup({ restart: async () => { expect(holdSession(piAdapter, ref)).toBeNull(); return { pid: 99 }; } });
+  expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 99 });
+  holdSession(piAdapter, ref)!();
+});
+
 describe("mux.agent.restart in-flight guard", () => {
   it("rejects a concurrent restart for the same terminalId while the first is in async pre-checks or restarting", async () => {
     seed();
@@ -480,30 +490,10 @@ describe("mux.duplicates.archive (server compare-and-archive)", () => {
   });
 });
 
-it("a saved fallback chat keeps its provider after the pane is detected as a specific kind", async () => {
-  seed();
-  fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "fake", null)] });
-  const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any", binding: "pane" });
-  const specific = makeFakeAdapter(undefined, { id: "fake", nativeKinds: ["fake"] });
-  const { call } = setup({ harnesses: [generic, specific], resolver: createResolver([generic, specific]) });
-  const [row] = (await call(muxOverviewRpc, {}, list([chatWith("saved", "generic", "t-p1")]))).workspaces[0].tabs[0].agents;
-  expect(row.paseoAgentId).toBe("saved");
-  expect(row.provider).toBe("mux-generic");
-});
-
-it("a pane-mode chat with a null session ref still counts as live", async () => {
-  seed();
-  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "panefake", null), agent_session: { source: "herdr:panefake", agent: "panefake", kind: "id", value: "s-1" } }] });
-  const paneAdapter = makeFakeAdapter(undefined, { id: "panefake", nativeKinds: ["panefake"], binding: "pane" });
-  const { call } = setup({ harnesses: [paneAdapter], resolver: createResolver([paneAdapter]) });
-  const [row] = (await call(muxOverviewRpc, {}, list([chatWith("pane-chat", "panefake", "t-p1")]))).workspaces[0].tabs[0].agents;
-  expect(row.paseoAgentId).toBe("pane-chat");
-});
-
 it("the restart RPC refuses an adapter that cannot launch, before touching the pane", async () => {
   seed();
-  const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any", launch: null });
-  const { call } = setup({ harnesses: [generic], resolver: createResolver([generic]) });
+  const attachOnly = makeFakeAdapter(undefined, { id: "attachonly", nativeKinds: ["pi"], launch: null });
+  const { call } = setup({ harnesses: [attachOnly], resolver: createResolver([attachOnly]) });
   await expect(call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).rejects.toThrow(/can't be restarted from Paseo/);
   expect(fake.requestsFor("agent.start")).toHaveLength(0);
   expect(fake.requestsFor("pane.process_info")).toHaveLength(0);
@@ -529,7 +519,7 @@ it("the restart RPC refuses to guess the owner adapter when the chat list fails"
   expect(restarted).toBe(false);
 });
 
-// --- B6: pane-mode liveness follows the process, not just the terminal ---------------------------------------
+// --- B6: liveness of a chat with no session ref follows the process, not just the terminal ---------------------------------------
 const paneChat = (id: string, occupant: { pid: number; tty: string | null } | null, extra: object = {}) => ({
   id, provider: "mux-panefake", archivedAt: null,
   title: id, cwd: "/a", status: "idle", updatedAt: "2026-10-13T10:00:00Z", lastUserMessageAt: null,
@@ -544,12 +534,12 @@ function paneRow(foreground: { pid: number; tty?: string } | "unreadable") {
   fake.reply("agent.list", { type: "agent_list", agents: [agent("p1", "tab1", "panefake", null)] });
   if (foreground === "unreadable") fake.replyError("pane.process_info", "pane_not_found");
   else fake.reply("pane.process_info", { type: "pane_process_info", process_info: { pane_id: "p1", foreground_process_group_id: foreground.pid, tty: foreground.tty ?? "/dev/pts/1", foreground_processes: [{ pid: foreground.pid, name: "panefake" }] } });
-  const paneAdapter = makeFakeAdapter(undefined, { id: "panefake", nativeKinds: ["panefake"], binding: "pane" });
-  const { call } = setup({ harnesses: [paneAdapter], resolver: createResolver([paneAdapter]) });
+  const lazyAdapter = { ...makeFakeAdapter(undefined, { id: "panefake", nativeKinds: ["panefake"] }), sessionRefTiming: "lazy" as const };
+  const { call } = setup({ harnesses: [lazyAdapter], resolver: createResolver([lazyAdapter]) });
   return async (chats: unknown[]) => (await call(muxOverviewRpc, {}, list(chats))).workspaces[0].tabs[0].agents[0];
 }
 
-it("a pane-mode chat whose agent was replaced in the terminal no longer owns the row, nor is reported as a duplicate", async () => {
+it("a chat with no session ref whose agent was replaced in the terminal no longer owns the row, nor is reported as a duplicate", async () => {
   const row = await paneRow({ pid: 99 })([
     paneChat("replaced", { pid: 41, tty: "/dev/pts/1" }, { updatedAt: "2026-10-13T11:00:00Z" }),
     paneChat("current", { pid: 99, tty: "/dev/pts/1" }, { updatedAt: "2026-10-13T09:00:00Z" }),
@@ -559,23 +549,23 @@ it("a pane-mode chat whose agent was replaced in the terminal no longer owns the
   expect(row.duplicateChatIds).toEqual([]);
 });
 
-it("a terminal whose pane-mode chats were all replaced offers a fresh bind instead of a frozen chat", async () => {
+it("a terminal whose chats were all replaced offers a fresh bind instead of a frozen chat", async () => {
   const row = await paneRow({ pid: 99 })([paneChat("replaced", { pid: 41, tty: "/dev/pts/1" })]);
   expect(row.paseoAgentId).toBeNull();
   expect(row.provider).toBe("mux-panefake");
 });
 
-it("a pane-mode chat is replaced by a different tty even at the same pid", async () => {
+it("a chat with no session ref is replaced by a different tty even at the same pid", async () => {
   const row = await paneRow({ pid: 41, tty: "/dev/pts/9" })([paneChat("old", { pid: 41, tty: "/dev/pts/1" })]);
   expect(row.paseoAgentId).toBeNull();
 });
 
-it("a pane-mode chat stays live when the process cannot be read", async () => {
+it("a chat with no session ref stays live when the process cannot be read", async () => {
   const row = await paneRow("unreadable")([paneChat("bound", { pid: 41, tty: "/dev/pts/1" })]);
   expect(row.paseoAgentId).toBe("bound");
 });
 
-it("a pane-mode chat that never bound a process stays live and costs no reconciliation process read", async () => {
+it("a chat with no session ref that never bound a process stays live and costs no reconciliation process read", async () => {
   const row = await paneRow({ pid: 99 })([paneChat("never-validated", null)]);
   expect(row.paseoAgentId).toBe("never-validated");
   // Overview performs at most one deduplicated cached read for `closeIdentity`, never an extra paneProcesses read.

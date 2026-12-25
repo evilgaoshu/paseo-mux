@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
 import { parseRexVersionJson } from "../../server/rex/parse.js";
-import { auditDaemonLogFiles, formatLogViolations } from "./e2e-log-gate.js";
+import { auditDaemonLogFiles, formatLogViolations, type LogAllowlistEntry } from "./e2e-log-gate.js";
 import {
   prepareIsolatedRexShellEnv,
   type SandboxAgentCliName,
@@ -75,6 +75,8 @@ export interface RealCliSandbox {
   readonly client: DaemonClient;
   /** What the pane shows right now, read from the backend itself; for failure output only. */
   readScreen(terminalId: string): Promise<string>;
+  /** Press Enter as a person at the terminal would, past Mux. */
+  pressEnter(terminalId: string): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -85,6 +87,8 @@ export async function startRealCliSandbox(options: {
   env: (home: string) => NodeJS.ProcessEnv;
   /** Writes the agent CLI's config into the sandbox home directory. */
   seed: (home: string) => Promise<void>;
+  /** Daemon log errors that a test causes on purpose. */
+  logAllowlist?: readonly LogAllowlistEntry[];
 }): Promise<RealCliSandbox> {
   const { backend } = options;
   // A short path keeps Unix socket paths under the limit.
@@ -97,7 +101,7 @@ export async function startRealCliSandbox(options: {
 
   const stop = async () => {
     for (const cleanup of cleanups.reverse()) await cleanup().catch((error) => problems.push(String(error)));
-    const violations = await auditDaemonLogFiles({ paseoHome: dir("paseo"), daemonOutPath });
+    const violations = await auditDaemonLogFiles({ paseoHome: dir("paseo"), daemonOutPath }, { allowlist: options.logAllowlist });
     if (violations.length > 0) problems.push(formatLogViolations(violations));
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     if (problems.length > 0) throw new Error(problems.join("; "));
@@ -234,21 +238,34 @@ export async function startRealCliSandbox(options: {
       (await client.getProvidersSnapshot()).entries.some((e) => String(e.provider) === `mux-${options.agent}`) ? true : undefined,
     );
 
+    const rexSessions = async (): Promise<Array<{ session_id: string }>> => {
+      const { stdout } = await run("rex", ["--autostart=false", "ls", "--json"]);
+      return (JSON.parse(stdout) as { sessions?: Array<{ session_id: string }> }).sessions ?? [];
+    };
     const readScreen = async (terminalId: string): Promise<string> => {
       const id = terminalId.slice(terminalId.indexOf(":") + 1);
       if (backend === "tmux") return (await run("tmux", ["capture-pane", "-p", "-t", id])).stdout;
       if (backend === "herdr-core") return (await run("herdr-core", ["read", id, "--lines", "0"])).stdout;
-      const { sessions = [] } = JSON.parse((await run("rex", ["--autostart=false", "ls", "--json"])).stdout) as {
-        sessions?: Array<{ session_id: string }>;
-      };
-      for (const { session_id } of sessions) {
+      for (const { session_id } of await rexSessions()) {
         const args = ["--autostart=false", "capture", "-s", session_id, "-b", id, "--format=text", "--trim"];
         const screen = await run("rex", args).catch(() => null);
         if (screen) return screen.stdout;
       }
       return "(Rex block not found)";
     };
-    return { root, home, client, readScreen, stop };
+    const pressEnter = async (terminalId: string): Promise<void> => {
+      const id = terminalId.slice(terminalId.indexOf(":") + 1);
+      if (backend === "tmux") await run("tmux", ["send-keys", "-t", id, "Enter"]);
+      else if (backend === "herdr-core") await run("herdr-core", ["keys", id, "enter", "--json"]);
+      else {
+        for (const { session_id } of await rexSessions()) {
+          const args = ["--autostart=false", "send-key", "-s", session_id, "-b", id, "enter"];
+          if (await run("rex", args).catch(() => null)) return;
+        }
+        throw new Error("Rex block not found");
+      }
+    };
+    return { root, home, client, readScreen, pressEnter, stop };
   } catch (error) {
     await stop().catch(() => {});
     throw error;

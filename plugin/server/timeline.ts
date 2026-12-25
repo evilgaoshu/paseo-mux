@@ -25,8 +25,6 @@ export interface TimelineEntry {
 export type TimelineState = Map<string, TimelineEntry>;
 
 export interface DiffTimelineOptions {
-  /** Skip this item id (e.g. a sampled screen row emitted separately on turn end). */
-  excludeId?: string;
   /** Called with each newly hashed or reference-refreshed entry so callers can update state in place. */
   onEntry?: (id: string, entry: TimelineEntry) => void;
 }
@@ -47,10 +45,8 @@ export function diffTimeline(
   options?: DiffTimelineOptions,
 ): TimelineRow[] {
   const rows: TimelineRow[] = [];
-  const excludeId = options?.excludeId;
   const onEntry = options?.onEntry;
   for (const item of snapshot.items) {
-    if (excludeId !== undefined && item.id === excludeId) continue;
     const prev = previous.get(item.id);
     if (prev && prev.item === item) continue;
     const digest = hashItem(item);

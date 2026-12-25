@@ -261,8 +261,8 @@ export interface BackendCapabilities {
    */
   readonly ansiScreenRead: boolean;
   /**
-   * Backend without `ansiScreenRead` can still answer `pane.observe_styled`. Only used to prove that an apparent
-   * one-line draft is a dim suggestion; it never stands in for `pane.read` or enables the split-paste path.
+   * Backend without `ansiScreenRead` can still answer `pane.observe_styled`. Only used to prove that one-line text in
+   * the input box is a dim suggestion or a typed draft; it never stands in for `pane.read` or enables the split-paste path.
    */
   readonly styledObservation?: boolean;
   /**

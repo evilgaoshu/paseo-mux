@@ -31,6 +31,7 @@ import {
   MUX_BACKEND_OPTION,
   MUX_BIND_OPTION,
   MUX_ORIGIN_OPTION,
+  MUX_RESUME_OPTION,
   MUX_WORKSPACE_OPTION,
   NATIVE_DEFAULT_MODEL,
 } from "../shared/model.js";
@@ -99,7 +100,7 @@ async function handleDraftControlsProbe(
   ctx: ProviderOpenContext,
   input: SessionOpenInput,
   reqSignal: AbortSignal,
-  flags: { hasBindOption: boolean; hasWorkspaceOption: boolean },
+  flags: { hasBindOption: boolean; hasWorkspaceOption: boolean; hasResumeOption: boolean },
 ): Promise<void> {
   if (ctx.isClosed() || reqSignal.aborted) return;
   ctx.emit({
@@ -138,6 +139,7 @@ async function handleDraftControlsProbe(
   const clearOptions: Record<string, null> = {};
   if (flags.hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
   if (flags.hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
+  if (flags.hasResumeOption) clearOptions[MUX_RESUME_OPTION] = null;
 
   let probeModel: string | undefined;
   let probeThinkingOption: string | undefined;
@@ -232,7 +234,7 @@ async function handleDraftControlsProbe(
     remoteHostOf(origin.terminalId) === null &&
     (!origin.paneId || remoteHostOf(origin.paneId) === null)
   ) {
-    startOriginPreReset(ctx, input, origin, flags.hasWorkspaceOption);
+    startOriginPreReset(ctx, input, origin, flags.hasWorkspaceOption || flags.hasResumeOption);
   }
 }
 
@@ -336,6 +338,7 @@ async function handleCreateSessionOpen(
   input: SessionOpenInput,
   reqSignal: AbortSignal,
   hasWorkspaceOption: boolean,
+  hasResumeOption: boolean,
 ): Promise<void> {
   // An adapter without a launch spec is import/bind only; refuse before the companion
   // check or any backend I/O, so nothing is started on its behalf.
@@ -358,7 +361,8 @@ async function handleCreateSessionOpen(
       getNativeDefaultSelectable: () => nativeDefaultSelectable,
       modelCache: ctx.modelCache,
     });
-    const eligibleOrigin = await resolveEligibleOrigin({
+    // A resumed session always gets its own pane; an origin pane belongs to another session.
+    const eligibleOrigin = hasResumeOption ? null : await resolveEligibleOrigin({
       adapter: ctx.adapter,
       resolver: ctx.resolver,
       deps,
@@ -480,19 +484,21 @@ export async function handleSessionOpen(
     const hasBindOption = bindOption !== undefined && bindOption !== null;
     const workspaceOption = input.config.providerOptions?.[MUX_WORKSPACE_OPTION];
     const hasWorkspaceOption = workspaceOption !== undefined && workspaceOption !== null;
+    const resumeOption = input.config.providerOptions?.[MUX_RESUME_OPTION];
+    const hasResumeOption = resumeOption !== undefined && resumeOption !== null;
     // Paseo 0.19+ `listDraftControls()` / `listDraftCommands()` calls `session.open` with no persistence
     // and `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session
     // controls/commands before closing immediately. Answer with an empty ready probe session instead of
     // binding or launching a real terminal — and clear any inherited one-shot options.
     if (ctx.hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
-      await handleDraftControlsProbe(ctx, input, reqSignal, { hasBindOption, hasWorkspaceOption });
+      await handleDraftControlsProbe(ctx, input, reqSignal, { hasBindOption, hasWorkspaceOption, hasResumeOption });
       return;
     }
     if (hasBindOption) {
       await handleBindSessionOpen(ctx, input, reqSignal, bindOption);
       return;
     }
-    await handleCreateSessionOpen(ctx, input, reqSignal, hasWorkspaceOption);
+    await handleCreateSessionOpen(ctx, input, reqSignal, hasWorkspaceOption, hasResumeOption);
     return;
   }
   await handleReopenSession(ctx, input, reqSignal);

@@ -6,11 +6,13 @@
  * Run with `npm run test:e2e:fake-model`. PR CI pins the Claude Code version (`CLAUDE_CODE_VERSION` in `ci.yml`).
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
-import { muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { MUX_RESUME_OPTION } from "../shared/model.js";
+import { muxPastSessionsRpc } from "../shared/past-sessions.js";
+import { muxChatReadyRpc, muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
 import { hasBackend, hasBinary, type RealBackend, type RealCliSandbox, startRealCliSandbox, waitFor } from "./support/real-cli-sandbox.js";
 
@@ -73,12 +75,20 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitFor("the card to close", async () => ((await snapshot())?.pendingPermissions?.length === 0 ? true : undefined));
     };
 
+    const shownModel = async () => (await snapshot())?.runtimeInfo?.model;
+    const settingsFile = () => readFile(join(sandbox.home, ".claude", "settings.json"), "utf8");
+
     beforeAll(async () => {
       api = await startFakeAnthropicApi();
       sandbox = await startRealCliSandbox({
         backend,
         agent: "claude",
         seed: seedClaudeConfig,
+        logAllowlist: [{
+          id: "model_switch_needs_confirmation",
+          pattern: /session: set_agent_model_request error.*Claude Code asks you to confirm in the terminal/,
+          reason: "The cached-conversation test expects this refusal.",
+        }],
         env: (home) => ({
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
           ANTHROPIC_API_KEY: API_KEY,
@@ -115,6 +125,15 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitForIdle();
     }, 60_000);
 
+    // `/model <name>` would save the model as the user's default; the settings file must stay as it is.
+    it("switches the model for this session only", async () => {
+      const settings = await settingsFile();
+      await sandbox.client.setAgentModel(agentId, "haiku");
+      await waitFor("the observed model", async () => (/^claude-haiku-\d/.test((await shownModel()) ?? "") ? true : undefined));
+      await waitForIdle();
+      expect(await settingsFile()).toBe(settings);
+    }, 60_000);
+
     // On tmux the first message usually meets Claude's startup logo animation.
     it("delivers messages once and shows each reply once", async () => {
       const messages = ["hello", "first line\nsecond line", "你好，世界"];
@@ -123,10 +142,28 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         await waitForReply(`reply: ${text}`);
       }
       expect(api.userTexts()).toEqual(messages);
+      expect(api.lastModel()).toMatch(/^claude-haiku-/);
+      expect(await shownModel()).toBe(api.lastModel());
       for (const text of messages) {
         expect(await rows("user_message", text)).toHaveLength(1);
         expect(await rows("assistant_message", `reply: ${text}`)).toHaveLength(1);
       }
+    }, 90_000);
+
+    it("leaves the cached-conversation question about a model switch to the person at the terminal", async () => {
+      const settings = await settingsFile();
+      const terminalId = (await overviewRow())!.terminalId!;
+      await expect(sandbox.client.setAgentModel(agentId, "opus")).rejects.toThrow(/asks you to confirm in the terminal/);
+      expect(await sandbox.readScreen(terminalId)).toContain("Switch model?");
+      expect(await shownModel()).toMatch(/^claude-haiku-/);
+
+      await sandbox.pressEnter(terminalId);
+      await waitFor("the confirmed model", async () => (/^claude-opus-\d/.test((await shownModel()) ?? "") ? true : undefined));
+      await waitForIdle();
+      await send("which model now");
+      await waitForReply("reply: which model now");
+      expect(api.lastModel()).toMatch(/^claude-opus-/);
+      expect(await settingsFile()).toBe(settings);
     }, 90_000);
 
     // Issue #583: long single-line prompts that scroll past Claude's composer viewport (`↑ N more`) — both
@@ -232,6 +269,8 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         (await sandbox.readScreen(terminalId)).includes("reply: over the suggestion") ? undefined : true,
       );
       expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
+      // Claude keeps the switched model across /clear, and so does the composer (#438).
+      expect(await shownModel()).toMatch(/^claude-opus-/);
     }, 90_000);
 
     // `/restart` (only offered with a login, so not here) leaves Claude alive without its session file for a second or two.
@@ -271,6 +310,26 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(api.userTexts().filter((text) => text === "after double compact")).toHaveLength(1);
     }, 90_000);
 
+    // Claude Code writes an idle switch to its transcript only with the next prompt (#589).
+    it("the mode selector switches the idle session with Shift+Tab", async () => {
+      const mode = async () => (await snapshot())?.currentModeId;
+      const screen = async () => sandbox.readScreen((await overviewRow())!.terminalId!);
+      const sent = api.userTexts().length;
+      await sandbox.client.setAgentMode(agentId, "plan");
+      expect(await screen()).toContain("plan mode on");
+      expect(await waitFor("Plan in Paseo", async () => ((await mode()) === "plan" ? true : undefined))).toBe(true);
+      expect(api.userTexts()).toHaveLength(sent);
+
+      await send("while planning");
+      await waitForReply("reply: while planning");
+      await waitForIdle();
+      expect(await mode()).toBe("plan");
+
+      await sandbox.client.setAgentMode(agentId, "default");
+      expect(await screen()).toContain("manual mode on");
+      await waitFor("Always Ask in Paseo", async () => ((await mode()) === "default" ? true : undefined));
+    }, 90_000);
+
     // herdr-core and Rex pass on Claude's own report, which stays `working` until the last background shell exits.
     it("a background shell is counted, and does not keep the chat running", async () => {
       await send("bg: sleep 300");
@@ -287,5 +346,36 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(api.userTexts().filter((text) => text === "with a shell running")).toHaveLength(1);
       expect((await overviewRow())?.backgroundShellCount).toBe(1);
     }, 90_000);
+
+    it("+ New resumes the conversation from before /clear with its history, once, and never the one that is open", async () => {
+      const savedSessions = async () => {
+        const result = await sandbox.client.invokePluginRpc("paseo-mux", muxPastSessionsRpc.name, { provider: "mux-claude", cwd: workDir });
+        return muxPastSessionsRpc.output.parse(result).sessions;
+      };
+      const resume = (id: string, model?: string) =>
+        sandbox.client.createAgent({ provider: "mux-claude", cwd: workDir, modeId: "default", ...(model ? { model } : {}), providerOptions: { [MUX_RESUME_OPTION]: id } });
+
+      const firstChat = agentId;
+      const listed = await savedSessions();
+      const open = listed.find((session) => session.use === "running");
+      const saved = listed.find((session) => session.title === "hello");
+      expect(open?.pane?.agentId).toBe(firstChat);
+      expect(saved).toMatchObject({ use: "free", refusal: null, pane: null });
+      await expect(resume(open!.id)).rejects.toThrow(/already open/);
+
+      agentId = (await resume(saved!.id, "opus")).id;
+      await sandbox.client.invokePluginRpc("paseo-mux", muxChatReadyRpc.name, { agentId });
+      await waitFor("the earlier conversation", async () => ((await rows("assistant_message", "reply: hello")).length > 0 ? true : undefined));
+      await waitForIdle();
+      expect(await rows("user_message", "hello")).toHaveLength(1);
+      expect(await rows("user_message", "with a shell running")).toHaveLength(0);
+      await send("after resume");
+      await waitForReply("reply: after resume");
+      expect(api.userTexts().filter((text) => text === "after resume")).toHaveLength(1);
+
+      const again = await savedSessions();
+      expect(again.find((session) => session.id === saved!.id)).toMatchObject({ use: "running", pane: { agentId } });
+      await expect(resume(saved!.id)).rejects.toThrow(/already open/);
+    }, 120_000);
   });
 });

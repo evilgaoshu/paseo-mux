@@ -4,7 +4,6 @@ import { piAdapter } from "./pi/adapter.js";
 import { claudeAdapter } from "./claude/adapter.js";
 import { codexAdapter } from "./codex/adapter.js";
 import { agyAdapter } from "./agy/adapter.js";
-import { genericAdapter } from "./generic/adapter.js";
 import {
   createAgentProbeTable,
   registerDefaultAgentProbes,
@@ -12,8 +11,8 @@ import {
   type AgentProcessProbe,
 } from "../backend/agent-probes.js";
 
-/** Dedicated adapters win for their backend agent kinds; the generic adapter is the single `"any"` fallback (resolve.ts). */
-export const harnesses: readonly HarnessAdapter[] = [piAdapter, claudeAdapter, codexAdapter, agyAdapter, genericAdapter];
+/** One adapter per agent Mux can chat with; panes running anything else are ordinary terminals (resolve.ts). */
+export const harnesses: readonly HarnessAdapter[] = [piAdapter, claudeAdapter, codexAdapter, agyAdapter];
 
 /** Derive allowlisted agent CLI version probe targets from registered adapters declaring `cliVersion`. */
 export function buildAgentCliVersionTargets(adapters: readonly HarnessAdapter[] = harnesses): AgentCliVersionTarget[] {
@@ -43,17 +42,13 @@ export function buildAgentCliBaselines(adapters: readonly HarnessAdapter[] = har
 
 /**
  * Build a neutral `AgentProbeTable` from registered `HarnessAdapter`s.
- * Dedicated adapters (`nativeKinds: string[]`) take precedence; fallback adapters (`nativeKinds: "any"`)
- * may contribute explicit allowlisted probes via `processProbes`.
  */
 export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): AgentProbeTable {
-  const dedicated: AgentProcessProbe[] = [];
-  const claimedKinds = new Set<string>();
+  const probes: AgentProcessProbe[] = [];
   for (const adapter of adapters) {
-    if (!Array.isArray(adapter.nativeKinds) || adapter.nativeKinds.length === 0) continue;
-    const kind = adapter.nativeKinds[0]!;
-    for (const nativeKind of adapter.nativeKinds) claimedKinds.add(nativeKind);
-    dedicated.push({
+    const kind = adapter.nativeKinds[0];
+    if (kind === undefined) continue;
+    probes.push({
       kind,
       appHints: [...adapter.nativeKinds, ...(adapter.appHints ?? [])],
       isProcess: (proc) => adapter.isOccupant(proc),
@@ -63,18 +58,10 @@ export function buildAgentProbeTable(adapters: readonly HarnessAdapter[]): Agent
       ...(adapter.detectTerminalPanelMarker
         ? { detectTerminalPanelMarker: adapter.detectTerminalPanelMarker.bind(adapter) }
         : {}),
+      ...(adapter.classifyBlockedScreen ? { classifyBlockedScreen: adapter.classifyBlockedScreen.bind(adapter) } : {}),
     });
   }
-  const extra: AgentProcessProbe[] = [];
-  for (const adapter of adapters) {
-    if (!adapter.processProbes?.length) continue;
-    for (const probe of adapter.processProbes) {
-      if (claimedKinds.has(probe.kind)) continue;
-      claimedKinds.add(probe.kind);
-      extra.push(probe);
-    }
-  }
-  return createAgentProbeTable([...dedicated, ...extra]);
+  return createAgentProbeTable(probes);
 }
 
 /** Default probe table derived from the built-in harness registry and registered for backend drivers. */

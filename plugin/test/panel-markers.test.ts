@@ -6,7 +6,6 @@ import { stripAnsi } from "../server/backend/shell-quote.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, TerminalOverlayState } from "../server/harness/types.js";
@@ -48,6 +47,8 @@ interface FixtureManifest {
 /** Real slash-panel fixtures where an interactive panel/modal/sidebar/editor stays open (`observed.json` `overlay_left_open: true`). */
 const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
   claude: new Set([
+    "model-picker-session",
+    "model-picker-session-down",
     "slash-config-collapsed-80x24",
     "slash-config-expanded-120x70",
     "slash-config-idle-80x24",
@@ -112,6 +113,16 @@ const CODEX_OPEN_PANEL_STEPS: ReadonlySet<string> = new Set([
   "codex/slash-status-full-viewport-80x24.04-after-right.screen.txt",
   "codex/slash-status-full-viewport-80x24.05-after-right-2.screen.txt",
   "codex/slash-status-full-viewport-80x24.06-after-left.screen.txt",
+  "codex/slash-permissions-switch-120x40.03-after-open.screen.txt",
+  "codex/slash-permissions-switch-120x40.04-after-up.screen.txt",
+  "codex/slash-permissions-switch-120x40.08-after-reopen.screen.txt",
+  "codex/slash-permissions-switch-120x40.09-after-down.screen.txt",
+  "codex/slash-permissions-switch-120x40.10-after-down-2.screen.txt",
+  "codex/slash-permissions-switch-80x24.03-after-open.screen.txt",
+  "codex/slash-permissions-switch-80x24.04-after-up.screen.txt",
+  "codex/slash-permissions-switch-80x24.08-after-reopen.screen.txt",
+  "codex/slash-permissions-switch-80x24.09-after-down.screen.txt",
+  "codex/slash-permissions-switch-80x24.10-after-down-2.screen.txt",
 ]);
 
 async function loadManifest(): Promise<FixtureManifest> {
@@ -148,11 +159,10 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     expect(source).not.toMatch(forbidden);
   });
 
-  it("exposes detectTerminalPanelMarker on all 4 dedicated adapters and leaves generic without markers", () => {
+  it("exposes detectTerminalPanelMarker on every adapter", () => {
     for (const agent of ["claude", "codex", "agy", "pi"] as const) {
       expect(typeof ADAPTERS[agent].detectTerminalPanelMarker, `${agent} detectTerminalPanelMarker`).toBe("function");
     }
-    expect(genericAdapter.detectTerminalPanelMarker).toBeUndefined();
   });
 
   it("detectTerminalPanelMarker has zero false positives on all non-panel fixtures, approvals, trust prompts, popups, and adversarial prose", async () => {
@@ -210,7 +220,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 40 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 42 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -222,7 +232,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(40);
+    expect(checkedSlashPanels).toBe(42);
 
     for (const stepFile of CODEX_OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);

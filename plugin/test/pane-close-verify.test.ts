@@ -555,6 +555,7 @@ describe("mux.overview closeIdentity population", () => {
                   { pane_id: "tmux:%1", terminal_id: "tmux:%1", workspace_id: "tmux:$0", tab_id: "tmux:@0", focused: true, cwd: "/work", agent_status: "idle", revision: 1 },
                   { pane_id: "tmux:%2", terminal_id: "tmux:%2", workspace_id: "tmux:$0", tab_id: "tmux:@0", focused: false, cwd: "/work", agent_status: "unknown", revision: 1 },
                   { pane_id: "tmux:%3", terminal_id: "tmux:%3", workspace_id: "tmux:$0", tab_id: "tmux:@0", focused: false, cwd: "/work", agent_status: "unknown", revision: 1 },
+                  { pane_id: "tmux:%4", terminal_id: "tmux:%4", workspace_id: "tmux:$0", tab_id: "tmux:@0", focused: false, cwd: "/work", agent_status: "unknown", revision: 1 },
                   { pane_id: "hc:box/t9", terminal_id: "hc:box/t9", workspace_id: "tmux:$0", tab_id: "tmux:@0", focused: false, cwd: "/remote", agent_status: "idle", revision: 1 },
                 ],
               };
@@ -585,6 +586,13 @@ describe("mux.overview closeIdentity population", () => {
                   foreground_unknown: true,
                   tty: "/dev/pts/3",
                   foreground_processes: [],
+                },
+                "tmux:%4": {
+                  pane_id: "tmux:%4",
+                  shell_pid: 500,
+                  foreground_process_group_id: 501,
+                  tty: "/dev/pts/4",
+                  foreground_processes: [{ pid: 501, name: "node", argv0: "node", argv: ["node", "/usr/local/bin/gemini"] }],
                 },
                 "hc:box/t9": makeProc({ pane_id: "hc:box/t9", shell_pid: 900, foreground_process_group_id: 901 }),
               };
@@ -633,6 +641,9 @@ describe("mux.overview closeIdentity population", () => {
         shellPid: 400,
         shellInstanceId: "400@start",
       });
+      // A CLI without an adapter is an ordinary terminal: shown by its own name, closed by the kernel's process name.
+      expect(byPane.get("tmux:%4")).toMatchObject({ plain: true, isShell: false, program: "gemini", kind: null, harness: null, provider: null, status: "unknown", canRestart: false, finishedUnseen: false });
+      expect(byPane.get("tmux:%4")?.closeIdentity).toMatchObject({ plain: true, isShell: false, program: "node", pid: 501, processInstanceId: "501@start" });
       // Remote pane gets baseline closeIdentity (PIDs only, null instanceIds) and NEVER probes local OS PIDs 900/901!
       expect(byPane.get("hc:box/t9")?.closeIdentity).toEqual({
         plain: false,

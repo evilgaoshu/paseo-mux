@@ -2300,67 +2300,6 @@ describe("MuxOverviewScreen virtualized list", () => {
     }
   });
 
-  it("renders a compact Experimental badge on Agent-grouped Generic section headers and avoids duplicating it on rows", async () => {
-    const wsModPath = "../client/ui/workspace-section.js";
-    const { WorkspaceSection: RealWorkspaceSection } = (await vi.importActual(wsModPath)) as {
-      WorkspaceSection: { type: (props: Record<string, unknown>) => unknown };
-    };
-    const workspaces: OverviewWorkspace[] = [
-      {
-        workspaceId: "tmux:ws:1",
-        number: 1,
-        label: "repo",
-        focused: true,
-        cwd: "/repo",
-        status: "idle",
-        backend: "tmux",
-        tabs: [
-          {
-            tabId: "t1",
-            number: 1,
-            label: "opencode",
-            focused: true,
-            status: "idle",
-            agents: [
-              piAgent("tmux:%1", {
-                backend: "tmux",
-                kind: "opencode",
-                harness: "Generic",
-                provider: "mux-generic",
-                title: "OpenCode task",
-              }),
-            ],
-          },
-        ],
-      },
-    ];
-    const section = paneSections(workspaces, "all", "", "all", "all", { by: "agent" })[0]!;
-    expect(section.agentBadge?.experimental).toBe(true);
-
-    const tree = RealWorkspaceSection.type({
-      section,
-      skewMs: 0,
-      multiHost: false,
-      multiBackend: false,
-      canEnablePiInput: false,
-      compact: true,
-      theme,
-      styles: new Proxy({}, { get: () => ({}) }),
-      navigation: {},
-      onChanged: vi.fn(),
-      onMore: vi.fn(),
-      onNew: vi.fn(),
-    });
-
-    const header = collectElements(tree, (el) => el.props?.accessibilityRole === "header")[0]!;
-    expect(header.props?.accessibilityLabel).toBe("opencode, Experimental");
-    const headerBadges = collectElements(header, (el) => el.type === Badge);
-    expect(headerBadges.map((b) => [b.props?.label, b.props?.size])).toEqual([["Experimental", "xs"]]);
-    const rows = collectElements(tree, (el) => el.type === PaneRow);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.props?.hideRowExperimental).toBe(true);
-  });
-
   it("renders blocked banner variants for 1, 2–3, and >3 blocked agents and opens the exact target without sending keys", async () => {
     const blockedBannerModPath = "../client/ui/blocked-banner.js";
     const { BlockedBannerRow, BlockedBannerSingleBody, blockedBannerItemParts } = (await import(blockedBannerModPath)) as {
@@ -2688,7 +2627,24 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(clearPill).toHaveLength(1);
   });
 
-  it("notification landing (Case A): keeps blocked filter, shows Waiting for approval, opens chat without sending keys, and omits no-op buttons", async () => {
+  it("notification landing names a question or an approval only when the overview knows which it is", async () => {
+    for (const [kind, copy] of [["question", "Waiting for an answer"], ["approval", "Waiting for approval"]] as const) {
+      const pendingDecision = { kind, summary: "static summary", observedAt: "2026-12-25T08:00:00Z" };
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha", pendingDecision })]),
+      };
+      const params = { filter: "blocked", focus: "hc:b1" };
+      await renderOverview(data, undefined, { compact: true, params });
+      const tree = await renderOverview(data, undefined, { compact: true, params });
+      const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
+      expect(focused.props?.children).toBe(copy);
+    }
+  });
+
+  it("notification landing (Case A): keeps blocked filter, shows Waiting for you, opens chat without sending keys, and omits no-op buttons", async () => {
     const blocked = piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha", paseoAgentId: "ag_1" });
     const working = piAgent("hc:w1", { status: "working", title: "Working Beta", paneNumber: 2 });
     const data = {
@@ -2714,7 +2670,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     // Focused banner shows Case A copy + primary Open chat, secondary Details, outline Dismiss.
     const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
     expect(focused.props?.tone).toBe("warning");
-    expect(focused.props?.children).toBe("Waiting for approval");
+    expect(focused.props?.children).toBe("Waiting for you");
     const buttons = collectElements(focused.props?.action, (el) => el.type === Button);
     expect(buttons.map((b) => ({ label: b.props?.label, kind: b.props?.kind }))).toEqual([
       { label: "Open chat", kind: "primary" },
@@ -2823,7 +2779,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(useOpenAgentSpy).toHaveBeenCalledWith(navigation, expect.any(Function), mockRemoteHostsState);
     const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Remote Blocked")[0]!;
     expect(focused.props?.tone).toBe("warning");
-    expect(focused.props?.children).toBe("Waiting for approval");
+    expect(focused.props?.children).toBe("Waiting for you");
     const openBtn = collectElements(focused.props?.action, (el) => el.type === Button && el.props?.label === "Open chat")[0]!;
     expect(openBtn.props?.kind).toBe("primary");
     (openBtn.props!.onPress as () => void)();

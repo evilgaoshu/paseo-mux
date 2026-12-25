@@ -48,11 +48,14 @@ describe("Claude & Codex /model panel classification (#500)", () => {
     }
   });
 
-  it("classifies real captured Codex 0.179.0 /model (Step 1 120x40 & 80x24, Step 2 reasoning level, and Step 3 advanced reasoning) as idle panel", async () => {
+  it("classifies real captured Codex 0.179.0 /model (Step 1 120x40 & 80x24, Step 2 reasoning level, and Step 3 advanced reasoning) and 0.180.0 /permissions as idle panel", async () => {
     const codexFixtures = [
       "codex/slash-model.screen.txt",
       "codex/slash-model-narrow80.screen.txt",
       "codex/slash-model-effort.screen.txt",
+      // `/permissions` (#589): on tmux the open menu used to count as an approval.
+      "codex/slash-permissions-switch-120x40.03-after-open.screen.txt",
+      "codex/slash-permissions-switch-80x24.10-after-down-2.screen.txt",
     ];
     for (const file of codexFixtures) {
       const raw = await readFixture(file);
