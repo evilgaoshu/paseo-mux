@@ -113,6 +113,16 @@ const CODEX_OPEN_PANEL_STEPS: ReadonlySet<string> = new Set([
   "codex/slash-status-full-viewport-80x24.04-after-right.screen.txt",
   "codex/slash-status-full-viewport-80x24.05-after-right-2.screen.txt",
   "codex/slash-status-full-viewport-80x24.06-after-left.screen.txt",
+  "codex/slash-permissions-switch-120x40.03-after-open.screen.txt",
+  "codex/slash-permissions-switch-120x40.04-after-up.screen.txt",
+  "codex/slash-permissions-switch-120x40.08-after-reopen.screen.txt",
+  "codex/slash-permissions-switch-120x40.09-after-down.screen.txt",
+  "codex/slash-permissions-switch-120x40.10-after-down-2.screen.txt",
+  "codex/slash-permissions-switch-80x24.03-after-open.screen.txt",
+  "codex/slash-permissions-switch-80x24.04-after-up.screen.txt",
+  "codex/slash-permissions-switch-80x24.08-after-reopen.screen.txt",
+  "codex/slash-permissions-switch-80x24.09-after-down.screen.txt",
+  "codex/slash-permissions-switch-80x24.10-after-down-2.screen.txt",
 ]);
 
 async function loadManifest(): Promise<FixtureManifest> {
