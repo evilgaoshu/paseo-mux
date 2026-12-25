@@ -239,7 +239,11 @@ describe("Area 6 observability: StatePoller mode transitions & mux.diagnostics w
     let agentStatus: "working" | "idle" = "working";
     fake.reply("workspace.list", { type: "workspace_list", workspaces: [{ workspace_id: "w1", number: 1, label: "proj", focused: true, agent_status: "idle" }] });
     fake.reply("tab.list", { type: "tab_list", tabs: [{ tab_id: "t1", workspace_id: "w1", number: 1, label: "one", focused: true, agent_status: "idle" }] });
-    fake.reply("pane.list", { type: "pane_list", panes: [{ pane_id: "p1", terminal_id: "tmux:%1", workspace_id: "w1", tab_id: "t1", focused: true, cwd: "/work", agent_status: "idle", revision: 1 }] });
+    fake.reply("pane.list", { type: "pane_list", panes: [
+      { pane_id: "p1", terminal_id: "tmux:%1", workspace_id: "w1", tab_id: "t1", focused: true, cwd: "/work", agent_status: "idle", revision: 1 },
+      // The viewed pane without an agent: a sample drops the viewer lease of a pane that is not listed.
+      { pane_id: "p9", terminal_id: "tmux:%9", workspace_id: "w1", tab_id: "t1", focused: false, cwd: "/work", agent_status: "unknown", revision: 1 },
+    ] });
     fake.handle("agent.list", (req, stream) => {
       stream.end(
         `${JSON.stringify({
@@ -290,6 +294,9 @@ describe("Area 6 observability: StatePoller mode transitions & mux.diagnostics w
 
       // Add a viewer lease on another pane so activeViewerLeases > 0 in diagnostics
       finishedUnseen.setViewing({ terminalId: "tmux:%9", viewerId: "viewer-a", viewing: true });
+      // Take the diagnostics after a foreground sample has pruned: the lease has to survive it.
+      const prune = vi.spyOn(finishedUnseen, "prune");
+      await vi.waitFor(() => expect(prune).toHaveBeenCalled());
 
       const diagForeground = diagnosticsSchema.parse(
         await handlers.get(muxDiagnosticsRpc.name)!({}, { paseo: noChats }),
