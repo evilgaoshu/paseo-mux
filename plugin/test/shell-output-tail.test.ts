@@ -107,6 +107,16 @@ describe("compact timeline shell output", () => {
     expectBothEnds(compacted(detail), MAX_STEP_DETAIL_CHARS);
   });
 
+  it.each([
+    ["an empty stdout with stderr", { stdout: "", stderr: "boom" }, "boom"],
+    ["both streams", { stdout: "out", stderr: "boom" }, "out\nboom"],
+    ["stdout with an empty stderr", { stdout: "out", stderr: "" }, "out"],
+    ["two empty streams, not the result text", { stdout: "", stderr: "" }, ""],
+  ])("shows %s for claude", (_name, streams, expected) => {
+    const detail = extractToolDetail("Bash", bash, { content: "(Bash completed with no output)" }, streams);
+    expect(detail).toMatchObject({ type: "shell", output: expected });
+  });
+
   it("renders the same incrementally as from the full history", () => {
     const lines = [
       { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }] },

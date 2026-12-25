@@ -90,7 +90,8 @@ function genericInput(input: unknown): Json {
 function bashOutput(toolUseResult: Row | undefined, resultBlock: Row | undefined): string | undefined {
   const stdout = string(toolUseResult?.stdout);
   const stderr = string(toolUseResult?.stderr);
-  const streams = stdout && stderr ? `${stdout}\n${stderr}` : (stdout ?? stderr);
+  // An empty stdout must not hide stderr; "" still wins over the result text when both streams are empty.
+  const streams = stderr ? (stdout ? `${stdout}\n${stderr}` : stderr) : (stdout ?? stderr);
   return truncateShellOutput(streams ?? contentText(resultBlock?.content, Number.MAX_SAFE_INTEGER), TEXT_LIMIT);
 }
 
