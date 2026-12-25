@@ -10,10 +10,8 @@ export const MAX_APPROVAL_DESCRIPTION_CHARS = 2048;
  * mobile; a longer option is never shortened into a button, it stays read-only in the option list instead.
  */
 export const MAX_OPTION_ACTION_LABEL_CHARS = 120;
-export const PERSISTENT_OPTION_WARNING =
-  "Persistent options save permission beyond this session. Check the exact option below before choosing one.";
-export const SESSION_OPTION_NOTE =
-  "Session options apply for the rest of this session. Check the exact option below before choosing one.";
+export const PERSISTENT_OPTION_WARNING = "Persistent choices are saved beyond this session";
+export const SESSION_OPTION_NOTE = "Session choices apply for the rest of this session";
 
 export const EMPTY_APPROVAL_ACTION_MAP: ReadonlyMap<string, ApprovalOptionTarget> = new Map();
 const EMPTY_INDICES: ReadonlySet<number> = new Set();

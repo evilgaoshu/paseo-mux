@@ -126,17 +126,15 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     });
     expect(Object.isFrozen(built.actionMap.get(expectedPersistentId))).toBe(true);
 
-    // Description preface warns about persistent options and renders actionable badges without "terminal only".
+    // Description preface warns about persistent options on one compact line and lists only unrepresented terminal-only options.
     expect(built.request.description).toBeDefined();
-    expect(built.request.description!.startsWith(`${PERSISTENT_OPTION_WARNING}\nVia screen · sends a guarded terminal keystroke.`)).toBe(true);
-    expect(built.request.description).toContain("Options on terminal:");
+    expect(built.request.description!.startsWith(`${PERSISTENT_OPTION_WARNING} · via screen`)).toBe(true);
+    expect(built.request.description).toContain("Terminal only:");
+    expect(built.request.description).not.toContain("Options on terminal:");
     expect(built.request.description).not.toContain("Options on terminal (read-only):");
-    expect(built.request.description).toContain("▸ 1. Yes [Allow once]");
-    expect(built.request.description).toContain("  2. Yes, allow edits to `src/index.ts` during this session [Session]");
-    expect(built.request.description).toContain("  3. Yes, and always allow editing files in /work [Persistent · saved]");
-    expect(built.request.description).toContain("  4. Custom policy hook [Read-only · terminal only]");
-    expect(built.request.description).toContain("  5. No [Deny]");
-    expect(built.request.description).toContain("  6. Yes, and switch to auto mode [Mode change · terminal only]");
+    expect(built.request.description).not.toContain("▸ 1. Yes [Allow once]");
+    expect(built.request.description).toContain("  4. Custom policy hook [Read-only]");
+    expect(built.request.description).toContain("  6. Yes, and switch to auto mode [Mode change]");
 
     // Metadata reflects readOnly=false for actionable options and readOnly=true for scope:null.
     const metaOptions = (built.request.metadata as { mux: { options: Array<{ index: number; readOnly: boolean }> } }).mux.options;
@@ -169,9 +167,10 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       { id: buildOptionActionId(entry.id, { index: 3, scope: "session", label: options[2]!.label }), label: options[2]!.label, behavior: "allow", variant: "secondary" },
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
-    expect(built.request.description!.startsWith(`${SESSION_OPTION_NOTE}\nVia screen`)).toBe(true);
+    expect(built.request.description!.startsWith(`${SESSION_OPTION_NOTE} · via screen`)).toBe(true);
     expect(built.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
-    expect(built.request.description).toContain("  4. Yes, allow all commands for this session [Session · terminal only]");
+    expect(built.request.description).toContain("Terminal only:");
+    expect(built.request.description).toContain("  4. Yes, allow all commands for this session [Session]");
 
     // Two options with the same CLI text keep it verbatim and are told apart by their terminal number.
     const same = "Yes, allow this command for this session";
@@ -209,9 +208,10 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     const built = buildPermissionRequest(entry, { canAttachTerminal: true });
     expect(built.request.actions!.map((a) => a.label)).toEqual(["Allow once", fits, "Deny"]);
     expect([...built.actionMap.values()].map((t) => t.index)).toEqual([2]);
-    // No shortened variant of the long option is ever offered; it stays listed read-only.
+    // No shortened variant of the long option is ever offered; it stays listed under Terminal only.
     expect(built.request.actions!.some((a) => a.label.startsWith("Yes, and always allow access to /bbb"))).toBe(false);
-    expect(built.request.description).toContain("[Persistent · terminal only]");
+    expect(built.request.description).toContain("Terminal only:");
+    expect(built.request.description).toContain("[Persistent]");
     expect(collectActionableNonOnceOptions(entry, "once").map((o) => o.index)).toEqual([2]);
   });
 
@@ -229,9 +229,11 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     const opt2ActionId = bashCard.request.actions![1]!.id;
     expect(opt2ActionId).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
 
-    // #3 is shown read-only so the user knows it exists and can pick it in the terminal.
-    expect(bashCard.request.description).toContain(`  2. ${opt2Label} [Persistent · saved]`);
-    expect(bashCard.request.description).toContain(`  3. ${opt3Label} [Mode change · terminal only]`);
+    // #3 is shown under Terminal only so the user knows it exists and can pick it in the terminal,
+    // without repeating #1/#2/#4 that already appear on the action buttons.
+    expect(bashCard.request.description).not.toContain(`  2. ${opt2Label}`);
+    expect(bashCard.request.description).toContain("Terminal only:");
+    expect(bashCard.request.description).toContain(`  3. ${opt3Label} [Mode change]`);
     const metaOptions = (bashCard.request.metadata as { mux: { options: Array<{ index: number; readOnly: boolean; modeChange?: boolean }> } }).mux.options;
     expect(metaOptions.find((o) => o.index === 3)).toMatchObject({ readOnly: true, modeChange: true });
 
@@ -264,7 +266,10 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       { id: "deny", label: "Deny", behavior: "deny", variant: "danger" },
     ]);
     expect(codexOpt2.label).toBe("Yes, and don't ask again for commands that start with `touch PASEO_TUI_FIXTURE.txt` (p)");
-    expect(codexCard.request.description).toContain(`  2. ${codexOpt2.label} [Persistent · saved]`);
+    // All Codex options (#1 once, #2 persistent button, #3 deny) are already represented by buttons,
+    // so no redundant terminal option list is repeated in the description.
+    expect(codexCard.request.description).not.toContain("Options on terminal");
+    expect(codexCard.request.description).not.toContain("Terminal only:");
 
     // Claude approval-write's only non-once option switches to accept-edits mode: listed read-only, no button.
     const writeEntry = approvalFromFixture("claude", "approval-write", "Claude Code");
@@ -322,6 +327,49 @@ describe("approvals-actions & multi-option screen approval cards", () => {
     };
     const agyCard = buildPermissionRequest(agyEntry, { canAttachTerminal: true });
     expect(agyCard.request.actions!.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow `ls -la`", "Deny"]);
+  });
+
+  it("deduplicates shell title, boilerplate reason, and redundant options when every option maps to a button while keeping extra Reason context", () => {
+    const simpleDialog = parseDialog(
+      [
+        "Command",
+        "─".repeat(40),
+        "Requesting permission for:",
+        "  whoami",
+        "Run this command?",
+        "> 1. Yes, run command",
+        "  2. Yes, and always allow in this conversation for commands that start with 'whoami'",
+        "  3. Yes, and always allow for commands that start with 'whoami' (Persist to settings.json)",
+        "  4. No, cancel",
+        "  ↑/↓ Navigate · enter Confirm",
+      ].join("\n"),
+      "Antigravity",
+      "agy",
+    );
+    const simpleEntry: PendingApproval = {
+      id: "tui-approval:1:whoami",
+      kind: "tool",
+      toolName: "Antigravity",
+      title: simpleDialog.title,
+      reason: simpleDialog.contextPreview,
+      detail: simpleDialog.detail,
+      allowScope: "once",
+      transport: "screen",
+      options: simpleDialog.options,
+      optionsKey: simpleDialog.optionsKey ?? undefined,
+      optionsNavigable: simpleDialog.optionsNavigable === true,
+      createdAt: AT,
+    };
+    const built = buildPermissionRequest(simpleEntry, { canAttachTerminal: true });
+    expect(built.request.title).toBe("Antigravity · Run command");
+    expect(built.request.detail).toEqual({ type: "shell", command: "whoami" });
+    expect(built.request.description).toBe("Persistent choices are saved beyond this session · via screen");
+    expect(built.request.actions!.map((a) => a.label)).toEqual([
+      "Allow once",
+      "Yes, and always allow in this conversation for commands that start with 'whoami'",
+      "Yes, and always allow for commands that start with 'whoami' (Persist to settings.json)",
+      "Deny",
+    ]);
   });
 
   it("suppresses ALL non-once actions on subagent hook transport, companion transport, workspace-trust, truncation, non-navigability, or description overflow, while allowing main-thread hook cards with matched options", () => {
