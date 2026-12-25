@@ -159,7 +159,9 @@ export function createAttachCommands(deps: ManagementDeps, now: () => number, ho
       const args = safeTmuxArgsFor(terminalId, pane);
       if (!args) return null;
       const tmuxPath = await finders.findTmux();
-      return tmuxPath ? { command: tmuxPath, args } : null;
+      // `-u`: a Paseo terminal is always UTF-8, but it inherits the daemon's environment, which may name no UTF-8
+      // locale; tmux would then draw non-ASCII text as `_`. The copyable command leaves this to the user's terminal.
+      return tmuxPath ? { command: tmuxPath, args: ["-u", ...args] } : null;
     }
     return null;
   };

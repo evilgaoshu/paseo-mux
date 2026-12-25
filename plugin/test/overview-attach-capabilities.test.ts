@@ -203,11 +203,11 @@ describe("mux.overview attach capability gating (#359)", () => {
 
       expect(rows.get("pane-allow-tmux-1")?.attach).toEqual({
         command: "/usr/bin/tmux",
-        args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+        args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
       });
       expect(rows.get("pane-allow-tmux-2")?.attach).toEqual({
         command: "/usr/bin/tmux",
-        args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"],
+        args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%2"],
       });
       expect(rows.get("pane-deny-tmux")?.attach).toBeNull();
       expect(rows.get("pane-allow-hc")?.attach).toEqual({
@@ -309,7 +309,7 @@ describe("mux.overview attach capability gating (#359)", () => {
       const ws = await call(muxWorkspaceCreateRpc, { cwd: "/a" });
       expect(ws.attach).toEqual({
         command: "/usr/bin/tmux",
-        args: ["attach-session", "-t", "$1", ";", "select-pane", "-t", "%1"],
+        args: ["-u", "attach-session", "-t", "$1", ";", "select-pane", "-t", "%1"],
       });
       const pane = await call(muxPaneCreateRpc, { workspaceId: "tmux:ws:$1" });
       expect(pane.attach).toBeNull();

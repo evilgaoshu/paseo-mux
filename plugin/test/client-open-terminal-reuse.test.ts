@@ -32,7 +32,7 @@ describe("openMuxTerminal reuse (#505 item 5)", () => {
     expect(create).toHaveBeenLastCalledWith({
       name: "tmux: claude",
       command: "tmux",
-      args: ["attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
+      args: ["-u", "attach-session", "-t", "$0", ";", "select-pane", "-t", "%1"],
     });
   });
 

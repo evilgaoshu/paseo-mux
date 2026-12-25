@@ -1499,4 +1499,73 @@ describe("TmuxClient real tmux integration smoke", () => {
       );
     }
   }, 20_000);
+
+  it("reads and writes tab-separated and UTF-8 text on a fresh server with LC_ALL=C and no LANG (#603)", async () => {
+    const localeVars = ["LC_ALL", "LC_CTYPE", "LANG"] as const;
+    const saved = { TMUX_TMPDIR: process.env.TMUX_TMPDIR, ...Object.fromEntries(localeVars.map((k) => [k, process.env[k]])) };
+    const cTmpDir = await realpath(await mkdtemp("/tmp/pmx-c-"));
+    const cwd = join(workDir, "目录-é");
+    const received = join(cwd, "received.txt");
+    await mkdir(cwd);
+    for (const key of localeVars) delete process.env[key];
+    process.env.LC_ALL = "C";
+    process.env.TMUX_TMPDIR = cTmpDir;
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-c-locale"), home: smokeRoot, env: {} },
+    });
+    // Setup and ASCII-only reads, so these calls do not need the client's `-u`.
+    const rawTmux = async (...args: string[]) => (await execFileAsync("tmux", args, { timeout: 5000 })).stdout;
+
+    try {
+      // This `new-session` starts the server, so the server's environment is the client's.
+      const created = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd, label: "c-locale" }));
+      const paneId = created.root_pane.pane_id;
+      expect(created.workspace.workspace_id).toMatch(/^tmux:ws:\$\d+$/);
+      expect(created.tab.tab_id).toMatch(/^tmux:tab:@\d+$/);
+      expect(paneId).toMatch(/^tmux:%\d+$/);
+      expect(created.root_pane.cwd).toBe(cwd);
+
+      const tab = TabCreatedResultSchema.parse(
+        await client.createTab({ workspaceId: created.workspace.workspace_id, cwd }),
+      );
+      await rawTmux("rename-window", "-t", parseTmuxPaneId(tab.root_pane.pane_id)!, "标签");
+      expect(TabListResultSchema.parse(await client.listTabs()).tabs.map((t) => t.label)).toContain("标签");
+      const { panes } = PaneListResultSchema.parse(await client.listPanes());
+      expect(panes.map((p) => p.pane_id).sort()).toEqual([paneId, tab.root_pane.pane_id].sort());
+      expect(panes.find((p) => p.pane_id === paneId)).toMatchObject({ cwd });
+
+      // The fix must not hand a locale to the server, and through it to every shell the user opens there.
+      const serverEnv = (await rawTmux("show-environment", "-g")).split("\n");
+      expect(serverEnv.filter((line) => /^(?:LANG|LC_)/.test(line))).toEqual(["LC_ALL=C"]);
+
+      // One line per write path: `send-keys -l`, `set-buffer`, and `load-buffer` (over 8 KiB in total).
+      // Lines stay under 1024 bytes: `cat` reads in canonical mode, where macOS accepts no longer line (Linux: 4096).
+      const literal = "键盘 é ─ 😀";
+      const pasted = "粘贴 é ─ 😀";
+      const long = Array.from({ length: 12 }, (_, i) => `${i}${"长文本".repeat(100)}`);
+      await client.sendText(paneId, "cat > received.txt", {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      await new Promise((r) => setTimeout(r, 300));
+      await client.sendText(paneId, literal, {}, false);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      await client.sendText(paneId, pasted, {}, true);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      const readVisible = async (stripAnsi: boolean) =>
+        PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi })).read.text;
+      expect(await waitForOutput(() => readVisible(true), pasted)).toContain(literal);
+      expect(await readVisible(false)).toContain(pasted);
+      await client.sendText(paneId, long.join("\n"), {}, true);
+      await client.paneSendKeys(paneId, ["Enter"]);
+      const expected = `${[literal, pasted, ...long].join("\n")}\n`;
+      expect(await waitForOutput(() => readFile(received, "utf8"), expected)).toBe(expected);
+    } finally {
+      client.dispose();
+      await rawTmux("kill-server").catch(() => undefined);
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await rm(cTmpDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
