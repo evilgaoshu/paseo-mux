@@ -47,7 +47,7 @@
 ### 2. 主流 CLI Agent 全覆盖
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi`**
 
-为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡、Codex 本地会话级实时切换模型以及 Pi 实时模型/思考控制。其他 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）作为普通终端列出。
+为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡、Claude Code 与 Codex 本地会话级实时切换模型以及 Pi 实时模型/思考控制。其他 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）作为普通终端列出。
 
 </td>
 <td width="33%" valign="top">
@@ -107,7 +107,7 @@
 | 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 |
 | 提问卡片 | 单选题 | 在终端处理 | 只读 | 在终端处理 |
 | 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ |
-| 实时切换模型 | ❌ | ✅ 本地 | ❌ | 🧩 本地 |
+| 实时切换模型 | ✅ 本地 | ✅ 本地 | ❌ | 🧩 本地 |
 | 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 |
 | 套餐配额 | 🪝 | ✅ | 手动刷新 | ❌ |
 
@@ -161,7 +161,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 子 Agent 列表 | 🟡 | 🟡 | 内置：Claude Code、Codex、Antigravity；Mux：本地 Claude Code 与 Antigravity（只读） |
 | **控制** | | | |
 | 启动时选择模型、思考强度和权限模式 | ✅ | ✅ | Pi 没有权限模式 |
-| 对话中途切换模型 | ✅ | 🟡 | Mux：本地 Codex；本地 Pi 需安装 [Companion](#pi-input-companion) |
+| 对话中途切换模型 | ✅ | 🟡 | Mux：本地 Claude Code（对话仍有缓存时需在终端里确认）与 Codex；本地 Pi 需安装 [Companion](#pi-input-companion) |
 | 对话中途切换思考强度 | ✅ | 🟡 | Mux：本地 Pi 需安装 Companion |
 | 对话中途切换权限模式 | ✅ | ❌ | 使用 Mux 时在终端里切换 |
 | 在 Paseo 中批准或拒绝 | ✅ | ✅ | Mux：Claude Code、Codex、Antigravity，通过终端自身的弹窗完成 |

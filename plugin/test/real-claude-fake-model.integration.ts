@@ -6,7 +6,7 @@
  * Run with `npm run test:e2e:fake-model`. PR CI pins the Claude Code version (`CLAUDE_CODE_VERSION` in `ci.yml`).
  */
 import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
@@ -75,12 +75,20 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitFor("the card to close", async () => ((await snapshot())?.pendingPermissions?.length === 0 ? true : undefined));
     };
 
+    const shownModel = async () => (await snapshot())?.runtimeInfo?.model;
+    const settingsFile = () => readFile(join(sandbox.home, ".claude", "settings.json"), "utf8");
+
     beforeAll(async () => {
       api = await startFakeAnthropicApi();
       sandbox = await startRealCliSandbox({
         backend,
         agent: "claude",
         seed: seedClaudeConfig,
+        logAllowlist: [{
+          id: "model_switch_needs_confirmation",
+          pattern: /session: set_agent_model_request error.*Claude Code asks you to confirm in the terminal/,
+          reason: "The cached-conversation test expects this refusal.",
+        }],
         env: (home) => ({
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
           ANTHROPIC_API_KEY: API_KEY,
@@ -117,6 +125,15 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitForIdle();
     }, 60_000);
 
+    // `/model <name>` would save the model as the user's default; the settings file must stay as it is.
+    it("switches the model for this session only", async () => {
+      const settings = await settingsFile();
+      await sandbox.client.setAgentModel(agentId, "haiku");
+      await waitFor("the observed model", async () => (/^claude-haiku-\d/.test((await shownModel()) ?? "") ? true : undefined));
+      await waitForIdle();
+      expect(await settingsFile()).toBe(settings);
+    }, 60_000);
+
     // On tmux the first message usually meets Claude's startup logo animation.
     it("delivers messages once and shows each reply once", async () => {
       const messages = ["hello", "first line\nsecond line", "你好，世界"];
@@ -125,10 +142,28 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         await waitForReply(`reply: ${text}`);
       }
       expect(api.userTexts()).toEqual(messages);
+      expect(api.lastModel()).toMatch(/^claude-haiku-/);
+      expect(await shownModel()).toBe(api.lastModel());
       for (const text of messages) {
         expect(await rows("user_message", text)).toHaveLength(1);
         expect(await rows("assistant_message", `reply: ${text}`)).toHaveLength(1);
       }
+    }, 90_000);
+
+    it("leaves the cached-conversation question about a model switch to the person at the terminal", async () => {
+      const settings = await settingsFile();
+      const terminalId = (await overviewRow())!.terminalId!;
+      await expect(sandbox.client.setAgentModel(agentId, "opus")).rejects.toThrow(/asks you to confirm in the terminal/);
+      expect(await sandbox.readScreen(terminalId)).toContain("Switch model?");
+      expect(await shownModel()).toMatch(/^claude-haiku-/);
+
+      await sandbox.pressEnter(terminalId);
+      await waitFor("the confirmed model", async () => (/^claude-opus-\d/.test((await shownModel()) ?? "") ? true : undefined));
+      await waitForIdle();
+      await send("which model now");
+      await waitForReply("reply: which model now");
+      expect(api.lastModel()).toMatch(/^claude-opus-/);
+      expect(await settingsFile()).toBe(settings);
     }, 90_000);
 
     // Issue #583: long single-line prompts that scroll past Claude's composer viewport (`↑ N more`) — both
@@ -234,6 +269,8 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         (await sandbox.readScreen(terminalId)).includes("reply: over the suggestion") ? undefined : true,
       );
       expect(api.userTexts()).not.toContain(PROMPT_SUGGESTION);
+      // Claude keeps the switched model across /clear, and so does the composer (#438).
+      expect(await shownModel()).toMatch(/^claude-opus-/);
     }, 90_000);
 
     // `/restart` (only offered with a login, so not here) leaves Claude alive without its session file for a second or two.

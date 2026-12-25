@@ -23,7 +23,7 @@ export type TuiConfigureEvidence =
 export interface TuiConfigureOptions<TBaseline> {
   readonly harness: GuardedPromptHarnessId;
   readonly label: string;
-  readonly capabilities: Pick<ConfigureCapabilities, "model" | "thinking">;
+  readonly capabilities: Pick<ConfigureCapabilities, "model" | "thinking" | "syncAfterReset">;
   readonly submitPrompt: HarnessAdapter["submitPrompt"];
   readonly detectPanelMarker?: (screenText: string) => boolean;
   validateAndBuild(
@@ -37,6 +37,17 @@ export interface TuiConfigureOptions<TBaseline> {
     preScreen: string,
     signal: AbortSignal,
   ): Promise<TBaseline>;
+  /**
+   * For a command that only opens a picker: finish the change there with guarded keys, once the command was submitted.
+   * `null` means everything was pressed and `checkEvidence` decides. Never returns `rejected`: bytes were written.
+   */
+  completeInPicker?(
+    baseline: TBaseline,
+    target: ConfigureTarget,
+    changes: { model?: string; thinkingLevel?: string },
+    ctx: ConfigureContext,
+    signal: AbortSignal,
+  ): Promise<ConfigureResult | null>;
   checkEvidence(
     baseline: TBaseline,
     live: { screen: string | null; snapshot: TranscriptSnapshot | null; boxIdle: boolean },
@@ -77,6 +88,7 @@ export function createTuiConfigureSupport<TBaseline>(
       model: Boolean(options.capabilities.model),
       thinking: Boolean(options.capabilities.thinking),
       transport: "tui-slash",
+      ...(options.capabilities.syncAfterReset === false ? { syncAfterReset: false } : {}),
     },
 
     async configure(target, changes, signal, ctx): Promise<ConfigureResult> {
@@ -151,6 +163,15 @@ export function createTuiConfigureSupport<TBaseline>(
         return { type: "uncertain", message: delivery.message, ...(delivery.reason ? { overlayReason: delivery.reason } : {}) };
       }
       if (delivery.type === "uncertain") return { type: "uncertain", message: delivery.message };
+
+      if (options.completeInPicker) {
+        try {
+          const settled = await options.completeInPicker(baseline, target, changes, ctx, effectiveSignal);
+          if (settled) return settled;
+        } catch (error) {
+          return { type: "uncertain", message: `Choosing the model in ${options.label} failed: ${error instanceof Error ? error.message : String(error)}.` };
+        }
+      }
 
       // Bytes were written and Enter submitted: never return `rejected`, never resend, never send extra keys.
       const timeoutMs = Math.max(0, ctx.configureTimeoutMs ?? DEFAULT_CONFIGURE_TIMEOUT_MS);

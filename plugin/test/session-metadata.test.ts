@@ -637,7 +637,7 @@ describe("MuxHarnessSession metadata mirroring", () => {
   });
 
   it("mirrors canConfigureModel=true only for active non-degraded local configuring sessions, and false for degraded, remote, frozen, and non-configuring adapters", async () => {
-    // Sibling adapter capability audit: Pi supports live model + thinking (companion); Codex supports model-only (tui-slash).
+    // Sibling adapter capability audit: Pi supports live model + thinking (companion); Codex and Claude Code support model-only (tui-slash).
     expect(supportsConfigure(piAdapter)).toBe(true);
     expect(supportsConfigureModel(piAdapter)).toBe(true);
     expect(supportsConfigureThinking(piAdapter)).toBe(true);
@@ -646,7 +646,8 @@ describe("MuxHarnessSession metadata mirroring", () => {
     expect(supportsConfigureModel(codexAdapter)).toBe(true);
     expect(supportsConfigureThinking(codexAdapter)).toBe(false);
     expect(supportsLiveReadConfig(codexAdapter)).toBe(false);
-    expect(supportsConfigure(claudeAdapter)).toBe(false);
+    expect(supportsConfigureModel(claudeAdapter)).toBe(true);
+    expect(supportsConfigureThinking(claudeAdapter)).toBe(false);
     expect(supportsConfigure(agyAdapter)).toBe(false);
 
     const configureHooks: Partial<HarnessAdapter> = {

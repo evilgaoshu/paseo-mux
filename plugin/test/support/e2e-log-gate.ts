@@ -32,6 +32,11 @@ export const DEFAULT_HEAVY_WS_REQUEST_THRESHOLDS_MS: Readonly<Record<string, num
    * and guarded Enter. Against real Rex CLI (each call spawns a Go subprocess), Linux & macOS CI observe 2.0-2.7s.
    */
   send_agent_message_request: 5_000,
+  /**
+   * A model switch may wait for a still screen, submit `/model`, and re-check process and list around every key (#615).
+   * Against the real Rex CLI, Linux CI observes 2.8-3.7s.
+   */
+  set_agent_model_request: 10_000,
 };
 
 export const DEFAULT_CONTEXT_RADIUS = 2;

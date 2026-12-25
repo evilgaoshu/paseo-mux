@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "model-picker-scrolled",
+  "description": "/model picker scrolled (`↑ 3 more`) and its footer cut off at 60x15 (isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 60,
+    "rows": 15
+  },
+  "input": "/model",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-25T06:58:02.000Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "43b5324d4ebaa5931427217db4d8f83cc840d3c80c8b4c55236a7f6defbd0c27"
+}

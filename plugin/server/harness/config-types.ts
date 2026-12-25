@@ -11,6 +11,8 @@ export interface ConfigureCapabilities {
   readonly model?: boolean;
   readonly thinking?: boolean;
   readonly transport?: ConfigureTransport;
+  /** `false` when the CLI keeps its model across the in-process reset, so no `tui-slash` command is typed after one. */
+  readonly syncAfterReset?: false;
 }
 
 /** Target identity passed to `HarnessAdapter.configure` (`ref` may be `null` at Turn 0 on lazy-ref harnesses). */
@@ -25,7 +27,8 @@ export type ConfigureResult =
   | { type: "rejected"; code: string; message: string; overlayReason?: PromptRejectionReason }
   /**
    * Bytes were written, so this is never `rejected`. `refused: true` means the agent itself reported, after the write,
-   * that it did not apply the change; the caller then must not say the change "may have been applied".
+   * that it did not apply the change (or is still asking whether to), or that nothing was selected in its picker; the
+   * caller then must not say the change "may have been applied".
    */
   | { type: "uncertain"; message: string; overlayReason?: PromptRejectionReason; refused?: true };
 
