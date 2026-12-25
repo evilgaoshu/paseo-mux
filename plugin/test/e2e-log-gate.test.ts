@@ -252,6 +252,14 @@ describe("e2e-log-gate (#192)", () => {
       expect(overridden[0]!.lineNumber).toBe(4);
     });
 
+    it("gives a metadata update the time of the model switch it waits for, and still fails above that", () => {
+      const types = ["set_agent_model_request", "agent.metadata.update.request"];
+      const slow = (durationMs: number) =>
+        types.map((requestType) => JSON.stringify({ level: 40, requestType, durationMs, msg: "ws_slow_request" })).join("\n");
+      expect(auditDaemonLogText(slow(10_000), "daemon.log")).toEqual([]);
+      expect(auditDaemonLogText(slow(10_001), "daemon.log")).toHaveLength(2);
+    });
+
     it("allows Paseo speech-runtime SIGTERM download AbortError via DEFAULT_DAEMON_LOG_ALLOWLIST without masking unrelated errors", () => {
       expect(DEFAULT_DAEMON_LOG_ALLOWLIST.some((e) => e.id === "paseo_speech_runtime_shutdown_abort")).toBe(true);
 

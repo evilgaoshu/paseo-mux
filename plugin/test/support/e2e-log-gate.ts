@@ -28,6 +28,11 @@ export const DEFAULT_HEAVY_WS_REQUEST_THRESHOLDS_MS: Readonly<Record<string, num
   /** Sends SIGTERM, waits for shell settle, relaunches the agent CLI with --resume, and verifies input readiness. */
   "plugin.rpc.invoke.request:mux.agent.restart": 15_000,
   /**
+   * Mux's metadata mirror for a chat waits in the daemon until a running model switch of the same chat has finished, so it
+   * needs the limit of `set_agent_model_request`. Linux CI saw both end within 8 ms of each other after 2.6s (Rex).
+   */
+  "agent.metadata.update.request": 10_000,
+  /**
    * Guarded split-paste delivery runs pre-send VT capture, live occupant check, paste, settle wait, re-capture,
    * and guarded Enter. Against real Rex CLI (each call spawns a Go subprocess), Linux & macOS CI observe 2.0-2.7s.
    */
