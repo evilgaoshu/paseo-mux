@@ -273,6 +273,7 @@ export function mapAgyToolDetail(
   args: Record<string, unknown>,
   output?: string,
   status?: ToolItem["status"],
+  exitCode?: number,
 ): ProviderToolCallDetail {
   const boundedOutput = bounded(output, OUTPUT_LIMIT);
 
@@ -302,6 +303,7 @@ export function mapAgyToolDetail(
           command,
           ...(cwd ? { cwd } : {}),
           ...(boundedOutput !== undefined ? { output: boundedOutput } : {}),
+          ...(exitCode !== undefined && status !== "running" ? { exitCode } : {}),
         };
       }
       break;
@@ -441,7 +443,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         id: tracked.itemId,
         callId: tracked.itemId,
         name: bounded(tracked.call.name, 256) ?? "tool",
-        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output, entry.outcome),
+        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output, entry.outcome, entry.exitCode),
         ...(metadata ? { metadata } : {}),
       };
       const updated: ToolItem =
@@ -588,7 +590,7 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
             id: pending.itemId,
             callId: pending.itemId,
             name: bounded(pending.call.name, 256) ?? "tool",
-            detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content, status),
+            detail: mapAgyToolDetail(pending.call.name, pending.call.args, entry.content, status, entry.exitCode),
             ...(metadata ? { metadata } : {}),
           };
           const updated: ToolItem = isCanceled
