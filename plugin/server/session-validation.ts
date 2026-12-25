@@ -21,6 +21,10 @@ import { messageOf, type MuxOriginOptionValue } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { createLogger, extractErrorCode } from "./log.js";
 
+/** Remote panes have no **Open current chat** button, so the Mux screen is always named too. */
+const SESSION_CHANGED_NOTICE =
+  "The old conversation is frozen. To continue in the current one, tap Open current chat above the chat input, or open the agent from the Mux screen. Do not import it through the native provider: that creates a second process.";
+
 const log = createLogger("session");
 
 export interface SessionValidatorHooks {
@@ -122,7 +126,7 @@ export class SessionValidator {
       session.freeze(
         changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession
-          ? "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process."
+          ? SESSION_CHANGED_NOTICE
           : "The bound foreground agent changed; no input will be sent to its replacement.",
         {
           reason: changedSession ? "session_changed" : "agent_kind_changed",
@@ -355,7 +359,7 @@ export class SessionValidator {
       if (stale()) return this.committed;
       session.freeze(
         "The native session changed",
-        "The old conversation is frozen. Open Import session, choose the Mux provider and import the current native conversation separately. Do not import it through the native provider: that creates a second process.",
+        SESSION_CHANGED_NOTICE,
         { reason: "session_changed", paneId: agent.pane_id, refChanged: true },
       );
       return null;

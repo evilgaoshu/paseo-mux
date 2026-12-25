@@ -798,7 +798,7 @@ export class LiveSession {
       }
       session.freeze(
         "The native conversation branched",
-        "The old timeline and identity are frozen. Use Import session with the Mux provider to import the current conversation separately; do not use the native provider on the same file.",
+        "The old timeline and identity are frozen. To continue in the current conversation, tap Open current chat above the chat input, or open the agent from the Mux screen; do not use the native provider on the same file.",
         { reason: "conversation_branched" },
       );
       return;

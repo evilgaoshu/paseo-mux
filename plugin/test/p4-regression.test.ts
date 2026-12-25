@@ -377,7 +377,7 @@ describe.each(NEW_ONLY)("changed native session (/new): %s", (entry) => {
     expect(persistenceOf(session.state.binding)).toEqual(old);
     expect(session.state.binding.sessionRef).toEqual(REF);
     expect(events.filter((event) => event.type === "session.notice" && event.notice.title === "The native session changed"))
-      .toMatchObject([{ notice: { description: expect.stringContaining("Import session") } }]);
+      .toMatchObject([{ notice: { description: expect.stringContaining("tap Open current chat above the chat input, or open the agent from the Mux screen") } }]);
     expect(failedPrompts(events)).toMatchObject([{ id: "after-new" }]);
     expect(events.filter((event) => event.type === "session.closed")).toEqual([]);
   });
