@@ -100,7 +100,7 @@ If the backend connection drops or a backend, process-check, or companion timeou
 
 ## Remote hosts (`herdr-core`)
 
-When `herdr-core` exposes panes running on remote machines (`hc:<machine>/<addr>`), Mux lists them alongside local panes under the **Host** filter and supports cross-host chat attach directly from the Mux screen. Rex (Experimental) lists local blocks only; Mux no longer reads remote Rex hosts (`rex -S <host>`), and a chat bound to a remote Rex pane from an older version reports the pane as gone.
+When `herdr-core` exposes panes running on remote machines (`hc:<machine>/<addr>`), Mux lists them alongside local panes under the **Host** filter and supports cross-host chat attach directly from the Mux screen. Rex (Experimental) lists local blocks only; Mux no longer reads remote Rex hosts (`rex -S <host>`), and a chat bound to a remote Rex pane from an older version reports the pane as gone. Cross-host chat works and is not deprecated, but it is feature-frozen: bugs and security defects get fixed, and new capabilities wait for a cross-host plugin RPC in the Paseo SDK ([#140](https://github.com/evilgaoshu/paseo-mux/issues/140)).
 
 - **Remote deployment requirement.** To open or attach Paseo chats for remote panes, the remote machine must run its own **Paseo daemon** with **`paseo-mux` installed** (`npm install -g @getpaseo/cli && paseo plugin install evilgaoshu/paseo-mux`) and a reachable terminal backend (`herdr-core`, `Rex`, or `tmux`), and that daemon must be connected as a host in your Paseo app.
 - **Remote host matching & aliases.** Mux resolves the remote `<machine>` name against your other configured Paseo hosts (excluding the current host) with **exact, case-sensitive** matching (no fuzzy matching):
