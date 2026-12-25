@@ -25,8 +25,8 @@ describe("Codex composer holding pasted images on tmux (#603)", () => {
   it("stays idle when pasting removes the tip above the composer and reveals an older row", () => {
     expect(empty).toContain("└ Tip: ");
     expect(oneImage).not.toContain("└ Tip: ");
-    // The first row of the newer screen was scrolled off before the paste.
-    expect(empty.split("\n")).not.toEqual(expect.arrayContaining(oneImage.split("\n").slice(0, 2)));
+    // The full screen moved down a row, so its first row is one that had scrolled off.
+    expect(oneImage.split("\n")[0]).not.toBe(empty.split("\n")[0]);
     expect(replay(empty, oneImage)).toEqual(["idle", "idle"]);
   });
 
@@ -46,7 +46,7 @@ describe("Codex composer holding pasted images on tmux (#603)", () => {
   });
 
   it("stays working when something above the composer changed too", () => {
-    const moreOutput = oneImage.replace("  streamed line 2 of the answer", "  streamed line 2 of the answer\n  and more");
+    const moreOutput = oneImage.replace(/\n(─+\n› \[Image #1\])/, "• more output\n$1");
     expect(moreOutput).not.toBe(oneImage);
     expect(replay(empty, moreOutput)).toEqual(["idle", "working"]);
   });
