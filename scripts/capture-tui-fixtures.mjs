@@ -4477,6 +4477,62 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           ),
         );
       }
+
+      /** @type {Map<string, () => Promise<void>>} */
+      const configFillServers = new Map();
+      specs.push({
+        agent: "claude",
+        scenario: "slash-config-full-viewport-80x24",
+        description:
+          "Idle `/config` after a reply that fills 80x24, typed through the `/` popup that covers the last reply rows: initial -> `/` -> `config` -> Enter (`/config` panel) (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+        captureMode: "safe",
+        isolatedConfig: true,
+        cols: 80,
+        rows: 24,
+        argv: ["claude", "--permission-mode", "default"],
+        extraEnv: ({ configDir }) => ({
+          CLAUDE_CONFIG_DIR: configDir,
+          ANTHROPIC_API_KEY: placeholderAnthropicKey,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          DISABLE_AUTOUPDATER: "1",
+        }),
+        setup: async ({ cwd, configDir }) => {
+          await fsp.writeFile(
+            path.join(configDir, ".claude.json"),
+            JSON.stringify({
+              hasCompletedOnboarding: true,
+              theme: "dark",
+              customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+              projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+            }),
+          );
+          const reply = Array.from({ length: 30 }, (_, i) => `Line ${String(i + 1).padStart(2, "0")} of the reply.`);
+          const srv = await startFakeAnthropicMessagesServer({}, reply.join("\n\n"));
+          configFillServers.set(configDir, srv.close);
+          return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+        },
+        teardown: async ({ configDir }) => {
+          await configFillServers.get(configDir)?.();
+          configFillServers.delete(configDir);
+        },
+        prepareInitial: async (ctx) => {
+          if ((await ctx.waitFor(/Try "|^❯/m, 30_000)) === null) return null;
+          await ctx.sleep(3000);
+          await ctx.sendText("fill");
+          await ctx.sleep(500);
+          await ctx.sendKeys(["Enter"]);
+          return ctx.waitFor(/Line 30 of the reply\.[\s\S]*manual mode on/, 30_000);
+        },
+        initialExpectedStatus: "idle",
+        initialExpectedDialog: false,
+        actions: [
+          ...[
+            { label: "after-type-slash", keys: ["/"], waitFor: /^❯\s\/\s*$/m },
+            { label: "after-type-config", keys: ["config"], waitFor: /^\s+(?:❯\s+)?\/config\s{2,}\S/m },
+            { label: "after-enter", keys: ["enter"], waitFor: /esc to go back|esc to (?:cancel|close|clear)|Search settings/i },
+          ].map((step) => ({ ...step, expectedStatus: /** @type {const} */ ("idle"), expectedDialog: false, settleMs: 1500 })),
+        ],
+      });
     } else if (agent === "codex") {
       /**
        * @param {string} scenario

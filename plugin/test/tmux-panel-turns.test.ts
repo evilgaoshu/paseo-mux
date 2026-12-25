@@ -373,3 +373,71 @@ describe("tmux status while capture-pane fails", () => {
     expect(after).toMatchObject({ status: "working", completionSeq: null });
   });
 });
+
+describe("Claude /config over a full viewport (#603)", () => {
+  const SEQ = "claude/slash-config-full-viewport-80x24";
+  const COMPOSER = `${SEQ}.00-initial`;
+  const SLASH_POPUP = `${SEQ}.01-after-type-slash`;
+  const CONFIG_POPUP = `${SEQ}.02-after-type-config`;
+  const PANEL = `${SEQ}.03-after-enter`;
+
+  const statusesOf = (screens: readonly string[], before?: (tracker: TmuxStateTracker, index: number) => void) => {
+    const tracker = new TmuxStateTracker();
+    return screens.map((screen, index) => {
+      before?.(tracker, index);
+      return tracker.observe("tmux:%1", "claude", screen).state.status;
+    });
+  };
+  /** The captured screens, and the captured panel under other rows than the ones it really had above it. */
+  const screens = async () => {
+    const [composer, slash, config, panel] = await Promise.all([COMPOSER, SLASH_POPUP, CONFIG_POPUP, PANEL].map(read));
+    const rows = panel!.split("\n");
+    const rule = rows.findIndex((row) => row.startsWith("▔"));
+    const panelUnder = (...above: string[]) => [...above, ...rows.slice(rule)].join("\n");
+    return { composer: composer!, slash: slash!, config: config!, panel: panel!, above: rows.slice(0, rule), panelUnder };
+  };
+
+  it("stays idle whichever steps of opening /config through the slash popup a poll samples", async () => {
+    for (const opening of [[], [SLASH_POPUP], [CONFIG_POPUP], [SLASH_POPUP, CONFIG_POPUP], [SLASH_POPUP, SLASH_POPUP, CONFIG_POPUP]]) {
+      const names = [COMPOSER, ...opening, PANEL, PANEL];
+      const { statuses, completions } = await replay("claude", names);
+      expect(statuses, names.join(" ")).toEqual(names.map(() => "idle"));
+      expect(completions, names.join(" ")).toEqual(names.map(() => null));
+    }
+  });
+
+  it("stays idle when the popup shrinks and shows rows it covered", async () => {
+    const { statuses, completions } = await replay("claude", [COMPOSER, CONFIG_POPUP, SLASH_POPUP]);
+    expect(statuses).toEqual(["idle", "idle", "idle"]);
+    expect(completions).toEqual([null, null, null]);
+  });
+
+  it("reports working for rows that no earlier idle screen showed, in that order", async () => {
+    const { composer, slash, above, panelUnder } = await screens();
+    expect(statusesOf([composer, slash, panelUnder(...above)])).toEqual(["idle", "idle", "idle"]);
+    for (const rows of [
+      ["  a new reply line", ...above],
+      [...above, "  a new reply line"],
+      ["  Line 30 of the reply.", "", "  Line 29 of the reply.", ...above],
+      // Nothing above the panel to compare: that is no proof of anything.
+      ["", ""],
+    ]) {
+      expect(statusesOf([composer, slash, panelUnder(...rows)]), rows.join("|")).toEqual(["idle", "idle", "working"]);
+    }
+  });
+
+  it("reports working for output that arrives behind the open popup", async () => {
+    const { composer, slash } = await screens();
+    const streamed = slash.replace("  Line 29 of the reply.", "  a new reply line");
+    expect(statusesOf([composer, slash, streamed])).toEqual(["idle", "idle", "working"]);
+  });
+
+  it("needs an idle screen from before the popup, and never turns a working pane idle", async () => {
+    const { composer, slash, panel } = await screens();
+    expect(statusesOf([slash, panel])).toEqual(["idle", "working"]);
+    const submitted = statusesOf([composer, slash, panel], (tracker, index) => {
+      if (index === 1) tracker.markPromptSubmitted("tmux:%1");
+    });
+    expect(submitted).toEqual(["idle", "working", "working"]);
+  });
+});

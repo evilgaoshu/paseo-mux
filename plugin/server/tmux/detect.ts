@@ -7,7 +7,7 @@ import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
 import type { PanelChange } from "./panel-change.js";
-import { hasOpenCompletionPopup, locateTmuxPanelChange, screenBehindCodexPopup } from "./panel-popup.js";
+import { hasOpenCompletionPopup, locateTmuxPanelChange, screenBehindPopup } from "./panel-popup.js";
 
 const statusLog = createLogger("status");
 
@@ -316,7 +316,7 @@ export interface TrackedPaneState {
   screenHash: string | null;
   /** The last readable screen, kept to locate the next change; never logged or returned. */
   screen: string | null;
-  /** The last idle screen before a still-open Codex completion popup covered its bottom rows; never logged or returned. */
+  /** The last idle screen before a still-open completion popup covered its bottom rows; never logged or returned. */
   screenBehindPopup: string | null;
   /** A live `pane.read` toggled `panelOpen`, so the next sample re-evaluates it even on an unchanged screen. */
   panelRecheck: boolean;
@@ -459,7 +459,7 @@ export class TmuxStateTracker {
     let status: AgentStatus;
     let rule: string;
     let panelOpen: boolean;
-    let screenBehindPopup: string | null = null;
+    let behindPopup: string | null = null;
     const probes = options?.probes ?? getDefaultAgentProbes();
     const prevIdle = prev?.agent === agent && prev.status === "idle" ? prev : null;
     if (agent === null) {
@@ -480,7 +480,7 @@ export class TmuxStateTracker {
       });
       status = classified.status;
       rule = classified.rule;
-      if (status === "idle") screenBehindPopup = screenBehindCodexPopup(agent, prevIdle, screenText);
+      if (status === "idle") behindPopup = screenBehindPopup(agent, prevIdle, screenText);
       if (status !== "idle") {
         panelOpen = false;
       } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample && !prev.panelRecheck) {
@@ -494,7 +494,7 @@ export class TmuxStateTracker {
       status = prev.status;
       rule = "screen_unreadable_preserved";
       panelOpen = prev.panelOpen;
-      screenBehindPopup = prev.screenBehindPopup;
+      behindPopup = prev.screenBehindPopup;
     } else {
       status = "unknown";
       rule = "screen_unreadable_unknown";
@@ -549,7 +549,7 @@ export class TmuxStateTracker {
       panelChangeSeq,
       screenHash: screenHash ?? prev?.screenHash ?? null,
       screen: screenText ?? prev?.screen ?? null,
-      screenBehindPopup,
+      screenBehindPopup: behindPopup,
       panelRecheck: screenText === null && prev?.panelRecheck === true,
       stateChangeSeq,
       completionSeq,

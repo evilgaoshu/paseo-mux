@@ -104,8 +104,9 @@ const EXTERNAL_EDITOR_FIXTURES: ReadonlySet<string> = new Set([
   "agy/slash-keybindings-1.5s",
 ]);
 
-/** Sequence steps where a Codex panel (`/new` worktree picker, `/status`) is open. */
-const CODEX_OPEN_PANEL_STEPS: ReadonlySet<string> = new Set([
+/** Sequence steps where a panel (Codex `/new` worktree picker or `/status`, Claude Code `/config`) is open. */
+const OPEN_PANEL_STEPS: ReadonlySet<string> = new Set([
+  "claude/slash-config-full-viewport-80x24.03-after-enter.screen.txt",
   "codex/new-worktree-picker-keep.02-after-enter.screen.txt",
   "codex/new-worktree-picker-nav-back.02-after-enter.screen.txt",
   "codex/new-worktree-picker-nav-back.03-after-down.screen.txt",
@@ -193,7 +194,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       for (const step of meta.steps) {
         const screen = await readFixtureScreen(step.screenFile);
         const plain = stripAnsi(screen);
-        const expected = CODEX_OPEN_PANEL_STEPS.has(step.screenFile);
+        const expected = OPEN_PANEL_STEPS.has(step.screenFile);
         expect(adapter.detectTerminalPanelMarker!(screen), `${step.screenFile} (raw)`).toBe(expected);
         expect(adapter.detectTerminalPanelMarker!(plain), `${step.screenFile} (plain)`).toBe(expected);
       }
@@ -234,10 +235,11 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
     expect(checkedSlashPanels).toBe(42);
 
-    for (const stepFile of CODEX_OPEN_PANEL_STEPS) {
+    for (const stepFile of OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);
-      expect(await inspectOverlayOnScreen(codexAdapter, screen), `${stepFile} (raw)`).toBe("open");
-      expect(await inspectOverlayOnScreen(codexAdapter, stripAnsi(screen)), `${stepFile} (plain)`).toBe("open");
+      const adapter = stepFile.startsWith("claude/") ? claudeAdapter : codexAdapter;
+      expect(await inspectOverlayOnScreen(adapter, screen), `${stepFile} (raw)`).toBe("open");
+      expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${stepFile} (plain)`).toBe("open");
     }
   });
 

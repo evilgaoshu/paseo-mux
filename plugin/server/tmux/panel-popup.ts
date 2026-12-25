@@ -254,16 +254,17 @@ export function hasOpenCompletionPopup(kind: string, plainScreen: string): boole
 }
 
 /**
- * The screen to remember while a Codex completion popup covers part of an idle pane: the last one without a popup.
- * The popup is drawn over the bottom history rows, so rows that reappear when it shrinks or turns into `/status` are
- * missing from the previous sample. Returns `null` when no popup is open or the pane was not idle before it.
+ * The screen to remember while a Claude Code or Codex completion popup covers part of an idle pane: the last one
+ * without a popup. The popup is drawn over the bottom history rows, so rows that reappear when it shrinks or turns into
+ * a panel (`/config`, `/status`) are missing from the previous sample. Returns `null` when no popup is open or the pane
+ * was not idle before it.
  */
-export function screenBehindCodexPopup(
+export function screenBehindPopup(
   kind: string,
   previousIdle: { screen: string | null; screenBehindPopup: string | null } | null,
   current: string,
 ): string | null {
-  if (kind !== "codex" || previousIdle === null || !hasOpenCompletionPopup(kind, current)) return null;
+  if (previousIdle === null || !hasOpenCompletionPopup(kind, current)) return null;
   if (previousIdle.screenBehindPopup !== null) return previousIdle.screenBehindPopup;
   const { screen } = previousIdle;
   return screen !== null && !hasOpenCompletionPopup(kind, screen) ? screen : null;
@@ -277,7 +278,7 @@ export function screenBehindCodexPopup(
  * - Open Claude/Codex completion popups so typing `/` on an idle pane stays `idle` without hiding
  *   outside streaming.
  *
- * `behindPopup` is the {@link screenBehindCodexPopup} of the previous sample; rows found on it are not new either.
+ * `behindPopup` is the {@link screenBehindPopup} of the previous sample; rows found on it are not new either.
  */
 export function locateTmuxPanelChange(
   kind: string,
@@ -287,7 +288,7 @@ export function locateTmuxPanelChange(
 ): PanelChange {
   const before = normalizedLines(previous);
   const lines = normalizedLines(current);
-  const hidden = kind === "codex" && behindPopup !== null ? normalizedLines(behindPopup) : null;
+  const hidden = behindPopup !== null ? normalizedLines(behindPopup) : null;
 
   if (kind === "codex") {
     const statusTop = findCodexStatusPanelTop(lines);
@@ -309,5 +310,8 @@ export function locateTmuxPanelChange(
     return change === "outside" && hidden ? wasAboveVisible(hidden, above) : change;
   }
 
-  return locatePanelChange(previous, current);
+  const change = locatePanelChange(previous, current);
+  // Only proof counts: a comparison with the covered screen that cannot tell leaves the change outside.
+  const uncovered = change === "outside" && behindPopup !== null && locatePanelChange(behindPopup, current) === "inside";
+  return uncovered ? "inside" : change;
 }

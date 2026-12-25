@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "slash-config-full-viewport-80x24",
+  "description": "Idle `/config` after a reply that fills 80x24, typed through the `/` popup that covers the last reply rows: initial -> `/` -> `config` -> Enter (`/config` panel) (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-25T16:20:26.281Z",
+  "platform": "linux",
+  "redactions": [],
+  "sequenceSha256": "ed98f1de074649da1828f1a14721a6a99045272a7eb82ee1ba39e28a74778038",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/slash-config-full-viewport-80x24.00-initial.screen.txt",
+      "screenSha256": "e25034d5321bc0a0ccfd1eb3a593b46286ffb78d3e1c3890576c1f3c60f53569",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 1,
+      "label": "after-type-slash",
+      "keys": [
+        "/"
+      ],
+      "tmuxKeys": [
+        "/"
+      ],
+      "screenFile": "claude/slash-config-full-viewport-80x24.01-after-type-slash.screen.txt",
+      "screenSha256": "96c4a61d09e1149f9e78c6087eb977a3605016f773509a3849cf3f481327d561",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 2,
+      "label": "after-type-config",
+      "keys": [
+        "config"
+      ],
+      "tmuxKeys": [
+        "config"
+      ],
+      "screenFile": "claude/slash-config-full-viewport-80x24.02-after-type-config.screen.txt",
+      "screenSha256": "5880852dea4cb327e7f456cc683fb94dc089d684fbc2dbdf0aff62d8e3339649",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 3,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/slash-config-full-viewport-80x24.03-after-enter.screen.txt",
+      "screenSha256": "1347783286d106468e94852ffff3f14db368db219163103f1bd8488942283be6",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    }
+  ]
+}
