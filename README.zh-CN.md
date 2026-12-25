@@ -120,7 +120,7 @@
 | Chat、审批、Stop、**+ New** | ✅ | ✅ | ✅ |
 | 在 Paseo 中打开实时终端 | ✅ | ✅ | ❌ |
 | 远程主机 | ❌ | ✅ | ❌ |
-| 发送前拦截终端里残留的单行草稿 | ✅ | ❌ | ✅ |
+| 发送前拦截终端里残留的单行草稿 | ✅ | ✅ [（有限制）](#已知限制) | ✅ |
 
 > **Experimental** 表示可以使用，但覆盖范围较窄、稳定性较低。**Rex** 的核心场景受支持，相关 bug 会修复。**Generic** 已冻结功能，仅修复安全问题。
 
@@ -212,7 +212,7 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 
 | 范围 | 限制 | 处理方法 |
 |---|---|---|
-| **`herdr-core`** | 发送前无法拦截终端里残留的单行草稿；发送过程中在终端打字，内容可能混在一起 | 先清空草稿。[详情](docs/USAGE.md#limits) |
+| **`herdr-core`** | 只有能和灰色提示区分开时，才会拦截残留的单行草稿；Agent 正在工作或界面不使用颜色时无法拦截。检查之后再输入的内容仍可能和消息混在一起 | 先清空草稿。[详情](docs/USAGE.md#limits) |
 | **Rex**（Experimental） | 不能在 Paseo 中打开实时终端；Mux 不会启动 Rex；发送过程中在终端打字，内容可能混在一起 | 在 Rex 应用中使用终端。[详情](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | 未安装 Hook 时，同一目录下的多个 Agent 可能匹配到错误的会话 | [安装 Hook](#需要-hook-的功能)。[详情](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | 多选、显示不完整和自由输入的提问，以及远程面板上的多问题提问，在 Paseo 中只读 | 在终端中回答 |

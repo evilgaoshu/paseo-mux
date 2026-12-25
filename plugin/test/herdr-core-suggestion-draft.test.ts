@@ -1,6 +1,8 @@
 // herdr-core `terminal.read` has no styling, so a grey one-line suggestion looks like a draft. One `terminal.attach`
-// observation may clear that refusal, only on positive proof (#140). The paints below are synthetic, in the shape
-// herdr-core 0.1.23 sends them; `herdr-core-smoke.integration.ts` checks the real thing.
+// observation may clear that refusal for a slash command, and may refuse an ordinary message, each only on positive proof
+// (#140, #587). The paints below are synthetic, in the shape herdr-core 0.1.23 sends them, except the captures in
+// `fixtures/herdr-core-paint/`; `herdr-core-smoke.integration.ts` checks the real thing.
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,6 +14,7 @@ import { stripAnsi } from "../server/backend/shell-quote.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { isProvenDraft } from "../server/harness/prompt-guard-observe.js";
 import type { HarnessAdapter, InputTarget, PromptDeliveryContext } from "../server/harness/types.js";
 import { LaunchError } from "../server/launch.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
@@ -92,6 +95,7 @@ function pane(harness: Harness, plain: string, styled: string | null | Error) {
     }
     if (method === "pane.send_text") written = String(params?.text);
     if (method === "agent.get") return { type: "agent_info", agent };
+    if (method === "agent.prompt") return { type: "agent_prompted", agent };
     if (method === "pane.process_info") {
       return {
         type: "pane_process_info",
@@ -177,6 +181,124 @@ describe.each(["claude", "codex", "agy"] as const)("%s: a one-line draft read wi
     const unsupported = pane(harness, plain, screen(harness, dim(SUGGESTION)));
     expect((await check(harness, unsupported, { ...HC, styledObservation: false }))?.message).toMatch(UNVERIFIED);
     expect([multi, tmux, ansiDraft, unsupported].map((backend) => backend.observed())).toEqual([0, 0, 0, 0]);
+  });
+});
+
+/** The styled screen of an agent that uses colour: the frame around its input box is coloured. */
+const colorful = (harness: Harness, content: string) =>
+  rows(harness, content)
+    .map((row) => (row === RULE ? `\x1b[38;2;136;136;136m${row}\x1b[0m` : row))
+    .join("\n");
+
+describe.each(["claude", "codex", "agy"] as const)("%s: an ordinary message over one-line text (#587)", (harness) => {
+  const MESSAGE = "hello there";
+  const plain = screen(harness, SUGGESTION);
+  const precheck = (backend: ReturnType<typeof pane>, extra: Partial<PromptDeliveryContext> = {}, caps?: BackendCapabilities) =>
+    ADAPTERS[harness].checkPromptInput!(target, MESSAGE, { ...context(backend.request, caps), ...extra });
+  const submit = (backend: ReturnType<typeof pane>, extra: Partial<PromptDeliveryContext> = {}, caps?: BackendCapabilities) =>
+    ADAPTERS[harness].submitPrompt(target, MESSAGE, { ...context(backend.request, caps), ...extra });
+
+  it.each([
+    ["typed text", SUGGESTION],
+    ["typed text with the cursor behind it", `${SUGGESTION}\x1b[7m \x1b[0m`],
+    ["typed text with the cursor on its first letter", `\x1b[7mr\x1b[0m${SUGGESTION.slice(1)}`],
+  ])("refuses over %s with one look and zero writes", async (_name, content) => {
+    const refusal = { type: "rejected", message: OLD_MESSAGE() };
+    const before = pane(harness, plain, colorful(harness, content));
+    expect(await precheck(before)).toEqual(refusal);
+    const sent = pane(harness, plain, colorful(harness, content));
+    expect(await submit(sent)).toEqual(refusal);
+    expect([before.observed(), sent.observed()]).toEqual([1, 1]);
+    expect([...before.writes(), ...sent.writes()]).toEqual([]);
+  });
+
+  it.each([
+    ["a dim suggestion", colorful(harness, dim(SUGGESTION))],
+    ["a suggestion under a drawn cursor", colorful(harness, cursorOnDim(SUGGESTION))],
+    ["text in a colour that is not grey", colorful(harness, `\x1b[38;2;101;123;131m${SUGGESTION}\x1b[0m`)],
+    ["partly dim text", colorful(harness, `run the ${dim("sample tests")}`)],
+    ["highlighted text", colorful(harness, `\x1b[7m${SUGGESTION}\x1b[0m`)],
+    ["undimmed text of an agent that uses no colour", screen(harness, SUGGESTION)],
+    ["the same with a dim footer", screen(harness, SUGGESTION).replace("? for shortcuts", dim("? for shortcuts"))],
+    ["other text than the plain read showed", colorful(harness, "run the other tests")],
+    ["no input box", `${SUGGESTION}\n`],
+    ["no complete screen (timeout or partial paint)", null],
+    ["a failed request", new Error("boom")],
+  ])("goes out over %s, as before", async (_name, styled) => {
+    const backend = pane(harness, plain, styled);
+    expect(await precheck(backend)).toBeNull();
+    expect(backend.writes()).toEqual([]);
+    expect(await submit(backend)).toEqual({ type: "accepted" });
+    expect(backend.writes()).toEqual(["agent.prompt"]);
+  });
+
+  it("does not look when steering, without the capability, or when the plain read already decides", async () => {
+    const typed = colorful(harness, SUGGESTION);
+    const steer = pane(harness, plain, typed);
+    expect(await precheck(steer, { delivery: "steer" })).toBeNull();
+    expect(await submit(steer, { delivery: "steer" })).toEqual({ type: "accepted" });
+    const unable = pane(harness, plain, typed);
+    expect(await submit(unable, {}, { ...HC, styledObservation: false })).toEqual({ type: "accepted" });
+    const empty = pane(harness, screen(harness, ""), typed);
+    expect(await submit(empty)).toEqual({ type: "accepted" });
+    const multi = pane(harness, screen(harness, "first line\n  second line"), typed);
+    expect((await submit(multi)).type).toBe("rejected");
+    // tmux and Rex: the read itself carries the styling.
+    const ansi = pane(harness, typed, typed);
+    expect(await submit(ansi, {}, { ...HC, ansiScreenRead: true })).toEqual({ type: "rejected", message: OLD_MESSAGE() });
+    expect([steer, unable, empty, multi, ansi].map((backend) => backend.observed())).toEqual([0, 0, 0, 0, 0]);
+  });
+});
+
+describe("a one-letter text under the drawn cursor", () => {
+  it("is no proof of a draft: a suggestion would look the same", async () => {
+    const backend = pane("claude", screen("claude", "y"), colorful("claude", "\x1b[7my\x1b[0m"));
+    expect(await claudeAdapter.submitPrompt(target, "hello", context(backend.request))).toEqual({ type: "accepted" });
+    const typed = pane("claude", screen("claude", "y"), colorful("claude", "y\x1b[7m \x1b[0m"));
+    expect((await claudeAdapter.submitPrompt(target, "hello", context(typed.request))).type).toBe("rejected");
+  });
+});
+
+interface PaintCase {
+  agent: Harness;
+  cliVersion: string;
+  theme: string;
+  env: string;
+  text: string;
+  typed: boolean;
+  screen: string;
+}
+const CAPTURES = (["claude", "codex", "agy"] as const).flatMap(
+  (agent) =>
+    (JSON.parse(readFileSync(new URL(`./fixtures/herdr-core-paint/${agent}.json`, import.meta.url), "utf8")) as { cases: PaintCase[] })
+      .cases,
+);
+
+describe("real input boxes as herdr-core paints them (#587)", () => {
+  const named = (typed: boolean) =>
+    CAPTURES.filter((c) => c.typed === typed).map((c) => [`${c.agent} ${c.cliVersion}, ${c.theme}, ${c.env}`, c] as const);
+  const send = (c: PaintCase) => {
+    const backend = pane(c.agent, stripAnsi(c.screen), c.screen);
+    return ADAPTERS[c.agent].submitPrompt(target, "hello", context(backend.request));
+  };
+
+  it("cover a placeholder and a draft of every agent, with and without colour", () => {
+    for (const agent of ["claude", "codex", "agy"]) {
+      const kinds = CAPTURES.filter((c) => c.agent === agent).map((c) => `${c.typed} ${c.env === "NO_COLOR=1"}`);
+      expect(new Set(kinds).size).toBe(4);
+    }
+  });
+
+  it.each(named(false))("never take the agent's own text for a draft: %s", async (_name, c) => {
+    expect(stripAnsi(c.screen)).toContain(c.text);
+    expect(isProvenDraft(c.screen, c.text)).toBe(false);
+    expect(await send(c)).toEqual({ type: "accepted" });
+  });
+
+  it.each(named(true))("recognise typed text, unless the agent uses no colour: %s", async (_name, c) => {
+    const proven = c.env !== "NO_COLOR=1";
+    expect(isProvenDraft(c.screen, c.text)).toBe(proven);
+    expect(await send(c)).toEqual(proven ? { type: "rejected", message: OLD_MESSAGE(c.text) } : { type: "accepted" });
   });
 });
 

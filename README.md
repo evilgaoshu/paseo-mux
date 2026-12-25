@@ -120,7 +120,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Chat, approvals, Stop, **+ New** | ✅ | ✅ | ✅ |
 | Live terminal in Paseo | ✅ | ✅ | ❌ |
 | Remote hosts | ❌ | ✅ | ❌ |
-| Catches a leftover one-line draft before sending | ✅ | ❌ | ✅ |
+| Catches a leftover one-line draft before sending | ✅ | ✅ [(limits)](#known-limitations) | ✅ |
 
 > **Experimental** means usable, but with narrower coverage and less stability. **Rex** is supported for the core scenarios, and bugs there get fixed. **Generic** is feature-frozen and gets security fixes only.
 
@@ -212,7 +212,7 @@ For backend-specific delivery differences, draft-guard boundaries, and approval 
 
 | Area | Limitation | What to do |
 |---|---|---|
-| **`herdr-core`** | One-line drafts left in the terminal are not caught before sending, and typing mid-send can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
+| **`herdr-core`** | A leftover one-line draft is refused only when Mux can tell it from a grey hint: not while the agent is working or draws without color. Anything typed after the check can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#what-needs-hooks). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
 | **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |

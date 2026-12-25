@@ -11,6 +11,13 @@ const ANSI_SGR_PRESENT_RE = /\x1b\[[0-9;]*m/;
 export interface SgrState {
   dim: boolean;
   mutedGray: boolean;
+  /** An explicit foreground colour is set (any but the terminal's default). */
+  colored: boolean;
+  inverse: boolean;
+}
+
+export function initialSgrState(): SgrState {
+  return { dim: false, mutedGray: false, colored: false, inverse: false };
 }
 
 export interface ParsedAnsiLine {
@@ -37,21 +44,23 @@ function isMutedRgb(r: number, g: number, b: number): boolean {
 
 function applySgrCodes(codes: readonly number[], state: SgrState): void {
   if (codes.length === 0) {
-    state.dim = false;
-    state.mutedGray = false;
+    Object.assign(state, initialSgrState());
     return;
   }
   for (let i = 0; i < codes.length; i++) {
     const code = codes[i]!;
+    if ((code >= 30 && code <= 38) || (code >= 90 && code <= 97)) state.colored = true;
     if (code === 0) {
-      state.dim = false;
-      state.mutedGray = false;
+      Object.assign(state, initialSgrState());
+    } else if (code === 7 || code === 27) {
+      state.inverse = code === 7;
     } else if (code === 2) {
       state.dim = true;
     } else if (code === 22) {
       state.dim = false;
     } else if (code === 39) {
       state.mutedGray = false;
+      state.colored = false;
     } else if (code === 90) {
       state.mutedGray = true;
     } else if ((code >= 30 && code <= 37) || (code >= 91 && code <= 97)) {
@@ -123,7 +132,7 @@ function consumeEscapeSequence(rawLine: string, start: number, state: SgrState):
  * The single CSI/OSC walker shared by every ANSI line parser: walks `rawLine`, keeping `state` in
  * sync with SGR codes, and calls `visit` for each visible character with its index in `rawLine`.
  */
-function walkAnsiLine(
+export function walkAnsiLine(
   rawLine: string,
   state: SgrState,
   visit: (ch: string, index: number) => void,
@@ -201,7 +210,7 @@ export function normalizeScreen(screenText: string): NormalizedScreen {
  * deltas and does not reset attributes at line endings).
  */
 export function computeSgrStateBeforeLine(rawLines: readonly string[], targetLineIdx: number): SgrState {
-  const state: SgrState = { dim: false, mutedGray: false };
+  const state = initialSgrState();
   const limit = Math.min(targetLineIdx, rawLines.length);
   for (let i = 0; i < limit; i++) {
     parseAnsiStyledLine(rawLines[i]!, state);

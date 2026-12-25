@@ -1,5 +1,6 @@
 import {
   computeSgrStateBeforeLine,
+  initialSgrState,
   normalizeScreen,
   parseAfterPromptGlyphAnsi,
   parseAnsiStyledLine,
@@ -294,7 +295,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   const rawFirstText = stripPromptLineCursors(promptMatch[3]!);
 
   // Extract ANSI non-dim text for the first prompt line, carrying SGR state from preceding lines.
-  const sgrState = hasAnsiSgr ? computeSgrStateBeforeLine(rawLines, promptIdx) : { dim: false, mutedGray: false };
+  const sgrState = hasAnsiSgr ? computeSgrStateBeforeLine(rawLines, promptIdx) : initialSgrState();
   const firstAnsi = hasAnsiSgr
     ? parseAfterPromptGlyphAnsi(rawLines[promptIdx]!, CODEX_PROMPT_LINE_RE, sgrState)
     : null;

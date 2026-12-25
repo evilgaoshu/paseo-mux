@@ -31,7 +31,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 | ID | Backend | Agent / Pane | Client | Risk & Rationale |
 |---|---|---|---|---|
 | **M1** | `tmux` | **Claude Code** (`claude`) | Desktop + Mobile | Primary TUI + ANSI capture (`ansiScreenRead: true`), paste → verify → Enter, `pane.guarded_send_keys` (`guardedWrite`), `terminalAttach: true`, scoped approval cards (`Allow once` / `Trust folder` / `Deny`), JSONL transcript tailing, optional Claude lifecycle hooks (`install-tmux-hooks.mjs --optional`), and Desktop ↔ Mobile **Finished** sync. |
-| **M2** | `herdr-core` | **Codex** (`codex`) | Desktop | Plain-text `terminal.read` (`ansiScreenRead: false` — atomic `agent.prompt` / `terminal.send` delivery without post-paste ANSI verification, single-line draft caveat), `terminalAttach: true` (`herdr-core attach`), Unix socket transport, rollout transcript tailing, and local OSC 7577 daemon-mode Codex session resolution (contrast with `tmux` requiring `codex --no-daemon` or launch via **+ New**). |
+| **M2** | `herdr-core` | **Codex** (`codex`) | Desktop | Plain-text `terminal.read` (`ansiScreenRead: false` — atomic `agent.prompt` / `terminal.send` delivery without post-paste ANSI verification, single-line drafts checked with one styled look), `terminalAttach: true` (`herdr-core attach`), Unix socket transport, rollout transcript tailing, and local OSC 7577 daemon-mode Codex session resolution (contrast with `tmux` requiring `codex --no-daemon` or launch via **+ New**). |
 | **M3** | `tmux` | **Pi** (`pi`) | Desktop | Pi input companion Unix socket (`paseo-mux-pi-input.ts`: native `submit`, `steer` queue with **Queued (`N`)** pill, native `abort`, live **Model** / thinking controls) **and** degraded fallback when the companion is absent/unloaded (best-effort visible-screen draft check + `Esc` stop). |
 | **M4** | `tmux` or `herdr-core` | **Plain shell** (`zsh` / `bash`) | Desktop | Bare-shell refusal safety invariant: listed under **Terminals** (not as a bindable agent), opens only as a Paseo terminal (`Terminal` / **Open in terminal**), offers no **Chat** / **Attach a chat** action, and Mux never types into a bare shell; also covers freeze-on-exit-to-shell safety (Scenario 8). |
 | **M5** | `tmux` | **Claude Code** (`claude`) | Mobile | Compact viewport layout (default **Status** grouping vs Desktop's **Project** grouping, row tap + **⋯** sheet actions, no inline **Chat**/**Terminal** buttons), approval card readability on narrow screens, foreground-unlocked active-viewer lease (no 5-minute idle timeout), and cross-device **Finished** badge clearing. |
@@ -92,13 +92,13 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 #### 2a. Pre-send safety refusals (`[Tokens: NO]`)
 
 **Steps:**
-1. *(Draft guard — `tmux` / `Rex`)* Open the live terminal of an idle Claude or Codex pane and type an unsent draft (e.g. `draft text`) **without** pressing Enter. From the bound Paseo chat, try sending `hello`.
+1. *(Draft guard — all backends)* Open the live terminal of an idle Claude or Codex pane and type an unsent draft (e.g. `draft text`) **without** pressing Enter. From the bound Paseo chat, try sending `hello`.
 2. Clear the terminal input box.
 3. *(Lexical pre-check — all backends)* From the bound Paseo chat (Claude, Codex, or Antigravity), try sending `!pwd`, then try sending `check @foo`.
-4. *(Note for `herdr-core`)* Because `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), single-line drafts cannot be distinguished from placeholder hints for plain prompts; if testing draft refusal with a plain prompt on `herdr-core`, test a **multi-line** draft, bash mode, or an open completion menu instead. A slash command checks the style with one watch-only look: with Claude Code showing its grey suggestion after a reply, `/clear` goes through; with the same words typed by hand, it is refused.
+4. *(Note for `herdr-core`)* `herdr-core` `terminal.read` returns plain text (`ansiScreenRead: false`), so the style of single-line text is checked with one watch-only look. With `NO_COLOR` set for the agent, a plain prompt still goes out over a single-line draft. With Claude Code showing its grey suggestion after a reply, `/clear` and a plain prompt go through; with the same words typed by hand, both are refused.
 
 **Expected results:**
-- [ ] Step 1 (`tmux` / `Rex`) refuses with zero bytes written to the terminal and shows `Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo.` The terminal still holds only `draft text`.
+- [ ] Step 1 refuses with zero bytes written to the terminal and shows `Terminal input already has a draft ("…"); clear or send it in the terminal before sending from Paseo.` The terminal still holds only `draft text`.
 - [ ] Step 3 refuses both prompts before any bytes are written (`Prompt starts with "!", which switches …` and `Prompt ends with "@…", which can open …`). Nothing appears in the terminal.
 - [ ] Zero model tokens were consumed.
 

@@ -11,7 +11,7 @@ import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
-import { normalizeDrawnCursor, resolveUnstyledDraft } from "./prompt-guard-observe.js";
+import { parsePreSendInput } from "./prompt-guard-observe.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { isOnlyAttachmentPrefix, verifyPastedInput } from "./prompt-guard-verify.js";
 import {
@@ -249,12 +249,13 @@ function refuseOccupant(failure: OccupantCheckFailure, hasAttachments: boolean):
  *     drafts; refuses with `rejected` when a leftover draft, bash/shell mode, or open completion menu is
  *     visible. `herdr-core` `terminal.read` returns plain text without ANSI attributes, so for plain
  *     prompts unstyled single-line text yields `unknown` with `boxRecognised: true` (never blocking blindly
- *     on dynamic placeholders; multi-line drafts, bash mode, and open menus are still rejected). For slash
+ *     on dynamic placeholders; multi-line drafts, bash mode, and open menus are still rejected). A backend
+ *     declaring `styledObservation` is then asked for one styled look, except mid-turn, and only text proven
+ *     to be typed is rejected; when in doubt the prompt goes out (`prompt-guard-observe.ts`). For slash
  *     inputs (`/...`) on backends without `ansiScreenRead`, unrecognised single-line text that is not a
  *     known static placeholder is treated as a draft and refused with zero writes so slash commands are
- *     never pasted onto a terminal draft. Before refusing such a one-line draft, a backend declaring
- *     `styledObservation` is asked for one styled look, which lets a proven grey suggestion through
- *     (`prompt-guard-observe.ts`). On backends declaring `requireRecognisedInputBox`, bare `unknown`
+ *     never pasted onto a terminal draft; there the same look lets a proven grey suggestion through, and a
+ *     doubt keeps the refusal. On backends declaring `requireRecognisedInputBox`, bare `unknown`
  *     (no input-box chrome or failed screen read) also refuses with `rejected` instead of typing into an
  *     open TUI panel or dialog.
  * (b) Lexical pre-check (all backends, before anything is written): refuses prompts ending in `@word`
@@ -290,8 +291,6 @@ export function createTuiPromptSupport(
 ): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
   const pastesText = (text: string): boolean => options.pasteText === true && !isSlashInput(text);
-  // For the pre-send parses: a cursor drawn over the first cell of a grey suggestion is part of the suggestion.
-  const asParsed = (screen: string): string => (options.drawnCursor ? normalizeDrawnCursor(screen) : screen);
 
   return {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
@@ -348,12 +347,15 @@ export function createTuiPromptSupport(
           reason: "terminal_panel_open",
         };
       }
-      const parseOptions =
-        caps?.ansiScreenRead === false && isSlashInput(text) ? { allowUnstyledSingleLineDraft: true } : undefined;
-      const { parsed, unverified } = await resolveUnstyledDraft(
-        screen !== null ? parseInputBox(options.harness, asParsed(screen), parseOptions) : { kind: "unknown" },
-        { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
-      );
+      const { parsed, unverified } = await parsePreSendInput(screen, {
+        ...options,
+        paneId: target.paneId,
+        capabilities: caps,
+        request: ctx.request,
+        signal: ctx.signal,
+        refuseUnstyledText: caps?.ansiScreenRead === false && isSlashInput(text),
+        steer: ctx.delivery === "steer",
+      });
       if (ctx.signal.aborted) {
         return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
       }
@@ -533,14 +535,15 @@ export function createTuiPromptSupport(
             reason: "terminal_panel_open",
           };
         }
-        const preParseOptions =
-          (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true) && slashInput
-            ? { allowUnstyledSingleLineDraft: true }
-            : undefined;
-        const { parsed: preParsed, unverified } = await resolveUnstyledDraft(
-          preScreen !== null ? parseInputBox(options.harness, asParsed(preScreen), preParseOptions) : { kind: "unknown" },
-          { ...options, paneId: target.paneId, capabilities: caps, request: ctx.request, signal: ctx.signal },
-        );
+        const { parsed: preParsed, unverified } = await parsePreSendInput(preScreen, {
+          ...options,
+          paneId: target.paneId,
+          capabilities: caps,
+          request: ctx.request,
+          signal: ctx.signal,
+          refuseUnstyledText: slashInput && (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true),
+          steer: isSteer,
+        });
         if (ctx.signal.aborted) {
           return { type: "rejected", message: ABORTED_PRE_WRITE_MESSAGE };
         }

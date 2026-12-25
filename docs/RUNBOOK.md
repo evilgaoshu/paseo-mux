@@ -86,6 +86,7 @@ Prompt failed
 │  ├─ Message says "Terminal input shows \"...\", which may be an unsent draft or ... grey suggestion"
 │  │  └─ `herdr-core` one-line refusal whose style could not be read; `[paseo-mux:prompt]` `event=draft_style_observed` logs the verdict (`plugin/server/harness/prompt-guard-observe.ts`, `plugin/server/herdr-core/paint.ts`)
 │  ├─ Message says "Terminal input already has a draft..." / "...shell/bash mode..." / "...open completion menu..." / "Prompt ends with \"@...\"" / "Prompt starts with \"!\"" / "Prompt contains a control character"
+│  │  └─ On `herdr-core`, `event=draft_style_observed` with `reason=draft` means the one-line text was proven to be typed; `not_dim` / `unknown` never refuse an ordinary message
 │  │  └─ Pre-send TUI box check or lexical guard (`plugin/server/harness/tui-prompt.ts`, `plugin/server/harness/prompt-guards.ts`, `plugin/server/harness/pi/adapter.ts`)
 │  ├─ Message says "Local image and file attachments cannot be sent to a remote terminal pane"
 │  │  └─ Remote pane attachment guard (`plugin/server/prompt.ts`)
