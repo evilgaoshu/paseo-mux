@@ -8,6 +8,11 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566, #577).
 - `+ New` has an **Agent options** row where you can pick the model, thinking level and permission mode for the agent you are starting. Anything you do not pick stays on `Configured default`, so your own CLI settings still apply. The lists load only when you open the row, because loading them can run the agent's CLI (#590).
+- `+ New` can resume a saved session of Claude Code, Codex, Antigravity (`agy`) or Pi in a new pane, with its history. A session that is already open is never started twice: its chat opens instead. When Mux cannot tell which session a running agent has open, it refuses to resume and names that process. Pi needs the current input companion (#619, #623, #624, #625).
+- A chat that went read-only now shows **Open current chat** above its input when the same pane still runs an agent, for example after `/new`, `/resume`, a restart or Pi `/reload`. It opens the chat already on that agent, or attaches a new one with its history. The old chat stays read-only, and nothing is typed into the terminal or sent again. Local panes only (#585, #618, #629).
+- Claude Code: you can now switch the model of an idle local session from Paseo's model selector. It changes that session only; the default in your `settings.json` stays as it is. If the conversation is still cached, Claude Code asks `Switch model?` in the terminal, and you answer it there. Needs Claude Code 2.1.332 or later. The thinking level is still changed in the terminal (#615, #626).
+- Claude Code: Paseo's permission mode selector now works on an idle local session that was started with an explicit permission mode, for example one picked under **Agent options** in `+ New`. Mux presses `Shift+Tab` one checked step at a time and shows the mode the terminal is really in. It never switches to or through Bypass, so a session started as plain `claude`, where Mux cannot rule Bypass out, is refused and no key is sent (#589, #620).
+- Codex: the permission mode selector can switch an idle local session between Read-only, Default Permissions and Auto-review once its first message has been sent. Full Access can still only be turned on in the terminal (#589, #631).
 
 ### Fixes
 
@@ -22,6 +27,15 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux: opening Codex's `/status` on an idle pane whose screen is full of history, or switching its tabs, no longer shows the chat as working or adds an extra `Finished` badge (#603, #605).
 - tmux: `+ New` no longer fails with `Unexpected tmux new-session output`, and tmux panes are listed again, when the Paseo daemon runs without a UTF-8 `LANG` or `LC_ALL`, for example as a launchd or systemd service. Terminals opened from Mux on a tmux pane also draw non-ASCII text correctly there (#603, #606).
 - Images sent to Codex are attached again when the folder Mux saves them in has a space in its path, such as a home folder or `$XDG_STATE_HOME` with a space. Before, the message stayed unsent in the terminal input on tmux and Rex, and on `herdr-core` it was sent with the file path as text instead of the image (#603, #607).
+- Notifications: an agent that asks a question now says "has a question" instead of "needs approval", and "needs you" when Mux cannot tell which it is. On `herdr-core` and Rex, the text of a question or of a command waiting for approval can no longer appear as the pane title in a notification (#610, #614).
+- `herdr-core`: an ordinary message is no longer joined to a one-line draft left in the terminal. Mux now refuses it when the text is certainly a draft, and still sends when it cannot tell, such as while the agent is working or when it draws without color (#587, #617).
+- Codex: the open `/permissions` menu is no longer shown as an approval on tmux, and the default permission mode of Codex 0.177.4 is no longer shown as unknown (#589, #631).
+
+### Removed
+
+- The Generic (Experimental) chat adapter. Panes that run `omp`, `opencode`, `gemini` or `aider` are listed as terminals with their program name; use **Terminal** to work in them. Existing Generic chats still open, read-only (#611, #616).
+- The experimental **Hook-first status detection** setting, which was off by default. In a new round of measurements it still showed Claude Code as idle during `/compact` and while subagents were running, and as **Needs you** while an approved command ran. Mux reads the status from the terminal, as it already did by default. Hooks still provide session matching, quota, full commands on approval cards and direct approvals, and you do not need to reinstall them (#409, #622).
+- The default `Mod+Shift+U` shortcut for refreshing the Antigravity quota. Use **Refresh Antigravity quota** in Command Center or `/refresh-quota` instead (#612, #621).
 
 ## 0.6.1 (2026-12-24)
 
