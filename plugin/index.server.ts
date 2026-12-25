@@ -8,6 +8,7 @@ import type { HarnessAdapter, HookApprovalRuntime } from "./server/harness/types
 import { HookDecisionBroker } from "./server/hook-decision-broker.js";
 import { HookDecisionServer, STOP_CLOSE_GRACE_MS } from "./server/hook-decision-server.js";
 import { createMuxProvider } from "./server/provider.js";
+import { createRetiredProvider } from "./server/retired-provider.js";
 import { registerManagementRpcs, DEFAULT_FIND_ON_PATH_TTL_MS } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { FinishedUnseenStore } from "./server/finished-unseen.js";
@@ -178,6 +179,7 @@ export default function contribute(server: PluginServerContext) {
       onOverlayChange: notifyOverviewDirty,
     }));
   }
+  server.registerProvider(createRetiredProvider());
   const rpcServer: Pick<PluginServerContext, "handle"> = {
     handle: ((contract: never, handler: (input: unknown, context: { paseo: PaseoSessionApi }) => unknown) =>
       server.handle(contract, ((input: unknown, context: { paseo: PaseoSessionApi }) => {

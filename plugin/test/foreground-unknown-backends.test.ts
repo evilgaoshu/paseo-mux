@@ -87,10 +87,9 @@ function makeClaudeLikeAdapter(): HarnessAdapter {
     ...makeFakeAdapter(transcript, {
       id: "claude",
       nativeKinds: ["claude"],
-      binding: "pane",
       turnEvidence: "status",
-      paneReader: () => "",
     }),
+    sessionRefTiming: "lazy",
     label: "Claude Code",
     isOccupant: isClaudeProcess,
     inspectInput: async ({ pid }) => ({ pid, instanceId: `${pid}@t0` }),
@@ -426,7 +425,7 @@ describe("tmux foreground_unknown handling (#271)", () => {
       display_agent: null,
     };
     const programs = await probes.readPrograms((m, p, o) => client.request(m, p, o), [plainPaneAsAgent]);
-    expect(programs.get("tmux:%3")).toEqual({ name: "vim", isShell: false });
+    expect(programs.get("tmux:%3")).toEqual({ name: "vim", processName: "vim", isShell: false });
 
     // 4. Targeted agent.list({ terminal_id: "tmux:%2" }) throws unavailable instead of returning missing agent
     await expect(client.request("agent.list", { terminal_id: "tmux:%2" })).rejects.toMatchObject({

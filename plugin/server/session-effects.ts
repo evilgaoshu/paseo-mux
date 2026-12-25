@@ -151,7 +151,7 @@ export async function discardRestoredPromptForSession(
   const label = session.adapter.label;
   let outcome: RestoredPromptOutcome = "unsupported";
   try {
-    if (session.adapter.discardRestoredPrompt && occupant && (session.adapter.binding === "pane" || ref)) {
+    if (session.adapter.discardRestoredPrompt && occupant && ref) {
       const { paneId, process } = session.state;
       outcome = await session.adapter.discardRestoredPrompt({ pid: occupant.pid, ref, instanceId: occupant.instanceId,
         ...(paneId && process ? { pane: { paneId, terminalId: session.state.binding.terminalId, process } } : {}) }, text, session.signal);

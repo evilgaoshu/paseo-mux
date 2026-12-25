@@ -1027,7 +1027,7 @@ describe("MuxSettings on-demand Health Check", () => {
       pluginVersion: "0.6.4",
       nodeVersion: "v22.14.0",
       piEnabled: true,
-      enabledHarnesses: { claude: true, codex: true, agy: false, pi: true, generic: true },
+      enabledHarnesses: { claude: true, codex: true, agy: false, pi: true },
       backend: { connected: true, version: "tmux 3.4", error: null },
       companion: { state: "missing", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" },
       companions: { pi: { state: "missing", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
@@ -1243,7 +1243,7 @@ describe("MuxSettings on-demand Health Check", () => {
     expect(txt).not.toContain("plugin/scripts/");
   });
 
-  it("labels Rex and Generic as Experimental in Settings selects, Rex binary path, and Health Check without changing option values", async () => {
+  it("labels Rex as Experimental in Settings selects, Rex binary path, and Health Check without changing option values", async () => {
     const tree = await renderSettings();
     const backendModeSelect = collectElements(tree, (el) => el.type === "SettingsSelect" && el.props?.label === "Backend mode")[0]!;
     expect(backendModeSelect.props?.options).toEqual([
@@ -1263,9 +1263,7 @@ describe("MuxSettings on-demand Health Check", () => {
 
     mockRpcFn.mockResolvedValueOnce(
       sampleDiagnostics({
-        compatWarnings: [
-          { dependency: "generic", baseline: "1.0", detected: "0.9", reason: "older", message: "Generic screen sample warning." },
-        ],
+        compatWarnings: [],
       }),
     );
     const runAction = collectElements(tree, (el) => el.type === "SettingsAction" && el.props?.label === "Health check")[0]!;
@@ -1275,7 +1273,6 @@ describe("MuxSettings on-demand Health Check", () => {
     const diag = collectElements(checkedTree, (el) => el.type === "SettingsSection" && el.props?.title === "Diagnostics")[0]!;
     const diagText = textContent(diag);
     expect(diagText).toContain("RexExperimental");
-    expect(diagText).toContain("GenericExperimental");
   });
 
   it("offers one-click Disable usage polling in Diagnostics/Health Check only on click, shows restart notice on success, and manual instructions on refusal", async () => {

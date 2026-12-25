@@ -17,7 +17,6 @@ import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { FakeTranscript, makeFakeAdapter, FAKE_HARNESS_ID } from "./fake-harness.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
@@ -59,11 +58,10 @@ function makeAgent(overrides: Partial<AgentInfo> = {}): AgentInfo {
 }
 
 describe("prompt.steer", () => {
-  it("advertises prompt.steer on agy, claude, codex, and pi, but NOT on generic", () => {
+  it("advertises prompt.steer on agy, claude, codex, and pi", () => {
     for (const adapter of [agyAdapter, claudeAdapter, codexAdapter, piAdapter]) {
       expect(capabilitiesFor(adapter)).toContain("prompt.steer");
     }
-    expect(capabilitiesFor(genericAdapter)).not.toContain("prompt.steer");
   });
 
   it("sets steerEditHint on Pi adapter and leaves it unset on other steer-capable adapters", () => {

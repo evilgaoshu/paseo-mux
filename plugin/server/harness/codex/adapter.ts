@@ -156,7 +156,6 @@ export const codexAdapter: CodexAdapter = {
   readPidSessionId: (pid, ctx) => readCodexPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",
   muxIntegration: "codex",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: CODEX_UNRESOLVED_SESSION_TITLE,

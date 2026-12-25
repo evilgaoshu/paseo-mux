@@ -13,7 +13,6 @@ import { CLAUDE_PERMISSION_MODES, claudeModeLaunchArgs } from "../server/harness
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { CODEX_PERMISSION_MODES, codexModeLaunchArgs } from "../server/harness/codex/modes.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -157,8 +156,8 @@ describe("permission mode catalogs", () => {
     ]);
   });
 
-  it("leaves permissionModes unset on pi and generic so they expose empty modes", () => {
-    for (const adapter of [piAdapter, genericAdapter]) {
+  it("leaves permissionModes unset on pi so it exposes empty modes", () => {
+    for (const adapter of [piAdapter]) {
       expect(adapter.permissionModes, adapter.id).toBeUndefined();
       const cache = new ModelCache({
         canLaunch: Boolean(adapter.launch),
@@ -185,8 +184,6 @@ describe("permission mode catalogs", () => {
     expect(supportsConfigure(piAdapter)).toBe(true);
     expect(supportsConfigureModel(piAdapter)).toBe(true);
     expect(supportsConfigureThinking(piAdapter)).toBe(true);
-    expect(capabilitiesFor(genericAdapter)).not.toContain("session.configure");
-    expect(supportsConfigure(genericAdapter)).toBe(false);
   });
 
   it("propagates permissionModes in ModelCache.catalog() even before model discovery and with observed runtime models", () => {

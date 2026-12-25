@@ -61,7 +61,7 @@ function agent(id: string, extra: Partial<OverviewAgent> = {}): OverviewAgent {
   });
 }
 const plain = (id: string, extra: Partial<OverviewAgent> = {}) =>
-  agent(id, { kind: null, harness: null, provider: "mux-generic", status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra });
+  agent(id, { kind: null, harness: null, provider: null, status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra });
 const tab = (number: number, label: string, agents: OverviewAgent[]) => ({ tabId: `tab${number}-${label}`, number, label, focused: false, status: "idle" as const, agents });
 const ws = (number: number, label: string, tabs: ReturnType<typeof tab>[], cwd: string | null = `/ws${number}`): OverviewWorkspace =>
   ({ workspaceId: `w${number}`, number, label, focused: false, cwd, status: "idle", tabs });

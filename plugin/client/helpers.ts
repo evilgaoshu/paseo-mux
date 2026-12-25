@@ -90,7 +90,6 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
   const parts = [label, state];
   const badge = harnessBadgeSpec(agent);
   if (badge?.label && badge.label.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(badge.label);
-  if (badge?.experimental) parts.push("experimental");
   const summary = agentRowSummary(agent);
   if (summary) {
     parts.push(
@@ -120,55 +119,50 @@ function spokenAgo(iso: string | null, nowMs: number): string {
 export type StatusTone = "success" | "warning" | "danger" | "muted" | "accent";
 
 export interface HarnessBadgeSpec {
-  id: "claude" | "codex" | "agy" | "pi" | "generic";
+  id: "claude" | "codex" | "agy" | "pi";
   label: string;
   /**
-   * Paseo provider id whose official icon the badge draws (Paseo ≥ 0.19 `ProviderIcon`), or null for the generic robot.
+   * Paseo provider id whose official icon the badge draws (Paseo ≥ 0.19 `ProviderIcon`).
    * `icon`/`glyph` and `color` are the fallback on older hosts.
    */
-  provider: string | null;
-  color: string | null;
+  provider: string;
+  color: string;
   icon?: string;
   glyph?: string;
-  /** True when the adapter is experimental (display-only; never changes provider ID or runtime behavior). */
-  experimental?: boolean;
 }
 
 type HarnessId = HarnessBadgeSpec["id"];
 
-const HARNESS_BADGES: Record<Exclude<HarnessId, "generic">, HarnessBadgeSpec> = {
+const HARNESS_BADGES: Record<HarnessId, HarnessBadgeSpec> = {
   claude: { id: "claude", label: "Claude Code", provider: "claude", color: "#D97757", icon: "Sparkles" },
   codex: { id: "codex", label: "Codex", provider: "codex", color: "#10A37F", icon: "CodeXml" },
   agy: { id: "agy", label: "Antigravity", provider: "antigravity", color: "#60A5FA", icon: "Triangle" },
   pi: { id: "pi", label: "Pi", provider: "pi", color: "#C084FC", glyph: "π" },
 };
 
-function knownHarness(id: string): Exclude<HarnessId, "generic"> | null {
-  return Object.hasOwn(HARNESS_BADGES, id) ? (id as Exclude<HarnessId, "generic">) : null;
+function knownHarness(id: string): HarnessId | null {
+  return Object.hasOwn(HARNESS_BADGES, id) ? (id as HarnessId) : null;
 }
 
 /**
- * Visual badge metadata for an agent harness (null for plain non-agent terminal panes).
+ * Visual badge metadata for an agent harness, or null when no Mux adapter knows the pane's program (a terminal row).
  *
- * The badge follows the adapter that owns the chat (`provider`, always `mux-<adapter id>`), not the program the backend
- * detects in the pane (`kind`): a chat bound under the generic adapter stays generic even after the pane is later
- * detected as Claude, and its badge must say so. `kind` decides only when there is no owning adapter, and names the
- * program on a generic badge so opencode, omp, gemini… can be told apart. A generic badge also asks Paseo for that
- * program's icon (it has ones for opencode and omp, and draws its robot for the rest), except for a program Mux has its
- * own adapter for: that icon would claim the adapter drives the chat.
+ * The badge follows the adapter that owns the chat (`provider`, always `mux-<adapter id>`); `kind`, the agent the backend
+ * detects in the pane, decides only when there is no owning adapter.
  */
 export function harnessBadgeSpec(agent: { plain?: boolean; kind?: string | null; harness?: string | null; provider?: string | null }): HarnessBadgeSpec | null {
   if (agent.plain) return null;
-  const kind = agent.kind?.trim() || null;
   const provider = agent.provider?.trim().toLowerCase() ?? "";
   const adapter = provider.startsWith("mux-") ? provider.slice(4) : null;
-  const id = adapter !== null ? knownHarness(adapter) : knownHarness(kind?.toLowerCase() ?? "");
-  if (id) {
-    const badge = HARNESS_BADGES[id];
-    return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
-  }
-  const program = kind && !knownHarness(kind.toLowerCase()) && kind.toLowerCase() !== "antigravity" ? kind.toLowerCase() : null;
-  return { id: "generic", label: kind ?? (agent.harness?.trim() || "Agent"), provider: program, color: null, icon: "Bot", experimental: true };
+  const id = knownHarness(adapter ?? agent.kind?.trim().toLowerCase() ?? "");
+  if (!id) return null;
+  const badge = HARNESS_BADGES[id];
+  return { ...badge, label: (adapter !== null ? agent.harness?.trim() : null) || badge.label };
+}
+
+/** Paseo provider id whose official icon a terminal row shows for its foreground program, or null for the terminal glyph. */
+export function terminalProgramIcon(agent: { isShell?: boolean; program?: string | null }): string | null {
+  return !agent.isShell && (agent.program === "omp" || agent.program === "opencode") ? agent.program : null;
 }
 
 export function statusTone(status: PaneAgentStatus): StatusTone {

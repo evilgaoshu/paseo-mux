@@ -56,7 +56,6 @@ function inferFreezeReason(title: string): string {
   if (title === "The bound agent was restarted") return "agent_restarted";
   if (title === "The native session changed") return "session_changed";
   if (title === "The bound agent was replaced") return "agent_replaced";
-  if (title === "This pane is handled by another provider") return "wrong_provider";
   if (title === "Remote pane cannot be validated locally") return "remote_unsupported";
   if (title === "History unavailable") return "transcript_unresolvable";
   if (title === "The native conversation branched") return "conversation_branched";
@@ -83,8 +82,6 @@ export class MuxHarnessSession {
   private heldEvents: ProviderEvent[] | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHistory: TimelineRow[] | null = null;
-  /** Pane-bound open: events emitted by the validation that runs before `session.opened`, replayed right after it. */
-  private deferred: ProviderEvent[] | null = null;
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
   paseoAgentId: string | null = null;
   private commandsEmitted = false;
@@ -93,7 +90,7 @@ export class MuxHarnessSession {
   private metadataArmed = false;
   /** True once post-validation initial setup (`config.initialRead` + validated `muxOrigin`) has run. */
   private initialValidated = false;
-  /** Live view of this session's pane for pane-bound adapters; it follows terminal and pane moves. */
+  /** Live view of this session's pane; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
   constructor(readonly sessionId: string, binding: Binding, readonly deps: SessionDeps) {
@@ -102,7 +99,7 @@ export class MuxHarnessSession {
       ...(deps.getPaseo ? { getPaseo: deps.getPaseo } : {}),
       ...(deps.metadataRetryBaseMs !== undefined ? { retryBaseMs: deps.metadataRetryBaseMs } : {}),
     });
-    const lazyNoRef = deps.adapter.binding === "native-ref" && deps.adapter.sessionRefTiming === "lazy" && binding.sessionRef === null;
+    const lazyNoRef = deps.adapter.sessionRefTiming === "lazy" && binding.sessionRef === null;
     this.state = {
       binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
@@ -140,7 +137,7 @@ export class MuxHarnessSession {
   }
   get adapter(): HarnessAdapter { return this.deps.adapter; }
   /** True for native-ref adapters whose backend `agent_session` may arrive lazily after launch (e.g. on turn 1). */
-  get lazySessionRef(): boolean { return this.adapter.binding === "native-ref" && this.adapter.sessionRefTiming === "lazy"; }
+  get lazySessionRef(): boolean { return this.adapter.sessionRefTiming === "lazy"; }
   get signal(): AbortSignal { return this.controller.signal; }
   get isAborted(): boolean { return this.signal.aborted; }
   get capabilities(): readonly string[] { return capabilitiesFor(this.adapter); }
@@ -157,7 +154,6 @@ export class MuxHarnessSession {
   current(generation: number): boolean { return !this.isAborted && this.state.generation === generation; }
   emit(event: ProviderEvent): void {
     if (this.isAborted) return;
-    if (this.deferred) { this.deferred.push(event); return; }
     if (
       this.heldEvents &&
       (event.type === "timeline.item" || ("sessionId" in event && event.sessionId !== this.sessionId))
@@ -180,7 +176,6 @@ export class MuxHarnessSession {
     if (!snap || this.isAborted || this.state.outcome !== "active") return;
     const updated: Array<{ id: string; entry: TimelineEntry }> = [];
     const rows = diffTimeline(this.transformSnapshot(snap), this.state.timeline, this.state.binding.submittedMessages, {
-      excludeId: snap.screen?.itemId,
       onEntry: (id, entry) => { updated.push({ id, entry }); },
     });
     for (const row of rows) {
@@ -370,35 +365,22 @@ export class MuxHarnessSession {
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);
     else this.publishPendingSteers();
-    const paneBound = this.adapter.binding === "pane";
     // An import replays a binding no occupant was ever validated for (discovery builds it that way), and is not
     // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
     // resumes of chats that never validated an occupant.
     const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant && !this.state.binding.importTitled;
     let openValidation: { validated: boolean; disconnectReason?: string; disconnectReasonCode?: string } = { validated: false };
-    if (paneBound) {
-      // A pane reader needs the validated pane, so validate first. Its events (a freeze notice, persistence) must
-      // not reach the host before `session.opened`: hold them and replay them right after it.
-      this.deferred = [];
-      openValidation = await this.validator.validateOnOpen();
-      if (this.isAborted) { this.deferred = null; return; }
-    }
     const generation = this.state.generation;
     const emitOpened = () => {
-      const held = this.deferred ?? [];
-      this.deferred = null;
       this.emit({ type: "session.opened", requestId, sessionId: this.sessionId, restoration: "core",
         capabilities: this.capabilities, persistence: persistenceOf(this.state.binding),
         cwd: this.state.binding.cwd || config.cwd, title: this.state.binding.agentName ?? config.title });
-      for (const event of held) this.emit(event);
       this.metadataArmed = true;
       this.syncAgentMetadata();
     };
-    // A pane-bound session that failed validation (frozen or transiently disconnected) has no validated pane to read yet.
     const remote = (this.state.paneId !== null && remoteHostOf(this.state.paneId) !== null) || remoteHostOf(this.state.binding.terminalId) !== null;
-    const locator = paneBound && !openValidation.validated ? null
-      : await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, remote, ...(paneBound ? { pane: this.observation } : {}) });
-    if (!this.current(generation)) { this.deferred = null; return; }
+    const locator = await this.adapter.resolveTranscript(this.state.binding.sessionRef, { cwd: this.state.binding.cwd, remote });
+    if (!this.current(generation)) return;
     const persistedTitleRow = history === "replay" && this.state.binding.importTitle
       ? this.persistedImportTitleRow(this.state.binding.importTitle)
       : null;
@@ -406,12 +388,12 @@ export class MuxHarnessSession {
       this.state.locator = locator;
       this.state.reader = this.adapter.openTranscript(locator);
       const snapshot = await this.state.reader.snapshot(this.signal);
-      if (!this.current(generation)) { this.deferred = null; return; }
+      if (!this.current(generation)) return;
       this.state.snapshot = snapshot;
       this.state.turnBaselineEndId = snapshot.lastTurnEndId ?? null;
       const titleRow = persistedTitleRow ?? (imported && !snapshot.items.some((item) => item.type === "user_message" && item.text.trim())
         ? await this.importTitleRow(snapshot.title) : null);
-      if (!this.current(generation)) { this.deferred = null; return; }
+      if (!this.current(generation)) return;
       if (titleRow && !persistedTitleRow && titleRow.item.type === "user_message") {
         this.state.binding.importTitled = true;
         this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
@@ -421,7 +403,6 @@ export class MuxHarnessSession {
       }
       if (!this.current(generation)) {
         this.subsessions.discardPrepared();
-        this.deferred = null;
         return;
       }
       const seeded = seedTimeline(this.transformSnapshot(snapshot), this.state.binding.submittedMessages);
@@ -434,7 +415,7 @@ export class MuxHarnessSession {
       }
     } else {
       const titleRow = persistedTitleRow ?? (imported ? await this.importTitleRow() : null);
-      if (!this.current(generation)) { this.deferred = null; return; }
+      if (!this.current(generation)) return;
       if (titleRow && !persistedTitleRow && titleRow.item.type === "user_message") {
         this.state.binding.importTitled = true;
         this.state.binding.importTitle = { id: titleRow.item.id, text: titleRow.item.text };
@@ -442,10 +423,8 @@ export class MuxHarnessSession {
       emitOpened();
       if (titleRow) this.emit(titleRow);
       // A lazy-ref adapter may legitimately have no `agent_session` until turn 1: stay active and wait for it.
-      // A pane-bound adapter whose initial validation failed transiently also stays active until reconcile validates its pane.
-      const deferPaneReader = paneBound && this.state.outcome === "active" && !openValidation.validated;
-      if (!(this.lazySessionRef && this.state.binding.sessionRef === null) && !deferPaneReader) {
-        const missingRef = this.adapter.binding === "native-ref" && this.state.binding.sessionRef === null;
+      if (!(this.lazySessionRef && this.state.binding.sessionRef === null)) {
+        const missingRef = this.state.binding.sessionRef === null;
         this.freeze(
           "History unavailable",
           missingRef
@@ -456,7 +435,7 @@ export class MuxHarnessSession {
       }
     }
     if (history === "replay") this.approvals.replay();
-    if (this.state.outcome === "active" && !paneBound) {
+    if (this.state.outcome === "active") {
       openValidation = await this.validator.validateOnOpen();
     }
     if (this.isAborted) return;

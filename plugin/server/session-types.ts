@@ -40,12 +40,6 @@ export interface SessionDeps {
   emit(event: ProviderEvent): void;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
-  /**
-   * New-work routing: whether the backend `agent` kind `kind` routes to this session's adapter (`resolver.select(kind) === adapter`).
-   * Checked on the first validation of a binding (no occupant yet), so a pane detected as a specific kind
-   * after it was listed is not driven by the fallback adapter. Absent = not checked.
-   */
-  routesNewWork?: (kind: string | null | undefined) => boolean;
   /** Create path: launch a new agent. Absent when the provider cannot create agents. */
   launch?(config: ProviderSessionConfig, signal: AbortSignal): Promise<LaunchResult>;
   /** Install-wide model list shared by every session of the provider (catalog source). */

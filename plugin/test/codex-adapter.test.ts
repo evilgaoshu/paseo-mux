@@ -62,7 +62,6 @@ describe("codexAdapter", () => {
     expect(codexAdapter.pidSessionStrategy).toBe("fg-first");
     expect(typeof codexAdapter.readPidSessionId).toBe("function");
     expect(codexAdapter.muxIntegration).toBe("codex");
-    expect(codexAdapter.binding).toBe("native-ref");
     expect(codexAdapter.sessionRefTiming).toBe("lazy");
     expect(codexAdapter.turnEvidence).toBe("transcript");
     expect(codexAdapter.interruptKeys).toEqual(["esc"]);

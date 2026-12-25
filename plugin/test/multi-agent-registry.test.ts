@@ -9,7 +9,6 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { diagnosticsSchema, muxOverviewRpc } from "../shared/rpc.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "../shared/settings.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
@@ -69,24 +68,24 @@ function makeAgent(id: string, kind: string | null, cwd: string, session: { sour
 }
 
 describe("multi-agent registry & routing", () => {
-  it("registers all 4 dedicated adapters ahead of genericAdapter", () => {
-    expect(harnesses.map((adapter) => adapter.id)).toEqual(["pi", "claude", "codex", "agy", "generic"]);
+  it("registers one adapter per chat-capable agent", () => {
+    expect(harnesses.map((adapter) => adapter.id)).toEqual(["pi", "claude", "codex", "agy"]);
     expect(getHarness("pi")).toBe(piAdapter);
     expect(getHarness("claude")).toBe(claudeAdapter);
     expect(getHarness("codex")).toBe(codexAdapter);
     expect(getHarness("agy")).toBe(agyAdapter);
-    expect(getHarness("generic")).toBe(genericAdapter);
+    expect(getHarness("generic")).toBeUndefined();
   });
 
-  it("routes pi, claude, codex, agy to their dedicated adapters and unknown kinds to genericAdapter", () => {
+  it("routes pi, claude, codex, agy to their adapters and gives unknown kinds none", () => {
     const resolver = createResolver(harnesses);
     expect(resolver.select("pi")).toBe(piAdapter);
     expect(resolver.select("claude")).toBe(claudeAdapter);
     expect(resolver.select("codex")).toBe(codexAdapter);
     expect(resolver.select("agy")).toBe(agyAdapter);
-    expect(resolver.select("opencode")).toBe(genericAdapter);
-    expect(resolver.select("aider")).toBe(genericAdapter);
-    expect(resolver.select(null)).toBe(genericAdapter);
+    expect(resolver.select("opencode")).toBeNull();
+    expect(resolver.select("aider")).toBeNull();
+    expect(resolver.select(null)).toBeNull();
   });
 
   it.each([
@@ -94,15 +93,15 @@ describe("multi-agent registry & routing", () => {
     ["enableClaude", "claude", claudeAdapter],
     ["enableCodex", "codex", codexAdapter],
     ["enableAgy", "agy", agyAdapter],
-  ] as const)("falls back to genericAdapter when %s is false in a filtered resolver", (key: HarnessSettingKey, kind, dedicated) => {
+  ] as const)("selects no adapter when %s is false in a filtered resolver", (key: HarnessSettingKey, kind, dedicated) => {
     const settings = muxSettings.schema.parse({ [key]: false });
     const enabled = harnesses.filter((adapter) => isHarnessEnabled(settings, adapter.settingKey));
     const resolver = createResolver(enabled);
-    expect(resolver.select(kind)).toBe(genericAdapter);
+    expect(resolver.select(kind)).toBeNull();
     // Other dedicated adapters remain routed normally.
     for (const other of [piAdapter, claudeAdapter, codexAdapter, agyAdapter]) {
       if (other !== dedicated) {
-        expect(resolver.select((other.nativeKinds as readonly string[])[0])).toBe(other);
+        expect(resolver.select(other.nativeKinds[0])).toBe(other);
       }
     }
   });
@@ -222,14 +221,14 @@ describe("multi-agent overview & diagnostics integration", () => {
     expect(byPane.get("p-claude")).toMatchObject({ kind: "claude", harness: "Claude Code", provider: "mux-claude", canRestart: true, model: "claude-opus-4-6" });
     expect(byPane.get("p-codex")).toMatchObject({ kind: "codex", harness: "Codex", provider: "mux-codex", canRestart: true, model: "gpt-5.3-codex" });
     expect(byPane.get("p-agy")).toMatchObject({ kind: "agy", harness: "Antigravity", provider: "mux-agy", canRestart: true, model: "gemini-2.5-pro" });
-    expect(byPane.get("p-unknown")).toMatchObject({ kind: "opencode", harness: "Generic", provider: "mux-generic", canRestart: false, model: null });
+    expect(byPane.get("p-unknown")).toMatchObject({ kind: "opencode", harness: null, provider: null, canRestart: false, model: null });
 
-    expect(ov.enabledHarnesses).toEqual({ pi: true, claude: true, codex: true, agy: true, generic: true });
+    expect(ov.enabledHarnesses).toEqual({ pi: true, claude: true, codex: true, agy: true });
     expect(ov.paseoUsageGuard).toMatchObject({ usageEnabled: "default", safe: false });
     expect(ov.paseoUsageGuard?.warning).toContain('"enabled": false');
 
     const diag = await diagnostics();
-    expect(diag.enabledHarnesses).toEqual({ pi: true, claude: true, codex: true, agy: true, generic: true });
+    expect(diag.enabledHarnesses).toEqual({ pi: true, claude: true, codex: true, agy: true });
     expect(diag.paseoUsageGuard).toMatchObject({
       configPath: "~/paseo-home/config.json",
       usageEnabled: "default",
@@ -260,13 +259,13 @@ describe("multi-agent overview & diagnostics integration", () => {
     expect(byPane.get("p-claude")).toMatchObject({ provider: null, harness: null, canRestart: false });
     expect(byPane.get("p-codex")).toMatchObject({ provider: "mux-codex", harness: "Codex" });
     expect(byPane.get("p-agy")).toMatchObject({ provider: null, harness: null, canRestart: false });
-    expect(byPane.get("p-unknown")).toMatchObject({ provider: "mux-generic", harness: "Generic" });
+    expect(byPane.get("p-unknown")).toMatchObject({ provider: null, harness: null });
 
-    expect(ov.enabledHarnesses).toEqual({ pi: true, claude: false, codex: true, agy: false, generic: true });
+    expect(ov.enabledHarnesses).toEqual({ pi: true, claude: false, codex: true, agy: false });
     expect(ov.paseoUsageGuard).toEqual({ configPath: join(env.PASEO_HOME, "config.json"), usageEnabled: false, safe: true, warning: null });
 
     const diag = await diagnostics();
     expect(diag.paseoUsageGuard).toEqual({ configPath: "~/paseo-home/config.json", usageEnabled: false, safe: true, warning: null });
-    expect(diag.enabledHarnesses).toEqual({ pi: true, claude: false, codex: true, agy: false, generic: true });
+    expect(diag.enabledHarnesses).toEqual({ pi: true, claude: false, codex: true, agy: false });
   });
 });

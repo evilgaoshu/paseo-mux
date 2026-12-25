@@ -46,7 +46,7 @@
     <rect x="20" y="37" width="374" height="70" rx="9" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
     <text x="34" y="56" fill="#7AA2F7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Harness Adapters (server/harness/)</text>
     <text x="34" y="76" fill="#FAFAFA" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">mux-claude · mux-codex · mux-agy</text>
-    <text x="34" y="94" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">mux-pi (companion) · mux-generic</text>
+    <text x="34" y="94" fill="#A1A5A4" font-family="'SFMono-Regular', Menlo, Monaco, Consolas, monospace" font-size="10.5">mux-pi (companion)</text>
 
     <rect x="408" y="37" width="356" height="70" rx="9" fill="#181B1A" stroke="#2B3130" stroke-width="1"/>
     <text x="422" y="56" fill="#4CC38A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">Neutral Session Core (server/*.ts)</text>

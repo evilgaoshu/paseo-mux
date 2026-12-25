@@ -435,7 +435,6 @@ export const claudeAdapter: ClaudeAdapter = {
   readPidSessionId: (pid, ctx) => readClaudePidSessionId(pid, ctx),
   pidSessionStrategy: "pgrp-first",
   muxIntegration: "claude",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: "Claude Code history and replies are hidden in this chat",

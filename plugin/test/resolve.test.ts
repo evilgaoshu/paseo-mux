@@ -3,33 +3,17 @@ import { adapterAcceptsKind, createResolver } from "../server/harness/resolve.js
 import { makeFakeAdapter } from "./fake-harness.js";
 
 describe("createResolver", () => {
-  it("prefers the adapter that specifically claims the kind over the fallback", () => {
-    const specific = makeFakeAdapter(undefined, { id: "fake", nativeKinds: ["fake"] });
-    const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any" });
-    const resolver = createResolver([generic, specific]);
-    expect(resolver.select("fake")).toBe(specific);
-    expect(resolver.select("other")).toBe(generic);
+  it("selects the adapter that claims the kind", () => {
+    const first = makeFakeAdapter(undefined, { id: "a", nativeKinds: ["claude"] });
+    const second = makeFakeAdapter(undefined, { id: "b", nativeKinds: ["fake"] });
+    expect(createResolver([first, second]).select("fake")).toBe(second);
   });
 
-  it.each([null, undefined, "unknown-tui", ""])("routes kind %j to the fallback", (kind) => {
-    const generic = makeFakeAdapter(undefined, { id: "generic", nativeKinds: "any" });
-    const resolver = createResolver([generic]);
-    expect(resolver.select(kind)).toBe(generic);
+  it.each([null, undefined, "", "claude", "opencode"])("selects nothing for unclaimed kind %j", (kind) => {
+    expect(createResolver([makeFakeAdapter(undefined, { nativeKinds: ["fake"] })]).select(kind)).toBeNull();
   });
 
-  it("returns null when nothing matches and there is no fallback", () => {
-    const resolver = createResolver([makeFakeAdapter(undefined, { nativeKinds: ["fake"] })]);
-    expect(resolver.select("claude")).toBeNull();
-    expect(resolver.select(null)).toBeNull();
-  });
-
-  it("throws on two fallback adapters", () => {
-    const first = makeFakeAdapter(undefined, { id: "g1", nativeKinds: "any" });
-    const second = makeFakeAdapter(undefined, { id: "g2", nativeKinds: "any" });
-    expect(() => createResolver([first, second])).toThrow(/fallback/);
-  });
-
-  it("throws on overlapping specific kinds", () => {
+  it("throws on overlapping kinds", () => {
     const first = makeFakeAdapter(undefined, { id: "a", nativeKinds: ["claude", "fake"] });
     const second = makeFakeAdapter(undefined, { id: "b", nativeKinds: ["fake"] });
     expect(() => createResolver([first, second])).toThrow(/claim agent kind "fake"/);
@@ -44,14 +28,7 @@ describe("createResolver", () => {
 });
 
 describe("adapterAcceptsKind", () => {
-  it("a fallback adapter accepts every existing binding, whatever the pane was later detected as", () => {
-    const generic = makeFakeAdapter(undefined, { nativeKinds: "any" });
-    expect(adapterAcceptsKind(generic, "fake")).toBe(true);
-    expect(adapterAcceptsKind(generic, "unknown-tui")).toBe(true);
-    expect(adapterAcceptsKind(generic, null)).toBe(true);
-  });
-
-  it("a specific adapter accepts only its own kinds", () => {
+  it("an adapter accepts only its own kinds", () => {
     const specific = makeFakeAdapter(undefined, { nativeKinds: ["fake"] });
     expect(adapterAcceptsKind(specific, "fake")).toBe(true);
     expect(adapterAcceptsKind(specific, "other")).toBe(false);

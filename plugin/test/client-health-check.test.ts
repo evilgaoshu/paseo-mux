@@ -8,7 +8,7 @@ function baseDiagnostics(overrides: Partial<Diagnostics> = {}): Diagnostics {
     pluginVersion: "0.6.4",
     nodeVersion: "v22.14.0",
     piEnabled: true,
-    enabledHarnesses: { claude: true, codex: true, agy: true, pi: true, generic: true },
+    enabledHarnesses: { claude: true, codex: true, agy: true, pi: true },
     backend: { connected: true, version: "tmux 3.4", error: null },
     companion: { state: "current", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" },
     companions: { pi: { state: "current", path: "~/.pi/agent/extensions/paseo-mux-pi-input.ts" } },
@@ -328,7 +328,6 @@ describe("buildHealthCheckReport", () => {
       },
     ]);
 
-    // "generic" omitted when it has no cliVersion, companion, sessionHook, or compatWarning.
     expect(report.agents.map((a) => a.id)).toEqual(["claude", "codex", "agy", "pi"]);
 
     // Null CLI version says "Version not detected", NEVER "not installed".
@@ -445,7 +444,6 @@ describe("buildHealthCheckReport", () => {
     expect(pi).toEqual({
       id: "pi",
       label: "Pi",
-      experimental: false,
       enabled: false,
       statusLabel: "Disabled",
       tone: "muted",

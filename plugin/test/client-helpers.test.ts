@@ -1,6 +1,6 @@
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { describe, expect, it } from "vitest";
-import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, statusFilterIconName, statusFilterIconTone, statusLabel, statusTone } from "../client/helpers.js";
+import { agentLabel, agentSpeech, errorMessage, harnessBadgeSpec, remoteHostOf, statusFilterIconName, statusFilterIconTone, statusLabel, statusTone, terminalProgramIcon } from "../client/helpers.js";
 import { backendIconSvg } from "../client/helpers-backend.js";
 import { companionNotice, isLocalPiAgent, offersPiInputEnable, showCompanionBanner } from "../client/helpers-companion.js";
 import { archiveDuplicatesLabel, archiveFailureMessage, duplicateArchiveSkippedMessage, duplicateChatsToArchive, freshDuplicatesToArchive, paneCloseToast } from "../client/helpers-pane-actions.js";
@@ -38,16 +38,13 @@ describe("client helpers", () => {
     expect(new Set(svgs).size).toBe(backends.length);
   });
   it("resolves harness badge specs and skips plain terminals", () => {
-    expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: "mux-generic" })).toBeNull();
+    expect(harnessBadgeSpec({ plain: true, kind: null, harness: null, provider: null })).toBeNull();
     expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", icon: "Sparkles" });
     expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", icon: "CodeXml" });
     expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy", icon: "Triangle" });
     expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })).toMatchObject({ id: "pi", glyph: "π" });
-    expect(harnessBadgeSpec({ kind: "custom", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "custom" });
   });
   it("badges the adapter that owns the chat, not the program detected in the pane", () => {
-    // A chat bound under the generic adapter stays generic after the pane is detected as Claude.
-    expect(harnessBadgeSpec({ kind: "claude", harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", icon: "Bot", label: "claude" });
     expect(harnessBadgeSpec({ kind: "claude", harness: "Codex", provider: "mux-codex" })).toMatchObject({ id: "codex", label: "Codex" });
     expect(harnessBadgeSpec({ kind: "codex", harness: "Claude Code", provider: "mux-claude" })).toMatchObject({ id: "claude", label: "Claude Code" });
     expect(harnessBadgeSpec({ kind: "pi", harness: "Antigravity", provider: "mux-agy" })).toMatchObject({ id: "agy" });
@@ -55,27 +52,22 @@ describe("client helpers", () => {
   it("falls back to the detected program only when no adapter owns the pane", () => {
     expect(harnessBadgeSpec({ kind: "claude", harness: null, provider: null })).toMatchObject({ id: "claude", label: "Claude Code" });
     expect(harnessBadgeSpec({ kind: "agy", harness: null, provider: null })).toMatchObject({ id: "agy", label: "Antigravity" });
-    expect(harnessBadgeSpec({ kind: "opencode", harness: null, provider: null })).toMatchObject({ id: "generic", label: "opencode" });
-    expect(harnessBadgeSpec({ kind: null, harness: null, provider: null })).toMatchObject({ id: "generic", label: "Agent" });
+    expect(harnessBadgeSpec({ kind: "opencode", harness: null, provider: null })).toBeNull();
+    expect(harnessBadgeSpec({ kind: null, harness: null, provider: null })).toBeNull();
   });
   it("names the Paseo provider whose official icon the badge draws", () => {
     expect(harnessBadgeSpec({ kind: "claude", harness: "Claude Code", provider: "mux-claude" })?.provider).toBe("claude");
     expect(harnessBadgeSpec({ kind: "codex", harness: "Codex", provider: "mux-codex" })?.provider).toBe("codex");
     expect(harnessBadgeSpec({ kind: "agy", harness: "Antigravity", provider: "mux-agy" })?.provider).toBe("antigravity");
     expect(harnessBadgeSpec({ kind: "pi", harness: "Pi", provider: "mux-pi" })?.provider).toBe("pi");
-    expect(harnessBadgeSpec({ kind: "OpenCode", harness: "Generic", provider: "mux-generic" })?.provider).toBe("opencode");
-    expect(harnessBadgeSpec({ kind: null, harness: "Generic", provider: "mux-generic" })?.provider).toBeNull();
   });
-  it("never draws an adapter's official icon on a chat the generic adapter drives", () => {
-    for (const kind of ["claude", "codex", "agy", "antigravity", "pi"]) {
-      expect(harnessBadgeSpec({ kind, harness: "Generic", provider: "mux-generic" })).toMatchObject({ id: "generic", provider: null });
+  it("draws Paseo's icon for a terminal row only for programs Paseo has one for", () => {
+    expect(terminalProgramIcon({ isShell: false, program: "opencode" })).toBe("opencode");
+    expect(terminalProgramIcon({ isShell: false, program: "omp" })).toBe("omp");
+    for (const program of ["gemini", "aider", "claude", "vim", null]) {
+      expect(terminalProgramIcon({ isShell: false, program }), String(program)).toBeNull();
     }
-  });
-  it("tells generic agents apart by the program they run", () => {
-    const opencode = harnessBadgeSpec({ kind: "opencode", harness: "Generic", provider: "mux-generic" });
-    const omp = harnessBadgeSpec({ kind: "omp", harness: "Generic", provider: "mux-generic" });
-    expect(opencode?.label).toBe("opencode");
-    expect(omp?.label).toBe("omp");
+    expect(terminalProgramIcon({ isShell: true, program: "zsh" })).toBeNull();
   });
   it("identifies local Pi agents vs remote or non-Pi agents", () => {
     const pi = { terminalId: "hc:t1", provider: "mux-pi", kind: "pi" };
@@ -266,7 +258,7 @@ const flat = (extra: object = {}, id = "t1", where: Partial<Pick<FlatAgent, "wor
   ...where,
 });
 const plainPane = (extra: object = {}, id = "sh1", where: Partial<Pick<FlatAgent, "workspace" | "tab" | "tabPanes">> = {}) =>
-  flat({ kind: null, harness: null, provider: "mux-generic", status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra }, id, where);
+  flat({ kind: null, harness: null, provider: null, status: "unknown", title: null, plain: true, isShell: true, program: "zsh", ...extra }, id, where);
 
 describe("rowActions", () => {
   const go = { canNavigate: true };

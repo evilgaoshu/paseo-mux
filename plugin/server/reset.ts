@@ -788,14 +788,14 @@ export async function resetAgentInPane(
     const reportedRef = sessionRefOf(info);
     // Reject stale pre-exit session refs if the backend hasn't refreshed away from `oldRef` yet.
     if (oldRef !== null && reportedRef !== null && sameRef(reportedRef, oldRef)) return null;
-    if (reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming !== "lazy") return null;
+    if (reportedRef === null && adapter.sessionRefTiming !== "lazy") return null;
 
     const after = await foreground().catch(() => null);
     if (!after || after.pane_id !== target.paneId) return null;
     const nextPid = after.foreground_process_group_id;
     if (!nextPid || (previousPid !== null && nextPid === previousPid) || !adapter.isOccupant(after)) return null;
     const nextInstanceId =
-      reportedRef === null && adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy"
+      reportedRef === null && adapter.sessionRefTiming === "lazy"
         ? await readInstanceId(nextPid, { fresh: true }).catch(() => null)
         : null;
 

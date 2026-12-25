@@ -20,7 +20,7 @@ describe("Pi cutover", () => {
     expect(muxSettings.schema.parse(values)).toEqual(values);
   });
 
-  it("registers Pi, Claude Code, Codex, Antigravity and Generic with the Pi picker icon and no retired provider", () => {
+  it("registers Pi, Claude Code, Codex and Antigravity, and keeps the retired provider for its old chats", () => {
     const registerProvider = vi.fn();
     const stop = contribute({
       registerProvider,

@@ -205,7 +205,6 @@ export const piAdapter: PiAdapter = {
     ),
   muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: PI_UNRESOLVED_SESSION_NOTICE,
   predictUnresolvableSessionRef: predictPiUnresolvableSessionRef,

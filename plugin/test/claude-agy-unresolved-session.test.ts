@@ -6,7 +6,6 @@ import { bindingOf } from "../server/binding.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
@@ -184,14 +183,10 @@ describe.each(CASES)("$kind unresolved-session-ref notice (#509)", ({ adapter: b
 });
 
 describe("unresolved-session-ref notice coverage (#509)", () => {
-  it("every adapter with a lazy native session ref declares a notice; generic needs none", () => {
-    const lazy = [piAdapter, claudeAdapter, codexAdapter, agyAdapter, genericAdapter].filter(
-      (a) => a.binding === "native-ref" && a.sessionRefTiming === "lazy",
-    );
+  it("every adapter with a lazy native session ref declares a notice", () => {
+    const lazy = [piAdapter, claudeAdapter, codexAdapter, agyAdapter].filter((a) => a.sessionRefTiming === "lazy");
     expect(lazy.map((a) => a.id).sort()).toEqual(["agy", "claude", "codex", "pi"]);
     for (const a of lazy) expect(a.unresolvedSessionNotice, a.id).toBeDefined();
-    expect(genericAdapter.binding).toBe("pane");
-    expect(genericAdapter.unresolvedSessionNotice).toBeUndefined();
   });
 
   it("the restart flags the notices suggest are the ones Mux reads from a pane's argv (remote panes included)", () => {

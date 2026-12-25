@@ -109,7 +109,7 @@ function activityTime(userMessageAt: string | null | undefined, updatedAt: strin
   return userMessageAt && timestamp(userMessageAt) > timestamp(updatedAt) ? userMessageAt : updatedAt;
 }
 
-/** The foreground process of terminals hosting a pane-mode chat that bound a process; `null` when the backend could not say. */
+/** The foreground process of terminals hosting a chat that bound a process; `null` when the backend could not say. */
 export type PaneProcesses = ReadonlyMap<string, PaneProcessInfo | null>;
 
 
@@ -184,13 +184,11 @@ export function liveChat(
   }
   const agent = agents.get(chat.terminalId);
   if (!agent) return undefined;
-  // An existing binding keeps its adapter even after the pane is later detected as another
-  // kind; a pane-mode binding additionally does not pin a native session ref.
   const adapter = resolver.byId(chat.harnessId);
   if (!adapter || !adapterAcceptsKind(adapter, agent.agent)) return undefined;
   const awaitingLazyRef =
-    adapter.binding === "native-ref" && adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
-  if (adapter.binding === "native-ref" && !awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
+    adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
+  if (!awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
   // When no open active session holds the pane claim, drop bindings whose foreground process was replaced
   // or whose recorded input identity cannot match the live input mode. (An active open session is reconciled
   // with uncached validation before releasing `paneClaims`, so a stale cached snapshot never drops a live owner.)

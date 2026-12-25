@@ -849,7 +849,7 @@ describe("Issue #22 Defect 1: TTY dedup rule and null-safe TTY validation compar
   });
 
   it("overview occupant check treats null tty on either side as unknown rather than replaced", async () => {
-    const paneAdapter = makeFakeAdapter(undefined, { id: "panefake", nativeKinds: ["panefake"], binding: "pane" });
+    const paneAdapter = { ...makeFakeAdapter(undefined, { id: "panefake", nativeKinds: ["panefake"] }), sessionRefTiming: "lazy" as const };
     let reportedTty: string | null = null;
     const hcBackend = mockBackend({
       ping: async () => ({ type: "pong", version: "0.1.23", protocol: 1, capabilities: { herdrCoreVersion: "0.1.23", terminals: 1 } }),

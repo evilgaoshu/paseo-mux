@@ -5,7 +5,7 @@ For contributors. Users should start with the [README](../README.md) and [USAGE.
 ```
 Paseo daemon
  ├─ client bundle (index.client.tsx): Mux screen, settings, sidebar, composer pills, timeline rows
- └─ server bundle (index.server.ts): providers mux-{pi,claude,codex,agy,generic}, management RPCs, hooks
+ └─ server bundle (index.server.ts): providers mux-{pi,claude,codex,agy}, management RPCs, hooks
         │  PaneBackendClient (server/backend/composite.ts)
         ├──▶ herdr-core  JSON-RPC 2.0 over Unix socket                  ids "hc:…"
         ├──▶ Rex         (Experimental) CLI, polled, no attach          ids "rex:…"
@@ -59,13 +59,12 @@ Paths below are relative to `plugin/`.
 | [`server/rex/`](../plugin/server/rex/) *(Experimental; supported for the core scenarios)* | Local-only Rex CLI driver polled through the shared `backend/poll-observer.ts` (`client.ts`, `snapshot*.ts`, `block-*.ts`, `parse*.ts`; `terminalAttach: false`, `ansiScreenRead: true`, no `liveSessionRef`: session refs come from hook files, PID probes and argv; one bounded screen read; supports workspace/tab/pane creation and close) |
 | [`server/tmux/`](../plugin/server/tmux/) | tmux CLI + `/proc` or macOS `ps` scan (`client.ts`, `snapshot.ts`, `detect.ts`, `pane-{io,process}.ts`, `layout.ts`, `hook-shadow.ts`; `terminalAttach: true`, `ansiScreenRead: true`). A launched agent stays `launch_pending` until it reads the terminal in raw mode (`launch-settle.ts`, via `stty`), so a prompt is never queued behind a CLI that exits back to the shell |
 
-**Adapters** (`server/harness/`) — everything agent-specific sits behind `HarnessAdapter` ([`types.ts`](../plugin/server/harness/types.ts)); [`resolve.ts`](../plugin/server/harness/resolve.ts) and [`registry.ts`](../plugin/server/harness/registry.ts) map a backend agent kind to an adapter.
+**Adapters** (`server/harness/`) — everything agent-specific sits behind `HarnessAdapter` ([`types.ts`](../plugin/server/harness/types.ts)); [`resolve.ts`](../plugin/server/harness/resolve.ts) and [`registry.ts`](../plugin/server/harness/registry.ts) map a backend agent kind to an adapter. A pane with no adapter is an ordinary terminal: no chat, status, notifications, approval cards or restart. [`terminal-programs.ts`](../plugin/server/terminal-programs.ts) names known chat-less CLIs (`omp`, `opencode`, `gemini`, `aider`) and stops a leftover app hint from turning them into another agent. [`retired-provider.ts`](../plugin/server/retired-provider.ts) keeps chats of the removed `mux-generic` provider openable, read-only, with no access to any backend.
 
 | Adapter | Kinds | Binding | Turn evidence | Input |
 |---|---|---|---|---|
 | [`pi/`](../plugin/server/harness/pi/) | `pi` | native ref (companion at turn 0, or adopted lazily on turn 1) | status until ref, then transcript | companion socket (or degraded backend fallback) |
 | [`claude/`](../plugin/server/harness/claude/), [`codex/`](../plugin/server/harness/codex/), [`agy/`](../plugin/server/harness/agy/) | `claude`, `codex`, `agy` | native ref, adopted lazily on turn 1 | status, then transcript once idle | `tui-prompt.ts` (`agent.prompt` / guarded `send_*`); Claude composes `AskUserQuestion` screen detection & guarded single-choice answering (`claude/ask-user-question-{parse,transcript,support,resolve}.ts`) before tool approvals, Antigravity composes read-only `Question N/M:` screen detection before tool approvals and panel markers (zero keys sent, fail-closed on cut-off/partial screens), and both Claude (`claude/subagents.ts`) and Antigravity (`agy/subagents.ts`, `agy/subagent-spawns.ts`) implement confined live + historical sub-agent timelines (parallel, nested, and multi-turn) |
-| [`generic/`](../plugin/server/harness/generic/) *(Experimental; feature-frozen, security fixes only)* | any other | pane | status | backend `agent.prompt` |
 
 Optional `HarnessAdapter` members (`launch`, `resumeArgs`, `readConfig`, `configure`, `snapshotApprovals`, `subagents`, `findForks`, `listCommands`, `readQuota`, …) switch features on per adapter.
 

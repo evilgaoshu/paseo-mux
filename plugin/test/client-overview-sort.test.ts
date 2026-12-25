@@ -267,7 +267,7 @@ describe("dynamic Scheme A grouping and sorting", () => {
     expect(desc.map((s) => s.title)).toEqual(["sgcc", "homelab", LOCAL_HOST]);
   });
 
-  it("groups by agent harness (Antigravity, Claude Code, Codex, Pi, generics, Terminals last), listing plain terminals under all", () => {
+  it("groups by agent harness (Antigravity, Claude Code, Codex, Pi, Terminals last), listing plain terminals under all", () => {
     const workspaces: OverviewWorkspace[] = [
       ws("hc:ws:1", 1, "repo", [
         tab(1, "t", [
@@ -275,8 +275,7 @@ describe("dynamic Scheme A grouping and sorting", () => {
           agent("t-codex", { kind: "codex", harness: "Codex", provider: "mux-codex" }),
           agent("t-claude", { kind: "claude", harness: "Claude Code", provider: "mux-claude" }),
           agent("t-agy", { kind: "agy", harness: "Antigravity", provider: "mux-agy" }),
-          agent("t-opencode", { kind: "opencode", harness: null, provider: "mux-generic" }),
-          agent("t-gemini", { kind: "Gemini", harness: null, provider: "mux-generic" }),
+          plain("t-opencode", { isShell: false, program: "opencode" }),
           plain("t-zsh"),
           plain("t-vim", { isShell: false, program: "vim" }),
         ]),
@@ -284,16 +283,16 @@ describe("dynamic Scheme A grouping and sorting", () => {
     ];
 
     const asc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "asc" });
-    expect(asc.map((s) => s.title)).toEqual(["Antigravity", "Claude Code", "Codex", "Pi", "Gemini", "opencode", "Terminals"]);
+    expect(asc.map((s) => s.title)).toEqual(["Antigravity", "Claude Code", "Codex", "Pi", "Terminals"]);
     expect(asc.at(-1)).toMatchObject({ title: "Terminals", agentBadge: null, newWorkspaceId: null });
-    expect(ids(asc.at(-1)!.items)).toEqual(["t-vim", "t-zsh"]);
+    expect(ids(asc.at(-1)!.items).sort()).toEqual(["t-opencode", "t-vim", "t-zsh"]);
 
     const desc = groupedSections(workspaces, "all", "", "all", "all", { by: "agent", dir: "desc" });
-    expect(desc.map((s) => s.title)).toEqual(["opencode", "Gemini", "Pi", "Codex", "Claude Code", "Antigravity", "Terminals"]);
+    expect(desc.map((s) => s.title)).toEqual(["Pi", "Codex", "Claude Code", "Antigravity", "Terminals"]);
 
     // The `terminals` filter leaves only that group.
     const termOnly = groupedSections(workspaces, "terminals", "", "all", "all", { by: "agent", dir: "asc" });
-    expect(termOnly.map((s) => [s.title, ids(s.items)])).toEqual([["Terminals", ["t-vim", "t-zsh"]]]);
+    expect(termOnly.map((s) => [s.title, ids(s.items).sort()])).toEqual([["Terminals", ["t-opencode", "t-vim", "t-zsh"]]]);
 
     // An overview with only plain terminals lists them too.
     const shellsOnly = [ws("hc:ws:1", 1, "shells", [tab(1, "t", [plain("t-zsh")])])];

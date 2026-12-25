@@ -424,7 +424,6 @@ describe("Pi MuxHarnessSession early Stop via adapter.interrupt (#395)", () => {
       settingKey: "enablePi",
       nativeKinds: ["pi"],
       muxIntegration: "pi",
-      binding: "native-ref",
       turnEvidence: "transcript",
       nativeSessionKey: (ref) => ref.value,
       resolveTranscript: async () => ({ path: file, nativeSessionKey: file }),

@@ -61,7 +61,6 @@ function makeFakeSessionAdapter(): HarnessAdapter {
     id: "fake",
     label: "Fake",
     nativeKinds: ["fake"],
-    binding: "native-ref",
     turnEvidence: "status",
     interruptKeys: ["esc"],
     isOccupant: (proc) => proc.foreground_processes.some((p) => p.name === "fake" || p.name === "claude"),

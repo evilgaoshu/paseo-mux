@@ -18,6 +18,7 @@ import {
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
+import { isTerminalProgramForeground } from "../terminal-programs.js";
 import { blockCallJsonResult, blockCallPwdResult, blockCallTitleResult, enrichLocalProcess } from "./block-call.js";
 import { resolveBlockSessionRef } from "./block-session-ref.js";
 import { captureRexViaFormat } from "./capture.js";
@@ -54,7 +55,8 @@ export interface RexBlockInspectDeps {
 /**
  * Detect the coding agent kind occupying a Rex block.
  * A plain interactive shell always yields `null` regardless of stale or forged OSC 7501 `status.app`;
- * shell wrappers (`sh -c ...`, wrapper scripts) still fall through to `probes.mapAppHint(statusApp)`.
+ * shell wrappers (`sh -c ...`, wrapper scripts) still fall through to `probes.mapAppHint(statusApp)`, except when the
+ * leader is a known program without a chat adapter, whose pane must stay a terminal whatever the hint says.
  */
 export function detectRexAgentKind(
   proc: PaneProcessInfo,
@@ -62,7 +64,7 @@ export function detectRexAgentKind(
   probes: AgentProbeTable,
 ): string | null {
   if (isPlainShellForeground(proc)) return null;
-  return probes.detectFromProcess(proc) ?? probes.mapAppHint(statusApp);
+  return probes.detectFromProcess(proc) ?? (isTerminalProgramForeground(proc) ? null : probes.mapAppHint(statusApp));
 }
 
 /** Read validated local lifecycle hook status (with fallback reason) for a non-stale local Rex block when `preferHookStatus` is enabled. */

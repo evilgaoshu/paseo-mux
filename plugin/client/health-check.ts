@@ -1,4 +1,4 @@
-import { isExperimentalBackend, isExperimentalHarness } from "../shared/experimental.js";
+import { isExperimentalBackend } from "../shared/experimental.js";
 import {
   HOOK_STATUS_FALLBACK_REASONS,
   type BackendHealthReason,
@@ -88,7 +88,6 @@ export interface HealthCheckSessionHookItem {
 export interface HealthCheckAgentRow {
   readonly id: string;
   readonly label: string;
-  readonly experimental: boolean;
   readonly enabled: boolean;
   readonly statusLabel: string;
   readonly tone: Extract<StatusTone, "success" | "warning" | "danger" | "muted">;
@@ -363,18 +362,6 @@ function collectAgentIds(diagnostics: Diagnostics): string[] {
     if (!NON_AGENT_DEPENDENCIES.has(warning.dependency)) ids.add(warning.dependency);
   }
 
-  if (ids.has("generic")) {
-    const hasCliVersion = Boolean(
-      diagnostics.cliVersions?.agents && Object.hasOwn(diagnostics.cliVersions.agents, "generic"),
-    );
-    const hasCompanion = Boolean(diagnostics.companions && Object.hasOwn(diagnostics.companions, "generic"));
-    const hasSessionHook = Boolean(diagnostics.sessionHooks && Object.hasOwn(diagnostics.sessionHooks, "generic"));
-    const hasCompatWarning = warningsForDependency(diagnostics, "generic").length > 0;
-    if (!hasCliVersion && !hasCompanion && !hasSessionHook && !hasCompatWarning) {
-      ids.delete("generic");
-    }
-  }
-
   const knownRank = (id: string): number => {
     const idx = KNOWN_AGENT_ORDER.indexOf(id as (typeof KNOWN_AGENT_ORDER)[number]);
     return idx === -1 ? KNOWN_AGENT_ORDER.length : idx;
@@ -385,8 +372,7 @@ function collectAgentIds(diagnostics: Diagnostics): string[] {
 function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
   const agentsVersions = diagnostics.cliVersions?.agents;
   return collectAgentIds(diagnostics).map((id): HealthCheckAgentRow => {
-    const label = id === "generic" ? "Generic" : (KNOWN_AGENT_LABELS[id] ?? id);
-    const experimental = isExperimentalHarness(id);
+    const label = KNOWN_AGENT_LABELS[id] ?? id;
     const enabled =
       diagnostics.enabledHarnesses && Object.hasOwn(diagnostics.enabledHarnesses, id)
         ? Boolean(diagnostics.enabledHarnesses[id])
@@ -398,7 +384,6 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
       return {
         id,
         label,
-        experimental,
         enabled: false,
         statusLabel: "Disabled",
         tone: "muted",
@@ -448,7 +433,6 @@ function buildAgentRows(diagnostics: Diagnostics): HealthCheckAgentRow[] {
     return {
       id,
       label,
-      experimental,
       enabled: true,
       statusLabel,
       tone,

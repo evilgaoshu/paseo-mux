@@ -1,9 +1,8 @@
 import { useCallback, useMemo } from "react";
 import { Text, View } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { Icon, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { isExperimentalHarness, withExperimentalLabel } from "../../shared/experimental.js";
 import { muxDuplicatesArchiveRpc, muxOverviewRpc } from "../../shared/rpc.js";
 import {
   agentLabel, archiveDuplicatesLabel, archiveFailureMessage, backendLabel, backendOf,
@@ -67,15 +66,7 @@ export function PaneSheet({ item, onClose, skewMs, companion, remoteHosts, compa
   onChanged(): void;
 }) {
   const onOpenChange = useCallback((next: boolean) => { if (!next) onClose(); }, [onClose]);
-  const headerIcon = item ? (
-    item.agent.plain ? (
-      <View style={styles.harnessBadge} accessibilityElementsHidden importantForAccessibility="no">
-        <Icon name="Terminal" size={14} color={theme.colors.foregroundMuted} />
-      </View>
-    ) : (
-      <HarnessBadge agent={item.agent} styles={styles} theme={theme} />
-    )
-  ) : undefined;
+  const headerIcon = item ? <HarnessBadge agent={item.agent} styles={styles} theme={theme} /> : undefined;
   return (
     <Modal title={item ? agentLabel(item.agent) : ""} icon={headerIcon} open={item !== null} onOpenChange={onOpenChange}>
       <Modal.Content>
@@ -176,7 +167,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
       <View style={styles.sheetMetaRow}>
         <Badge label={statusBadgeLabel} tone={statusBadgeTone} dot={!agent.plain} styles={styles} />
         {!agent.plain && agent.harness ? (
-          <Badge label={withExperimentalLabel(agent.harness, isExperimentalHarness(agent.provider) || isExperimentalHarness(agent.harness))} styles={styles} />
+          <Badge label={agent.harness} styles={styles} />
         ) : null}
         {backend ? (
           <Badge
