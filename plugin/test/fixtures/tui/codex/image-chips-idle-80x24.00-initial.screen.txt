@@ -1,6 +1,4 @@
-
-  >_ OpenAI Codex (v0.180.0)
-     /tmp/pmx-workspace
+  Worked for <1s • 19:37
 
 
 › stream-now
@@ -8,17 +6,19 @@
 
 • streamed line 1 of the answer
 
-  streamed line 2 of the answer
-
-  Worked for 1s • 19:15
+  Worked for <1s • 19:38
 
 
+› stream-now
 
 
+• streamed line 1 of the answer
+  └ Tip: Press ^g to edit your current draft in an external editor.
 
+  Worked for <1s • 19:38
 
 ────────────────────────────────────────────────────────────────────────────────
 › Ask Codex to do anything
 ────────────────────────────────────────────────────────────────────────────────
-  gpt-fixture-wider default · /tmp/pmx-workspace · stream-now
+  gpt-fixture default · /tmp/pmx-workspace · stream-now
   ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view

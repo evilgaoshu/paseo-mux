@@ -553,6 +553,8 @@ export function normalizeScreenForDiff(text) {
       .replace(/^[·✢✳✶✻✽]\s+[A-Z][A-Za-z]+ for \d+(?:\.\d+)?s(?:\s*·\s*done\s+\d{1,2}:\d{2}\s*[AP]M)?$/gm, "✻ <TURN_DONE>")
       .replace(/^(\s*Worked for )\d+(?:\.\d+)?s(\s*•\s*)\d{1,2}:\d{2}$/gm, "$1<DURATION>$2<TIME>")
       .replace(/^(\s*• Working \()\d+(?:\.\d+)?s(\s*•\s*esc to interrupt\))$/gm, "$1<DURATION>$2")
+      // Codex picks its tips at random.
+      .replace(/^(\s*└ Tip: ).*(?:\n {4,}\S.*)*$/gm, "$1<TIP>")
       .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
       .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
       .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
@@ -4766,8 +4768,8 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
       for (const { scenario, description, cols, rows, lines, working } of [
         {
           scenario: "image-chips-idle-80x24",
-          description: "Idle after one reply: empty composer -> paste an image -> paste a second one",
-          ...{ cols: 80, rows: 24, lines: 2, working: false },
+          description: "Idle under Codex's tip: empty composer -> paste an image -> paste a second one",
+          ...{ cols: 80, rows: 24, lines: 1, working: false },
         },
         {
           scenario: "image-chip-working-30x20",
@@ -4791,7 +4793,8 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
             await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
             // A model name this long puts the folder on a status line row of its own, so it is redacted on the narrow pane.
             const config = path.join(configDir, "config.toml");
-            await fsp.writeFile(config, (await fsp.readFile(config, "utf8")).replace('"gpt-fixture"', '"gpt-fixture-wider"'));
+            const model = working ? "gpt-fixture-wider" : "gpt-fixture";
+            await fsp.writeFile(config, (await fsp.readFile(config, "utf8")).replace('"gpt-fixture"', `"${model}"`));
             await fsp.writeFile(path.join(cwd, "sample.png"), TINY_PNG_BYTES);
           },
           teardown: async ({ configDir }) => {
@@ -4801,15 +4804,27 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           prepareInitial: async (ctx) => {
             if ((await ctx.waitFor(/^› /m, 30_000)) === null) return null;
             await ctx.sleep(1500);
-            await ctx.sendText("stream-now");
-            await ctx.sleep(700);
-            await ctx.sendKeys(["Enter"]);
+            const send = async () => {
+              await ctx.sendText("stream-now");
+              await ctx.sleep(700);
+              await ctx.sendKeys(["Enter"]);
+            };
+            await send();
             if (working) {
               if ((await ctx.waitFor(/• Working[\s\S]*\n› /, 30_000)) === null) return null;
               await ctx.pasteText(path.join(ctx.cwd, "sample.png"));
               return ctx.waitFor(/• Working[\s\S]*› \[Image #1\][\s\S]*tab to queue/, 10_000);
             }
-            return ctx.waitFor(/Worked for [\s\S]*\? for shortcuts/, 30_000);
+            // The tip shows up under a reply after a few turns.
+            for (let turn = 1; turn <= 8; turn++) {
+              const done = await ctx.waitFor(new RegExp(`(?:Worked for [\\s\\S]*){${Math.min(turn, 2)}}\\? for shortcuts`), 30_000);
+              if (done === null) return null;
+              if (done.includes("└ Tip: ")) return done;
+              await ctx.sleep(1500);
+              await send();
+              await ctx.sleep(3000);
+            }
+            return null;
           },
           initialExpectedStatus: working ? "working" : "idle",
           initialExpectedDialog: false,

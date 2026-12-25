@@ -1,5 +1,5 @@
 import { stripAnsi } from "../backend/shell-quote.js";
-import { findCodexImageComposerTop, hasCodexQueueHint } from "./codex-composer.js";
+import { findCodexImageComposerTop, hasCodexQueueHint, withoutCodexTip } from "./codex-composer.js";
 import { locatePanelChange, type PanelChange } from "./panel-change.js";
 
 const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
@@ -62,6 +62,18 @@ function wasAboveVisible(before: readonly string[], above: readonly string[]): P
   if (!trimmed.some((line) => line !== "")) return "unknown";
   const visible = before.some((_, start) => trimmed.every((line, offset) => before[start + offset] === line));
   return visible ? "inside" : "outside";
+}
+
+/**
+ * {@link wasAboveVisible} for Codex's composer holding pasted images. Pasting removes the tip above it, and a full
+ * screen then shows as many older rows at its top (#603).
+ */
+function wasAboveImageComposerVisible(before: readonly string[], above: readonly string[]): PanelChange {
+  const rest = withoutCodexTip(before);
+  for (let revealed = 0; revealed <= before.length - rest.length; revealed++) {
+    if (wasAboveVisible(rest, above.slice(revealed)) === "inside") return "inside";
+  }
+  return "outside";
 }
 
 /** True when `pinned` is the prompt starting at `before[at]`, possibly unwrapped and cut with `…` as Codex pins it. */
@@ -323,7 +335,7 @@ export function locateTmuxPanelChange(
   }
 
   const composerTop = kind === "codex" ? findCodexImageComposerTop(lines) : null;
-  if (composerTop !== null) return wasAboveVisible(before, lines.slice(0, composerTop));
+  if (composerTop !== null) return wasAboveImageComposerVisible(before, lines.slice(0, composerTop));
 
   const change = locatePanelChange(previous, current);
   // Only proof counts: a comparison with the covered screen that cannot tell leaves the change outside.

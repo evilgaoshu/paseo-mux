@@ -22,6 +22,14 @@ describe("Codex composer holding pasted images on tmux (#603)", () => {
     expect(replay(empty, twoImages)).toEqual(["idle", "idle"]);
   });
 
+  it("stays idle when pasting removes the tip above the composer and reveals an older row", () => {
+    expect(empty).toContain("└ Tip: ");
+    expect(oneImage).not.toContain("└ Tip: ");
+    // The first row of the newer screen was scrolled off before the paste.
+    expect(empty.split("\n")).not.toEqual(expect.arrayContaining(oneImage.split("\n").slice(0, 2)));
+    expect(replay(empty, oneImage)).toEqual(["idle", "idle"]);
+  });
+
   it("reads a running turn with queued images as working, with or without a spinner", () => {
     expect(replay(queuedUnderSpinner, queuedWhileStreaming)).toEqual(["working", "working"]);
     // A narrow pane shows neither a spinner nor `esc to interrupt` while the reply streams, only the queue hint,

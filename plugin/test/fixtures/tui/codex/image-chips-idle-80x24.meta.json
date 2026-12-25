@@ -3,7 +3,7 @@
   "kind": "sequence",
   "agent": "codex",
   "scenario": "image-chips-idle-80x24",
-  "description": "Idle after one reply: empty composer -> paste an image -> paste a second one (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "description": "Idle under Codex's tip: empty composer -> paste an image -> paste a second one (isolated CODEX_HOME + loopback fake API, zero tokens)",
   "captureMode": "safe",
   "isolatedConfig": true,
   "cliVersion": "codex-cli 0.180.0",
@@ -20,12 +20,12 @@
     "codex",
     "--no-daemon"
   ],
-  "capturedAt": "2026-12-25T19:15:11.260Z",
+  "capturedAt": "2026-12-25T19:38:14.139Z",
   "platform": "linux",
   "redactions": [
     "temp_cwd"
   ],
-  "sequenceSha256": "97fab4123e99c4c3d28fe7b81fcb18a224a5c7ca8ef205004caf60e0eb0f3602",
+  "sequenceSha256": "ebc66bbab93ffd6f13dfa6eb04b5cee69acf1d2eafaca00d78f3246ed28a71c0",
   "steps": [
     {
       "index": 0,
@@ -33,7 +33,7 @@
       "keys": null,
       "tmuxKeys": null,
       "screenFile": "codex/image-chips-idle-80x24.00-initial.screen.txt",
-      "screenSha256": "a14e7e4a5d432417e7434b744f51105821807083212f23e6b1d59b19b85b9dc7",
+      "screenSha256": "db755dfc3d31cc751181e83c1566d30f717c6f2bf5a1f90788feee7534d2cf69",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,
@@ -48,7 +48,7 @@
       "paste": "<CWD>/sample.png",
       "tmuxKeys": [],
       "screenFile": "codex/image-chips-idle-80x24.01-after-paste.screen.txt",
-      "screenSha256": "b98b388480278a5f9d45687f7f0c0f49f14b357a905249c08e5f79b783d0b26b",
+      "screenSha256": "55014215ffe239a31d649ec3033379f94f7e68a292417c8a0c67d11893cc6e97",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,
@@ -63,7 +63,7 @@
       "paste": "<CWD>/sample.png",
       "tmuxKeys": [],
       "screenFile": "codex/image-chips-idle-80x24.02-after-paste-2.screen.txt",
-      "screenSha256": "3226c09192c660288f914fd76bb09468a5799f5cb96d84889a822f932fd57c1f",
+      "screenSha256": "70ee18033a82e1cbc7179996b870a38c1725585b2dbfd4222a98ccaf5825593c",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,

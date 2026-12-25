@@ -20,12 +20,12 @@
     "codex",
     "--no-daemon"
   ],
-  "capturedAt": "2026-12-25T19:15:32.459Z",
+  "capturedAt": "2026-12-25T19:38:35.352Z",
   "platform": "linux",
   "redactions": [
     "temp_cwd"
   ],
-  "sequenceSha256": "bd362443f0b814ea10386750f3c99fac6aa384ded3d2d9676d64edd315019351",
+  "sequenceSha256": "3d01a49b798aa24e57dfe7b424cc6db262d0f0120c5453c8fbfa88db5ae82c85",
   "steps": [
     {
       "index": 0,
@@ -69,7 +69,7 @@
         "Right"
       ],
       "screenFile": "codex/image-chip-working-30x20.02-turn-done.screen.txt",
-      "screenSha256": "c3e5974252c29016934fc51ed11476ee9d9732c56cc8427734a370bb1cb11fb9",
+      "screenSha256": "c05aa7f42fb9db5a5e125ac18c043d8151750ba87e58f68bb276ef8aabe9b926",
       "expectedStatus": "idle",
       "expectedDialog": false,
       "paneDead": false,

@@ -44,6 +44,19 @@ export function hasCodexQueueHint(lines: readonly string[]): boolean {
   return findCodexComposer(lines)?.footer.some((line) => QUEUE_HINT_RE.test(line)) === true;
 }
 
+/** The tip Codex shows under a reply while the composer is empty, `  └ Tip: …`; a wrapped tip is indented further. */
+const TIP_RE = /^\s*└ Tip: /;
+const TIP_WRAP_RE = /^\s{4,}\S/;
+
+/** `lines` without the tip rows, which leave the screen as soon as something is pasted into the composer. */
+export function withoutCodexTip(lines: readonly string[]): readonly string[] {
+  let inTip = false;
+  return lines.filter((line) => {
+    inTip = TIP_RE.test(line) || (inTip && TIP_WRAP_RE.test(line));
+    return !inTip;
+  });
+}
+
 /**
  * The top row of a composer that holds nothing but `[Image #N]` chips above a status line without any running-turn
  * hint, or `null`. This alone does not prove idleness (a turn can stream without a spinner): the caller also needs
