@@ -1,5 +1,4 @@
-/** The chip Claude Code puts in the input box in place of a pasted image path. */
-const IMAGE_CHIP_RE = /^\[Image #\d+\]\s*/;
+import { stripLeadingImageChips } from "../kit/image-chips.js";
 
 /**
  * Claude Code's wrapper around a long paste, as the whole text. Its closing tag repeats the id, and both tags stand on
@@ -13,15 +12,6 @@ const PASTE_WRAPPER_RE = /^<pasted_content id="([^"<>\s]+)">\n([\s\S]*)\n<\/past
  * else (other text around the wrapper, a different number of chips, unpaired tags) was written by someone and is kept.
  */
 export function unwrapClaudePrompt(recorded: string, { pastedImages }: { pastedImages: number }): string {
-  const text = recorded.trim();
-  let body = text;
-  for (let i = 0; i < pastedImages; i++) {
-    const chip = IMAGE_CHIP_RE.exec(body);
-    if (!chip) {
-      body = text;
-      break;
-    }
-    body = body.slice(chip[0].length);
-  }
+  const body = stripLeadingImageChips(recorded.trim(), pastedImages);
   return PASTE_WRAPPER_RE.exec(body)?.[2] ?? body;
 }
