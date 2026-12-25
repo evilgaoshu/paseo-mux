@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "composer-scrolled-statusline",
+  "description": "Idle input box scrolled under `↑ N more`, above a two-row custom `statusLine`, not submitted (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-25T22:26:26.895Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "eec281d638b815c4b7fb6cd8a9cf3182cb506798d866b2cf94e2607048e536d7"
+}
