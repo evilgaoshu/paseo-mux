@@ -170,16 +170,16 @@ describe("permission mode catalogs", () => {
   });
 
   it("advertises session.configure on permission-mode adapters so Paseo surfaces the friendly refusal instead of a raw capability error", () => {
-    for (const adapter of [claudeAdapter, agyAdapter]) {
+    expect(capabilitiesFor(agyAdapter)).toContain("session.configure");
+    expect(supportsConfigure(agyAdapter)).toBe(false);
+    expect(supportsConfigureModel(agyAdapter)).toBe(false);
+    expect(supportsConfigureThinking(agyAdapter)).toBe(false);
+    for (const adapter of [claudeAdapter, codexAdapter]) {
       expect(capabilitiesFor(adapter), adapter.id).toContain("session.configure");
-      expect(supportsConfigure(adapter), adapter.id).toBe(false);
-      expect(supportsConfigureModel(adapter), adapter.id).toBe(false);
+      expect(supportsConfigure(adapter), adapter.id).toBe(true);
+      expect(supportsConfigureModel(adapter), adapter.id).toBe(true);
       expect(supportsConfigureThinking(adapter), adapter.id).toBe(false);
     }
-    expect(capabilitiesFor(codexAdapter)).toContain("session.configure");
-    expect(supportsConfigure(codexAdapter)).toBe(true);
-    expect(supportsConfigureModel(codexAdapter)).toBe(true);
-    expect(supportsConfigureThinking(codexAdapter)).toBe(false);
     expect(capabilitiesFor(piAdapter)).toContain("session.configure");
     expect(supportsConfigure(piAdapter)).toBe(true);
     expect(supportsConfigureModel(piAdapter)).toBe(true);

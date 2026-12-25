@@ -2,6 +2,7 @@ import type { NativeTurnEnd } from "../types.js";
 import { claudeEffectiveContextWindow, type ClaudeWindowSettings } from "./context-window.js";
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
+  claudeModelSwitchReceipt,
   classifyClaudeInterruptEntry,
   classifyClaudeNonSuccessCompactReceipt,
   extractUserPromptText,
@@ -122,6 +123,10 @@ function applyClaudeCompactReceiptEnd(
 
 export function foldClaudeObservation(state: ClaudeObservationState, entries: readonly ClaudeEntry[]): void {
   for (const entry of entries) {
+    const switched = claudeModelSwitchReceipt(entry);
+    if (switched?.modelId) state.recordedModel = switched.modelId;
+    if (switched?.effort) state.thinkingLevel = switched.effort;
+
     if (entry.type === "attachment") {
       if (extractUserPromptText(entry)) {
         state.turnState = "working";

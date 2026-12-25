@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "model-picker-session",
+  "description": "/model picker, cursor on the current model (Sonnet) (isolated pre-trusted CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/model",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude"
+  ],
+  "capturedAt": "2026-12-25T06:57:41.000Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "c3f1b9cb7271742bbb3721d955519680f312f292ab970c685db9a15ed1a08c49"
+}

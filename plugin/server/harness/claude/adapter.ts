@@ -17,6 +17,7 @@ import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
 import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } from "./context-window.js";
+import { createClaudeConfigureSupport } from "./configure.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
@@ -424,6 +425,14 @@ type ClaudeAdapter = HarnessAdapter & {
   listCommands(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly ClaudeCommand[]>;
 };
 
+const claudePromptSupport = createTuiPromptSupport({
+  harness: "claude",
+  label: "Claude Code",
+  nativeKind: "claude",
+  detectPanelMarker: hasClaudePanelMarker,
+  drawnCursor: true,
+});
+
 export const claudeAdapter: ClaudeAdapter = {
   id: "claude",
   label: "Claude Code",
@@ -522,13 +531,8 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   openTranscript: (locator) => openClaudeTranscript(locator),
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
-  ...createTuiPromptSupport({
-    harness: "claude",
-    label: "Claude Code",
-    nativeKind: "claude",
-    detectPanelMarker: hasClaudePanelMarker,
-    drawnCursor: true,
-  }),
+  ...claudePromptSupport,
+  ...createClaudeConfigureSupport(claudePromptSupport.submitPrompt),
   classifyBlockedScreen: createBlockedScreenClassifier(hasClaudeQuestionDialogOnScreen),
   parseBackgroundShellCount: parseClaudeBackgroundShellCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,

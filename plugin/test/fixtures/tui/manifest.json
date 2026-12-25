@@ -1539,6 +1539,51 @@
       "cliVersion": "2.1.352 (Claude Code)"
     },
     {
+      "agent": "claude",
+      "scenario": "model-picker-session",
+      "screenFile": "claude/model-picker-session.screen.txt",
+      "metaFile": "claude/model-picker-session.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "model-picker-session-down",
+      "screenFile": "claude/model-picker-session-down.screen.txt",
+      "metaFile": "claude/model-picker-session-down.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "model-switched-session",
+      "screenFile": "claude/model-switched-session.screen.txt",
+      "metaFile": "claude/model-switched-session.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "model-switch-confirm",
+      "screenFile": "claude/model-switch-confirm.screen.txt",
+      "metaFile": "claude/model-switch-confirm.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "model-picker-scrolled",
+      "screenFile": "claude/model-picker-scrolled.screen.txt",
+      "metaFile": "claude/model-picker-scrolled.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
       "agent": "codex",
       "scenario": "panel-composer-80x24",
       "screenFile": "codex/panel-composer-80x24.screen.txt",

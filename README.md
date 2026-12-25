@@ -47,7 +47,7 @@ Runs all three simultaneously (`Auto` mode) with deterministic cross-backend ded
 ### 2. All Major CLI Agents
 **`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi`**
 
-Dedicated adapters read native JSONL transcripts with tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Codex live session-scoped model switching, and Pi live model & thinking controls. Other CLI agents (`omp`, `opencode`, `gemini`, `aider`) are listed as terminals.
+Dedicated adapters read native JSONL transcripts with tool calls, diffs, context/quota telemetry, scoped terminal approval cards, Claude Code and Codex live session-scoped model switching, and Pi live model & thinking controls. Other CLI agents (`omp`, `opencode`, `gemini`, `aider`) are listed as terminals.
 
 </td>
 <td width="33%" valign="top">
@@ -107,7 +107,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Approval cards | ✅ | ✅ | ✅ | In terminal |
 | Question cards | Single-choice | In terminal | Read-only | In terminal |
 | Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ |
-| Switch model live | ❌ | ✅ local | ❌ | 🧩 local |
+| Switch model live | ✅ local | ✅ local | ❌ | 🧩 local |
 | Switch thinking live | ❌ | ❌ | ❌ | 🧩 local |
 | Plan quota | 🪝 | ✅ | On request | ❌ |
 
@@ -161,7 +161,7 @@ You can use both side by side.
 | Subagents track | 🟡 | 🟡 | Built-in: Claude Code, Codex, Antigravity. Mux: local Claude Code and Antigravity (read-only) |
 | **Control** | | | |
 | Pick model, thinking and permission mode at launch | ✅ | ✅ | Pi has no permission modes |
-| Change model mid-chat | ✅ | 🟡 | Mux: local Codex; local Pi with its [companion](#pi-input-companion) |
+| Change model mid-chat | ✅ | 🟡 | Mux: local Claude Code (in a cached conversation it asks you to confirm in the terminal) and Codex; local Pi with its [companion](#pi-input-companion) |
 | Change thinking mid-chat | ✅ | 🟡 | Mux: local Pi with its companion |
 | Change permission mode mid-chat | ✅ | ❌ | With Mux, change it in the terminal |
 | Approve or deny from Paseo | ✅ | ✅ | Mux: Claude Code, Codex, Antigravity, through the terminal's own dialog |

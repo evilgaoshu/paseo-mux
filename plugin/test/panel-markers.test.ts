@@ -47,6 +47,8 @@ interface FixtureManifest {
 /** Real slash-panel fixtures where an interactive panel/modal/sidebar/editor stays open (`observed.json` `overlay_left_open: true`). */
 const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
   claude: new Set([
+    "model-picker-session",
+    "model-picker-session-down",
     "slash-config-collapsed-80x24",
     "slash-config-expanded-120x70",
     "slash-config-idle-80x24",
@@ -208,7 +210,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 40 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 42 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -220,7 +222,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(40);
+    expect(checkedSlashPanels).toBe(42);
 
     for (const stepFile of CODEX_OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);

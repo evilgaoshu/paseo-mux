@@ -8,6 +8,7 @@ export interface ResolvedConfigureCapabilities {
   readonly model: boolean;
   readonly thinking: boolean;
   readonly transport: ConfigureTransport | null;
+  readonly syncAfterReset?: false;
 }
 
 export function supportsLiveReadConfig(adapter: HarnessAdapter): boolean {
@@ -21,7 +22,10 @@ export function configureCapabilitiesOf(adapter: HarnessAdapter): ResolvedConfig
     const model = Boolean(declared.model);
     const thinking = Boolean(declared.thinking);
     if (!model && !thinking) return { model: false, thinking: false, transport: null };
-    return { model, thinking, transport: declared.transport ?? (supportsLiveReadConfig(adapter) ? "companion" : "tui-slash") };
+    return {
+      model, thinking, transport: declared.transport ?? (supportsLiveReadConfig(adapter) ? "companion" : "tui-slash"),
+      ...(declared.syncAfterReset === false ? { syncAfterReset: false } : {}),
+    };
   }
   return supportsLiveReadConfig(adapter)
     ? { model: true, thinking: true, transport: "companion" }

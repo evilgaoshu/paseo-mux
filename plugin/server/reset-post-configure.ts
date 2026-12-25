@@ -97,7 +97,7 @@ export async function resolveStage1TuiSlashConfigure(params: {
   signal: AbortSignal;
 }): Promise<{ allowed: boolean; catalogModels?: readonly HarnessModel[] | null }> {
   const { adapter, plan, caps, paneCaps, requestedThinking, cwd, host, signal } = params;
-  if (caps.transport !== "tui-slash" || !caps.model || !plan.canUseLiveConfigure) return { allowed: false };
+  if (caps.transport !== "tui-slash" || caps.syncAfterReset === false || !caps.model || !plan.canUseLiveConfigure) return { allowed: false };
   if (!paneCaps || paneCaps.guardedWrite === "none") return { allowed: false };
   const targetModel = plan.syncChanges?.model;
   if (!targetModel || targetModel === NATIVE_DEFAULT_MODEL) return { allowed: false };
@@ -148,7 +148,7 @@ export async function syncAfterStage1Reset(params: {
     await adapter.configure({ pid, ref, instanceId: inspectedInstanceId }, companionChanges, signal).catch(() => undefined);
     return {};
   }
-  if (caps.transport !== "tui-slash" || !caps.model) return {};
+  if (caps.transport !== "tui-slash" || caps.syncAfterReset === false || !caps.model) return {};
   return syncTuiSlashAfterReset({
     adapter,
     caps,
