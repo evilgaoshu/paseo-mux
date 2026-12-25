@@ -31,7 +31,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
 | `pi` | `1.8.0` | `trust-prompt` | `blocked` | Workspace trust (`→ Trust`, `Trust parent folder`, `Trust (this session only)`, `Do not trust`, …) | Isolated `--agent-dir` + `.pi/settings.json` |
 | `pi` | `1.8.0` | `idle` | `idle` | — | Isolated `--agent-dir` + `--no-session` |
-| `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed; host config untouched) |
+| `agy` | `1.5.27` | `trust-prompt` | `blocked` | Workspace trust (`> Yes, I trust this folder`, `No, exit`) | Fresh untrusted temp cwd (never confirmed) |
 | `agy` | `1.5.27` | `login-prompt` | `blocked` | Login menu (`> 1. Google OAuth`, `2. Use a Google Cloud project`) | Isolated `HOME` |
 
 ## Captured Interactive Frame Sequences (Safe Mode — No LLM Calls)
@@ -56,13 +56,14 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Same |
 | `pi` | `1.9.0` | `trust-prompt-allow` | `initial` (`→ Trust`) → `["enter"]` (idle prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
 | `pi` | `1.9.0` | `trust-prompt-deny` | `initial` (`→ Trust`) → `["esc"]` (idle untrusted prompt) | Same |
-| `agy` | `1.5.29` | `trust-prompt-nav-deny` | `initial` (`> Yes, I trust this folder`) → `["down"]` (`> No, exit`) → `["up"]` (`> Yes, I trust this folder`) → `["esc"]` (clean exit, `paneDead: true`) | Fresh untrusted temp cwd (Allow never pressed; host `settings.json` untouched) |
+| `agy` | `1.5.29` | `trust-prompt-nav-deny` | `initial` (`> Yes, I trust this folder`) → `["down"]` (`> No, exit`) → `["up"]` (`> Yes, I trust this folder`) → `["esc"]` (clean exit, `paneDead: true`) | Fresh untrusted temp cwd (Allow never pressed) |
 | `codex` | `codex-cli 0.177.4` | `new-worktree-picker-keep` | `initial` (idle composer) → `["/new"]` → `["enter"]` (`Where should the new conversation run?`, `› 1. Use current Git worktree`) → `["enter"]` (new conversation, idle composer) | Isolated `CODEX_HOME` + placeholder API key + pre-trusted temp git repo (`/new` makes no model call) |
 | `codex` | `codex-cli 0.177.4` | `new-worktree-picker-nav-back` | `initial` → `["/new"]` → `["enter"]` (picker) → `["down"]` (`› 2. Create new Git worktree`) → `["esc"]` (back to the composer, no new conversation) | Isolated `CODEX_HOME` + placeholder API key + pre-trusted temp git repo |
 | `codex` | `codex-cli 0.180.0` | `slash-status-full-viewport-80x24` | `initial` (idle composer, a finished reply fills 80x24 and its prompt is pinned to the first row) → `["/"]` → `["status"]` → `["enter"]` (`/status` Overview) → `["right"]` (Configuration) → `["right"]` (Session) → `["left"]` (Configuration) | Isolated `CODEX_HOME` + loopback fake API (zero tokens) |
+| `codex` | `codex-cli 0.180.0` | `image-chips-idle-80x24`, `image-chip-working-30x20` | images pasted idle and mid-turn; `paste` = bracketed paste (#603) | Same |
 | `codex` | `codex-cli 0.180.0` | `slash-permissions-switch-{120x40,80x24}` | idle after one reply → `/permissions` menu → `["up"]` (wraps to Read Only) → `["enter"]` → menu again → `["down"]` (wraps to Ask for approval) → `["down"]` (Approve for me) → `["enter"]` | Isolated `CODEX_HOME` + loopback fake API (zero tokens, ANSI) |
 
-> **Note on `agy` workspace-trust Allow in safe mode:** Verified empirically on `agy 1.5.29`: (1) when launched with an isolated `HOME` (zero host auth), `agy` halts on `Select login method` before reaching the workspace trust prompt; (2) when launched with host auth, confirming `Yes, I trust this folder` with `Enter` persists the temporary workspace path into host `~/.gemini/antigravity-cli/settings.json`. Therefore safe-mode capture records `agy/trust-prompt-nav-deny` (cursor navigation + Esc exit without mutating `settings.json`), while PTY replay tests compose real captured `agy/trust-prompt-nav-deny` frames with real captured `agy/idle-ansi.screen.txt` for Allow transition coverage.
+> **Note on `agy` workspace-trust Allow in safe mode:** On `agy 1.5.29`: (1) when launched with an isolated `HOME` (zero host auth), `agy` halts on `Select login method` before reaching the workspace trust prompt; (2) when launched with host auth, confirming `Yes, I trust this folder` with `Enter` persists the temporary workspace path into host `~/.gemini/antigravity-cli/settings.json`. Therefore safe-mode capture records `agy/trust-prompt-nav-deny` (navigation + Esc), while PTY replay tests compose real captured `agy/trust-prompt-nav-deny` frames with real captured `agy/idle-ansi.screen.txt` for Allow transition coverage.
 
 ## Captured ANSI Prompt-Guard Fixtures (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 

@@ -146,6 +146,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  * @typedef {{
  *   label: string;
  *   keys: string[];
+ *   paste?: string;
  *   expectedStatus: "idle" | "working" | "blocked";
  *   expectedDialog: boolean;
  *   expectPaneDead?: boolean;
@@ -182,6 +183,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   index: number;
  *   label: string;
  *   keys: string[] | null;
+ *   paste?: string;
  *   tmuxKeys: string[] | null;
  *   screenFile: string;
  *   screenSha256: string;
@@ -551,6 +553,8 @@ export function normalizeScreenForDiff(text) {
       .replace(/^[·✢✳✶✻✽]\s+[A-Z][A-Za-z]+ for \d+(?:\.\d+)?s(?:\s*·\s*done\s+\d{1,2}:\d{2}\s*[AP]M)?$/gm, "✻ <TURN_DONE>")
       .replace(/^(\s*Worked for )\d+(?:\.\d+)?s(\s*•\s*)\d{1,2}:\d{2}$/gm, "$1<DURATION>$2<TIME>")
       .replace(/^(\s*• Working \()\d+(?:\.\d+)?s(\s*•\s*esc to interrupt\))$/gm, "$1<DURATION>$2")
+      // Codex picks its tips at random.
+      .replace(/^(\s*└ Tip: ).*(?:\n {4,}\S.*)*$/gm, "$1<TIP>")
       .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
       .replace(/\/(?:Users|home)\/[A-Za-z0-9._-]+/g, "/home/fixture-user")
       .replace(/(?:\/opt\/homebrew|\/usr\/local|\/usr)\/[^\s]*\/@earendil-works\/pi-coding-agent\//g, "<PI_PKG>/")
@@ -4750,6 +4754,110 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         });
       }
 
+      // Pasted images replace Codex's idle footer, and a draft during a turn offers to queue it (#603). The second
+      // pane is narrow enough that a streaming turn shows no spinner and no `esc to interrupt`.
+      const pasteImage = (/** @type {string} */ label, /** @type {RegExp} */ waitFor) => ({
+        label,
+        keys: [],
+        paste: "<CWD>/sample.png",
+        expectedStatus: /** @type {const} */ ("idle"),
+        expectedDialog: false,
+        waitFor,
+        settleMs: 100,
+      });
+      for (const { scenario, description, cols, rows, lines, working } of [
+        {
+          scenario: "image-chips-idle-80x24",
+          description: "Idle under Codex's tip: empty composer -> paste an image -> paste a second one",
+          ...{ cols: 80, rows: 24, lines: 1, working: false },
+        },
+        {
+          scenario: "image-chip-working-30x20",
+          description: "Image pasted under the spinner of a turn -> the reply streams with no spinner -> turn done",
+          ...{ cols: 30, rows: 20, lines: 20, working: true },
+        },
+      ]) {
+        specs.push({
+          agent: "codex",
+          scenario,
+          description: `${description} (isolated CODEX_HOME + loopback fake API, zero tokens)`,
+          captureMode: "safe",
+          isolatedConfig: true,
+          cols,
+          rows,
+          argv: ["codex", "--no-daemon"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          setup: async ({ cwd, configDir }) => {
+            const server = await startStreamingModelServer(lines, working ? { initialDelayMs: 6000 } : {});
+            statusServers.set(configDir, server.close);
+            await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
+            // A model name this long puts the folder on a status line row of its own, so it is redacted on the narrow pane.
+            const config = path.join(configDir, "config.toml");
+            const model = working ? "gpt-fixture-wider" : "gpt-fixture";
+            await fsp.writeFile(config, (await fsp.readFile(config, "utf8")).replace('"gpt-fixture"', `"${model}"`));
+            await fsp.writeFile(path.join(cwd, "sample.png"), TINY_PNG_BYTES);
+          },
+          teardown: async ({ configDir }) => {
+            await statusServers.get(configDir)?.();
+            statusServers.delete(configDir);
+          },
+          prepareInitial: async (ctx) => {
+            if ((await ctx.waitFor(/^› /m, 30_000)) === null) return null;
+            await ctx.sleep(1500);
+            const send = async () => {
+              await ctx.sendText("stream-now");
+              await ctx.sleep(700);
+              await ctx.sendKeys(["Enter"]);
+            };
+            await send();
+            if (working) {
+              if ((await ctx.waitFor(/• Working[\s\S]*\n› /, 30_000)) === null) return null;
+              await ctx.pasteText(path.join(ctx.cwd, "sample.png"));
+              return ctx.waitFor(/• Working[\s\S]*› \[Image #1\][\s\S]*tab to queue/, 10_000);
+            }
+            // The tip shows up under a reply after a few turns.
+            for (let turn = 1; turn <= 8; turn++) {
+              const done = await ctx.waitFor(new RegExp(`(?:Worked for [\\s\\S]*){${Math.min(turn, 2)}}\\? for shortcuts`), 30_000);
+              if (done === null) return null;
+              if (done.includes("└ Tip: ")) return done;
+              await ctx.sleep(1500);
+              await send();
+              await ctx.sleep(3000);
+            }
+            return null;
+          },
+          initialExpectedStatus: working ? "working" : "idle",
+          initialExpectedDialog: false,
+          actions: working
+            ? [
+                {
+                  label: "streaming",
+                  // Right at the end of the draft changes nothing: this step waits for a later frame.
+                  keys: ["right"],
+                  expectedStatus: /** @type {const} */ ("working"),
+                  expectedDialog: false,
+                  waitFor: /streamed line 3 [\s\S]*› \[Image #1\][\s\S]*tab to queue/,
+                  waitNotMatch: /• Working|to interrupt/,
+                  settleMs: 0,
+                },
+                {
+                  label: "turn-done",
+                  keys: ["right"],
+                  expectedStatus: /** @type {const} */ ("idle"),
+                  expectedDialog: false,
+                  waitFor: /Worked for[\s\S]*› \[Image #1\]/,
+                  waitNotMatch: /tab to queue|• Working/,
+                  waitTimeoutMs: 60_000,
+                  settleMs: 1000,
+                },
+              ]
+            : [
+                pasteImage("after-paste", /^› \[Image #1\]$/m),
+                pasteImage("after-paste-2", /^› \[Image #1\] \[Image #2\]$/m),
+              ],
+        });
+      }
+
       specs.push({
         agent: "codex",
         scenario: "slash-status-full-viewport-80x24",
@@ -5737,6 +5845,7 @@ async function captureScenarioGroupInIsolatedTmux(groupSpecs, opts) {
  *     index: number;
  *     label: string;
  *     keys: string[] | null;
+ *     paste?: string;
  *     tmuxKeys: string[] | null;
  *     screenText: string;
  *     redactions: string[];
@@ -5997,7 +6106,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       );
     }
 
-    /** @type {Array<{ index: number; label: string; keys: string[] | null; tmuxKeys: string[] | null; screenText: string; redactions: string[]; expectedStatus: "idle" | "working" | "blocked"; expectedDialog: boolean; paneDead: boolean }>} */
+    /** @type {Array<{ index: number; label: string; keys: string[] | null; paste?: string; tmuxKeys: string[] | null; screenText: string; redactions: string[]; expectedStatus: "idle" | "working" | "blocked"; expectedDialog: boolean; paneDead: boolean }>} */
     const steps = [];
     /** @type {Set<string>} */
     const allRedactions = new Set();
@@ -6019,7 +6128,13 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
     for (let i = 0; i < spec.actions.length; i++) {
       const action = spec.actions[i];
       const tmuxKeys = action.keys.map(mapPluginKeyToTmux);
-      await runTmux(["send-keys", "-t", targetPane, "--", ...tmuxKeys]);
+      if (action.paste === undefined) {
+        await runTmux(["send-keys", "-t", targetPane, "--", ...tmuxKeys]);
+      } else {
+        // A bracketed paste instead of keys, as Mux delivers an attached image's path.
+        await runTmuxStdin(["load-buffer", "-b", "pmxseq", "-"], action.paste.replaceAll("<CWD>", resolvedCwd));
+        await runTmux(["paste-buffer", "-p", "-d", "-b", "pmxseq", "-t", targetPane]);
+      }
 
       const nextResult = await waitUntil(
         (plain, dead) => {
@@ -6044,6 +6159,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
         index: i + 1,
         label: action.label,
         keys: [...action.keys],
+        ...(action.paste !== undefined ? { paste: action.paste } : {}),
         tmuxKeys,
         screenText: redacted.text,
         redactions: redacted.redactions,
@@ -6314,6 +6430,7 @@ export async function runCaptureToDir(opts, targetDir) {
           index: step.index,
           label: step.label,
           keys: step.keys,
+          ...(step.paste !== undefined ? { paste: step.paste } : {}),
           tmuxKeys: step.tmuxKeys,
           screenFile,
           screenSha256,

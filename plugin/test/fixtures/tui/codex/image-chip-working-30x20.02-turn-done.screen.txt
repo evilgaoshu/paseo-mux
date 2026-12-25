@@ -1,0 +1,20 @@
+› stream-now
+  answer
+
+  streamed line 18 of the
+  answer
+
+  streamed line 19 of the
+  answer
+
+  streamed line 20 of the
+  answer
+
+  Worked for 16s • 19:38
+
+──────────────────────────────
+› [Image #1]
+──────────────────────────────
+  gpt-fixture-wider default
+  · /tmp/pmx-workspace ·…
+     ⚠ 1 warning · f2 to view

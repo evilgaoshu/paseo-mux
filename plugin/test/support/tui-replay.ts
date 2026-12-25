@@ -54,6 +54,8 @@ export interface RecordedSequenceStepMeta {
   index: number;
   label: string;
   keys: string[] | null;
+  /** Text the step pasted (bracketed) instead of sending keys. */
+  paste?: string;
   tmuxKeys: string[] | null;
   screenFile: string;
   screenSha256: string;
