@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "mode-dont-ask",
+  "description": "Idle composer under `--permission-mode dontAsk`: mode line `⏵⏵ don't ask on` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.353 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "dontAsk"
+  ],
+  "capturedAt": "2026-12-25T16:22:22.378Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "8ffff13371bdbea7ebc2cbc54e8acca789973a6f6b5df6d3def292e26d894a2d"
+}

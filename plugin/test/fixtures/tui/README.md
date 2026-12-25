@@ -25,7 +25,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.352` | `question-wrapped-cjk` | `blocked` | `AskUserQuestion` wrapped CJK question & options | Same |
 | `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
 | `claude` | `2.1.353` | `model-picker-*`, `model-switched-session`, `model-switch-confirm` | `idle` (`blocked` for the confirmation) | `/model` picker, `s to use this session only`, `Switch model?` confirmation, `60x15` scrolled list | Loopback fake API |
-| `claude` | `2.1.353` | `background-shell-*` | `idle` | Footer `· N shell(s)` (`run_in_background`), + `statusLine` | Loopback fake API |
+| `claude` | `2.1.353` | `background-shell-*`, `statusline-tall*`, `mode-dont-ask` | `idle` (`working`: `statusline-tall-working`) | Footer `· N shell(s)` (`run_in_background`), + `statusLine`; six-row one, `don't ask` (#546) | Loopback fake API |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
@@ -41,7 +41,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | Agent | CLI Version | Sequence | Steps (Keys → Outcome) | Isolation |
 | --- | --- | --- | --- | --- |
 | `claude` | `2.1.353 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
-| `claude` | `2.1.353 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
+| `claude` | `2.1.353 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Same |
 | `claude` | `2.1.345 (Claude Code)` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `claude` | `2.1.345 (Claude Code)` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `claude` | `2.1.345 (Claude Code)` | `question-single-nav-answer` | `initial` (`❯ 1. SQLite`) → `down` → `up` → `down` → `enter` (immediate submit, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens) |
@@ -53,9 +53,9 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | `claude` | `2.1.353 (Claude Code)` | `mode-cycle-bypass` | `initial` (`⏵⏵ bypass permissions on`) → `auto mode` → `manual mode` → `accept edits` → `plan mode` → `bypass permissions` | Same + `--permission-mode bypassPermissions` (captured as a non-root user) |
 | `claude` | `2.1.353` | `slash-config-full-viewport-80x24` | `/` → `config` → `enter` | Loopback fake API |
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-allow` | `initial` (`› 1. Trust and continue`) → `["enter"]` (idle composer) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
-| `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
+| `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Same |
 | `pi` | `1.9.0` | `trust-prompt-allow` | `initial` (`→ Trust`) → `["enter"]` (idle prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
-| `pi` | `1.9.0` | `trust-prompt-deny` | `initial` (`→ Trust`) → `["esc"]` (idle untrusted prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |
+| `pi` | `1.9.0` | `trust-prompt-deny` | `initial` (`→ Trust`) → `["esc"]` (idle untrusted prompt) | Same |
 | `agy` | `1.5.29` | `trust-prompt-nav-deny` | `initial` (`> Yes, I trust this folder`) → `["down"]` (`> No, exit`) → `["up"]` (`> Yes, I trust this folder`) → `["esc"]` (clean exit, `paneDead: true`) | Fresh untrusted temp cwd (Allow never pressed; host `settings.json` untouched) |
 | `codex` | `codex-cli 0.177.4` | `new-worktree-picker-keep` | `initial` (idle composer) → `["/new"]` → `["enter"]` (`Where should the new conversation run?`, `› 1. Use current Git worktree`) → `["enter"]` (new conversation, idle composer) | Isolated `CODEX_HOME` + placeholder API key + pre-trusted temp git repo (`/new` makes no model call) |
 | `codex` | `codex-cli 0.177.4` | `new-worktree-picker-nav-back` | `initial` → `["/new"]` → `["enter"]` (picker) → `["down"]` (`› 2. Create new Git worktree`) → `["esc"]` (back to the composer, no new conversation) | Isolated `CODEX_HOME` + placeholder API key + pre-trusted temp git repo |

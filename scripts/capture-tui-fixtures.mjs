@@ -2394,6 +2394,78 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           ),
         );
 
+        // Tall footers (issue #546 item 8): the status classifier must know an idle composer under a `statusLine` of any
+        // height, and a running turn under the same one. Zero tokens (loopback fake API).
+        /**
+         * @param {string} scenario
+         * @param {string} description
+         * @param {{ mode?: string; statusLine: string; running?: boolean }} cfg
+         * @returns {ScenarioSpec}
+         */
+        const claudeFooterScenario = (scenario, description, cfg) => ({
+          ...claudeBackgroundShellScenario(scenario, description, "run", 1, /unused/, {
+            statusLine: cfg.statusLine,
+            argv: ["claude", "--permission-mode", cfg.mode ?? "default"],
+          }),
+          expectedStatus: cfg.running ? "working" : "idle",
+          interact: async ({ sendText, sendKeys, sleep, waitFor, capture }) => {
+            if ((await waitFor(/last status row/, 12_000)) === null) return null;
+            if (!cfg.running) {
+              await sleep(3_000);
+              return capture();
+            }
+            // A foreground `sleep 900`: the turn stays open with its spinner.
+            await sendText("run");
+            await sendKeys(["Enter"]);
+            return waitForDialog(capture, /esc to interrupt/, 30_000);
+          },
+          ...(cfg.running
+            ? {
+                setup: async ({ cwd, configDir }) => {
+                  await fsp.writeFile(
+                    path.join(configDir, ".claude.json"),
+                    JSON.stringify({
+                      hasCompletedOnboarding: true,
+                      theme: "dark",
+                      customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                      projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+                    }),
+                  );
+                  await fsp.writeFile(
+                    path.join(configDir, "settings.json"),
+                    JSON.stringify({
+                      permissions: { allow: ["Bash(sleep:*)"] },
+                      statusLine: { type: "command", command: cfg.statusLine },
+                    }),
+                  );
+                  const srv = await startFakeAnthropicMessagesServer({
+                    run: [{ name: "Bash", input: { command: "sleep 900", description: "Foreground sleep" } }],
+                  });
+                  fakeServers.set(configDir, srv.close);
+                  return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
+                },
+              }
+            : {}),
+        });
+        const tallStatusLine = "printf 'row 1 ctx 10%%\\nrow 2\\nrow 3\\nrow 4\\nrow 5\\nlast status row'";
+        specs.push(
+          claudeFooterScenario(
+            "statusline-tall",
+            "Idle composer above a six-row custom `statusLine`, so seven rows sit below the input box (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            { statusLine: tallStatusLine },
+          ),
+          claudeFooterScenario(
+            "statusline-tall-working",
+            "A running foreground command under the same six-row `statusLine`: spinner above the composer, `esc to interrupt` on the mode line (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            { statusLine: tallStatusLine, running: true },
+          ),
+          claudeFooterScenario(
+            "mode-dont-ask",
+            "Idle composer under `--permission-mode dontAsk`: mode line `⏵⏵ don't ask on` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            { mode: "dontAsk", statusLine: "printf 'model ctx 10%%\\nlast status row'" },
+          ),
+        );
+
         // Safe-mode zero-token Claude Code AskUserQuestion TUI fixtures (local loopback fake Anthropic API).
         /**
          * @param {string} scenario
