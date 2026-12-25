@@ -157,25 +157,54 @@ const CODEX_WORKING_RE = /^•\s+\S.*\besc to interrupt\)/i;
 const CLAUDE_SPINNER_RE = /^[·✢✳✶✻✽]\s+[A-Z][A-Za-z0-9\s-]{1,40}…(?:\s*\(|$)/;
 const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
 const COMPOSER_IDLE_FOOTER_RE =
-  /(?:\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions)\b|!\s*for shell mode|paste again to expand)/i;
+  /(?:\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions|don't ask)\b|!\s*for shell mode|paste again to expand)/i;
 
 /** Rows below the composer: a custom multi-row `statusLine`, then the mode line. */
 const MAX_COMPOSER_FOOTER_LINES = 6;
+/** A taller footer is accepted only with the stricter evidence of {@link isTallClaudeFooter}. */
+const MAX_TALL_COMPOSER_FOOTER_LINES = 16;
+/** Claude Code's mode line, the last row under a `statusLine` of any height, after an optional vim `-- INSERT --`. */
+const CLAUDE_MODE_LINE_RE =
+  /^(?:-- [A-Z ]+ --\s+)?(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions|don't ask)\b[^…]*$/;
+/** Any spinner row: every frame glyph (`*` off macOS) and any verb, unlike {@link CLAUDE_SPINNER_RE}. */
+const CLAUDE_ANY_SPINNER_RE = /^[·✢✳✶✻✽*]\s+\S+…/;
 
 /**
- * Extract the 1..6 non-empty footer lines directly below the bottom composer horizontal rule
+ * Extract the non-empty footer lines directly below the bottom composer horizontal rule
  * when prompt/rule composer chrome sits immediately above it.
  */
 function findComposerFooterLines(bottomLines: readonly string[]): readonly string[] | null {
   for (let i = bottomLines.length - 1; i >= 0; i--) {
     if (!COMPOSER_RULE_RE.test(bottomLines[i]!)) continue;
     const footerLines = bottomLines.slice(i + 1);
-    if (footerLines.length < 1 || footerLines.length > MAX_COMPOSER_FOOTER_LINES) return null;
+    if (footerLines.length < 1) return null;
     const above = bottomLines.slice(Math.max(0, i - 8), i);
     if (!above.some((line) => /^[❯!]\s*/.test(line) || COMPOSER_RULE_RE.test(line))) return null;
     return footerLines;
   }
   return null;
+}
+
+/**
+ * A `statusLine` can be taller than any fixed footer, and a startup redraw above an empty input box then read as
+ * `working` (#546). Past {@link MAX_COMPOSER_FOOTER_LINES} rows, require the whole picture of an idle Claude Code: the
+ * input box, the untruncated mode line as the very last row, and no spinner anywhere on the screen.
+ */
+function isTallClaudeFooter(lines: readonly string[], footerLines: readonly string[]): boolean {
+  if (!CLAUDE_MODE_LINE_RE.test(footerLines.at(-1)!)) return false;
+  let row = lines.length - footerLines.length - 2;
+  while (row >= 0 && !COMPOSER_RULE_RE.test(lines[row]!) && !/^[❯!](?:\s|$)/.test(lines[row]!)) row--;
+  if (row < 1 || COMPOSER_RULE_RE.test(lines[row]!) || !COMPOSER_RULE_RE.test(lines[row - 1]!)) return false;
+  return !lines.some((line) => CLAUDE_ANY_SPINNER_RE.test(line));
+}
+
+/** Claude Code's footer under its input box, or `null` when the screen's bottom is not that. */
+function findClaudeFooterLines(cleanScreen: string): readonly string[] | null {
+  const lines = bottomNonEmptyLines(cleanScreen, Number.MAX_SAFE_INTEGER);
+  const footerLines = findComposerFooterLines(lines);
+  if (footerLines === null || footerLines.length > MAX_TALL_COMPOSER_FOOTER_LINES) return null;
+  if (footerLines.length <= MAX_COMPOSER_FOOTER_LINES) return footerLines;
+  return isTallClaudeFooter(lines, footerLines) ? footerLines : null;
 }
 
 /**
@@ -238,7 +267,7 @@ export function classifyTmuxScreenStatus(
     kind === "agy" &&
     (bottom2.includes("activated bash mode") || (bottom2.includes("navigate") && bottom2.includes("tab complete")));
   const isModelPicker = isInteractiveModelPickerScreen(kind, clean);
-  const composerFooterLines = kind === "claude" ? findComposerFooterLines(bottom12Lines) : null;
+  const composerFooterLines = kind === "claude" ? findClaudeFooterLines(clean) : null;
   if (
     (ESC_CANCEL_FOOTER_RE.test(bottom2) && !isAgyComposerEscHint && !isModelPicker) ||
     (composerFooterLines !== null && ESC_CANCEL_FOOTER_RE.test(composerFooterLines.join("\n")))

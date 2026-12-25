@@ -1297,6 +1297,33 @@
     },
     {
       "agent": "claude",
+      "scenario": "statusline-tall",
+      "screenFile": "claude/statusline-tall.screen.txt",
+      "metaFile": "claude/statusline-tall.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "statusline-tall-working",
+      "screenFile": "claude/statusline-tall-working.screen.txt",
+      "metaFile": "claude/statusline-tall-working.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "mode-dont-ask",
+      "screenFile": "claude/mode-dont-ask.screen.txt",
+      "metaFile": "claude/mode-dont-ask.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
       "scenario": "panel-composer-80x24",
       "screenFile": "claude/panel-composer-80x24.screen.txt",
       "metaFile": "claude/panel-composer-80x24.meta.json",
