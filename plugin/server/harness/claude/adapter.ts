@@ -10,6 +10,8 @@ import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
+import { hasClaudeQuestionDialogOnScreen } from "./ask-user-question-parse.js";
 import { createClaudeTuiDecisionSupport } from "./ask-user-question-support.js";
 import { claudeHookApprovalDetailSource } from "./hook-approval-detail.js";
 import { createClaudeHookApprovalRuntime } from "./hook-approval-decision.js";
@@ -526,6 +528,7 @@ export const claudeAdapter: ClaudeAdapter = {
     detectPanelMarker: hasClaudePanelMarker,
     drawnCursor: true,
   }),
+  classifyBlockedScreen: createBlockedScreenClassifier(hasClaudeQuestionDialogOnScreen),
   parseBackgroundShellCount: parseClaudeBackgroundShellCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],

@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import { isShellPs1Title } from "../../shared/labels.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { isShellsOnlyWorkingMsg } from "../backend/osc-status.js";
+import { isShellsOnlyWorkingMsg, titleMsgOfReport } from "../backend/osc-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
 import { isPlainShellForeground } from "../shell.js";
@@ -39,7 +39,7 @@ export function parseHcWhereLabel(where: string | null | undefined): { spaceLabe
 export function pickHcTitle(term: HcTerminal, name: string | null): string | null {
   const statusTitle = term.status?.title?.trim() || null;
   if (statusTitle) return statusTitle;
-  const statusMsg = term.status?.msg?.trim() || null;
+  const statusMsg = titleMsgOfReport(term.status);
   if (statusMsg && !GENERIC_STATUS_MSG_RE.test(statusMsg)) return statusMsg;
   const termTitle = term.title?.trim() || null;
   if (termTitle && !isShellPs1Title(termTitle)) return termTitle;

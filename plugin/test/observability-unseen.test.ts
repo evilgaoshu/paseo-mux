@@ -470,6 +470,7 @@ describe("Area 6 observability: createMuxNotifier", () => {
       "canary-folder-payroll-99",
       "canary-sync-err-detail",
       "canary-async-err-detail",
+      "Waiting for you",
       "Waiting for approval",
       "Turn completed",
     ]) {

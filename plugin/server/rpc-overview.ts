@@ -305,6 +305,7 @@ export async function buildOverviewSnapshot(
             paneId: agent.pane_id,
             sessionRef,
             status: agent.agent_status,
+            blockedOn: agent.blocked_on ?? null,
             agentKind: agent.agent ?? null,
             harness: adapter?.label ?? agent.display_agent ?? null,
             title: displayTitle(agent, bound?.owner.title),

@@ -23,6 +23,7 @@ function baseInput(overrides: Partial<NotifyPaneInput> = {}): NotifyPaneInput {
     paneId: "hc:p1",
     sessionRef: { kind: "id", value: "sess-1" },
     status: "working",
+    blockedOn: "approval",
     agentKind: "claude",
     harness: "Claude Code",
     title: "Fix tests",
@@ -894,6 +895,7 @@ describe("registerManagementRpcs notification integration", () => {
         agent: "claude",
         title: "Build notifications",
         agent_status: localStatus,
+        ...(localStatus === "blocked" ? { blocked_on: "question" as const } : {}),
         agent_session: { source: "claude", agent: "claude", kind: "id" as const, value: "s-local" },
         focused: true,
         state_change_seq: localSeq,
@@ -910,6 +912,7 @@ describe("registerManagementRpcs notification integration", () => {
         agent: "codex",
         title: "Remote job",
         agent_status: remoteStatus,
+        ...(remoteStatus === "blocked" ? { blocked_on: "approval" as const } : {}),
         agent_session: { source: "codex", agent: "codex", kind: "id" as const, value: "s-remote" },
         focused: false,
         state_change_seq: remoteSeq,
@@ -1048,7 +1051,7 @@ describe("registerManagementRpcs notification integration", () => {
       expect(sent).toHaveLength(1);
       expect(sent[0]).toMatchObject({
         key: "mux:blocked:hc:t-local",
-        title: "Build notifications needs approval",
+        title: "Build notifications has a question",
         open: { type: "agent", agentId: "pa-local" },
         data: { kind: "blocked", terminalId: "hc:t-local", agentId: "pa-local", paneId: "hc:p-local" },
       });
@@ -1130,6 +1133,16 @@ describe("registerManagementRpcs notification integration", () => {
       clock += 5_000;
       await call(muxOverviewRpc, {});
       expect(sent).toHaveLength(3);
+
+      // 6. A transition first seen by an overview request, not the poll, is worded the same way
+      localStatus = "working";
+      localSeq = 6;
+      await call(muxOverviewRpc, {});
+      localStatus = "blocked";
+      localSeq = 7;
+      await call(muxOverviewRpc, {});
+      expect(sent).toHaveLength(4);
+      expect(sent[3]).toMatchObject({ key: "mux:blocked:hc:t-local", title: "Build notifications has a question" });
     } finally {
       stop();
     }

@@ -2688,7 +2688,24 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(clearPill).toHaveLength(1);
   });
 
-  it("notification landing (Case A): keeps blocked filter, shows Waiting for approval, opens chat without sending keys, and omits no-op buttons", async () => {
+  it("notification landing names a question or an approval only when the overview knows which it is", async () => {
+    for (const [kind, copy] of [["question", "Waiting for an answer"], ["approval", "Waiting for approval"]] as const) {
+      const pendingDecision = { kind, summary: "static summary", observedAt: "2026-12-25T08:00:00Z" };
+      const data = {
+        connection: { status: "connected", version: "0.1.0", autoStarted: false },
+        piEnabled: true,
+        chatError: null,
+        workspaces: workspaceWith([piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha", pendingDecision })]),
+      };
+      const params = { filter: "blocked", focus: "hc:b1" };
+      await renderOverview(data, undefined, { compact: true, params });
+      const tree = await renderOverview(data, undefined, { compact: true, params });
+      const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
+      expect(focused.props?.children).toBe(copy);
+    }
+  });
+
+  it("notification landing (Case A): keeps blocked filter, shows Waiting for you, opens chat without sending keys, and omits no-op buttons", async () => {
     const blocked = piAgent("hc:b1", { status: "blocked", title: "Blocked Alpha", paseoAgentId: "ag_1" });
     const working = piAgent("hc:w1", { status: "working", title: "Working Beta", paneNumber: 2 });
     const data = {
@@ -2714,7 +2731,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     // Focused banner shows Case A copy + primary Open chat, secondary Details, outline Dismiss.
     const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Blocked Alpha")[0]!;
     expect(focused.props?.tone).toBe("warning");
-    expect(focused.props?.children).toBe("Waiting for approval");
+    expect(focused.props?.children).toBe("Waiting for you");
     const buttons = collectElements(focused.props?.action, (el) => el.type === Button);
     expect(buttons.map((b) => ({ label: b.props?.label, kind: b.props?.kind }))).toEqual([
       { label: "Open chat", kind: "primary" },
@@ -2823,7 +2840,7 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(useOpenAgentSpy).toHaveBeenCalledWith(navigation, expect.any(Function), mockRemoteHostsState);
     const focused = collectElements(tree, (el) => el.type === Banner && el.props?.title === "Focused: Remote Blocked")[0]!;
     expect(focused.props?.tone).toBe("warning");
-    expect(focused.props?.children).toBe("Waiting for approval");
+    expect(focused.props?.children).toBe("Waiting for you");
     const openBtn = collectElements(focused.props?.action, (el) => el.type === Button && el.props?.label === "Open chat")[0]!;
     expect(openBtn.props?.kind).toBe("primary");
     (openBtn.props!.onPress as () => void)();

@@ -602,7 +602,7 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter {
+export interface HarnessAdapter extends Pick<AgentProcessProbe, "classifyBlockedScreen"> {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;

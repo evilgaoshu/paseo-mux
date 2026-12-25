@@ -494,6 +494,11 @@ export class TmuxSnapshotStore {
     if (detectedKind === null && !state.launchPending) {
       return { pane, agent: null, screenStatus, overlayToken: null, ...(hookOutcome ? { hookOutcome } : {}) };
     }
+    // Only from the dialog that is on screen now: a hook report or an unreadable screen does not say what it waits for.
+    const blockedOn =
+      detectedKind !== null && state.status === "blocked" && screenStatus === "blocked" && screenText !== null
+        ? (this.getProbes().classifyBlockedScreen?.(detectedKind, screenText) ?? null)
+        : null;
     const agent: AgentInfo = {
       terminal_id: nsPaneId,
       name: state.name ?? paneTitleName(raw.title),
@@ -503,6 +508,7 @@ export class TmuxSnapshotStore {
       terminal_title_stripped: terminalTitle,
       display_agent: detectedKind ?? state.launchKind,
       agent_status: state.status,
+      ...(blockedOn ? { blocked_on: blockedOn } : {}),
       screen_detection_skipped: false,
       state_labels: {},
       tokens: {},

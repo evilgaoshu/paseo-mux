@@ -4,6 +4,7 @@ import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef
 import { remoteHostOf } from "../../../shared/remote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createProcessMatcher } from "../kit/process-match.js";
+import { createBlockedScreenClassifier } from "../tui-approval-dialog.js";
 import type { HarnessAdapter, PaneObservation, TerminalOverlayState } from "../types.js";
 import { installPiCompanion, piCompanionDiagnostic, piCompanionInstallStatus } from "./companion-install.js";
 import { awaitPiLaunchedInput } from "./launch-input.js";
@@ -246,6 +247,7 @@ export const piAdapter: PiAdapter = {
   listCommands: listPiCommands,
   classifySlashInput: classifyPiSlashInput,
   detectTerminalPanelMarker: hasPiPanelMarker,
+  classifyBlockedScreen: createBlockedScreenClassifier(),
   inspectTerminalOverlay: inspectPiTerminalOverlay,
   resumeArgs,
   inputReachable: piInputMode,

@@ -29,6 +29,10 @@ export const agentSessionInfoSchema = z.object({
 });
 export type AgentSessionInfo = z.infer<typeof agentSessionInfoSchema>;
 
+/** What a `blocked` agent waits for. Absent = the backend cannot tell, so never present it as an approval. */
+export const blockedOnSchema = z.enum(["approval", "question"]);
+export type BlockedOn = z.infer<typeof blockedOnSchema>;
+
 export const AgentInfoSchema = z.object({
   terminal_id: z.string(),
   name: z.string().nullish(),
@@ -50,6 +54,8 @@ export const AgentInfoSchema = z.object({
    * one sample does not prove it is waiting for the user.
    */
   blocked_unconfirmed: z.boolean().optional(),
+  /** Set only while `agent_status` is `blocked`, from the agent's own report or a positively recognised screen. */
+  blocked_on: blockedOnSchema.optional(),
   workspace_id: z.string(),
   tab_id: z.string(),
   pane_id: z.string(),

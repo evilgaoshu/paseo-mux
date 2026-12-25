@@ -1,4 +1,4 @@
-import type { AgentSessionRef, PaneProcessInfo } from "./protocol.js";
+import type { AgentSessionRef, BlockedOn, PaneProcessInfo } from "./protocol.js";
 
 /**
  * Thrown by a PID session reader whose source exists but could not be read this time (a file caught half-written, a
@@ -38,6 +38,8 @@ export interface AgentProcessProbe {
   readonly pidStrategy?: "pgrp-first" | "fg-first";
   /** Optional screen-text detector for positively recognised non-blocking terminal panels (e.g. `/config`, `/status`, `/model`). */
   detectTerminalPanelMarker?(screenText: string): boolean;
+  /** Optional screen-text check of what a blocked agent waits for; `null` unless its dialog is positively recognised. */
+  classifyBlockedScreen?(screenText: string): BlockedOn | null;
 }
 
 /** Injected probe table used by backend drivers for process detection, app-hint mapping, and PID session lookup. */
@@ -59,6 +61,8 @@ export interface AgentProbeTable {
   readPidSessionRef?(kind: string, pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null>;
   /** True when `kind`'s registered probe positively recognises a non-blocking terminal panel on `screenText`. */
   detectTerminalPanelMarker?(kind: string, screenText: string): boolean;
+  /** What `kind`'s dialog on `screenText` waits for; `null` when it is not recognised. */
+  classifyBlockedScreen?(kind: string, screenText: string): BlockedOn | null;
 }
 
 /** Build a neutral `AgentProbeTable` from an ordered list of `AgentProcessProbe` entries. */
@@ -119,6 +123,9 @@ export function createAgentProbeTable(entries: readonly AgentProcessProbe[]): Ag
     },
     detectTerminalPanelMarker(kind: string, screenText: string): boolean {
       return byKind.get(kind)?.detectTerminalPanelMarker?.(screenText) === true;
+    },
+    classifyBlockedScreen(kind: string, screenText: string): BlockedOn | null {
+      return byKind.get(kind)?.classifyBlockedScreen?.(screenText) ?? null;
     },
   };
 }

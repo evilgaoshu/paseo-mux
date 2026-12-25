@@ -259,6 +259,7 @@ export function createStatePoller({
             paneId: agent.pane_id,
             sessionRef,
             status: agent.agent_status,
+            blockedOn: agent.blocked_on ?? null,
             agentKind: agent.agent,
             harness: resolver.select(agent.agent)?.label ?? agent.display_agent ?? null,
             title: displayTitle(agent, terminalIdToChatTitle?.get(agent.terminal_id)),
