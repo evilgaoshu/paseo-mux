@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { parseCodexSnapshot } from "../server/harness/codex/transcript.js";
+import type { TranscriptSnapshot } from "../server/harness/types.js";
 import {
   correlateSubmittedQueue,
   imageOnlyLabel,
@@ -77,7 +78,11 @@ describe("linking Codex rows to the prompts Paseo sent (#603)", () => {
     previousUserIds: new Set(),
   });
   const link = (queue: SubmittedPrompt[]) =>
-    correlateSubmittedQueue(queue, snapshot(ROLLOUT), { adapter: codexAdapter, linked: {}, otherOutstanding: [] });
+    correlateSubmittedQueue(queue, { items: snapshot(ROLLOUT).items } as TranscriptSnapshot, {
+      adapter: codexAdapter,
+      linked: {},
+      otherOutstanding: [],
+    });
 
   it("links each message with images to its own row, in order", () => {
     const rows = userRows(ROLLOUT);
