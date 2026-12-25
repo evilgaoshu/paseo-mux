@@ -8,6 +8,12 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566).
 
+### Fixes
+
+- tmux: opening Codex's `/status` on an idle pane whose screen is full of history, or switching its tabs, no longer shows the chat as working or adds an extra `Finished` badge (#603, #605).
+- tmux: `+ New` no longer fails with `Unexpected tmux new-session output`, and tmux panes are listed again, when the Paseo daemon runs without a UTF-8 `LANG` or `LC_ALL`, for example as a launchd or systemd service. Terminals opened from Mux on a tmux pane also draw non-ASCII text correctly there (#603, #606).
+- Images sent to Codex are attached again when the folder Mux saves them in has a space in its path, such as a home folder or `$XDG_STATE_HOME` with a space. Before, the message stayed unsent in the terminal input on tmux and Rex, and on `herdr-core` it was sent with the file path as text instead of the image (#603, #607).
+
 ## 0.6.1 (2026-12-24)
 
 ### Features
