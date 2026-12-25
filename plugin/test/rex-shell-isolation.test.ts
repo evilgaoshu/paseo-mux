@@ -32,6 +32,32 @@ function parseKeyValues(stdout: string): Record<string, string> {
   return out;
 }
 
+/**
+ * The shell Rex 1.0.1 picks for a block on macOS: `dscl` found on the server's PATH, not `$SHELL`. On Linux there is no
+ * real `dscl`, so without the sandbox stub this returns `accountShell`, as for a host account with that login shell.
+ */
+function rexMacosBlockShell(serverEnv: NodeJS.ProcessEnv, accountShell: string): string {
+  const res = spawnSync("dscl", [".", "-read", "/Users/runner", "UserShell"], {
+    encoding: "utf8",
+    env: serverEnv,
+    timeout: 5_000,
+  });
+  return /^UserShell:\s*(\S+)/m.exec(res.stdout ?? "")?.[1] ?? accountShell;
+}
+
+const LOGIN_PROBE = `printf "HOME=%s\\nPATH0=%s\\nPOISON=%s\\n" "$HOME" "\${PATH%%:*}" "\${POISON_BASH_LOADED:-}"`;
+
+/** Run `shell` as an interactive login shell after `/usr/bin/login -flp` reset HOME to the host account's. */
+function runInteractiveLoginShell(shell: string, serverEnv: NodeJS.ProcessEnv, hostHome: string): Record<string, string> {
+  const res = spawnSync(shell, ["-l", "-i", "-c", LOGIN_PROBE], {
+    encoding: "utf8",
+    env: { ...serverEnv, HOME: hostHome },
+    timeout: 10_000,
+  });
+  expect(res.status, res.stderr).toBe(0);
+  return parseKeyValues(res.stdout);
+}
+
 describe("Rex macOS shell isolation helper (#584)", () => {
   let root: string;
   let poisonHome: string;
@@ -62,6 +88,9 @@ describe("Rex macOS shell isolation helper (#584)", () => {
       `export POISON_ZPROFILE_LOADED=1\nexport PATH='${competingBinDir}':"$PATH"\n`,
       "utf8",
     );
+
+    // GitHub's macOS runners use bash as the login shell, with a ~/.bash_profile that loads Homebrew.
+    await writeFile(join(poisonHome, ".bash_profile"), "export POISON_BASH_LOADED=1\n", "utf8");
 
     const sandboxPi = join(sandboxBinDir, "pi");
     await writeFile(sandboxPi, "#!/bin/sh\nprintf 'SANDBOX_FAKE_PI\\n'\n", "utf8");
@@ -219,6 +248,38 @@ describe("Rex macOS shell isolation helper (#584)", () => {
       expect(zshrcOnlyResult.PI_PATH).not.toBe(join(sandboxBinDir, "pi"));
     },
   );
+
+  it("makes Rex pick zsh on macOS even when the account's login shell is bash, which ignores ZDOTDIR", async () => {
+    const env = await prepareIsolatedRexShellEnv({
+      baseEnv: { PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      homeDir: sandboxHome,
+      zdotDir: join(root, "zdot-dscl"),
+      pathPrefixDirs: [sandboxBinDir],
+    });
+    expect(rexMacosBlockShell(env, "bash")).toBe("/bin/zsh");
+    expect(env.PATH?.split(delimiter)[0]).toBe(sandboxBinDir);
+
+    // Control: the same sandbox env in a real login bash loads the host profile and keeps the host HOME.
+    const bash = runInteractiveLoginShell("bash", env, poisonHome);
+    expect(bash.HOME).toBe(poisonHome);
+    expect(bash.POISON).toBe("1");
+  });
+
+  it.skipIf(!ZSH_BIN)("restores the sandbox HOME in the shell Rex picks for a bash account", async () => {
+    const env = await prepareIsolatedRexShellEnv({
+      baseEnv: { PATH: "/usr/bin:/bin", SHELL: "/bin/sh" },
+      homeDir: sandboxHome,
+      zdotDir: join(root, "zdot-bash-account"),
+      pathPrefixDirs: [sandboxBinDir],
+    });
+    const shell = rexMacosBlockShell(env, "bash");
+    // Linux may not have zsh at /bin/zsh.
+    expect(runInteractiveLoginShell(shell === "/bin/zsh" ? ZSH_BIN! : shell, env, poisonHome)).toEqual({
+      HOME: sandboxHome,
+      PATH0: sandboxBinDir,
+      POISON: "",
+    });
+  });
 
   it("sources .shrc via ENV cleanly in POSIX /bin/sh", async () => {
     const shZdot = join(root, "zdot-sh");
