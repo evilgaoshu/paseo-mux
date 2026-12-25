@@ -55,7 +55,7 @@ paseo plugin install evilgaoshu/paseo-mux
 - If the registry cannot be reached, or the user asks for a specific release, install from git with a pinned tag instead. Without `--ref` you get whatever is on `main`.
 
   ```bash
-  paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
+  paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.2
   ```
 
 ## 5. Disable Paseo's built-in usage polling (Ask first)

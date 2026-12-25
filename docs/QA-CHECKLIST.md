@@ -179,7 +179,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 5. Repeat with `Run the shell command: echo qa-deny-test` and tap **`Deny`**.
 
 **Expected results:**
-- [ ] The card shows the command/question, read-only terminal option summary, and buttons **`Allow once`** and **`Deny`**.
+- [ ] The card shows the command/question and buttons **`Allow once`** and **`Deny`**. With the terminal cursor on the one-time yes, options that have a button are not listed again; any other option is listed under `Terminal only:`.
 - [ ] **`Allow once`** confirms the highlighted one-time option via `pane.guarded_send_keys`, executes the command, and resolves the card.
 - [ ] **`Deny`** rejects the tool call cleanly and clears the **Needs you** state.
 

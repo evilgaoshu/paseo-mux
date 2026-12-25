@@ -11,7 +11,7 @@ A [Paseo](https://paseo.sh) plugin (UI name **Mux**) for chatting with and contr
 **English** · [简体中文](README.zh-CN.md)
 
 [![Backends](https://img.shields.io/badge/Backends-tmux%20%C2%B7%20herdr--core%20%C2%B7%20Rex-20744A?style=flat-square)](#supported-agents--backends)
-[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20agy%20%C2%B7%20Pi%20%C2%B7%20More-4CC38A?style=flat-square)](#supported-agents--backends)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20agy%20%C2%B7%20Pi-4CC38A?style=flat-square)](#supported-agents--backends)
 [![Modes](https://img.shields.io/badge/Modes-Chat%20%2B%20Terminal-2F664B?style=flat-square)](#why-paseo-mux)
 [![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.0-3B4A44?style=flat-square)](https://paseo.sh)
 [![CI](https://img.shields.io/github/actions/workflow/status/evilgaoshu/paseo-mux/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/evilgaoshu/paseo-mux/actions/workflows/ci.yml)
@@ -246,7 +246,7 @@ paseo plugin install evilgaoshu/paseo-mux
 This installs the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag with `--ref`; without it, Paseo installs whatever is on `main` right now:
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.2
 ```
 
 ### 2. Disable Paseo's built-in usage polling
@@ -287,7 +287,7 @@ Neither is ever installed automatically. Direct approvals wait up to 30 s, and o
 # Review and apply available updates (a registry install moves to the newest reviewed release)
 paseo plugin update paseo-mux
 # Move a git install to another release tag (registry installs do not take --ref)
-paseo plugin update paseo-mux --ref v0.6.1
+paseo plugin update paseo-mux --ref v0.6.2
 
 # Remove plugin + all hooks, caches, and Pi companion it installed
 paseo plugin remove paseo-mux

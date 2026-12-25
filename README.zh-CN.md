@@ -11,7 +11,7 @@
 [English](README.md) · **简体中文**
 
 [![Backends](https://img.shields.io/badge/Backends-tmux%20%C2%B7%20herdr--core%20%C2%B7%20Rex-20744A?style=flat-square)](#支持的-agent-与后端)
-[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20agy%20%C2%B7%20Pi%20%C2%B7%20More-4CC38A?style=flat-square)](#支持的-agent-与后端)
+[![Agents](https://img.shields.io/badge/Agents-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20agy%20%C2%B7%20Pi-4CC38A?style=flat-square)](#支持的-agent-与后端)
 [![Modes](https://img.shields.io/badge/Modes-Chat%20%2B%20Terminal-2F664B?style=flat-square)](#核心优势)
 [![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.20.0-3B4A44?style=flat-square)](https://paseo.sh)
 [![CI](https://img.shields.io/github/actions/workflow/status/evilgaoshu/paseo-mux/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/evilgaoshu/paseo-mux/actions/workflows/ci.yml)
@@ -246,7 +246,7 @@ paseo plugin install evilgaoshu/paseo-mux
 这会安装 [Paseo 插件仓库](https://paseo.sh/plugins/evilgaoshu/paseo-mux) 审核过的版本，并锁定到对应的 commit。也可以从 git 安装，这时用 `--ref` 固定到某个发布 tag；不加时 Paseo 会安装 `main` 分支当前的代码：
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.1
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.2
 ```
 
 ### 2. 关闭 Paseo 自带的用量轮询
@@ -287,7 +287,7 @@ paseo daemon restart
 # 检查并应用可用更新（从插件仓库安装的会更新到最新审核版本）
 paseo plugin update paseo-mux
 # 将 git 安装切换到另一个发布 tag（从插件仓库安装的不支持 --ref）
-paseo plugin update paseo-mux --ref v0.6.1
+paseo plugin update paseo-mux --ref v0.6.2
 
 # 卸载插件并自动清理其安装的 Hook、缓存与 Pi Companion
 paseo plugin remove paseo-mux
