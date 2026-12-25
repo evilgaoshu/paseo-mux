@@ -10,7 +10,9 @@ import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
-import { muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { MUX_RESUME_OPTION } from "../shared/model.js";
+import { muxPastSessionsRpc } from "../shared/past-sessions.js";
+import { muxChatReadyRpc, muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
 import { hasBackend, hasBinary, type RealBackend, type RealCliSandbox, startRealCliSandbox, waitFor } from "./support/real-cli-sandbox.js";
 
@@ -287,5 +289,36 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(api.userTexts().filter((text) => text === "with a shell running")).toHaveLength(1);
       expect((await overviewRow())?.backgroundShellCount).toBe(1);
     }, 90_000);
+
+    it("+ New resumes the conversation from before /clear with its history, once, and never the one that is open", async () => {
+      const savedSessions = async () => {
+        const result = await sandbox.client.invokePluginRpc("paseo-mux", muxPastSessionsRpc.name, { provider: "mux-claude", cwd: workDir });
+        return muxPastSessionsRpc.output.parse(result).sessions;
+      };
+      const resume = (id: string, model?: string) =>
+        sandbox.client.createAgent({ provider: "mux-claude", cwd: workDir, modeId: "default", ...(model ? { model } : {}), providerOptions: { [MUX_RESUME_OPTION]: id } });
+
+      const firstChat = agentId;
+      const listed = await savedSessions();
+      const open = listed.find((session) => session.use === "running");
+      const saved = listed.find((session) => session.title === "hello");
+      expect(open?.pane?.agentId).toBe(firstChat);
+      expect(saved).toMatchObject({ use: "free", refusal: null, pane: null });
+      await expect(resume(open!.id)).rejects.toThrow(/already open/);
+
+      agentId = (await resume(saved!.id, "opus")).id;
+      await sandbox.client.invokePluginRpc("paseo-mux", muxChatReadyRpc.name, { agentId });
+      await waitFor("the earlier conversation", async () => ((await rows("assistant_message", "reply: hello")).length > 0 ? true : undefined));
+      await waitForIdle();
+      expect(await rows("user_message", "hello")).toHaveLength(1);
+      expect(await rows("user_message", "with a shell running")).toHaveLength(0);
+      await send("after resume");
+      await waitForReply("reply: after resume");
+      expect(api.userTexts().filter((text) => text === "after resume")).toHaveLength(1);
+
+      const again = await savedSessions();
+      expect(again.find((session) => session.id === saved!.id)).toMatchObject({ use: "running", pane: { agentId } });
+      await expect(resume(saved!.id)).rejects.toThrow(/already open/);
+    }, 120_000);
   });
 });

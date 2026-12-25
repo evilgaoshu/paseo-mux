@@ -590,11 +590,12 @@ export const muxAgentRestartRpc = defineRpc({
 
 /**
  * The client created a chat bound to an existing agent (`muxBind`) and Paseo is now listening: send its
- * earlier conversation. Paseo drops rows a provider sends before it subscribes to a created chat.
+ * earlier conversation. Paseo drops rows a provider sends before it subscribes to a created chat. A chat that resumed a
+ * saved session (`muxResume`) has a pane the client does not know, so it sends the chat's `agentId`.
  */
 export const muxChatReadyRpc = defineRpc({
   name: "mux.chat.ready",
-  input: z.object({ terminalId: z.string() }),
+  input: z.object({ terminalId: z.string().optional(), agentId: z.string().optional() }),
   output: z.object({ flushed: z.number().int() }),
 });
 

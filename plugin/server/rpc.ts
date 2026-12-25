@@ -14,6 +14,7 @@ import type { ManagementContext, ManagementDeps } from "./rpc-context.js";
 import { registerDiagnosticsRpc, registerOverviewRpc, registerRexStatusRpc, registerUsageGuardDisableRpc } from "./rpc-overview.js";
 import { createOverviewSubscriptionHub, type OverviewSubscriptionHub } from "./rpc-overview-sub.js";
 import { createPaneSeenNegativeCache, registerPaneSeenRpc } from "./rpc-pane-seen.js";
+import { registerPastSessionsRpc } from "./rpc-past-sessions.js";
 import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersSuggestRpc, registerPaneCloseRpc, registerPaneCreateRpc, registerWorkspaceCreateRpc } from "./rpc-panes.js";
 import { createStatusProbes } from "./rpc-probes.js";
 import { registerCompanionRpc, registerQuotaRefreshRpcs } from "./rpc-quota.js";
@@ -144,6 +145,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerRexStatusRpc(server, ctx);
   registerUsageGuardDisableRpc(server, ctx);
   registerDuplicatesArchiveRpc(server, ctx);
+  registerPastSessionsRpc(server, ctx);
   registerAgentRestartRpc(server, ctx);
   registerChatReadyRpc(server, ctx);
   const stopPaneViewing = registerPaneSeenRpc(server, ctx, { isStopped });

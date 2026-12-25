@@ -25,6 +25,7 @@ import {
   sanitizeAgySessionId,
   type AgyPathContext,
 } from "./paths.js";
+import { agyPastSessions } from "./past-sessions.js";
 import {
   createAgyTimelineState,
   foldAgyTimeline,
@@ -247,6 +248,7 @@ export const agyAdapter: AgyAdapter = {
   getCatalogCacheKey: (options) => agyCatalogCacheKey(options),
   cliVersion: { command: "agy", args: ["--version"], verifiedBaseline: "1.5.25" },
   resumeArgs: agyResumeArgs,
+  pastSessions: agyPastSessions,
   sessionRoots: (ctx) => agySessionRoots(ctx),
   resolveSessionFile: (ref, ctx) =>
     resolveAgyTranscriptPath(ref, { home: ctx.home, env: ctx.env }, { requireExists: true, signal: ctx.signal }),

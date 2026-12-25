@@ -6,6 +6,7 @@ import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
 import { paneClaims } from "./pane-claims.js";
+import { holdSession } from "./past-sessions.js";
 import { verifyPaneCloseIdentity } from "./pane-close-verify.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
@@ -128,11 +129,17 @@ export function registerAgentRestartRpc(server: Pick<PluginServerContext, "handl
       // An open chat on this agent stays read-only; the client binds a fresh chat and archives the old one.
       // Freeze the old session synchronously on confirmed replacement PID so the client's immediate
       // rebind does not race against the old session's 2s reconcile poll.
+      // Between stopping and starting it no process has the session open, so keep `+ New` from resuming it then.
+      const release = agent.agent_session ? holdSession(adapter, agent.agent_session) : null;
       const restarted = await (deps.restart ?? restartAgent)(
         { request: active.req, ...(active.capabilities ? { capabilities: active.capabilities } : {}) },
         adapter,
         { terminalId, paneId },
-      );
+      ).catch((error: unknown) => {
+        release?.(true);
+        throw error;
+      });
+      release?.();
       paneClaims.freezeRestarted(terminalId, restarted.pid);
       return restarted;
     });

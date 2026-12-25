@@ -2,12 +2,16 @@ import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, truncate, utimes, wr
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { agyPastSessions } from "../server/harness/agy/past-sessions.js";
+import { readAgyPidSessionIds } from "../server/harness/agy/paths.js";
 import { claudePastSessions } from "../server/harness/claude/past-sessions.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { codexPastSessions } from "../server/harness/codex/past-sessions.js";
 import { readCodexPidSessionIds } from "../server/harness/codex/paths.js";
 import { newestFiles, readFileEdges, ScanBudget } from "../server/harness/kit/past-session-scan.js";
 import type { PastSessionSupport, SessionProcess } from "../server/harness/past-session-types.js";
+import { piAdapter } from "../server/harness/pi/adapter.js";
+import { createPiPastSessions } from "../server/harness/pi/past-sessions.js";
 
 let root: string;
 let home: string;
@@ -38,7 +42,7 @@ const proc = (over: Partial<SessionProcess> = {}): SessionProcess => ({
 });
 
 it("every resumable adapter lists its sessions, and accepts nothing but a full lower-case UUID as an id", () => {
-  for (const support of [claudePastSessions, codexPastSessions]) {
+  for (const support of [claudePastSessions, codexPastSessions, agyPastSessions, piAdapter.pastSessions!]) {
     expect(support.isSessionId(uuid(1))).toBe(true);
     for (const hostile of [
       "", "abc", "last", "--dangerously-skip-permissions", "-c", `--resume=${uuid(1)}`, `${uuid(1)}; touch /tmp/x`, `$(id)${uuid(1)}`,
@@ -131,6 +135,76 @@ describe("Codex", () => {
     const files = [path(1), join(home, ".codex", "thread-writer-locks", `${uuid(2)}.lock`), "/elsewhere/x.jsonl"];
     expect(await readCodexPidSessionIds(1, { ...ctx, listOpenFiles: async () => files })).toEqual([uuid(1), uuid(2)]);
     await expect(readCodexPidSessionIds(1, { ...ctx, listOpenFiles: async () => null })).rejects.toThrow();
+  });
+});
+
+describe("agy", () => {
+  const data = () => join(home, ".gemini", "antigravity-cli");
+  const transcript = (n: number, minutes: number, text = "hello") =>
+    put(join(data(), "brain", uuid(n), ".system_generated", "logs", "transcript_full.jsonl"), [{ type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }], minutes);
+  const caches = async (conversations: Record<string, unknown>, last: Record<string, unknown> = {}) => {
+    await mkdir(join(data(), "cache"), { recursive: true });
+    await writeFile(join(data(), "cache", "conversation_metadata.json"), JSON.stringify({ conversations }));
+    await writeFile(join(data(), "cache", "last_conversations.json"), JSON.stringify(last));
+  };
+  const entry = (over: object = {}, outer: object = {}) => ({ summary: { WorkspaceURIs: [`file://${cwd}`], Title: "", Preview: "", ...over }, ...outer });
+
+  it("lists the folder's conversations that have a transcript, without internal, archived and sub-agent ones", async () => {
+    await caches({
+      [uuid(1)]: entry({ Title: "Titled" }),
+      [uuid(2)]: entry(),
+      [uuid(3)]: entry({ WorkspaceURIs: ["file:///elsewhere"] }),
+      [uuid(4)]: entry({}, { is_internal: true }),
+      [uuid(5)]: entry({ Archived: true }),
+      [uuid(6)]: entry({ Title: "no transcript" }),
+      [uuid(7)]: entry({ Title: "child" }),
+      "../../etc": entry(),
+      [uuid(8)]: null,
+    }, { [cwd]: uuid(9), "/elsewhere": uuid(10) });
+    for (const [n, minutes] of [[1, 1], [2, 2], [3, 3], [4, 4], [5, 5], [7, 7], [8, 8], [9, 9], [10, 10]] as const) await transcript(n, minutes, `prompt ${n}`);
+    await put(join(data(), "brain", uuid(1), ".system_generated", "subagents", `${uuid(7)}.json`), ["{}"]);
+    const { sessions } = await list(agyPastSessions);
+    expect(sessions.map(({ id, title }) => [id, title])).toEqual([[uuid(9), "prompt 9"], [uuid(2), "prompt 2"], [uuid(1), "Titled"]]);
+  });
+
+  it("asks for every conversation a process has open, and an unreadable process is unknown", async () => {
+    const files = [1, 2].map((n) => join(data(), "presence", `${uuid(n)}.lock`));
+    expect(await readAgyPidSessionIds(1, { home, env: {}, listOpenFiles: async () => files })).toEqual([uuid(1), uuid(2)]);
+    await expect(readAgyPidSessionIds(1, { home, env: {}, listOpenFiles: async () => null })).rejects.toThrow();
+  });
+
+  it("lists nothing without or with broken caches", async () => {
+    await transcript(1, 1);
+    expect(await ids(agyPastSessions)).toEqual([]);
+    await caches({});
+    await writeFile(join(data(), "cache", "conversation_metadata.json"), "{");
+    expect(await ids(agyPastSessions)).toEqual([]);
+  });
+});
+
+describe("Pi", () => {
+  const dir = () => join(home, ".pi", "agent", "sessions", `--${cwd.slice(1).replace(/\//g, "-")}--`);
+  const header = (n: number, over: object = {}) => ({ type: "session", version: 3, id: uuid(n), timestamp: "2026-12-05T10:00:00.000Z", cwd, ...over });
+  const message = (text: string) => ({ type: "message", id: "m1", parentId: null, timestamp: "2026-12-05T10:00:01.000Z", message: { role: "user", content: [{ type: "text", text }] } });
+  const support = createPiPastSessions(async () => null);
+
+  it("resumes by the session's own file and leaves out other folders, short ids and duplicate ids", async () => {
+    const first = await put(join(dir(), `a_${uuid(1)}.jsonl`), [header(1), message("hello pi")], 1);
+    await put(join(dir(), `b_${uuid(2)}.jsonl`), [header(2, { cwd: "/elsewhere" }), message("x")], 2);
+    await put(join(dir(), "c.jsonl"), [{ ...header(3), id: "short" }, message("x")], 3);
+    await put(join(dir(), "d.jsonl"), [header(4), message("copy one")], 4);
+    await put(join(dir(), "e.jsonl"), [header(4), message("copy two")], 5);
+    await put(join(dir(), "f.jsonl"), ["{broken"], 6);
+    expect((await list(support)).sessions).toMatchObject([{ id: uuid(1), ref: { kind: "path", value: first }, title: "hello pi" }]);
+  });
+
+  it("needs the current companion, and treats a Pi it can't ask as unknown", async () => {
+    expect(await support.unavailableReason!({ home, env: {} })).toMatch(/Pi input companion/);
+    expect(await support.openSessions(proc(), { cwd, host: { home, env: {} } })).toBeNull();
+    const failing = createPiPastSessions(async () => { throw new Error("socket"); });
+    expect(await failing.openSessions(proc(), { cwd, host: { home, env: {} } })).toBeNull();
+    const open = createPiPastSessions(async () => ({ kind: "path", value: "/s/x.jsonl" }));
+    expect(await open.openSessions(proc(), { cwd, host: { home, env: {} } })).toContain("/s/x.jsonl");
   });
 });
 

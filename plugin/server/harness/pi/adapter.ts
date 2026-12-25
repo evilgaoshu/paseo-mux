@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { AgentPidSessionContext } from "../../backend/agent-probes.js";
 import type { BackendCapabilities, BackendRequestFn } from "../../backend/pane-backend.js";
 import { PaneProcessInfoResultSchema, PaneReadResultSchema, type AgentSessionRef, type PaneProcessInfo } from "../../backend/protocol.js";
 import { remoteHostOf } from "../../../shared/remote.js";
@@ -26,6 +27,7 @@ import {
   submitPiInProcessReset,
   submitPiPrompt,
 } from "./input-routing.js";
+import { createPiPastSessions } from "./past-sessions.js";
 import {
   isOfficialPiRef,
   normalizePiSessionPath,
@@ -183,6 +185,19 @@ type PiAdapter = HarnessAdapter & {
   detectFork(locator: PiTranscriptLocator, signal?: AbortSignal, context?: PiForkContext): ReturnType<typeof findPiForks>;
 };
 
+const readPiPidSessionRef = (pid: number, ctx?: AgentPidSessionContext): Promise<AgentSessionRef | null> =>
+  discoverPiSessionRef(
+    pid,
+    undefined,
+    ctx?.env
+      ? {
+          socketBases: [...new Set([...defaultSocketBases(ctx.env), ...defaultSocketBases()])],
+          ...(process.platform === "linux" ? { processSocketBases: (targetPid: number) => procEnvironSocketBases(targetPid) } : {}),
+          processIdentity: processInstanceId,
+        }
+      : undefined,
+  );
+
 export const piAdapter: PiAdapter = {
   id: "pi",
   label: "Pi",
@@ -191,18 +206,7 @@ export const piAdapter: PiAdapter = {
   docsUrl: "https://github.com/evilgaoshu/paseo-mux/blob/main/docs/USAGE.md",
   installation: { installUrl: "https://github.com/earendil-works/pi" },
   nativeKinds: ["pi"],
-  readPidSessionRef: (pid, ctx) =>
-    discoverPiSessionRef(
-      pid,
-      undefined,
-      ctx?.env
-        ? {
-            socketBases: [...new Set([...defaultSocketBases(ctx.env), ...defaultSocketBases()])],
-            ...(process.platform === "linux" ? { processSocketBases: (targetPid: number) => procEnvironSocketBases(targetPid) } : {}),
-            processIdentity: processInstanceId,
-          }
-        : undefined,
-    ),
+  readPidSessionRef: readPiPidSessionRef,
   muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   binding: "native-ref",
@@ -250,6 +254,7 @@ export const piAdapter: PiAdapter = {
   classifyBlockedScreen: createBlockedScreenClassifier(),
   inspectTerminalOverlay: inspectPiTerminalOverlay,
   resumeArgs,
+  pastSessions: createPiPastSessions(readPiPidSessionRef),
   inputReachable: piInputMode,
   isOccupantInputModeCompatible: isPiOccupantInputModeCompatible,
   inputCompanionStatus: () => piCompanionDiagnostic(),

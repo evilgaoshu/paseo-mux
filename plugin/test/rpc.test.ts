@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { decodePluginPersistence, muxChats } from "../server/rpc-chats.js";
+import { holdSession } from "../server/past-sessions.js";
 import { RestartError } from "../server/restart.js";
 import { persistenceOf } from "../server/binding.js";
 import { createResolver } from "../server/harness/resolve.js";
@@ -264,6 +265,15 @@ it("restarts through the injected routine and refuses an agent that is gone", as
   const { call } = setup({ restart: async (_deps, adapter) => { expect(adapter.id).toBe("pi"); return { pid: 99 }; } });
   expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 99 });
   await expect(call(muxAgentRestartRpc, { terminalId: "t-gone", paneId: "p9" }, list([]))).rejects.toThrow(/no longer running/);
+});
+
+it("keeps the session from being resumed by + New while its agent restarts", async () => {
+  seed();
+  const ref = { kind: "path", value: "/s/a.jsonl" } as const;
+  fake.reply("agent.list", { type: "agent_list", agents: [{ ...agent("p1", "tab1", "pi", null), agent_session: { source: "herdr:pi", agent: "pi", ...ref } }] });
+  const { call } = setup({ restart: async () => { expect(holdSession(piAdapter, ref)).toBeNull(); return { pid: 99 }; } });
+  expect(await call(muxAgentRestartRpc, { terminalId: "t-p1", paneId: "p1" }, list([]))).toEqual({ pid: 99 });
+  holdSession(piAdapter, ref)!();
 });
 
 describe("mux.agent.restart in-flight guard", () => {

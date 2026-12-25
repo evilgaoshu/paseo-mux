@@ -186,8 +186,12 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
 }
 
 export function registerChatReadyRpc(server: Pick<PluginServerContext, "handle">, { deps }: ManagementContext): void {
-  server.handle(muxChatReadyRpc, async ({ terminalId }) => {
-    const flushed = deps.boundSessions?.flushHistory(terminalId) ?? 0;
+  server.handle(muxChatReadyRpc, async ({ terminalId, agentId }) => {
+    let flushed = terminalId ? (deps.boundSessions?.flushHistory(terminalId) ?? 0) : 0;
+    for (const session of agentId ? (deps.openSessions?.byAgentId(agentId) ?? []) : []) {
+      session.flushHistory();
+      flushed++;
+    }
     transcriptLog.info("bind_history_ready", { terminalId, flushed });
     return { flushed };
   });
