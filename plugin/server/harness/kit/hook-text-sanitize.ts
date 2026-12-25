@@ -92,20 +92,22 @@ function formatOmissionMarker(omitted: string): string {
 /**
  * Format a sanitized command or payload to fit within `maxChars` by showing BOTH head (beginning)
  * and tail (ending) alongside an explicit count of omitted characters (and lines when multiline).
+ * `headShare` is the head's part of the kept text.
  */
 export function formatHeadTailCommand(
   sanitized: string,
   maxChars: number = DEFAULT_MAX_HOOK_TEXT_CHARS,
+  { headShare = 0.5, formatMarker = formatOmissionMarker } = {},
 ): { text: string; truncated: boolean } {
   if (sanitized.length <= maxChars) return { text: sanitized, truncated: false };
   if (maxChars <= 3) return { text: sanitized.slice(0, safeHeadEnd(sanitized, maxChars)), truncated: true };
 
   const multiline = sanitized.includes("\n");
-  let markerReserve = formatOmissionMarker(sanitized).length;
+  let markerReserve = formatMarker(sanitized).length;
   for (let attempt = 0; attempt < 4; attempt++) {
     const avail = maxChars - markerReserve;
     if (avail < 4) break;
-    const headBudget = Math.ceil(avail / 2);
+    const headBudget = Math.ceil(avail * headShare);
     const tailBudget = avail - headBudget;
 
     let headEnd = safeHeadEnd(sanitized, headBudget);
@@ -127,7 +129,7 @@ export function formatHeadTailCommand(
     }
 
     const omitted = sanitized.slice(headEnd, tailStart);
-    const marker = formatOmissionMarker(omitted);
+    const marker = formatMarker(omitted);
     const candidate = `${sanitized.slice(0, headEnd)}${marker}${sanitized.slice(tailStart)}`;
     if (candidate.length <= maxChars) {
       return { text: candidate, truncated: true };
@@ -137,10 +139,20 @@ export function formatHeadTailCommand(
 
   const compactMarker = "\n…\n";
   const keep = Math.max(0, maxChars - compactMarker.length);
-  const headEnd = safeHeadEnd(sanitized, Math.ceil(keep / 2));
+  const headEnd = safeHeadEnd(sanitized, Math.ceil(keep * headShare));
   const tailStart = safeTailStart(sanitized, keep - headEnd);
   return {
     text: `${sanitized.slice(0, headEnd)}${compactMarker}${sanitized.slice(tailStart)}`,
     truncated: true,
   };
+}
+
+/**
+ * Shorten command output to `maxChars`, marker included, keeping both ends: the tail, where summaries and
+ * errors are, gets two thirds. The marker carries no count, because output can be shortened twice (adapter,
+ * then compact timeline) and the second count would be wrong.
+ */
+export function truncateShellOutput(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return formatHeadTailCommand(value, maxChars, { headShare: 1 / 3, formatMarker: () => "\n… [output omitted] …\n" }).text;
 }

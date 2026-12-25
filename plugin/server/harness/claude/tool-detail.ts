@@ -1,4 +1,5 @@
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { truncateShellOutput } from "../kit/hook-text-sanitize.js";
 import { count, record, string, type Row } from "./transcript.js";
 
 type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
@@ -86,11 +87,11 @@ function genericInput(input: unknown): Json {
   return preview;
 }
 
-function bashOutput(toolUseResult: Row | undefined, fallbackOutput: string | undefined): string | undefined {
-  const stdout = bounded(toolUseResult?.stdout);
-  const stderr = bounded(toolUseResult?.stderr);
-  if (stdout && stderr) return bounded(`${stdout}\n${stderr}`);
-  return stdout ?? stderr ?? fallbackOutput;
+function bashOutput(toolUseResult: Row | undefined, resultBlock: Row | undefined): string | undefined {
+  const stdout = string(toolUseResult?.stdout);
+  const stderr = string(toolUseResult?.stderr);
+  const streams = stdout && stderr ? `${stdout}\n${stderr}` : (stdout ?? stderr);
+  return truncateShellOutput(streams ?? contentText(resultBlock?.content, Number.MAX_SAFE_INTEGER), TEXT_LIMIT);
 }
 
 function grepTruncated(
@@ -366,13 +367,12 @@ export function extractToolDetail(
           typeof toolUseResult?.exitCode === "number" && Number.isSafeInteger(toolUseResult.exitCode)
             ? toolUseResult.exitCode
             : undefined;
+        const output = bashOutput(toolUseResult, resultBlock);
         return {
           type: "shell",
           command,
           ...(bounded(args?.cwd, PATH_LIMIT) ? { cwd: bounded(args?.cwd, PATH_LIMIT) } : {}),
-          ...(bashOutput(toolUseResult, fallbackOutput) !== undefined
-            ? { output: bashOutput(toolUseResult, fallbackOutput) }
-            : {}),
+          ...(output !== undefined ? { output } : {}),
           ...(exitCode !== undefined ? { exitCode } : {}),
         };
       }

@@ -7,6 +7,7 @@ import {
   type ActivityGroupData,
   type ActivityStep,
 } from "../shared/activity-group.js";
+import { truncateShellOutput } from "./harness/kit/hook-text-sanitize.js";
 import type { TranscriptSnapshot } from "./harness/types.js";
 
 export const MAX_ACTIVITY_STEPS = 80;
@@ -184,7 +185,7 @@ function mapToolCallStep(item: ToolCallItem, normalizedCwd: string | null): Acti
           subtitle = truncateText(trimmedCommand, MAX_STEP_SUBTITLE_CHARS);
         }
       }
-      const stepDetail = boundedMultiline(detail.output, MAX_STEP_DETAIL_CHARS);
+      const stepDetail = truncateShellOutput(detail.output?.trim() || undefined, MAX_STEP_DETAIL_CHARS);
       const exitCode =
         detail.exitCode === null || (typeof detail.exitCode === "number" && Number.isSafeInteger(detail.exitCode))
           ? detail.exitCode

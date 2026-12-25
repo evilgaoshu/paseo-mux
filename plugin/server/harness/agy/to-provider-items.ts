@@ -6,6 +6,7 @@ import {
   normalizeRetryErrorKey,
   type CollapsedRetryRun,
 } from "../kit/retry-collapse.js";
+import { truncateShellOutput } from "../kit/hook-text-sanitize.js";
 import {
   applyManageSubagentsResult,
   mapAgyInvokeSubagentDetail,
@@ -297,11 +298,12 @@ export function mapAgyToolDetail(
       const command = bounded(args.CommandLine, OUTPUT_LIMIT);
       if (command !== undefined) {
         const cwd = bounded(args.Cwd, PATH_LIMIT);
+        const shellOutput = truncateShellOutput(output || undefined, OUTPUT_LIMIT);
         return {
           type: "shell",
           command,
           ...(cwd ? { cwd } : {}),
-          ...(boundedOutput !== undefined ? { output: boundedOutput } : {}),
+          ...(shellOutput !== undefined ? { output: shellOutput } : {}),
         };
       }
       break;

@@ -1,4 +1,5 @@
 import type { ProviderTimelineItem, ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
+import { truncateShellOutput } from "../kit/hook-text-sanitize.js";
 import { count, record, string, type PiEntry } from "./transcript.js";
 
 type ToolItem = Extract<ProviderTimelineItem, { type: "tool_call" }>;
@@ -96,7 +97,8 @@ function toolDetail(name: string, input: unknown, result?: Record<string, unknow
   switch (name) {
     case "bash": {
       const command = bounded(args?.command);
-      if (command !== undefined) return { type: "shell", command, output };
+      const full = contentText(result?.content, Number.MAX_SAFE_INTEGER);
+      if (command !== undefined) return { type: "shell", command, output: truncateShellOutput(full, 8192) };
       break;
     }
     case "read":
@@ -181,7 +183,7 @@ function shellExecution(id: string, message: Record<string, unknown>): ToolItem 
     detail: {
       type: "shell" as const,
       command: bounded(message.command) ?? "",
-      output: bounded(message.output),
+      output: truncateShellOutput(message.output, 8192),
       exitCode: typeof exitCode === "number" && Number.isSafeInteger(exitCode) ? exitCode : null,
     },
   };
