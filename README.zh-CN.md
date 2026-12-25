@@ -163,7 +163,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 启动时选择模型、思考强度和权限模式 | ✅ | ✅ | Pi 没有权限模式 |
 | 对话中途切换模型 | ✅ | 🟡 | Mux：本地 Claude Code（对话仍有缓存时需在终端里确认）与 Codex；本地 Pi 需安装 [Companion](#pi-input-companion) |
 | 对话中途切换思考强度 | ✅ | 🟡 | Mux：本地 Pi 需安装 Companion |
-| 对话中途切换权限模式 | ✅ | 🟡 | Mux：启动时指定了权限模式的本地 Claude Code，仅限空闲时；不能切换到 Bypass |
+| 对话中途切换权限模式 | ✅ | 🟡 | Mux：启动时指定了权限模式的本地 Claude Code，以及已发送首条消息的本地 Codex，仅限空闲时；不能切换到 Bypass 或 Full Access |
 | 在 Paseo 中批准或拒绝 | ✅ | ✅ | Mux：Claude Code、Codex、Antigravity，通过终端自身的弹窗完成 |
 | 审批时不向终端发送按键 | ✅ | 🪝 | Mux：仅 Claude Code |
 | 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题；Antigravity 显示只读提问卡片（在终端中回答） |

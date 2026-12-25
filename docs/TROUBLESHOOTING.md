@@ -71,19 +71,22 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 ## Changing the permission mode is refused
 
-Mux can switch the permission mode of an idle local Claude Code session by pressing `Shift+Tab` in the terminal, one checked key at a time. Codex and Antigravity sessions are switched in the terminal, or by starting a new chat with the mode you want.
+Mux can switch the permission mode of an idle local Claude Code session by pressing `Shift+Tab` in the terminal, one checked key at a time, and of an idle local Codex session by choosing it in the `/permissions` menu. Antigravity sessions are switched in the terminal, or by starting a new chat with the mode you want.
 
 | Message | Cause and fix |
 |---|---|
-| The permission mode of a running terminal session can only be changed in the terminal | The agent (Codex, Antigravity) has no mode switching from Paseo. Switch it in the terminal, or start a new chat with the desired mode. |
+| The permission mode of a running terminal session can only be changed in the terminal | The agent (Antigravity) has no mode switching from Paseo. Switch it in the terminal, or start a new chat with the desired mode. |
 | This session's Shift+Tab cycle may include Bypass, which skips approvals, so Mux does not switch its mode | Claude Code was started without an explicit `--permission-mode`, or with Bypass available, so pressing `Shift+Tab` might turn approvals off. Nothing was pressed. Switch the mode in the terminal, or start Claude Code through **+ New** with a permission mode selected (or with `claude --permission-mode default`). |
-| A permission mode that skips approvals can only be turned on in the terminal | Mux never switches to Bypass. |
+| A permission mode that skips approvals can only be turned on in the terminal | Mux never switches to Bypass or Full Access. |
+| Codex records its permission mode only after the first message, so send one before changing it | Mux confirms the switch from the Codex session file, which has no permission record before the first message. Nothing was typed. |
+| The session is in Full Access; leave that mode in the terminal / The session uses custom permissions; change them in the terminal | Mux does not switch a Codex session that skips approvals or whose permissions match none of the four modes. Use `/permissions` in the terminal. |
+| Mux does not recognise the /permissions menu | Codex shows other options than the ones Mux knows, for example after an update. Mux left the menu open and pressed nothing in it; choose there, or close it with `Esc`. |
 | Change the permission mode on its own, separately from the model and other settings | The request changed the mode together with something else. Nothing was changed; change them one after the other. |
 | The agent is working; change the permission mode between turns / The agent is waiting for approval in the terminal; change the permission mode between turns | Wait for the turn to end, or answer the approval, then switch. |
 | The terminal input is not empty / A panel is open in the terminal | Send or clear the draft, or close the panel, in the terminal. Mux never clears a draft. |
 | The terminal does not show a permission mode Mux recognises | Mux could not find Claude Code's mode line under the input box (for example a very small pane). Switch the mode in the terminal. |
 | … does not offer … in this session | The mode is not in this session's `Shift+Tab` cycle (for example Auto mode is disabled). Mux stopped after one full cycle and shows the mode the session is in. |
-| The permission mode may have changed; check the terminal. | A key was sent, but the screen, the process or the input box then changed or could not be read. Mux stopped, does not retry and does not switch back. Check the mode in the terminal. |
+| The permission mode may have changed; check the terminal. | A key was sent, but the screen, the process or the input box then changed or could not be read, or Codex did not record the new mode. Mux stopped, does not retry and does not switch back. Check the mode in the terminal. |
 
 ## Changing the model or thinking level is refused or uncertain
 

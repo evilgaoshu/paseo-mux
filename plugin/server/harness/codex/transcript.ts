@@ -222,10 +222,12 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
   model?: string;
   thinkingLevel?: string | null;
   mode?: string | null;
+  modeRecords?: number;
 } {
   let model: string | undefined;
   let thinkingLevel: string | null | undefined;
   let mode: string | null | undefined;
+  let modeRecords = 0;
   for (const rec of records) {
     const entry = rec.value;
     const payload = record(entry.payload);
@@ -243,7 +245,10 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
         nonEmptyString(collabSettings?.reasoning_effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
       const observedMode = resolveCodexPermissionFromRecord(payload);
-      if (observedMode !== undefined) mode = observedMode;
+      if (observedMode !== undefined) {
+        mode = observedMode;
+        modeRecords += 1;
+      }
     } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
       const settings = record(payload.thread_settings);
       if (!settings) continue;
@@ -252,13 +257,16 @@ function readModelAndEffort(records: readonly JsonlRecord[]): {
       const effort = nonEmptyString(settings.reasoning_effort) ?? nonEmptyString(settings.effort);
       if (effort) thinkingLevel = effort === "none" || effort === "off" ? null : effort;
       const observedMode = resolveCodexPermissionFromRecord(settings);
-      if (observedMode !== undefined) mode = observedMode;
+      if (observedMode !== undefined) {
+        mode = observedMode;
+        modeRecords += 1;
+      }
     }
   }
   return {
     ...(model ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-    ...(mode !== undefined ? { mode } : {}),
+    ...(mode !== undefined ? { mode, modeRecords } : {}),
   };
 }
 
@@ -376,7 +384,7 @@ export function parseCodexSnapshot(
   const { items, timestamps, hasPendingToolCalls } = mapCodexRecordsToProviderItems(records, options.namespace);
   const chainIds = records.map(stableRecordId);
   const turn = observeCodexTurnState(records, hasPendingToolCalls);
-  const { model, thinkingLevel, mode } = readModelAndEffort(records);
+  const { model, thinkingLevel, mode, modeRecords } = readModelAndEffort(records);
   const usage = readCodexUsage(records, model);
   const quota = readCodexQuota(records);
 
@@ -389,7 +397,7 @@ export function parseCodexSnapshot(
     ...turn,
     ...(model ? { model } : {}),
     ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
-    ...(mode !== undefined ? { mode } : {}),
+    ...(mode !== undefined ? { mode, modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
   };
@@ -411,6 +419,7 @@ export interface CodexIncrementalState {
   model?: string;
   thinkingLevel?: string | null;
   mode?: string | null;
+  modeRecords?: number;
   inputTokens?: number;
   cachedInputTokens?: number;
   outputTokens?: number;
@@ -484,7 +493,10 @@ export function foldCodexIncrementalState(
           nonEmptyString(collabSettings?.reasoning_effort);
         if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
         const observedMode = resolveCodexPermissionFromRecord(payload);
-        if (observedMode !== undefined) state.mode = observedMode;
+        if (observedMode !== undefined) {
+          state.mode = observedMode;
+          state.modeRecords = (state.modeRecords ?? 0) + 1;
+        }
       } else if (entry.type === "event_msg" && payload.type === "thread_settings_applied") {
         const settings = record(payload.thread_settings);
         if (settings) {
@@ -493,7 +505,10 @@ export function foldCodexIncrementalState(
           const effort = nonEmptyString(settings.reasoning_effort) ?? nonEmptyString(settings.effort);
           if (effort) state.thinkingLevel = effort === "none" || effort === "off" ? null : effort;
           const observedMode = resolveCodexPermissionFromRecord(settings);
-          if (observedMode !== undefined) state.mode = observedMode;
+          if (observedMode !== undefined) {
+            state.mode = observedMode;
+            state.modeRecords = (state.modeRecords ?? 0) + 1;
+          }
         }
       }
 
@@ -680,7 +695,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     lastTurnEndId: state.lastTurnEndId,
     ...(state.model ? { model: state.model } : {}),
     ...(state.thinkingLevel !== undefined ? { thinkingLevel: state.thinkingLevel } : {}),
-    ...(state.mode !== undefined ? { mode: state.mode } : {}),
+    ...(state.mode !== undefined ? { mode: state.mode, modeRecords: state.modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
   };

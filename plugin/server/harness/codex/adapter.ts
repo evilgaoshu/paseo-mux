@@ -17,6 +17,7 @@ import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../typ
 import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
 import { createCodexConfigureSupport } from "./configure.js";
+import { createCodexModeSwitchSupport } from "./mode-switch.js";
 import { hasCodexPanelMarker } from "./panel-markers.js";
 import {
   codexSessionCreatedAtMs,
@@ -191,6 +192,7 @@ export const codexAdapter: CodexAdapter = {
   inspectInput: async (target) => resolveProcessInputIdentity(target, processInstanceId),
   ...codexPromptSupport,
   ...createCodexConfigureSupport(codexPromptSupport.submitPrompt),
+  ...createCodexModeSwitchSupport(codexPromptSupport.submitPrompt),
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,

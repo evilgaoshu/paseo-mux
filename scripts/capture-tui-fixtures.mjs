@@ -4572,6 +4572,56 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         waitFor,
         settleMs: 1000,
       });
+      // The `/permissions` menu used to switch the permission mode (issue #589), after one loopback turn. The cursor
+      // wraps round both ends and never lands on Full Access.
+      for (const [cols, rows] of [[120, 40], [80, 24]]) {
+        const onOption = (/** @type {number} */ index) => new RegExp(`^› ${index}\\. [\\s\\S]*enter select · esc back`, "m");
+        specs.push({
+          agent: "codex",
+          scenario: `slash-permissions-switch-${cols}x${rows}`,
+          description:
+            "Idle `/permissions` mode switch after one reply: open (Ask for approval) -> Up (wraps to Read Only) -> Enter -> reopen (Read Only) -> Down (wraps to Ask for approval) -> Down (Approve for me) -> Enter (ANSI; isolated CODEX_HOME + loopback fake API, zero tokens)",
+          captureMode: "safe",
+          captureAnsi: true,
+          isolatedConfig: true,
+          cols,
+          rows,
+          argv: ["codex", "--no-daemon", "-a", "on-request", "-s", "workspace-write"],
+          extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
+          setup: async ({ cwd, configDir }) => {
+            const server = await startStreamingModelServer(2);
+            statusServers.set(configDir, server.close);
+            await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
+          },
+          teardown: async ({ configDir }) => {
+            await statusServers.get(configDir)?.();
+            statusServers.delete(configDir);
+          },
+          prepareInitial: async (ctx) => {
+            if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+            await ctx.sendText("stream-now");
+            await ctx.sleep(700);
+            await ctx.sendKeys(["Enter"]);
+            return ctx.waitFor(/Worked for [\s\S]*\? for shortcuts/, 30_000);
+          },
+          initialExpectedStatus: "idle",
+          initialExpectedDialog: false,
+          actions: [
+            statusStep("after-type-slash", ["/"], /^› \/model\b/m),
+            statusStep("after-type-permissions", ["permissions"], /^› \/permissions\s+\S/m),
+            statusStep("after-open", ["enter"], onOption(1)),
+            statusStep("after-up", ["up"], onOption(4)),
+            statusStep("after-choose-read-only", ["enter"], /requested: Read Only[\s\S]*\? for shortcuts/),
+            statusStep("after-type-slash-2", ["/"], /^› \/permissions\b/m),
+            statusStep("after-type-permissions-2", ["permissions"], /^› \/permissions\s+\S/m),
+            statusStep("after-reopen", ["enter"], onOption(4)),
+            statusStep("after-down", ["down"], onOption(1)),
+            statusStep("after-down-2", ["down"], onOption(2)),
+            statusStep("after-choose-approve-for-me", ["enter"], /requested: Approve for me[\s\S]*\? for shortcuts/),
+          ],
+        });
+      }
+
       specs.push({
         agent: "codex",
         scenario: "slash-status-full-viewport-80x24",

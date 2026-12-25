@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "slash-permissions-switch-80x24",
+  "description": "Idle `/permissions` mode switch after one reply: open (Ask for approval) -> Up (wraps to Read Only) -> Enter -> reopen (Read Only) -> Down (wraps to Ask for approval) -> Down (Approve for me) -> Enter (ANSI; isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.180.0",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon",
+    "-a",
+    "on-request",
+    "-s",
+    "workspace-write"
+  ],
+  "capturedAt": "2026-12-25T09:50:28.522Z",
+  "platform": "linux",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "95d7d4a8c9e7f494fb69a15917d2e2d7dc5c5a0b726674f7f06a58a6698685cc",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/slash-permissions-switch-80x24.00-initial.screen.txt",
+      "screenSha256": "731b31a55af7e7213c0787853688c3327097f5b2259b4ea39524a532f7b27569",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-type-slash",
+      "keys": [
+        "/"
+      ],
+      "tmuxKeys": [
+        "/"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.01-after-type-slash.screen.txt",
+      "screenSha256": "ca5ffbbd16a85510f6949b2b58afeb35d74e850e0aba856e905451db4ef61048",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-type-permissions",
+      "keys": [
+        "permissions"
+      ],
+      "tmuxKeys": [
+        "permissions"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.02-after-type-permissions.screen.txt",
+      "screenSha256": "4f4b32f707251e5a8b804ad5f5a5c319b91b344f8851eb472d83285de0ed1e9a",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-open",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.03-after-open.screen.txt",
+      "screenSha256": "0ac25e1fd396e5a9f27d84c21707c3c4f9d5192ccf107711e398efb5e72065af",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 4,
+      "label": "after-up",
+      "keys": [
+        "up"
+      ],
+      "tmuxKeys": [
+        "Up"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.04-after-up.screen.txt",
+      "screenSha256": "e84c091cf4110283e1c9bf8d8445a453706a9d31ed64e6fac68aff945cf0dc07",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 5,
+      "label": "after-choose-read-only",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.05-after-choose-read-only.screen.txt",
+      "screenSha256": "5d0d505fc190fcac4e064daf24e046d1508b31346bf6f9ac86f8de3986e0dc23",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 6,
+      "label": "after-type-slash-2",
+      "keys": [
+        "/"
+      ],
+      "tmuxKeys": [
+        "/"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.06-after-type-slash-2.screen.txt",
+      "screenSha256": "8da2dd2b2c597dd437ad7b040290a9c7c1d76e6fdb0f75a5976637b7503e9253",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 7,
+      "label": "after-type-permissions-2",
+      "keys": [
+        "permissions"
+      ],
+      "tmuxKeys": [
+        "permissions"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.07-after-type-permissions-2.screen.txt",
+      "screenSha256": "1837cab67548fb7b04f3c49046d7574e6793ec82e0d3a7e21fbf8cbe428a3a53",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 8,
+      "label": "after-reopen",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.08-after-reopen.screen.txt",
+      "screenSha256": "5671e40b94eb5fab279db25a49ad4395fe5222a02f6749b6740f12de68cd14e3",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 9,
+      "label": "after-down",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.09-after-down.screen.txt",
+      "screenSha256": "cbf5e578a79af5ae441210798f06d9a06b0f0a181c4100eadd63b5053d746365",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 10,
+      "label": "after-down-2",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.10-after-down-2.screen.txt",
+      "screenSha256": "cf8f091d3bca642ef97f746ee32c9ff282d31dab6677b7902645ee04f83afd22",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": []
+    },
+    {
+      "index": 11,
+      "label": "after-choose-approve-for-me",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "codex/slash-permissions-switch-80x24.11-after-choose-approve-for-me.screen.txt",
+      "screenSha256": "53cb324488bc49859eaccbe97a9fcc8e7ee63f479725633b9a9863685ea5b41d",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

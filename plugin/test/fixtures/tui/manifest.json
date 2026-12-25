@@ -1803,6 +1803,20 @@
       "metaFile": "claude/mode-cycle-bypass.meta.json",
       "stepCount": 6,
       "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-permissions-switch-120x40",
+      "metaFile": "codex/slash-permissions-switch-120x40.meta.json",
+      "stepCount": 12,
+      "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-permissions-switch-80x24",
+      "metaFile": "codex/slash-permissions-switch-80x24.meta.json",
+      "stepCount": 12,
+      "cliVersion": "codex-cli 0.180.0"
     }
   ],
   "cliVersions": {

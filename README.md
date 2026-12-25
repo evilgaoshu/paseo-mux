@@ -163,7 +163,7 @@ You can use both side by side.
 | Pick model, thinking and permission mode at launch | ✅ | ✅ | Pi has no permission modes |
 | Change model mid-chat | ✅ | 🟡 | Mux: local Claude Code (in a cached conversation it asks you to confirm in the terminal) and Codex; local Pi with its [companion](#pi-input-companion) |
 | Change thinking mid-chat | ✅ | 🟡 | Mux: local Pi with its companion |
-| Change permission mode mid-chat | ✅ | 🟡 | Mux: local Claude Code started with a permission mode, while idle; never to Bypass |
+| Change permission mode mid-chat | ✅ | 🟡 | Mux: local Claude Code started with a permission mode, and local Codex after its first message, while idle; never to Bypass or Full Access |
 | Approve or deny from Paseo | ✅ | ✅ | Mux: Claude Code, Codex, Antigravity, through the terminal's own dialog |
 | Approve without touching the terminal | ✅ | 🪝 | Mux: Claude Code only |
 | Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code single-choice questions that are fully visible; Antigravity shows read-only question cards (answered in the terminal) |
