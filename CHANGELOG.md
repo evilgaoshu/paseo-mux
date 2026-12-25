@@ -6,7 +6,22 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Features
 
-- Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566).
+- Claude Code: a prompt with several single-choice questions can now be answered from Paseo on local panes, one card per question. A last card lists your answers and submits nothing until you choose **Submit answers** or **Cancel**. Multi-select and free-text questions are still answered in the terminal (#566, #577).
+- `+ New` has an **Agent options** row where you can pick the model, thinking level and permission mode for the agent you are starting. Anything you do not pick stays on `Configured default`, so your own CLI settings still apply. The lists load only when you open the row, because loading them can run the agent's CLI (#590).
+
+### Fixes
+
+- Codex: sending `/clear` from the chat no longer leaves the chat read-only for good after the next message. Codex reports its new session only with that next message; Mux now waits for it and moves the chat over, but only to the session that this `/clear` created (#582, #600).
+- Claude Code: after `/compact` had nothing to compact, such as a second one right after the first, or failed at once, the chat could stay shown as running and refuse messages on tmux and Rex. Such a `/compact` now ends its turn (#593, #596).
+- Claude Code: a chat could become read-only for good after an automatic compaction whose record points to an entry missing from the session file, or after resuming a session that had just shown a recap. Mux now keeps the earlier history when the session file proves that it belongs to the same conversation. Real forks and `/rewind` still make the chat read-only (#592, #598, thanks @spellyaohui).
+- Claude Code: an approval that shows a countdown, as unattended sessions do, no longer creates a new card every second. If the countdown changes at the moment you answer, Mux can still refuse, or report the answer as uncertain (#592, #597, thanks @spellyaohui).
+- Antigravity (`agy`): questions in the terminal now appear as read-only question cards. Before, they could look like a tool approval, where **Allow once** picked the highlighted answer and **Deny** skipped the question. Answer them in the terminal (#591, #601).
+- Approvals and answers: on `herdr-core`, Rex and tmux, Mux now checks again which program is running right before it sends a key, and then compares the screen once more. A key is no longer sent when the agent was replaced while Mux was reading the screen (#586, #595).
+- Long single-line messages that scroll inside the input box of Claude Code or Antigravity (`agy`) are no longer left unsent. Mux presses Enter only when the visible rows and the number of hidden rows match your message exactly. In Codex, which does not show that number, such a message still stays unsent. A draft that is already scrolled in the input box is now refused before anything is typed (#583, #602).
+- tmux: opening the `/` popup while a turn is running no longer makes Mux count the turn as finished, and switching tabs in Codex's `/status` on an idle pane no longer shows the chat as working (#565, #575).
+- tmux: opening Codex's `/status` on an idle pane whose screen is full of history, or switching its tabs, no longer shows the chat as working or adds an extra `Finished` badge (#603, #605).
+- tmux: `+ New` no longer fails with `Unexpected tmux new-session output`, and tmux panes are listed again, when the Paseo daemon runs without a UTF-8 `LANG` or `LC_ALL`, for example as a launchd or systemd service. Terminals opened from Mux on a tmux pane also draw non-ASCII text correctly there (#603, #606).
+- Images sent to Codex are attached again when the folder Mux saves them in has a space in its path, such as a home folder or `$XDG_STATE_HOME` with a space. Before, the message stayed unsent in the terminal input on tmux and Rex, and on `herdr-core` it was sent with the file path as text instead of the image (#603, #607).
 
 ## 0.6.1 (2026-12-24)
 
