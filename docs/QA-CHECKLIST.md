@@ -253,7 +253,7 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 **Expected results:**
 - [ ] When the agent exits to a bare shell or is replaced by another process/PID, the Paseo chat permanently freezes **read-only** and shows the warning notice `The bound agent was replaced` (`The foreground process is not the bound harness; input is disabled.` or `The foreground process identity changed; no input will be sent to the replacement.`).
 - [ ] Zero bytes can be sent from the frozen chat to the bare shell or replacement process; prior chat history remains readable.
-- [ ] Starting a new agent in that pane requires opening it fresh from the **Mux** screen (the old chat stays frozen).
+- [ ] A new agent in that pane needs a new chat: tap **Open current chat** in the frozen chat, or open it from the **Mux** screen (the old chat stays frozen). While the pane runs a bare shell or is closed, **Open current chat** is not shown.
 - [ ] When `/new` or `/resume` changes the native session (step 4), the chat freezes read-only with `The native session changed`.
 - [ ] *(Negative check)* Transient backend hiccups must **not** freeze the chat — they show `Disconnected from …`, pause input with zero bytes written, and resume automatically when the backend responds.
 

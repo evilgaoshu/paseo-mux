@@ -19,6 +19,7 @@ import { registerAgentRestartRpc, registerDuplicatesArchiveRpc, registerFoldersS
 import { createStatusProbes } from "./rpc-probes.js";
 import { registerCompanionRpc, registerQuotaRefreshRpcs } from "./rpc-quota.js";
 import { registerHooksRpc } from "./rpc-hooks.js";
+import { registerCurrentChatRpcs } from "./rpc-current-chat.js";
 import { createReconnector, registerChatClosePanelRpc, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
 import { checkDirectory } from "./rpc-support.js";
@@ -152,6 +153,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerChatReconnectRpc(server, ctx);
   registerChatResyncRpc(server, ctx, { isStopped });
   registerChatClosePanelRpc(server, ctx, { isStopped });
+  registerCurrentChatRpcs(server, ctx, { isStopped });
   registerWorkspaceCreateRpc(server, ctx);
   registerPaneCreateRpc(server, ctx);
   registerPaneCloseRpc(server, ctx);

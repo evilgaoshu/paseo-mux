@@ -35,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { parseRexVersionJson } from "../server/rex/parse.js";
+import { muxChatCurrentOpenRpc } from "../shared/current-chat.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {
@@ -1255,6 +1256,16 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       const eventsAfterFreeze = await readEvents(ctx.eventLogPath);
       expect(eventsAfterFreeze.filter((e) => e.event === "prompt_received" && e.text === forbiddenText)).toEqual([]);
       expect(eventsAfterFreeze.filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
+
+      // #585: the frozen chat leads to a new chat on the replacement, again without typing into it.
+      const { agentId: currentAgentId } = await ctx.call(muxChatCurrentOpenRpc, { agentId: newAgentId });
+      expect(currentAgentId).toBeTruthy();
+      expect(currentAgentId).not.toBe(newAgentId);
+      await waitFor("new chat on the replacement active", async () =>
+        extractMuxMetadataOutcome(await ctx.client.fetchAgent(currentAgentId!)) === "active" ? true : undefined);
+      expect(await ctx.call(muxChatCurrentOpenRpc, { agentId: newAgentId })).toEqual({ agentId: currentAgentId, reason: null });
+      expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(newAgentId))).toBe("readonly");
+      expect((await readEvents(ctx.eventLogPath)).filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
     }, 60_000);
 
     it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and refuses runtime setAgentMode", async () => {

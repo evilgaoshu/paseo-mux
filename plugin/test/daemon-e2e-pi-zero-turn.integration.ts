@@ -37,6 +37,7 @@ import type { ZodType, z } from "zod";
 import { COMPANION_SHA256 } from "../server/harness/pi/companion-hash.js";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { parseRexVersionJson } from "../server/rex/parse.js";
+import { muxChatCurrentOpenRpc, muxChatCurrentRpc } from "../shared/current-chat.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import {
   muxChatReconnectRpc,
@@ -1235,6 +1236,20 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
             (e.text === forbiddenText || e.pid === replacementPid),
         ),
       ).toEqual([]);
+
+      // #585: the frozen chat leads to one new chat on the replacement, however often it is clicked, without typing.
+      expect((await ctx.call(muxChatCurrentRpc, { agentId: compAgentId })).harness).toBe("Pi");
+      const opened = await Promise.all([1, 2].map(() => ctx.call(muxChatCurrentOpenRpc, { agentId: compAgentId })));
+      expect(opened[0]!.agentId).toBeTruthy();
+      expect(opened[0]!.agentId).not.toBe(compAgentId);
+      expect(opened[1]).toEqual(opened[0]);
+      await waitFor("new chat on the replacement active", async () => {
+        const snap = await ctx.client.fetchAgent(opened[0]!.agentId!);
+        return extractMuxMetadata(snap)?.outcome === "active" ? true : undefined;
+      });
+      expect(extractMuxMetadata(await ctx.client.fetchAgent(compAgentId))?.outcome).toBe("readonly");
+      const eventsOpened = await readEvents(ctx.eventLogPath);
+      expect(eventsOpened.filter((e) => e.pid === replacementPid && (e.event === "prompt_received" || e.event === "companion_submit"))).toEqual([]);
     }, 60_000);
 
     it("6b. upgrading a bound degraded Pi chat to companion drops frozen paseoAgentId and opens a fresh writable companion chat (#388)", async () => {
@@ -1277,15 +1292,10 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
         skipReasons: { [noCompAgentId]: "pane_unavailable" },
       });
 
-      // Reopening from Mux overview binds a brand-new writable companion chat on the live pane.
-      const created = await ctx.client.createAgent({
-        provider: "mux-pi",
-        cwd: ctx.workDir,
-        providerOptions: {
-          [MUX_BIND_OPTION]: { terminalId: noCompTerminalId, paneId: noCompTerminalId },
-        },
-      });
-      const upgradedAgentId = created.id;
+      // Continuing from the old chat (#585) binds a brand-new writable companion chat on the live pane after `/reload`.
+      const created = await ctx.call(muxChatCurrentOpenRpc, { agentId: noCompAgentId });
+      expect(created.reason).toBeNull();
+      const upgradedAgentId = created.agentId!;
       expect(upgradedAgentId).not.toBe(noCompAgentId);
 
       await waitFor("upgraded companion chat active", async () => {
