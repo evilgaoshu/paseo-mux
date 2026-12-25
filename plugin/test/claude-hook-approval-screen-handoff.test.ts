@@ -457,7 +457,7 @@ describe("Claude hook-to-screen matching & one-click secondary options (#440)", 
       ["Yes, and always allow access to /tmp/pmx-workspace from this project", "secondary"],
       ["Deny", "danger"],
     ]);
-    expect(card.description).toContain("3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change · terminal only]");
+    expect(card.description).toContain("Terminal only:\n  3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change]");
     expect(card.description).toContain(PERSISTENT_OPTION_WARNING);
     expect(card.description).toContain("Via hook · falls back to terminal in 30s (or decide in the terminal).");
     expect(card.description).not.toContain("one-time allow only");

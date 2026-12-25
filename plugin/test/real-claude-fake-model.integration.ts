@@ -68,7 +68,10 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
     /** Answer the card whose text matches, as a person would: not within the first second after the dialog appears. */
     const answerCard = async (text: RegExp, behavior: "allow" | "deny") => {
       const card = await waitFor(`approval card ${text}`, async () =>
-        (await snapshot())?.pendingPermissions?.find((p) => text.test(`${p.title} ${p.description}`)),
+        (await snapshot())?.pendingPermissions?.find((p) => {
+          const command = p.detail?.type === "shell" ? p.detail.command : "";
+          return text.test(`${p.title} ${p.description} ${command}`);
+        }),
       );
       await new Promise((r) => setTimeout(r, 1_000));
       await sandbox.client.respondToPermission(agentId, card.id, { behavior, selectedActionId: behavior });

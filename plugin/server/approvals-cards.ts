@@ -41,6 +41,12 @@ const MAX_OPTION_LABEL_CHARS = 80;
 const MAX_OPTIONS_BLOCK_CHARS = 640;
 const DESCRIPTION_SEPARATOR = "\n\n";
 const TRUNCATED_DESCRIPTION_NOTE = "Preview truncated — inspect the full request in the terminal.";
+const REQUESTING_TITLE_RE = /^([^:\n]+):\s*Requesting permission(?:\s+for)?:\s*(.+)$/i;
+const SHELL_REASON_HEADER_RE = /^(?:command|bash command|shell command|run command)$/i;
+const SHELL_REASON_REQUEST_RE = /^requesting permission(?:\s+for)?:\s*(.*)$/i;
+/** Only the CLIs' stock wording: a question that says more ("… outside the sandbox?") is context and stays. */
+const SHELL_REASON_QUESTION_RE =
+  /^(?:run (?:this|the following) command|execute (?:this|the following) command|allow (?:this )?command|do you want to proceed|would you like to run (?:this|the following) command)\?$/i;
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -230,6 +236,119 @@ function transportDescriptionPreface(
   return "";
 }
 
+function terminalOnlyScopeLabel(opt: ApprovalOptionDescriptor): string {
+  if (opt.modeChange) return "Mode change";
+  if (opt.workspaceTrust) return "Trust folder";
+  switch (opt.scope) {
+    case "session": return "Session";
+    case "persistent": return "Persistent";
+    case "once": return "Allow once";
+    case "deny": return "Deny";
+    case null: return "Read-only";
+  }
+}
+
+function isPrimaryAllowHighlighted(options: readonly ApprovalOptionDescriptor[]): boolean {
+  const highlighted = options.filter((opt) => opt.highlighted);
+  return highlighted.length === 1 && highlighted[0]!.scope === "once";
+}
+
+function findUnrepresentedTerminalOptions(
+  options: readonly ApprovalOptionDescriptor[],
+  actionableNonOnceIndices: ReadonlySet<number>,
+): ApprovalOptionDescriptor[] | null {
+  let onceCount = 0;
+  let denyCount = 0;
+  const unrepresented: ApprovalOptionDescriptor[] = [];
+  for (const opt of options) {
+    if (opt.scope === "once") {
+      onceCount += 1;
+      continue;
+    }
+    if (opt.scope === "deny") {
+      denyCount += 1;
+      continue;
+    }
+    if (!actionableNonOnceIndices.has(opt.index)) {
+      unrepresented.push(opt);
+    }
+  }
+  if (onceCount !== 1 || denyCount > 1) return null;
+  return unrepresented;
+}
+
+function formatTerminalOnlyOptions(options: readonly ApprovalOptionDescriptor[]): string {
+  if (options.length === 0) return "";
+  const lines = ["Terminal only:"];
+  for (const opt of options) {
+    lines.push(`  ${opt.index}. ${truncateText(opt.label, MAX_OPTION_LABEL_CHARS)} [${terminalOnlyScopeLabel(opt)}]`);
+  }
+  return lines.join("\n");
+}
+
+function formatToolCardTitle(entry: PendingApproval, detail: ProviderToolCallDetail | undefined): string {
+  const raw = entry.title || `Allow tool: ${entry.toolName}`;
+  if (entry.truncated || detail?.type !== "shell") return raw;
+  const match = raw.match(REQUESTING_TITLE_RE);
+  if (!match) return raw;
+  return `${match[1]!.trim()} · Run command`;
+}
+
+/**
+ * Compacts `reason` next to a `shell` detail block: drops the generic shell header, `Requesting permission for:` and
+ * stock `Run this command?` lines, and puts the command first, ahead of context such as `Reason: ...`.
+ * The command itself must stay in the description: Paseo's push/desktop notification (`title - description`, cut at
+ * 220 characters) and `paseo permit ls` (`description ?? title`) never show `detail`.
+ */
+function compactReasonForShellDetail(reason: string, detail: ProviderToolCallDetail | undefined, truncated?: boolean): string {
+  if (!reason || truncated || detail?.type !== "shell") return reason;
+  const cmdLines = detail.command
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (cmdLines.length === 0) return reason;
+
+  const rawLines = reason.replace(/\r\n?/g, "\n").split("\n");
+  const context: string[] = [];
+  let cmdIdx = 0;
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const reqMatch = trimmed.match(SHELL_REASON_REQUEST_RE);
+    if (reqMatch) {
+      const inlineTarget = reqMatch[1]?.trim() ?? "";
+      if (!inlineTarget) continue;
+      if (cmdLines.length === 1 && inlineTarget === cmdLines[0]) {
+        cmdIdx = 1;
+        continue;
+      }
+    }
+    if (cmdIdx < cmdLines.length && trimmed.replace(/^\$\s+/, "") === cmdLines[cmdIdx]) {
+      cmdIdx += 1;
+      continue;
+    }
+    if (SHELL_REASON_HEADER_RE.test(trimmed) || SHELL_REASON_QUESTION_RE.test(trimmed)) {
+      continue;
+    }
+    context.push(line.trimEnd());
+  }
+  // Not every command line was found: leave the dialog text as it is.
+  if (cmdIdx < cmdLines.length) return reason;
+  return [`$ ${detail.command}`, ...context].join("\n").trim();
+}
+
+function combineApprovalPreface(
+  primaryPreface: string,
+  channelPreface: string,
+  compactScreenSuffix: boolean,
+): string {
+  if (primaryPreface && compactScreenSuffix) {
+    return `${primaryPreface.replace(/\.$/, "")} · via screen`;
+  }
+  return primaryPreface && channelPreface ? `${primaryPreface}\n${channelPreface}` : primaryPreface || channelPreface;
+}
+
 /**
  * Attempts to build the complete, untruncated description for a multi-option card.
  * Returns `null` if ANY part of the request (args, command/reason, warning preface, or full actionable option text)
@@ -239,6 +358,7 @@ function buildFullMultiOptionDescription(
   entry: PendingApproval,
   allowScope: ApprovalAllowScope | undefined,
   actionPlan: ApprovalActionPlan,
+  detail: ProviderToolCallDetail | undefined,
 ): string | null {
   if (!entry.options?.length || actionPlan.actionableNonOnceIndices.size === 0) return null;
   const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
@@ -250,17 +370,39 @@ function buildFullMultiOptionDescription(
       ? SESSION_OPTION_NOTE
       : "";
   const channelPreface = transportDescriptionPreface(entry, allowScope, actionPlan.actionableNonOnceIndices.size > 0);
-  const preface = scopePreface && channelPreface ? `${scopePreface}\n${channelPreface}` : scopePreface || channelPreface;
-  const optionsBlock = formatApprovalOptions(entry.options, allowScope, {
+  const compactScreenSuffix =
+    entry.transport === "screen" && !entry.truncated && allowScope === "once" && Boolean(scopePreface);
+  const preface = combineApprovalPreface(scopePreface, channelPreface, compactScreenSuffix);
+
+  const displayReason = entry.reason ? compactReasonForShellDetail(entry.reason, detail, entry.truncated) : "";
+
+  // Preserve the full untruncated budget gate so oversized requests still fail closed to Allow-once-only.
+  const fullOptionsBlock = formatApprovalOptions(entry.options, allowScope, {
     actionableNonOnceIndices: actionPlan.actionableNonOnceIndices,
   });
+  const budgetParts: string[] = [];
+  if (preface) budgetParts.push(preface);
+  // Count whichever reason is longer: the dialog's own text, or the compacted one that is rendered.
+  const gateReason = displayReason.length > (entry.reason?.length ?? 0) ? displayReason : entry.reason;
+  if (gateReason) budgetParts.push(gateReason);
+  budgetParts.push(fullOptionsBlock);
+  if (rawArgs) budgetParts.push(rawArgs);
+  if (budgetParts.join(DESCRIPTION_SEPARATOR).length > MAX_DESCRIPTION_CHARS) return null;
+
+  // Render deduplicated description: omit redundant shell boilerplate and options already represented by buttons.
+  const unrepresented =
+    allowScope === "once" && isPrimaryAllowHighlighted(entry.options)
+      ? findUnrepresentedTerminalOptions(entry.options, actionPlan.actionableNonOnceIndices)
+      : null;
+  const displayOptionsBlock =
+    unrepresented !== null ? formatTerminalOnlyOptions(unrepresented) : fullOptionsBlock;
+
   const parts: string[] = [];
   if (preface) parts.push(preface);
-  if (entry.reason) parts.push(entry.reason);
-  parts.push(optionsBlock);
+  if (displayReason) parts.push(displayReason);
+  if (displayOptionsBlock) parts.push(displayOptionsBlock);
   if (rawArgs) parts.push(rawArgs);
-  const full = parts.join(DESCRIPTION_SEPARATOR);
-  return full.length <= MAX_DESCRIPTION_CHARS ? full : null;
+  return parts.join(DESCRIPTION_SEPARATOR);
 }
 
 /**
@@ -268,12 +410,24 @@ function buildFullMultiOptionDescription(
  * (it holds the question and the command being approved), then the bounded option list, then arguments with
  * whatever room is left, plus a truncation note whenever this formatter had to shorten or omit content.
  */
-function buildToolDescription(entry: PendingApproval, options: { canAttachTerminal: boolean }): string {
+function buildToolDescription(
+  entry: PendingApproval,
+  options: { canAttachTerminal: boolean },
+  detail: ProviderToolCallDetail | undefined,
+): string {
   const allowScope = effectiveApprovalAllowScope(entry);
   const basePreface = toolDescriptionPreface(allowScope, options.canAttachTerminal, entry.truncated, entry.truncationReason);
   const channelPreface = transportDescriptionPreface(entry, allowScope);
   const preface = basePreface && channelPreface ? `${basePreface}\n${channelPreface}` : basePreface || channelPreface;
-  const optionsBlock = entry.options?.length ? formatApprovalOptions(entry.options, allowScope) : "";
+  const redundantSimpleOptions =
+    !entry.truncated &&
+    allowScope === "once" &&
+    Boolean(entry.options?.length) &&
+    isPrimaryAllowHighlighted(entry.options!) &&
+    findUnrepresentedTerminalOptions(entry.options!, new Set())?.length === 0;
+  const optionsBlock =
+    entry.options?.length && !redundantSimpleOptions ? formatApprovalOptions(entry.options, allowScope) : "";
+  const displayReason = entry.reason ? compactReasonForShellDetail(entry.reason, detail, entry.truncated) : "";
   const argsAlreadyTruncated = isPlainObject(entry.args) && entry.args.truncated === true;
   const rawArgs = argsAlreadyTruncated ? "" : serializeArgs(entry.args);
   const parts: string[] = preface ? [preface] : [];
@@ -283,18 +437,18 @@ function buildToolDescription(entry: PendingApproval, options: { canAttachTermin
   };
   if (!optionsBlock) {
     const baseReasonBudget = remainingFrom(parts);
-    const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
+    const willTruncateReason = Boolean(displayReason && displayReason.length > baseReasonBudget);
     const provisional = [...parts];
-    if (entry.reason && baseReasonBudget > 1) {
-      provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
+    if (displayReason && baseReasonBudget > 1) {
+      provisional.push(truncateMiddle(displayReason, baseReasonBudget));
     }
     const provisionalArgsBudget = remainingFrom(provisional);
     const willTruncateOrDropArgs = Boolean(rawArgs && (provisionalArgsBudget <= 1 || rawArgs.length > provisionalArgsBudget));
     const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
     const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
-    if (entry.reason) {
+    if (displayReason) {
       const budget = remainingFrom(parts, noteReserve);
-      if (budget > 1) parts.push(truncateMiddle(entry.reason, budget));
+      if (budget > 1) parts.push(truncateMiddle(displayReason, budget));
     }
     if (rawArgs) {
       const budget = remainingFrom(parts, noteReserve);
@@ -305,10 +459,10 @@ function buildToolDescription(entry: PendingApproval, options: { canAttachTermin
   }
   const optionsReserve = optionsBlock.length + DESCRIPTION_SEPARATOR.length;
   const baseReasonBudget = remainingFrom(parts, optionsReserve);
-  const willTruncateReason = Boolean(entry.reason && entry.reason.length > baseReasonBudget);
+  const willTruncateReason = Boolean(displayReason && displayReason.length > baseReasonBudget);
   const provisional = [...parts];
-  if (entry.reason && baseReasonBudget > 1) {
-    provisional.push(truncateMiddle(entry.reason, baseReasonBudget));
+  if (displayReason && baseReasonBudget > 1) {
+    provisional.push(truncateMiddle(displayReason, baseReasonBudget));
   }
   provisional.push(optionsBlock);
   const provisionalArgsBudget = remainingFrom(provisional);
@@ -316,8 +470,8 @@ function buildToolDescription(entry: PendingApproval, options: { canAttachTermin
   const needsTruncatedNote = !entry.truncated && (willTruncateReason || argsAlreadyTruncated || willTruncateOrDropArgs);
   const noteReserve = needsTruncatedNote ? TRUNCATED_DESCRIPTION_NOTE.length + DESCRIPTION_SEPARATOR.length : 0;
   const reasonBudget = remainingFrom(parts, optionsReserve + noteReserve);
-  if (entry.reason && reasonBudget > 1) {
-    parts.push(truncateMiddle(entry.reason, reasonBudget));
+  if (displayReason && reasonBudget > 1) {
+    parts.push(truncateMiddle(displayReason, reasonBudget));
   }
   parts.push(optionsBlock);
   const argsBudget = remainingFrom(parts, noteReserve);
@@ -331,30 +485,30 @@ function buildToolRequest(
   options: { canAttachTerminal: boolean },
 ): { request: ProviderPermissionRequest; actionMap: ReadonlyMap<string, ApprovalOptionTarget> } {
   const allowScope = effectiveApprovalAllowScope(entry);
-  const candidateNonOnce = collectActionableNonOnceOptions(entry, allowScope);
-  let actionPlan: ApprovalActionPlan;
-  let description: string;
-  if (candidateNonOnce.length > 0) {
-    const candidatePlan = buildToolActionsAndMap(entry, allowScope, candidateNonOnce);
-    const fullDescription = buildFullMultiOptionDescription(entry, allowScope, candidatePlan);
-    if (fullDescription !== null) {
-      actionPlan = candidatePlan;
-      description = fullDescription;
-    } else {
-      // Fail closed: description budget would truncate an actionable option, command, or args — suppress ALL non-once actions.
-      actionPlan = buildToolActionsAndMap(entry, allowScope, []);
-      description = buildToolDescription(entry, options);
-    }
-  } else {
-    actionPlan = buildToolActionsAndMap(entry, allowScope, []);
-    description = buildToolDescription(entry, options);
-  }
   const input = isPlainObject(entry.args) && entry.args.truncated !== true ? (entry.args as ProviderPermissionRequest["input"]) : undefined;
   const detail: ProviderToolCallDetail | undefined =
     entry.detail ??
     (!input && entry.reason
       ? { type: "plain_text", label: entry.toolName, text: truncateText(entry.reason, 400) }
       : undefined);
+  const candidateNonOnce = collectActionableNonOnceOptions(entry, allowScope);
+  let actionPlan: ApprovalActionPlan;
+  let description: string;
+  if (candidateNonOnce.length > 0) {
+    const candidatePlan = buildToolActionsAndMap(entry, allowScope, candidateNonOnce);
+    const fullDescription = buildFullMultiOptionDescription(entry, allowScope, candidatePlan, detail);
+    if (fullDescription !== null) {
+      actionPlan = candidatePlan;
+      description = fullDescription;
+    } else {
+      // Fail closed: description budget would truncate an actionable option, command, or args — suppress ALL non-once actions.
+      actionPlan = buildToolActionsAndMap(entry, allowScope, []);
+      description = buildToolDescription(entry, options, detail);
+    }
+  } else {
+    actionPlan = buildToolActionsAndMap(entry, allowScope, []);
+    description = buildToolDescription(entry, options, detail);
+  }
   const formattedOptions = entry.options?.length
     ? entry.options.map((opt) => ({
       index: opt.index,
@@ -368,7 +522,7 @@ function buildToolRequest(
     : undefined;
   return {
     request: {
-      id: entry.id, name: entry.toolName, kind: "tool", title: entry.title || `Allow tool: ${entry.toolName}`,
+      id: entry.id, name: entry.toolName, kind: "tool", title: formatToolCardTitle(entry, detail),
       ...(description ? { description } : {}),
       ...(input ? { input } : {}),
       ...(detail ? { detail } : {}),
@@ -426,9 +580,13 @@ export function buildDecisionRow(
     : null;
   const optionLabel = extra.optionLabel?.trim();
   const transport = extra.transport ?? native.transport;
+  const rowTitle =
+    native.kind === "question"
+      ? (questionContent?.title ?? card.request.title ?? "Question")
+      : (native.title || card.request.title || native.toolName);
   return {
     kind: native.kind, outcome, source,
-    title: questionContent ? questionContent.title : (card.request.title ?? native.toolName),
+    title: rowTitle,
     agentLabel,
     ...(questionContent?.answers?.length ? { answers: questionContent.answers } : {}),
     ...(optionLabel ? { optionLabel } : {}),

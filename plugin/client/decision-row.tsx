@@ -4,16 +4,20 @@ import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { describeDecision, describeDecisionOption, type DecisionRowData } from "../shared/decision.js";
 import {
-  COLLAPSED_OPTION_LINES,
   COLLAPSED_TITLE_LINES,
   buildDecisionAccessibilityLabel,
   decisionBadgeColors,
   decisionColors,
   decisionConfirmationBadge,
+  decisionHeadline,
+  decisionInlineMeta,
   decisionPresentation,
+  decisionScopeBadge,
+  decisionSourceSummary,
   decisionTransportBadge,
   formatDecisionTime,
-  isLongDecisionContent,
+  hasDecisionDetails,
+  parseDecisionTarget,
   type DecisionBadgeSpec,
 } from "./decision.js";
 import { HIT, paletteFor, type WebPressableState } from "./ui/styles.js";
@@ -26,14 +30,20 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
   const presentation = decisionPresentation(data.outcome, data.confirmation);
   const colors = decisionColors(c, palette, presentation.tone);
   const summary = describeDecision(data);
+  const headline = decisionHeadline(data);
   const optionText = describeDecisionOption(data);
   const transportBadge = decisionTransportBadge(data);
   const confirmationBadge = decisionConfirmationBadge(data);
+  const scopeBadge = decisionScopeBadge(data);
+  const parsedTarget = parseDecisionTarget(data);
+  const inlineMeta = decisionInlineMeta(data, parsedTarget.agent, headline);
+  const sourceSummary = decisionSourceSummary(data);
   const isContradicted = data.confirmation === "contradicted";
   const secondaryTextColor = isContradicted ? c.foreground : c.foregroundMuted;
+  const targetTextColor = isContradicted ? c.foreground : c.foreground;
   const timeText = useMemo(() => formatDecisionTime(data.at, timestamp, Date.now()), [data.at, timestamp]);
-  const mayTruncate = isLongDecisionContent(data.title, optionText);
-  const isTextSelectable = !mayTruncate || expanded;
+  const hasDetails = hasDecisionDetails(data, parsedTarget.target);
+  const isTextSelectable = !hasDetails || expanded;
   const accessibilityLabel = buildDecisionAccessibilityLabel({
     summary,
     transportBadge,
@@ -45,9 +55,9 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
   const containerStyle = {
     minHeight: HIT,
     justifyContent: "center" as const,
-    paddingVertical: 6,
+    paddingVertical: 5,
     paddingHorizontal: 12,
-    gap: 3,
+    gap: 4,
     borderLeftWidth: 3,
     borderLeftColor: colors.border,
     ...(isContradicted ? { backgroundColor: palette.dangerTint, borderRadius: 6 } : {}),
@@ -62,23 +72,25 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
           alignItems: "center",
           gap: 4,
           borderRadius: 9999,
-          borderWidth: 1,
+          borderWidth: spec.icon || emphasized ? 1 : 0,
           borderColor: badgeColors.borderColor,
           backgroundColor: badgeColors.backgroundColor,
           paddingHorizontal: 7,
-          paddingVertical: 2,
+          paddingVertical: 1,
           maxWidth: "100%",
           flexShrink: 1,
           minWidth: 0,
         }}
       >
-        <View
-          style={{ alignItems: "center", justifyContent: "center", flexShrink: 0 }}
-          accessibilityElementsHidden
-          importantForAccessibility="no"
-        >
-          <Icon name={spec.icon} size={11} color={badgeColors.icon} />
-        </View>
+        {spec.icon ? (
+          <View
+            style={{ alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+            accessibilityElementsHidden
+            importantForAccessibility="no"
+          >
+            <Icon name={spec.icon} size={11} color={badgeColors.icon} />
+          </View>
+        ) : null}
         <Text
           style={{
             color: badgeColors.text,
@@ -95,30 +107,50 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
     );
   };
 
+  const showSecondRow = Boolean(parsedTarget.target) || hasDetails;
+  const ruleText = data.optionLabel?.trim() || null;
+  const noteText = data.note && data.outcome !== "withdrawn" ? data.note : null;
+
   const content = (
     <>
       <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, flex: 1, minWidth: 0 }}>
-          <View
-            style={{ height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
-            accessibilityElementsHidden
-            importantForAccessibility="no"
-          >
-            <Icon name={presentation.icon} size={14} color={colors.icon} />
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+            <View
+              style={{ height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+              accessibilityElementsHidden
+              importantForAccessibility="no"
+            >
+              <Icon name={presentation.icon} size={14} color={colors.icon} />
+            </View>
+            <Text
+              style={{
+                color: colors.text,
+                fontSize: 13,
+                fontWeight: isContradicted ? "600" : "500",
+                lineHeight: 18,
+                flexShrink: 1,
+                minWidth: 0,
+              }}
+            >
+              {headline}
+            </Text>
           </View>
-          <Text
-            style={{
-              color: colors.text,
-              fontSize: 13,
-              fontWeight: isContradicted ? "600" : "500",
-              lineHeight: 18,
-              flex: 1,
-              flexShrink: 1,
-              minWidth: 0,
-            }}
-          >
-            {summary}
-          </Text>
+          {scopeBadge ? renderBadge(scopeBadge) : null}
+          {confirmationBadge ? renderBadge(confirmationBadge, isContradicted) : null}
+          {inlineMeta ? (
+            <Text
+              style={{
+                color: secondaryTextColor,
+                fontSize: 11.5,
+                lineHeight: 18,
+                flexShrink: 1,
+                minWidth: 0,
+              }}
+            >
+              {inlineMeta}
+            </Text>
+          ) : null}
         </View>
         {timeText ? (
           <Text style={{ color: secondaryTextColor, fontSize: 11, lineHeight: 18, flexShrink: 0 }}>
@@ -126,47 +158,80 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
           </Text>
         ) : null}
       </View>
-      {transportBadge || confirmationBadge ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, paddingLeft: 20 }}>
-          {transportBadge ? renderBadge(transportBadge) : null}
-          {confirmationBadge ? renderBadge(confirmationBadge, isContradicted) : null}
+      {showSecondRow ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "baseline",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingLeft: 20,
+          }}
+        >
+          {parsedTarget.target ? (
+            <Text
+              numberOfLines={!hasDetails || expanded ? undefined : COLLAPSED_TITLE_LINES}
+              selectable={isTextSelectable}
+              style={{
+                color: parsedTarget.isCommandLike ? targetTextColor : secondaryTextColor,
+                fontSize: 12,
+                lineHeight: 17,
+                flex: 1,
+                flexShrink: 1,
+                minWidth: 0,
+                ...(parsedTarget.isCommandLike ? { fontFamily: "monospace" } : {}),
+              }}
+            >
+              {parsedTarget.isCommandLike ? `$ ${parsedTarget.target}` : parsedTarget.target}
+            </Text>
+          ) : (
+            <View style={{ flex: 1 }} />
+          )}
+          {hasDetails ? (
+            <Text style={{ color: secondaryTextColor, fontSize: 11, fontWeight: "500", lineHeight: 17, flexShrink: 0 }}>
+              {expanded ? "Hide ▾" : "Details ▸"}
+            </Text>
+          ) : null}
         </View>
       ) : null}
-      {data.title ? (
-        <Text
-          numberOfLines={!mayTruncate || expanded ? undefined : COLLAPSED_TITLE_LINES}
-          selectable={isTextSelectable}
-          style={{ color: secondaryTextColor, fontSize: 12, lineHeight: 17 }}
-        >
-          {data.title}
-        </Text>
-      ) : null}
-      {optionText ? (
-        <Text
-          numberOfLines={!mayTruncate || expanded ? undefined : COLLAPSED_OPTION_LINES}
-          selectable={isTextSelectable}
-          style={{ color: secondaryTextColor, fontSize: 12, lineHeight: 17 }}
-        >
-          {optionText}
-        </Text>
-      ) : null}
-      {data.note && data.outcome !== "withdrawn" ? (
+      {noteText ? (
         <Text
           selectable={isTextSelectable}
-          style={{ color: secondaryTextColor, fontSize: 12, lineHeight: 17 }}
+          style={{ color: secondaryTextColor, fontSize: 12, lineHeight: 17, paddingLeft: 20 }}
         >
-          {data.note}
+          {noteText}
         </Text>
       ) : null}
-      {mayTruncate ? (
-        <Text style={{ color: secondaryTextColor, fontSize: 11, fontWeight: "500" }}>
-          {expanded ? "Show less" : "Show more"}
-        </Text>
+      {hasDetails && expanded && (ruleText || sourceSummary) ? (
+        <View
+          style={{
+            marginLeft: 20,
+            marginTop: 2,
+            paddingVertical: 6,
+            paddingHorizontal: 10,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: isContradicted ? palette.statusDanger : c.border,
+            backgroundColor: isContradicted ? "transparent" : c.surface1,
+            gap: 3,
+          }}
+        >
+          {ruleText ? (
+            <Text selectable style={{ color: secondaryTextColor, fontSize: 11.5, lineHeight: 16 }}>
+              {`Rule: ${ruleText}`}
+            </Text>
+          ) : null}
+          {sourceSummary ? (
+            <Text selectable style={{ color: secondaryTextColor, fontSize: 11.5, lineHeight: 16 }}>
+              {`Source: ${sourceSummary}`}
+            </Text>
+          ) : null}
+        </View>
       ) : null}
     </>
   );
 
-  if (!mayTruncate) {
+  if (!hasDetails) {
     return (
       <View accessibilityLabel={accessibilityLabel} style={containerStyle}>
         {content}
@@ -200,7 +265,8 @@ const MemoDecisionRow = memo(function DecisionRow({ item, theme, timestamp }: Pl
 });
 
 /**
- * Timeline row for a decided approval or question: outcome tone/icon, decision time, and expandable request title.
+ * Timeline row for a decided approval or question: compact 2-line event layout with inline scope/source metadata
+ * and an expandable details drawer for full CLI rules and notes.
  * Exported as a plain function component because Paseo's plugin loader requires `typeof Component === "function"`
  * and rejects `React.memo` exotic component objects directly.
  */

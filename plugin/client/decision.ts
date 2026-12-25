@@ -1,14 +1,15 @@
-import type { DecisionRowData } from "../shared/decision.js";
+import { describeDecision, type DecisionRowData } from "../shared/decision.js";
 import type { StatusTone } from "./helpers.js";
 import { clockText, clockTextMs } from "./time.js";
 import type { DerivedPalette, ThemeColors } from "./ui/theme-colors.js";
 
 /** Pure presentation helpers for `DecisionRow` (no React, no React Native). */
 
-export const COLLAPSED_TITLE_LINES = 4;
+export const COLLAPSED_TITLE_LINES = 1;
 export const COLLAPSED_OPTION_LINES = 2;
-const LONG_TITLE_CHARS = 140;
+const LONG_TITLE_CHARS = 100;
 const LONG_OPTION_CHARS = 80;
+const REQUESTING_DECISION_TITLE_RE = /^([^:\n]+):\s*Requesting permission(?:\s+for)?:\s*(.+)$/is;
 
 export interface DecisionPresentation {
   readonly tone: StatusTone;
@@ -22,7 +23,7 @@ export interface DecisionColors {
 }
 
 export interface DecisionBadgeSpec {
-  readonly icon: string;
+  readonly icon?: string;
   readonly label: string;
   readonly tone: StatusTone;
 }
@@ -32,6 +33,108 @@ export interface DecisionBadgeColors {
   readonly borderColor: string;
   readonly icon: string;
   readonly text: string;
+}
+
+export interface ParsedDecisionTarget {
+  readonly agent: string | null;
+  readonly target: string;
+  readonly isCommandLike: boolean;
+}
+
+/**
+ * Compact headline for the top row of `DecisionRow`: preserves full safety/confirmation wording verbatim for
+ * pending/unconfirmed/contradicted states and non-standard outcomes, while keeping routine Paseo approvals/denials
+ * crisp (`Approved` / `Denied`) alongside inline scope & source metadata.
+ */
+export function decisionHeadline(data: DecisionRowData): string {
+  if (data.confirmation === "pending" || data.confirmation === "unconfirmed" || data.confirmation === "contradicted") {
+    return describeDecision(data);
+  }
+  if (data.outcome === "approved") {
+    if (data.source === "paseo") return "Approved";
+    if (data.source === "terminal") return "Approved in terminal";
+  }
+  if (data.outcome === "denied") {
+    if (data.source === "paseo") return "Denied";
+    if (data.source === "terminal") return "Denied in terminal";
+  }
+  return describeDecision(data);
+}
+
+/** Lightweight inline scope pill for non-default scopes (`Session` / `Persistent`). */
+export function decisionScopeBadge(
+  data: Pick<DecisionRowData, "optionScope">,
+): DecisionBadgeSpec | null {
+  switch (data.optionScope) {
+    case "session":
+      return { label: "Session", tone: "success" };
+    case "persistent":
+      return { label: "Persistent", tone: "warning" };
+    default:
+      return null;
+  }
+}
+
+/** Extracts the concise target/command and optional agent prefix from a persisted decision title. */
+export function parseDecisionTarget(
+  data: Pick<DecisionRowData, "title" | "agentLabel" | "kind">,
+): ParsedDecisionTarget {
+  const rawTitle = data.title.trim();
+  const explicitAgent = data.agentLabel?.trim() || null;
+  if (!rawTitle || data.kind === "question") {
+    return { agent: explicitAgent, target: rawTitle, isCommandLike: false };
+  }
+  const reqMatch = rawTitle.match(REQUESTING_DECISION_TITLE_RE);
+  if (reqMatch) {
+    return {
+      agent: explicitAgent ?? reqMatch[1]!.trim(),
+      target: reqMatch[2]!.trim(),
+      isCommandLike: true,
+    };
+  }
+  if (explicitAgent && rawTitle.startsWith(`${explicitAgent}: `)) {
+    const rest = rawTitle.slice(explicitAgent.length + 2).trim();
+    if (rest) {
+      return { agent: explicitAgent, target: rest, isCommandLike: false };
+    }
+  }
+  return { agent: explicitAgent, target: rawTitle, isCommandLike: false };
+}
+
+/** Single-line muted metadata shown inline on Row 1 (e.g. `Antigravity · via screen`). */
+export function decisionInlineMeta(
+  data: Pick<DecisionRowData, "source" | "transport" | "agentLabel">,
+  parsedAgent: string | null,
+  headline: string,
+): string | null {
+  const parts: string[] = [];
+  const headlineLower = headline.toLowerCase();
+  const agent = parsedAgent?.trim() || data.agentLabel?.trim() || null;
+  if (agent && !headlineLower.includes(agent.toLowerCase())) {
+    parts.push(agent);
+  }
+  if (data.source === "paseo" && data.transport) {
+    const viaLabel = `via ${data.transport}`;
+    if (!headlineLower.includes(viaLabel)) {
+      parts.push(viaLabel);
+    }
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** Source line shown inside the expanded Details drawer when Paseo delivered via an explicit transport. */
+export function decisionSourceSummary(
+  data: Pick<DecisionRowData, "source" | "transport">,
+): string | null {
+  if (data.source !== "paseo" || !data.transport) return null;
+  switch (data.transport) {
+    case "hook":
+      return "Paseo (via hook)";
+    case "screen":
+      return "Paseo (via screen keystroke)";
+    case "companion":
+      return "Paseo (via companion)";
+  }
 }
 
 /**
@@ -60,7 +163,7 @@ export function decisionPresentation(
   }
 }
 
-/** Transport badge shown only for Paseo-initiated rows with an explicit delivery transport. */
+/** Transport badge spec (used for accessibility labels and callers inspecting transport metadata). */
 export function decisionTransportBadge(
   data: Pick<DecisionRowData, "source" | "transport">,
 ): DecisionBadgeSpec | null {
@@ -226,4 +329,13 @@ export function isLongDecisionOption(optionText: string | null | undefined): boo
 /** True when either the request title or the formatted option label may truncate while collapsed. */
 export function isLongDecisionContent(title: string, optionText?: string | null): boolean {
   return isLongDecisionTitle(title) || isLongDecisionOption(optionText);
+}
+
+/** True when the row has expandable details (chosen CLI option or a long/multi-line target). */
+export function hasDecisionDetails(
+  data: Pick<DecisionRowData, "optionLabel">,
+  targetText: string,
+): boolean {
+  if (data.optionLabel?.trim()) return true;
+  return isLongDecisionTitle(targetText);
 }

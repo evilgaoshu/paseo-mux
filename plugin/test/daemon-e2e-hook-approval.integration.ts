@@ -1056,11 +1056,13 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       );
       expect(hookCard.metadata?.mux?.transport).toBe("hook");
       expect(hookCard.metadata?.mux?.allowScope).toBe("once");
-      expect(hookCard.description).toContain("Persistent options save permission beyond this session.");
+      expect(hookCard.description).toContain("Persistent choices are saved beyond this session\nVia hook · falls back to terminal");
       expect(hookCard.description).not.toContain("one-time allow only");
       expect(hookCard.actions?.map((a) => a.label)).toEqual(["Allow once", "Yes, and always allow similar commands in this project", "Deny"]);
       // The auto-mode switch (#3) is listed read-only, with no button and no action id.
-      expect(hookCard.description).toContain("3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change · terminal only]");
+      expect(hookCard.description).toContain(
+        "Terminal only:\n  3. Yes, and switch to auto mode · auto mode handles these prompts for you [Mode change]",
+      );
       expect(hookCard.actions?.some((a) => a.id?.startsWith("allow-opt:3:") || a.label?.includes("auto mode"))).toBe(false);
 
       const persistentAction = hookCard.actions?.find((a) => a.label === "Yes, and always allow similar commands in this project");
@@ -1334,12 +1336,12 @@ function registerHookApprovalSuite(driver: BackendDriver): void {
       );
       expect(screenCard.metadata?.mux?.transport).toBe("screen");
       expect(screenCard.metadata?.mux?.allowScope).toBe("once");
-      expect(screenCard.description).toContain("Persistent options save permission beyond this session.");
+      expect(screenCard.description).toContain("Persistent choices are saved beyond this session · via screen");
       const ruleLabel = "Yes, and always allow similar commands in this project";
       const autoModeLabel = "Yes, and switch to auto mode · auto mode handles these prompts for you";
       expect(screenCard.actions?.map((a) => a.label)).toEqual(["Allow once", ruleLabel, "Deny"]);
       // The auto-mode switch stays read-only: listed on the card, no button and no action id for option #3.
-      expect(screenCard.description).toContain(`3. ${autoModeLabel} [Mode change · terminal only]`);
+      expect(screenCard.description).toContain(`Terminal only:\n  3. ${autoModeLabel} [Mode change]`);
       expect(screenCard.actions?.some((a) => a.id?.startsWith("allow-opt:3:") || a.label?.includes("auto mode"))).toBe(false);
 
       const persistentAction = screenCard.actions?.find((a) => a.label === ruleLabel);

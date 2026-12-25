@@ -9,18 +9,23 @@ import {
   type DecisionRowData,
 } from "../shared/decision.js";
 import {
-  COLLAPSED_OPTION_LINES,
   COLLAPSED_TITLE_LINES,
   buildDecisionAccessibilityLabel,
   decisionBadgeColors,
   decisionColors,
   decisionConfirmationBadge,
+  decisionHeadline,
+  decisionInlineMeta,
   decisionPresentation,
+  decisionScopeBadge,
+  decisionSourceSummary,
   decisionTransportBadge,
   formatDecisionTime,
+  hasDecisionDetails,
   isLongDecisionContent,
   isLongDecisionOption,
   isLongDecisionTitle,
+  parseDecisionTarget,
 } from "../client/decision.js";
 import {
   compositeOver,
@@ -169,9 +174,58 @@ describe("decision presentation helpers", () => {
 
   it("detects long or multi-line titles beyond the collapsed line limit", () => {
     expect(isLongDecisionTitle("Allow tool: bash")).toBe(false);
-    expect(isLongDecisionTitle("a\nb\nc\nd")).toBe(false);
-    expect(isLongDecisionTitle("a\nb\nc\nd\ne")).toBe(true);
-    expect(isLongDecisionTitle("x".repeat(141))).toBe(true);
+    expect(isLongDecisionTitle("a\nb")).toBe(true);
+    expect(isLongDecisionTitle("x".repeat(101))).toBe(true);
+  });
+
+  it("extracts compact headlines, scope badges, parsed command targets, and inline metadata", () => {
+    const agyRow: DecisionRowData = {
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Antigravity: Requesting permission for: date -u",
+      agentLabel: "Antigravity",
+      optionLabel: "Yes, and always allow in this conversation for commands that start with 'date'",
+      optionScope: "session",
+      transport: "screen",
+      at: "2026-11-12T13:10:00.000Z",
+    };
+    expect(decisionHeadline(agyRow)).toBe("Approved");
+    expect(decisionHeadline({ ...agyRow, source: "terminal" })).toBe("Approved in terminal");
+    expect(decisionHeadline({ ...agyRow, outcome: "denied" })).toBe("Denied");
+    expect(decisionHeadline({ ...agyRow, outcome: "denied", source: "terminal" })).toBe("Denied in terminal");
+    expect(decisionHeadline({ ...agyRow, confirmation: "pending" })).toBe("Allow sent to Antigravity via screen");
+    expect(decisionHeadline({ ...agyRow, confirmation: "unconfirmed" })).toBe("Sent via screen; Antigravity did not confirm. Check the terminal");
+    expect(decisionHeadline({ ...agyRow, confirmation: "contradicted" })).toBe("The terminal answered first; Paseo's choice was not applied");
+
+    expect(decisionScopeBadge({ optionScope: "session" })).toEqual({ label: "Session", tone: "success" });
+    expect(decisionScopeBadge({ optionScope: "persistent" })).toEqual({ label: "Persistent", tone: "warning" });
+    expect(decisionScopeBadge({ optionScope: "once" })).toBeNull();
+    expect(decisionScopeBadge({ optionScope: "deny" })).toBeNull();
+
+    const parsed = parseDecisionTarget(agyRow);
+    expect(parsed).toEqual({ agent: "Antigravity", target: "date -u", isCommandLike: true });
+    expect(parseDecisionTarget({ kind: "question", title: "Question", agentLabel: "Claude Code" })).toEqual({
+      agent: "Claude Code",
+      target: "Question",
+      isCommandLike: false,
+    });
+    expect(parseDecisionTarget({ kind: "tool", title: "Claude Code: Allow Bash", agentLabel: "Claude Code" })).toEqual({
+      agent: "Claude Code",
+      target: "Allow Bash",
+      isCommandLike: false,
+    });
+
+    expect(decisionInlineMeta(agyRow, parsed.agent, "Approved")).toBe("Antigravity · via screen");
+    expect(decisionInlineMeta({ ...agyRow, source: "terminal" }, parsed.agent, "Approved in terminal")).toBe("Antigravity");
+    expect(decisionInlineMeta(agyRow, parsed.agent, "Allow sent to Antigravity via screen")).toBeNull();
+    expect(decisionSourceSummary(agyRow)).toBe("Paseo (via screen keystroke)");
+    expect(decisionSourceSummary({ source: "paseo", transport: "hook" })).toBe("Paseo (via hook)");
+    expect(decisionSourceSummary({ source: "terminal", transport: "screen" })).toBeNull();
+
+    expect(hasDecisionDetails({ optionLabel: undefined }, "date -u")).toBe(false);
+    expect(hasDecisionDetails({ optionLabel: agyRow.optionLabel }, "date -u")).toBe(true);
+    expect(hasDecisionDetails({ optionLabel: undefined }, "line 1\nline 2")).toBe(true);
   });
 
   it("detects long or multi-line decision options and combined decision content", () => {
@@ -495,17 +549,17 @@ describe("DecisionRow component", () => {
       importantForAccessibility: "no",
     });
     const approvedTexts = collectElements(approvedTree, (el) => el.type === "Text");
-    expect(approvedTexts.map(textContent)).toContain("Approved in Paseo");
+    expect(approvedTexts.map(textContent)).toContain("Approved");
     const approvedTitle = approvedTexts.find((el) => textContent(el) === "Allow tool: bash")!;
     expect(approvedTitle).toBeDefined();
-    // Short content is unclamped and directly selectable without requiring an expand tap.
+    // Short content without optionLabel is unclamped and directly selectable without requiring an expand tap.
     expect(approvedTitle.props?.numberOfLines).toBeUndefined();
     expect(approvedTitle.props?.selectable).toBe(true);
     // A formatted clock time (HH:mm or date + HH:mm depending on local TZ) is rendered.
     const timeText = formatDecisionTime(base.at, new Date(NOW), NOW)!;
     expect(approvedTexts.map(textContent)).toContain(timeText);
-    // Short title omits "Show more".
-    expect(approvedTexts.map(textContent)).not.toContain("Show more");
+    // Short title omits "Details ▸".
+    expect(approvedTexts.map(textContent)).not.toContain("Details ▸");
 
     resetHooks();
     const deniedTree = await renderDecisionRow({ ...base, outcome: "denied" });
@@ -546,8 +600,8 @@ describe("DecisionRow component", () => {
     });
   });
 
-  it("relaxes numberOfLines to 4 when collapsed and toggles full selectable content on press", async () => {
-    const longTitle = "Run command:\nline 2\nline 3\nline 4\nline 5\nline 6";
+  it("clamps multi-line titles to 1 line when collapsed and toggles full selectable content via Details ▸ / Hide ▾", async () => {
+    const longTitle = "Run command:\nline 2\nline 3";
     const data: DecisionRowData = {
       kind: "tool",
       outcome: "approved",
@@ -567,7 +621,7 @@ describe("DecisionRow component", () => {
     const collapsedTitle = collapsedTexts.find((el) => textContent(el) === longTitle)!;
     expect(collapsedTitle.props?.numberOfLines).toBe(COLLAPSED_TITLE_LINES);
     expect(collapsedTitle.props?.selectable).toBe(false);
-    expect(collapsedTexts.map(textContent)).toContain("Show more");
+    expect(collapsedTexts.map(textContent)).toContain("Details ▸");
 
     // Tap the row to expand.
     (collapsed.props!.onPress as () => void)();
@@ -581,7 +635,7 @@ describe("DecisionRow component", () => {
     const expandedTitle = expandedTexts.find((el) => textContent(el) === longTitle)!;
     expect(expandedTitle.props?.numberOfLines).toBeUndefined();
     expect(expandedTitle.props?.selectable).toBe(true);
-    expect(expandedTexts.map(textContent)).toContain("Show less");
+    expect(expandedTexts.map(textContent)).toContain("Hide ▾");
 
     // Tap again to collapse.
     (expanded.props!.onPress as () => void)();
@@ -610,12 +664,13 @@ describe("DecisionRow component", () => {
     expect(noteNode.props?.selectable).toBe(true);
   });
 
-  it("renders optionLabel and optionScope cleanly, keeps short rows non-interactive & directly selectable, and includes them in accessibilityLabel", async () => {
+  it("renders compact 2-line event rows with inline scope pill + command target and tucks CLI option rules into the expandable Details drawer", async () => {
     const base: DecisionRowData = {
       kind: "tool",
       outcome: "approved",
       source: "paseo",
       title: "Claude Code: Do you want to proceed?",
+      agentLabel: "Claude Code",
       at: "2026-11-12T13:10:00.000Z",
     };
 
@@ -625,75 +680,71 @@ describe("DecisionRow component", () => {
     expect(withoutOption.props?.accessibilityHint).toBeUndefined();
     expect(withoutOption.props?.accessibilityState).toBeUndefined();
     const withoutTexts = collectElements(withoutOption, (el) => el.type === "Text").map(textContent);
-    expect(withoutTexts).not.toContain("Show more");
+    expect(withoutTexts).not.toContain("Details ▸");
     expect(String(withoutOption.props?.accessibilityLabel)).not.toContain("Allow once");
 
     resetHooks();
-    const withBoth = await renderDecisionRow({
-      ...base,
-      optionLabel: "Yes, proceed (y)",
-      optionScope: "once",
-    });
-    expect(withBoth.type).toBe("View");
-    expect(withBoth.props?.accessibilityRole).toBeUndefined();
-    expect(withBoth.props?.accessibilityHint).toBeUndefined();
-    expect(withBoth.props?.accessibilityState).toBeUndefined();
-    const withBothTexts = collectElements(withBoth, (el) => el.type === "Text");
-    const optionNode = withBothTexts.find((el) => textContent(el) === "Yes, proceed (y) (Allow once)");
-    expect(optionNode).toBeDefined();
-    expect(optionNode!.props?.numberOfLines).toBeUndefined();
-    expect(optionNode!.props?.selectable).toBe(true);
-    expect(withBothTexts.map(textContent)).not.toContain("Show more");
-    expect(String(withBoth.props?.accessibilityLabel)).toContain("Yes, proceed (y) (Allow once)");
-    // Exactly one extra Text node compared to absent optionLabel/optionScope.
-    expect(withBothTexts.length).toBe(withoutTexts.length + 1);
+    const sessionCommandRow: DecisionRowData = {
+      kind: "tool",
+      outcome: "approved",
+      source: "paseo",
+      title: "Antigravity: Requesting permission for: date -u",
+      agentLabel: "Antigravity",
+      optionLabel: "Yes, and always allow in this conversation for commands that start with 'date'",
+      optionScope: "session",
+      transport: "screen",
+      at: "2026-11-12T13:10:00.000Z",
+    };
+    const collapsed = await renderDecisionRow(sessionCommandRow);
+    expect(collapsed.type).toBe("Pressable");
+    const collapsedTexts = collectElements(collapsed, (el) => el.type === "Text").map(textContent);
+    expect(collapsedTexts).toContain("Approved");
+    expect(collapsedTexts).toContain("Session");
+    expect(collapsedTexts).toContain("Antigravity · via screen");
+    expect(collapsedTexts).toContain("$ date -u");
+    expect(collapsedTexts).toContain("Details ▸");
+    expect(collapsedTexts.some((t) => t.startsWith("Rule:"))).toBe(false);
+    expect(String(collapsed.props?.accessibilityLabel)).toContain(
+      "Yes, and always allow in this conversation for commands that start with 'date' (Session)",
+    );
 
-    resetHooks();
-    const scopeOnly = await renderDecisionRow({
-      ...base,
-      outcome: "denied",
-      optionScope: "deny",
-    });
-    expect(collectElements(scopeOnly, (el) => el.type === "Text").map(textContent)).toContain("Deny");
-    expect(String(scopeOnly.props?.accessibilityLabel)).toContain("Deny");
+    // Expanding reveals the verbatim CLI rule and delivery source drawer.
+    (collapsed.props!.onPress as () => void)();
+    const expanded = await renderDecisionRow(sessionCommandRow);
+    const expandedTexts = collectElements(expanded, (el) => el.type === "Text");
+    const expandedStrings = expandedTexts.map(textContent);
+    expect(expandedStrings).toContain("Hide ▾");
+    const ruleNode = expandedTexts.find(
+      (el) => textContent(el) === "Rule: Yes, and always allow in this conversation for commands that start with 'date'",
+    );
+    expect(ruleNode).toBeDefined();
+    expect(ruleNode!.props?.selectable).toBe(true);
+    expect(expandedStrings).toContain("Source: Paseo (via screen keystroke)");
+
+    // Collapsing hides the drawer again.
+    (expanded.props!.onPress as () => void)();
+    const collapsedAgain = await renderDecisionRow(sessionCommandRow);
+    expect(collectElements(collapsedAgain, (el) => el.type === "Text").map(textContent)).not.toContain(
+      "Rule: Yes, and always allow in this conversation for commands that start with 'date'",
+    );
   });
 
-  it("collapses long option labels to COLLAPSED_OPTION_LINES and toggles full selectable content on press", async () => {
-    const longOption = "Yes, and don't ask again for `npm run build --workspace=packages/core --verbose --strict` in this repo";
-    const expectedOptionText = `${longOption} (Persistent)`;
-    const data: DecisionRowData = {
+  it("shows Persistent scope badge inline and keeps scope-only rows without optionLabel non-interactive", async () => {
+    const scopeOnly = await renderDecisionRow({
       kind: "tool",
       outcome: "approved",
       source: "terminal",
       title: "Codex: Would you like to run the following command?",
-      optionLabel: longOption,
+      agentLabel: "Codex",
       optionScope: "persistent",
       at: "2026-11-12T13:10:00.000Z",
-    };
-
-    const collapsed = await renderDecisionRow(data);
-    const collapsedTexts = collectElements(collapsed, (el) => el.type === "Text");
-    const collapsedOption = collapsedTexts.find((el) => textContent(el) === expectedOptionText)!;
-    expect(collapsedOption).toBeDefined();
-    expect(collapsedOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
-    expect(collapsedOption.props?.selectable).toBe(false);
-    expect(collapsedTexts.map(textContent)).toContain("Show more");
-    expect(String(collapsed.props?.accessibilityLabel)).toContain(expectedOptionText);
-
-    (collapsed.props!.onPress as () => void)();
-    const expanded = await renderDecisionRow(data);
-    const expandedTexts = collectElements(expanded, (el) => el.type === "Text");
-    const expandedOption = expandedTexts.find((el) => textContent(el) === expectedOptionText)!;
-    expect(expandedOption.props?.numberOfLines).toBeUndefined();
-    expect(expandedOption.props?.selectable).toBe(true);
-    expect(expandedTexts.map(textContent)).toContain("Show less");
-
-    (expanded.props!.onPress as () => void)();
-    const collapsedAgain = await renderDecisionRow(data);
-    const collapsedAgainOption = collectElements(collapsedAgain, (el) => el.type === "Text").find(
-      (el) => textContent(el) === expectedOptionText,
-    )!;
-    expect(collapsedAgainOption.props?.numberOfLines).toBe(COLLAPSED_OPTION_LINES);
+    });
+    expect(scopeOnly.type).toBe("View");
+    const texts = collectElements(scopeOnly, (el) => el.type === "Text").map(textContent);
+    expect(texts).toContain("Approved in terminal");
+    expect(texts).toContain("Persistent");
+    expect(texts).not.toContain("Details ▸");
+    expect(String(scopeOnly.props?.accessibilityLabel)).toContain("Persistent");
   });
 
   it("applies desktop hover highlight and keyboard focus ring alongside pressed feedback on expandable rows", async () => {
@@ -766,9 +817,11 @@ describe("DecisionRow component", () => {
           const texts = collectElements(tree, (el) => el.type === "Text").map(textContent);
           const transportBadge = decisionTransportBadge(data);
           const confirmationBadge = decisionConfirmationBadge(data);
-          const expectedBadgeCount = (transportBadge ? 1 : 0) + (confirmationBadge ? 1 : 0);
+          // Transport is rendered as quiet inline metadata text (no separate icon pill),
+          // so only the outcome icon + optional confirmation badge icon appear.
+          const expectedBadgeIconCount = confirmationBadge?.icon ? 1 : 0;
 
-          expect(icons).toHaveLength(1 + expectedBadgeCount);
+          expect(icons).toHaveLength(1 + expectedBadgeIconCount);
           const hiddenIconWrappers = collectElements(
             tree,
             (el) =>
@@ -777,7 +830,7 @@ describe("DecisionRow component", () => {
               el.props?.accessibilityElementsHidden === true &&
               el.props?.importantForAccessibility === "no",
           );
-          expect(hiddenIconWrappers).toHaveLength(1 + expectedBadgeCount);
+          expect(hiddenIconWrappers).toHaveLength(1 + expectedBadgeIconCount);
 
           const expectedPres = decisionPresentation(outcome, confirmation);
           expect(icons[0]!.props?.name).toBe(expectedPres.icon);
@@ -803,7 +856,7 @@ describe("DecisionRow component", () => {
           }
 
           if (transportBadge) {
-            expect(texts).toContain(transportBadge.label);
+            expect(texts.some((t) => t.includes(transportBadge.label))).toBe(true);
           }
 
           expect(tree.props?.accessibilityLabel).toBe(
@@ -842,8 +895,17 @@ describe("DecisionRow component", () => {
         at: "2026-11-12T13:10:00.000Z",
       };
       const tree = await renderDecisionRow(data, { theme });
+      const resolvedStyle =
+        typeof tree.props?.style === "function"
+          ? Object.assign(
+              {},
+              ...(tree.props.style as (s: { pressed: boolean }) => unknown[])({ pressed: false }).filter(
+                (e): e is Record<string, unknown> => Boolean(e) && typeof e === "object",
+              ),
+            )
+          : tree.props?.style;
 
-      expect(tree.props?.style).toMatchObject({
+      expect(resolvedStyle).toMatchObject({
         backgroundColor: palette.dangerTint,
         borderRadius: 6,
         borderLeftWidth: 3,
@@ -871,12 +933,11 @@ describe("DecisionRow component", () => {
         borderColor: palette.statusDanger,
       });
 
-      const titleNode = textNodes.find((el) => textContent(el) === "Claude Code: Allow Bash")!;
-      const optionNode = textNodes.find((el) => textContent(el) === "Yes (Allow once)")!;
+      const targetNode = textNodes.find((el) => textContent(el) === "Allow Bash")!;
       const noteNode = textNodes.find((el) => textContent(el) === "Terminal prompt won the race")!;
       const timeText = formatDecisionTime(data.at, new Date(NOW), NOW)!;
       const timeNode = textNodes.find((el) => textContent(el) === timeText)!;
-      for (const secondary of [titleNode, optionNode, noteNode, timeNode]) {
+      for (const secondary of [targetNode, noteNode, timeNode]) {
         expect(secondary.props?.style).toMatchObject({ color: colors.foreground });
       }
 
@@ -901,7 +962,7 @@ describe("DecisionRow component", () => {
     const timeText = formatDecisionTime(legacy.at, new Date(NOW), NOW)!;
     expect(collectElements(legacyTree, (el) => el.type === "Icon")).toHaveLength(1);
     expect(collectElements(legacyTree, (el) => el.type === "Text").map(textContent)).toEqual([
-      "Approved in Paseo",
+      "Approved",
       timeText,
       "Allow tool: bash",
     ]);
@@ -920,7 +981,7 @@ describe("DecisionRow component", () => {
         at: "2026-11-12T13:10:00.000Z",
       });
       expect(collectElements(nonPaseoTree, (el) => el.type === "Icon")).toHaveLength(1);
-      expect(collectElements(nonPaseoTree, (el) => el.type === "Text").map(textContent)).not.toContain("via hook");
+      expect(collectElements(nonPaseoTree, (el) => el.type === "Text").map(textContent).some((t) => t.includes("via hook"))).toBe(false);
     }
   });
 });
