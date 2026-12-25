@@ -16,7 +16,7 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: open the agent again from the Mux screen. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked). Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 
@@ -31,7 +31,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | `Reconnect failed: failed to reload the chat` | Reload the chat or open it again from the Mux screen. |
 | `Reconnect failed: Mux plugin is stopping` | Wait for the plugin reload/restart to finish, then try again. |
 | `Sync status failed: turn state is still unknown; check the terminal.` | Live backend or transcript inspection could not confirm whether the agent is idle or working; inspect the terminal, then tap **Sync status** again. |
-| `Sync status failed: chat is read-only.` | The session is frozen and read-only ([above](#a-chat-went-read-only)); open the running agent again from the Mux screen. |
+| `Sync status failed: chat is read-only.` | The session is frozen and read-only ([above](#a-chat-went-read-only)); tap **Open current chat** or open the running agent again from the Mux screen. |
 | `Sync status failed: Mux plugin is stopping.` | Wait for the plugin reload/restart to finish, then try again. |
 
 ## Messages from Paseo are refused
@@ -221,7 +221,7 @@ To show Pi history and replies in Paseo Chat:
 On the Mux screen, a Pi row without an active companion on `herdr-core`, `Rex`, or `tmux` shows **degraded (fallback)** — prompts still deliver through the backend with best-effort visible-screen draft checks and `Esc` for Stop, but without automatic session-file discovery (unless started with `--session` or an optional session hook), exact dialog guards, native abort, or live model/thinking controls. A row or chat goes **read-only** only on a definitive mismatch, missing agent, or non-recoverable companion/validation failure (for example an outdated companion or an unsupported remote pane) — never because a backend or process check timed out.
 
 1. Make sure the companion is current ([below](#pi-input-companion)).
-2. Run `/reload` in Pi (or click **Reload** in the row's **⋯** sheet when idle), then reopen the agent from the Mux screen. An already-open chat goes read-only; opening the agent again from the Mux screen starts a new companion chat.
+2. Run `/reload` in Pi (or click **Reload** in the row's **⋯** sheet when idle), then reopen the agent from the Mux screen. An already-open chat goes read-only; **Open current chat** in it, or opening the agent again from the Mux screen, starts a new companion chat.
 3. Or, on an idle local agent, open **⋯** and choose **Restart to enable companion** / **Restart to enable input**.
 
 ## Pi input companion

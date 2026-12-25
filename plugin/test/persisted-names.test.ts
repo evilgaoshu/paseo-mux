@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import * as names from "../shared/persisted-names.js";
 import { muxChatClosePanelRpc, muxChatResyncRpc, muxHooksRpc, muxUsageGuardDisableRpc } from "../shared/rpc.js";
+import { muxChatCurrentOpenRpc, muxChatCurrentRpc } from "../shared/current-chat.js";
 import { muxSettings } from "../shared/settings.js";
 import * as cleanupCore from "../server/uninstall-cleanup-core.mjs";
 import * as hookSocketPath from "../server/hook-socket-path.mjs";
@@ -64,6 +65,10 @@ describe("persisted on-disk names", () => {
     expect(names.CHAT_RESYNC_RPC_NAME).toBe("mux.chat.resync");
     expect(muxChatClosePanelRpc.name).toBe(names.CHAT_CLOSE_PANEL_RPC_NAME);
     expect(names.CHAT_CLOSE_PANEL_RPC_NAME).toBe("mux.chat.close-panel");
+    expect(muxChatCurrentRpc.name).toBe(names.CHAT_CURRENT_RPC_NAME);
+    expect(names.CHAT_CURRENT_RPC_NAME).toBe("mux.chat.current");
+    expect(muxChatCurrentOpenRpc.name).toBe(names.CHAT_CURRENT_OPEN_RPC_NAME);
+    expect(names.CHAT_CURRENT_OPEN_RPC_NAME).toBe("mux.chat.current.open");
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 

@@ -86,12 +86,14 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 
 | Notice | Cause | What to do |
 |---|---|---|
-| The bound agent was replaced | Another process took over the pane, or the agent was restarted, `/reload`ed or replaced | Open the current agent from the Mux screen |
-| The native session changed | You ran `/new`, `/resume`, `/fork` or similar in the terminal | Open the current conversation from the Mux screen |
-| … agent unavailable | The pane closed or the backend restarted | Start a new agent |
-| … already open in another conversation | Another live chat owns this agent | Close or archive the other chat |
+| The bound agent was replaced | Another process took over the pane, or the agent was restarted, `/reload`ed or replaced | **Open current chat** above the chat input, or open the current agent from the Mux screen |
+| The native session changed | You ran `/new`, `/resume`, `/fork` or similar in the terminal | **Open current chat** above the chat input, or open the current conversation from the Mux screen |
+| … agent unavailable | The agent exited, the pane closed or the backend restarted | Start a new agent; if it runs in the same pane, **Open current chat** above the chat input |
+| … already open in another conversation | Another live chat owns this agent | **Open current chat** above the chat input to use that chat, or close or archive it |
 | This chat is read-only | It was a **Generic** chat (`omp`, `opencode`, `gemini`, `aider`), which Mux no longer supports | Open the pane from the Mux screen with **Terminal** |
 | Input companion unavailable (Pi) | A loaded companion failed handshake with a non-recoverable error (for example outdated, insecure socket, or non-interactive session). *(When no companion is loaded on `herdr-core`, `Rex`, or `tmux`, Pi runs in **degraded** backend fallback rather than freezing read-only; transient companion or backend timeouts pause input temporarily without freezing.)* | See [Pi is degraded or read-only](TROUBLESHOOTING.md#agent-is-read-only) |
+
+**Open current chat** appears above a read-only chat's input while the same local pane runs an agent Mux can open a chat for. It opens the chat already on that agent, or attaches a new one with its history. The old chat stays read-only, and nothing is typed into the terminal or sent again. The button is hidden while the pane is closed, runs something else, or can't be checked, and always for remote panes.
 
 **Restart to enable input** (a row's **⋯**, idle agents only) sends SIGTERM, waits up to 5 s, starts the agent again in the same pane resuming the same session, opens a fresh chat and archives the old one. Archived chats can be restored from Paseo's archive.
 

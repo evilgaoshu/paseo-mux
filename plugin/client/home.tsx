@@ -9,20 +9,17 @@ import {
 import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import { ComposerPill } from "@getpaseo/plugin/client/ui";
 import {
-  backendKindSchema,
   backendSupportsTerminalAttach,
   muxChatReconnectRpc,
   muxChatResyncRpc,
   muxFoldersSuggestRpc,
   muxOverviewRpc,
-  TerminalOverlayStateSchema,
-  type BackendKind,
   type ReconnectSkipReason,
-  type TerminalOverlayStateWire,
 } from "../shared/rpc.js";
 import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
-import { backendLabel, errorMessage, localTerminalIdOnRemote, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
-import { parseBackgroundShellCount, withBackgroundShells } from "./background-shells.js";
+import { backendLabel, errorMessage, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
+import { withBackgroundShells } from "./background-shells.js";
+import { formatMuxPaneContext, parseMuxBindingMeta, type MuxBindingMeta } from "./binding-meta.js";
 import { createCatalogFollower } from "./catalog.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { isForegroundState, useAppForeground } from "./ui/base-hooks.js";
@@ -88,18 +85,6 @@ export function needsReconnect(
 export const selectIsLiveMuxAgent = (agent: { readonly provider: string; readonly archivedAt?: string | null }): boolean =>
   typeof agent.provider === "string" && agent.provider.startsWith("mux-") && !agent.archivedAt;
 
-export interface MuxBindingMeta {
-  readonly backend: BackendKind;
-  readonly terminalId: string;
-  readonly paneId: string | null;
-  readonly workspaceId: string | null;
-  readonly canConfigureModel: boolean | null;
-  readonly canConfigureThinking: boolean | null;
-  readonly terminalOverlay: TerminalOverlayStateWire | null;
-  /** Background shells read from the live terminal footer; `null` = unknown (never treated as 0). */
-  readonly backgroundShellCount: number | null;
-}
-
 interface AgentSnapshotLike {
   readonly id?: string;
   readonly provider: string;
@@ -155,45 +140,6 @@ function getCatalogFollower(paseo: PluginPaseoApi): ReturnType<typeof createCata
   return follower;
 }
 
-function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
-  if (!metadata || typeof metadata !== "object" || !("mux" in metadata)) return null;
-  const mux = (metadata as { mux?: unknown }).mux;
-  if (!mux || typeof mux !== "object") return null;
-  const record = mux as {
-    backend?: unknown;
-    terminalId?: unknown;
-    paneId?: unknown;
-    workspaceId?: unknown;
-    canConfigureModel?: unknown;
-    canConfigureThinking?: unknown;
-    terminalOverlay?: unknown;
-    backgroundShellCount?: unknown;
-  };
-  const parsedBackend = backendKindSchema.safeParse(record.backend);
-  if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
-  const parsedOverlay = TerminalOverlayStateSchema.safeParse(record.terminalOverlay);
-  return {
-    backend: parsedBackend.data,
-    terminalId: record.terminalId.trim(),
-    paneId: typeof record.paneId === "string" && record.paneId.trim() ? record.paneId.trim() : null,
-    workspaceId: typeof record.workspaceId === "string" && record.workspaceId.trim() ? record.workspaceId.trim() : null,
-    canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
-    canConfigureThinking: typeof record.canConfigureThinking === "boolean" ? record.canConfigureThinking : null,
-    terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
-    backgroundShellCount: parseBackgroundShellCount(record.backgroundShellCount),
-  };
-}
-
-/** Concise terminal pane + host context formatted for `MuxTerminalPill` tooltip (e.g. `tmux:%0 · local`). */
-export function formatMuxPaneContext(meta: Pick<MuxBindingMeta, "terminalId">): string {
-  const remoteHost = remoteHostOf(meta.terminalId);
-  const localId = localTerminalIdOnRemote(meta.terminalId);
-  const colon = meta.terminalId.indexOf(":");
-  const prefix = colon >= 0 ? meta.terminalId.slice(0, colon + 1) : "";
-  const shortId = remoteHost && localId ? `${prefix}${localId}` : meta.terminalId;
-  return `${shortId} · ${remoteHost ?? "local"}`;
-}
-
 function toMuxAgentDetail(agentId: string, raw: AgentSnapshotLike | null | undefined): MuxAgentDetail | null {
   if (!raw || typeof raw.provider !== "string") return null;
   const runtimeInfo = raw.runtimeInfo
@@ -232,6 +178,7 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.terminalId ?? null) === (b.muxMeta?.terminalId ?? null) &&
     (a.muxMeta?.paneId ?? null) === (b.muxMeta?.paneId ?? null) &&
     (a.muxMeta?.workspaceId ?? null) === (b.muxMeta?.workspaceId ?? null) &&
+    (a.muxMeta?.outcome ?? null) === (b.muxMeta?.outcome ?? null) &&
     (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null) &&
     (a.muxMeta?.canConfigureThinking ?? null) === (b.muxMeta?.canConfigureThinking ?? null) &&
     (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null) &&

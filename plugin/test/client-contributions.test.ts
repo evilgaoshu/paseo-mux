@@ -21,6 +21,7 @@ vi.mock("../client/home", () => ({
   MuxTerminalPill: () => null,
   MuxReconnectPill: () => null,
 }));
+vi.mock("../client/current-chat-pill", () => ({ MuxCurrentChatPill: () => null }));
 vi.mock("../client/close-panel-pill", () => ({
   MuxClosePanelPill: () => null,
 }));
@@ -128,6 +129,7 @@ describe("client contributions", () => {
       { id: "mux-home", title: "Mux", Component: expect.any(Function) },
       { id: "mux-terminal", title: "Terminal", Component: expect.any(Function) },
       { id: "mux-reconnect", title: "Reconnect", Component: expect.any(Function) },
+      { id: "mux-current-chat", title: "Open current chat", Component: expect.any(Function) },
       { id: "mux-close-panel", title: "Close panel", Component: expect.any(Function) },
       { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
       { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
