@@ -27,6 +27,7 @@ import type { ZodType, z } from "zod";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxPaneSeenRpc, muxWorkspaceCreateRpc, type MuxOverview } from "../shared/rpc.js";
+import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { UPSTREAM_BASELINES } from "../server/compat.js";
 import { loadRecordedTuiSequence, TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 import {
@@ -627,6 +628,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
   let root: string;
   let paseoHome: string;
   let workDir: string;
+  let resumeDir: string;
   let hcWorkDir: string;
   let binDir: string;
   let eventLogPath: string;
@@ -839,6 +841,37 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       if (opts.sheetShots) {
         await page.screenshot({ path: shot(opts.sheetShots.newSheet) });
       }
+
+      // 4b. Resume session: opens under the folder, fits the screen, and a tapped session becomes the primary action.
+      const folderChip = page.locator("[role='radiogroup'] [role='radio']").filter({ hasText: "New folder…" }).first();
+      await folderChip.scrollIntoViewIfNeeded();
+      await folderChip.tap();
+      await page.locator("input[aria-label='Folder']").first().fill(resumeDir);
+      const claudeChip = page.locator("button, [role='button']").filter({ hasText: /^Claude Code$/ }).first();
+      await claudeChip.scrollIntoViewIfNeeded();
+      await claudeChip.tap();
+      const resumeRow = page.locator("[role='button'][aria-label^='Resume session, '], button[aria-label^='Resume session, ']").first();
+      await resumeRow.scrollIntoViewIfNeeded();
+      await resumeRow.tap();
+      const savedRow = page.locator("[role='radio'][aria-label^='Fix the flaky login test']").first();
+      await savedRow.waitFor({ state: "visible", timeout: 10_000 }).catch(async () => {
+        await page.screenshot({ path: shot(`17-resume-list-${width}-missing.png`) });
+        throw new Error(`saved session is not offered:\n${await readPageText(page)}`);
+      });
+      await savedRow.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(250);
+      const savedBox = await savedRow.boundingBox();
+      expect(savedBox!.x).toBeGreaterThanOrEqual(0);
+      expect(savedBox!.x + savedBox!.width).toBeLessThanOrEqual(width + 1);
+      expect(savedBox!.height, `${profile.name} saved session row touch target`).toBeGreaterThanOrEqual(40);
+      expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
+      await page.screenshot({ path: shot(`17-resume-list-${width}.png`) });
+      await savedRow.tap();
+      const resumeSubmit = await scrollAndMeasureButton(page, "Resume Claude Code in");
+      expect(resumeSubmit, `${profile.name} resume submit button`).not.toBeNull();
+      expect(resumeSubmit!.right).toBeLessThanOrEqual(width + 1);
+      expect(resumeSubmit!.hittable, `${profile.name} resume submit button must be clickable/unoccluded`).toBe(true);
+      await page.screenshot({ path: shot(`18-resume-picked-${width}.png`) });
       await dismissMobileSheet(page, "New folder…");
 
       // 5. PaneSheet + in-sheet Close confirmation (close confirmation lives inside `PaneSheet` on both compact and wide layouts).
@@ -1079,6 +1112,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     paseoHome = join(root, "paseo");
     workDir = join(root, "work");
     hcWorkDir = join(root, "hcw");
+    resumeDir = join(root, "resume");
     binDir = join(root, "bin");
     eventLogPath = join(root, "events.jsonl");
     gateDir = join(root, "gates");
@@ -1089,6 +1123,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       paseoHome,
       workDir,
       hcWorkDir,
+      resumeDir,
       binDir,
       join(binDir, "claude-code"),
       gateDir,
@@ -1103,6 +1138,18 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     }
 
     await writeFile(join(root, "c", "herdr-core", "config.toml"), 'notes = false\nshell = ["/bin/sh"]\n', "utf8");
+
+    // Two saved Claude Code sessions for the phone check of `+ New` → Resume session.
+    const savedDir = join(root, "h", ".claude", "projects", encodeClaudeCwd(resumeDir));
+    await mkdir(savedDir, { recursive: true });
+    for (const [n, text] of ["Fix the flaky login test that only fails on slow machines and in the nightly run", "Second session"].entries()) {
+      const base = { cwd: resumeDir, isSidechain: false, sessionId: `00000000-0000-4000-8000-00000000000${n}` };
+      const lines = [
+        { ...base, type: "user", uuid: "u", message: { role: "user", content: text } },
+        { ...base, type: "assistant", uuid: "a", message: { role: "assistant", content: [{ type: "text", text: "Done." }] } },
+      ];
+      await writeFile(join(savedDir, `${base.sessionId}.jsonl`), `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, "utf8");
+    }
 
     // Deterministic fake `claude` CLI (zero LLM tokens) + interactive real-PTY approval replay script (`claude-code/replay.mjs`).
     const nodeLink = join(binDir, "node");

@@ -108,6 +108,27 @@ function picksSummary({ model, thinking, mode }: ResolvedLaunchPicks): string {
   return [model?.label, thinking?.label, mode?.label].filter(Boolean).join(" · ") || CONFIGURED_DEFAULT_LABEL;
 }
 
+/** Style of a pressable row in one of the sheet's cards. */
+export const sheetRowStyle = (styles: Styles, disabled: boolean, first: boolean, selected = false) =>
+  ({ pressed, hovered, focused }: WebPressableState) => [
+    styles.sortOption,
+    styles.newSheetRow,
+    first && { borderTopWidth: 0 },
+    selected && styles.sortOptionSelected,
+    hovered && !disabled && (selected ? styles.hovered : styles.surfaceHovered),
+    focused && !disabled && styles.focusedInset,
+    pressed && !disabled && styles.pressed,
+    disabled && styles.disabled,
+  ];
+
+export function SheetChevron({ expanded, theme, styles }: { expanded: boolean; theme: Theme; styles: Styles }) {
+  return (
+    <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
+      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={theme.colors.foregroundMuted} />
+    </View>
+  );
+}
+
 /** Collapsed options row plus, once opened, the Model / Thinking / Mode sections of `NewSheet`. */
 export function LaunchConfigSections({ config, starting, theme, styles }: {
   config: LaunchConfigState;
@@ -126,21 +147,8 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
     ...(isFilteringModels ? [] : [{ id: null, label: CONFIGURED_DEFAULT_LABEL, description: undefined }]),
     ...visibleModels,
   ];
-  const rowStyle = (first: boolean, selected = false) => ({ pressed, hovered, focused }: WebPressableState) => [
-    styles.sortOption,
-    styles.newSheetRow,
-    first && { borderTopWidth: 0 },
-    selected && styles.sortOptionSelected,
-    hovered && !starting && (selected ? styles.hovered : styles.surfaceHovered),
-    focused && !starting && styles.focusedInset,
-    pressed && !starting && styles.pressed,
-    starting && styles.disabled,
-  ];
-  const chevron = (expanded: boolean) => (
-    <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={theme.colors.foregroundMuted} />
-    </View>
-  );
+  const rowStyle = (first: boolean, selected = false) => sheetRowStyle(styles, starting, first, selected);
+  const chevron = (expanded: boolean) => <SheetChevron expanded={expanded} theme={theme} styles={styles} />;
 
   return (
     <>

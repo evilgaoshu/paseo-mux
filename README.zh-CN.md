@@ -148,7 +148,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 |---|:---:|:---:|---|
 | **Agent 运行在哪里** | | | |
 | Chat 与你自己的终端操作同一个进程 | ❌ | ✅ | |
-| 附着到正在运行的 Agent | ❌ | ✅ | 内置可以导入已保存的会话，但会另起一个新进程 |
+| 附着到正在运行的 Agent | ❌ | ✅ | 内置可以导入已保存的会话，但会另起一个新进程；Mux 可用 **+ New** 在 pane 中恢复已保存的会话 |
 | 在 Paseo 中打开 Agent 的实时终端 | ❌ | 🟡 | 支持 `tmux` 和 `herdr-core`；Rex 仅支持 Chat |
 | 从 Paseo 启动新 Agent | ✅ | ✅ | Mux 使用 **+ New** |
 | **对话** | | | |

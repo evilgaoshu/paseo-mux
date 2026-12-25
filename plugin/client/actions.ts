@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { errorMessage, remoteHostOf } from "./helpers.js";
 import { needsHomeExpansion, validateFolder } from "./helpers-place.js";
-import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_RESUME_OPTION, MUX_WORKSPACE_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { LaunchBackendWire, OverviewAgent } from "../shared/rpc.js";
 
 /** A command a Paseo terminal runs without a shell. */
@@ -9,7 +9,7 @@ export interface AttachSpec { command: string; args: string[] }
 
 type Paseo = PluginClientContext["paseo"];
 export type BindPaseo = { readonly workspaces: Pick<Paseo["workspaces"], "open"> };
-type Ready = (input: { terminalId: string }) => Promise<unknown>;
+type Ready = (input: { terminalId?: string; agentId?: string }) => Promise<unknown>;
 
 /** A pane with a detected agent the screen can bind a chat to. */
 export type BindTarget = Pick<OverviewAgent, "terminalId" | "paneId" | "provider" | "cwd">;
@@ -229,6 +229,8 @@ export async function launchMuxAgent(
     thinkingOptionId?: string;
     /** Permission mode the user picked; omitted means none is sent, so the agent's configured mode applies. */
     modeId?: string;
+    /** Saved session to resume, as `mux.sessions.list` reported it; `ready` then asks for its earlier conversation. */
+    resume?: { id: string; ready: Ready };
   } = {},
 ): Promise<NewAgentResult> {
   const invalid = validateFolder(folder);
@@ -244,6 +246,7 @@ export async function launchMuxAgent(
   const providerOptions: Record<string, unknown> = {};
   if (options.workspaceId) providerOptions[MUX_WORKSPACE_OPTION] = options.workspaceId;
   else if (options.backend) providerOptions[MUX_BACKEND_OPTION] = options.backend;
+  if (options.resume) providerOptions[MUX_RESUME_OPTION] = options.resume.id;
   const model = options.model?.trim() || NATIVE_DEFAULT_MODEL;
   const thinkingOptionId = options.thinkingOptionId?.trim() || undefined;
   const modeId = options.modeId?.trim() || undefined;
@@ -256,6 +259,8 @@ export async function launchMuxAgent(
       ...(Object.keys(providerOptions).length > 0 ? { options: providerOptions } : {}),
     },
   });
+  // As in bindMuxChat: harmless when it fails, because the server sends the history after a delay anyway.
+  await options.resume?.ready({ agentId: chat.id }).catch(() => undefined);
   return { agentId: chat.id, note: null };
 }
 

@@ -148,7 +148,7 @@ You can use both side by side.
 |---|:---:|:---:|---|
 | **Where the agent runs** | | | |
 | Chat and your own terminal drive the same process | ❌ | ✅ | |
-| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process |
+| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process; Mux resumes one in a pane with **+ New** |
 | Open the agent's live terminal in Paseo | ❌ | 🟡 | `tmux` and `herdr-core`; Rex is chat only |
 | Start a new agent from Paseo | ✅ | ✅ | Mux: **+ New** |
 | **Chat** | | | |
