@@ -96,6 +96,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex --sce
 | `input-bash-draft` | `!` then `ls -la` | `bash_mode` | `bash_mode` |
 | `input-cmd-hint` | `/model ` | dim inline `[model]` hint + model list above the box → `draft`; post-paste `mismatch` | no hint, no popup → `draft` |
 | `input-paste-badge` | 40-line bracketed paste (3310 chars) | `[Pasted text #1 +39 lines]` | `[Pasted Content 3310 chars]` |
+| `input-image-path-spaces` | saved image under `my state dir/`, pasted in single quotes, then a pasted message | — | `codex-cli 0.180.0`: `[Image #1] describe this image` → `draft`; post-paste `ok` (#603) |
 | `input-cmd-args` / `-settle` | `/model sonnet` (settled / 120 ms later) | hint and model list already gone → post-paste `ok` | — |
 | `input-mention-trailing` / `-settle` | `please review @src/app` (settled / 120 ms later) | `+ src/app.ts` row already shown → post-paste `completion_menu` | — |
 

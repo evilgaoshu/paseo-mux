@@ -1,4 +1,5 @@
 import { createSocketProvider } from "./support/socket-backend.js";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,8 +20,10 @@ import { BackendError } from "../server/backend/types.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
-import { codexAdapter } from "../server/harness/codex/adapter.js";
+import { codexAdapter, codexPastedImageText } from "../server/harness/codex/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
+import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
+import type { HarnessAdapter, PromptDeliveryContext } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { capabilitiesFor } from "../server/session-types.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
@@ -561,6 +564,121 @@ describe("native two-step bracketed-paste image delivery", () => {
       session.close();
       vi.useRealTimers();
     }
+  });
+
+  describe("image paths with spaces (#603)", () => {
+    /** Deliver one text and two images saved under `dirName`, and return what was pasted and what the adapter was told. */
+    async function deliverFrom(dirName: string, source: HarnessAdapter) {
+      const stateDir = path.join(await makeTempDir("paseo-img-spaces-"), dirName);
+      process.env.XDG_STATE_HOME = stateDir;
+      const pasted: string[] = [];
+      let ctx: PromptDeliveryContext | undefined;
+      const base = makeFakeAdapter(new FakeTranscript());
+      const adapter = {
+        ...base,
+        imagePasteMode: source.imagePasteMode,
+        pastedImageText: source.pastedImageText,
+        submitPrompt: async (_target: unknown, _text: string, deliveryCtx: PromptDeliveryContext) => {
+          ctx = deliveryCtx;
+          return { type: "accepted" as const };
+        },
+      };
+      const agent = fakeAgent();
+      const session = new MuxHarnessSession("s-spaces", bindingOf(agent, adapter), {
+        adapter,
+        imagePasteSettleMs: 0,
+        listAgents: async () => [agent],
+        request: mockBackendRequest(async (method, params) => {
+          if (method === "pane.process_info") {
+            return {
+              type: "pane_process_info",
+              process_info: {
+                pane_id: agent.pane_id,
+                foreground_process_group_id: 100,
+                tty: "/dev/pts/1",
+                foreground_processes: [{ pid: 100, name: "fake" }],
+              },
+            };
+          }
+          if (method === "pane.send_text") pasted.push(String(params?.text));
+          return { type: "ok" };
+        }),
+        subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+        emit: () => {},
+      });
+      try {
+        await session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "replay");
+        const image = { type: "image" as const, data: TINY_PNG_B64, mimeType: "image/png" };
+        await session.prompt({
+          clientMessageId: "c1",
+          delivery: "auto",
+          input: { type: "message", content: [image, image, { type: "text", text: "hello" }] },
+        });
+      } finally {
+        session.close();
+      }
+      const saved = [...(ctx?.expectedAttachmentPaths ?? [])];
+      expect(saved).toHaveLength(2);
+      for (const file of saved) expect((await fs.stat(file)).isFile()).toBe(true);
+      expect(saved.every((file) => file.startsWith(`${stateDir}/`))).toBe(true);
+      return { pasted, saved };
+    }
+
+    it("pastes them quoted for Codex, one paste per image, and still expects the raw paths", async () => {
+      const spaced = await deliverFrom("my state", codexAdapter);
+      expect(spaced.pasted).toEqual(spaced.saved.map((file) => `'${file}'`));
+
+      const plain = await deliverFrom("o'brien$(x)", codexAdapter);
+      expect(plain.pasted).toEqual(plain.saved);
+    });
+
+    it("leaves them as they are for Claude Code and Antigravity", async () => {
+      for (const adapter of [claudeAdapter, agyAdapter]) {
+        const { pasted, saved } = await deliverFrom("my state", adapter);
+        expect(pasted, adapter.id).toEqual(saved);
+      }
+    });
+
+    it("quotes any path with a space as exactly one shell word, and leaves other paths alone", () => {
+      const awkward = [
+        "/a b/c.png",
+        "/two  spaces/c.png",
+        "/it's here/c.png",
+        "/a 'b' c'/c.png",
+        "/a' '; id #/c.png",
+        '/say "hi"/c.png',
+        "/back\\slash \\/c.png",
+        "/$HOME `id` $(id)/c.png",
+        "/x (1) & | > * ? ! #y/c.png",
+        "/héllo 图片/c.png",
+      ];
+      for (const file of awkward) {
+        const word = execFileSync("/bin/sh", ["-c", `for w in ${codexPastedImageText(file)}; do printf '%s\\n' "$w"; done`]);
+        expect(word.toString("utf8"), file).toBe(`${file}\n`);
+      }
+      for (const file of ["/a/b.png", "/it's/b.png", "/a\\b/c.png", "/$HOME/(x)/图片.png"]) {
+        expect(codexPastedImageText(file)).toBe(file);
+      }
+    });
+
+    it("withholds Enter when Codex leaves the quoted path as text or other text precedes the chip", () => {
+      const file = "/tmp/my state/a.png";
+      const verify = (composer: string) =>
+        verifyPastedInput("codex", `› ${composer}\n\n  ? for shortcuts   90% context left`, "hello", {
+          allowLeadingAttachments: true,
+          expectedAttachmentPaths: [file],
+        });
+      expect(verify("[Image #1] hello")).toEqual({ ok: true });
+      for (const composer of [
+        `${codexPastedImageText(file)}hello`,
+        `${file}hello`,
+        "old draft [Image #1] hello",
+        "[Image #1] old draft hello",
+        `'/tmp/my state/other.png' hello`,
+      ]) {
+        expect(verify(composer), composer).toEqual({ ok: false, reason: "mismatch" });
+      }
+    });
   });
 
   it("refuses first-image definite pre-write errors (process_changed, copy-mode/password agent_not_ready, blocked) as not_written without fallback, and handles steer uncertain errors", async () => {

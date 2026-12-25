@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  IMAGE_FOLLOW_UP_TEXT,
   LONG_PASTE_TEXT,
   LONG_SINGLE_LINE_UTF8_TEXT,
   PROMPT_SETTLE_MS,
@@ -240,6 +241,12 @@ const CODEX_CASES: Case[] = [
     scenario: "input-paste-badge",
     pre: { kind: "draft", text: "[Pasted Content 3310 chars]" },
     post: { text: LONG_PASTE_TEXT, result: { ok: true } },
+  },
+  {
+    // Issue #603: Codex turns the quoted path into a chip, and only the chip may precede our text.
+    scenario: "input-image-path-spaces",
+    pre: { kind: "draft", text: `[Image #1] ${IMAGE_FOLLOW_UP_TEXT}` },
+    post: { text: IMAGE_FOLLOW_UP_TEXT, options: { allowLeadingAttachments: true }, result: { ok: true } },
   },
 ];
 

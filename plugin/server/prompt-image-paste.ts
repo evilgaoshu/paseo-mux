@@ -94,7 +94,9 @@ export async function deliverBracketedImagePrompt(
   let reason: string | undefined;
 
   const useSingleLine = pasteMode === "bracketed-line" && savedImagePaths.every((p) => !/\s/.test(p));
-  const payloads = useSingleLine ? [savedImagePaths.join(" ")] : savedImagePaths;
+  const payloads = useSingleLine
+    ? [savedImagePaths.join(" ")]
+    : savedImagePaths.map((imagePath) => session.adapter.pastedImageText?.(imagePath) ?? imagePath);
   const settleMs =
     session.deps.imagePasteSettleMs ?? (useSingleLine ? BRACKETED_LINE_SETTLE_MS : BRACKETED_EACH_SETTLE_MS);
   let pasteError: unknown = null;

@@ -754,6 +754,8 @@ export interface HarnessAdapter {
   readonly steerEditHint?: string;
   /** How saved image paths are delivered to this harness's TUI (`"text"` default). */
   readonly imagePasteMode?: ImagePasteMode;
+  /** Optional: text to paste for one saved image path when this TUI needs another spelling of it (one paste per image only). */
+  pastedImageText?(imagePath: string): string;
   isOccupant(proc: PaneProcessInfo): boolean;
   readonly blockedHint: string;
   /** Optional: input companion install check; a not-ok result keeps import read-only. */

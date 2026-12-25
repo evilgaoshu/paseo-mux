@@ -4,6 +4,7 @@ import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activ
 import { openJsonlTranscript } from "../jsonl-tail.js";
 import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
+import { posixSingleQuote } from "../../backend/shell-quote.js";
 import { processInstanceId } from "../process-identity.js";
 import { createTuiApprovalSupport } from "../tui-approvals.js";
 import { createTuiPromptSupport } from "../tui-prompt.js";
@@ -135,6 +136,14 @@ const codexPromptSupport = createTuiPromptSupport({
   pasteText: true,
 });
 
+/**
+ * Codex splits a pasted path like a POSIX shell (`normalize_pasted_path`) and attaches it only when that gives one word,
+ * so a path with a space must be quoted to become an `[Image #N]` chip. Any other path is pasted as it is.
+ */
+export function codexPastedImageText(imagePath: string): string {
+  return imagePath.includes(" ") ? posixSingleQuote(imagePath) : imagePath;
+}
+
 export const codexAdapter: CodexAdapter = {
   id: "codex",
   label: "Codex",
@@ -184,6 +193,7 @@ export const codexAdapter: CodexAdapter = {
   promptWhileWorking: "reject",
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
+  pastedImageText: codexPastedImageText,
   ...createTuiApprovalSupport({ label: "Codex", harness: "codex", allowNonOnceOptionTargets: true }),
   isOccupant: isCodexProcess,
   blockedHint: "Codex needs approval in the terminal — run: <attach command>",
