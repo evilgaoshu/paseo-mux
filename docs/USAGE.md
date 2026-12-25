@@ -59,7 +59,8 @@ Mux registers actions and default keybindings in Paseo (`Mod` is `Cmd` on macOS 
 | `Mod+Shift+M` | **Open Mux home** | Global | Opens the Mux screen |
 | `Mod+Shift+J` | **Jump to next blocked Mux agent** | Global | Cycles through blocked panes (skipping ones already viewed when starting a cycle); opens a local bound chat directly, or opens the Mux screen focused on the pane |
 | `R` | **Refresh Mux overview** | Mux screen (`mux-overview`) | Refreshes the local overview and in-scope remote hosts |
-| `Mod+Shift+U` | **Refresh Antigravity quota** | Global | Runs an explicit Antigravity (`agy`) quota refresh |
+
+**Refresh Antigravity quota** has no default key: run it from Command Center, or use `/refresh-quota` in a chat.
 
 ## Chatting
 

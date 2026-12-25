@@ -17,7 +17,6 @@ import {
   KEYBINDING_JUMP_NEXT_BLOCKED,
   KEYBINDING_OPEN_MUX,
   KEYBINDING_REFRESH_OVERVIEW,
-  KEYBINDING_REFRESH_QUOTA,
   OVERVIEW_ACTION_SCOPE,
   pickNextBlocked,
   registerMuxActionsAndKeybindings,
@@ -584,7 +583,7 @@ describe("pickNextBlocked & actions/keybindings", () => {
     };
 
     const cleanups = registerMuxActionsAndKeybindings(client as never);
-    expect(cleanups.length).toBe(12);
+    expect(cleanups.length).toBe(11);
 
     expect(actions.map((a) => a.id)).toEqual([
       ACTION_OPEN_MUX,
@@ -596,7 +595,6 @@ describe("pickNextBlocked & actions/keybindings", () => {
       { action: ACTION_OPEN_MUX, combo: KEYBINDING_OPEN_MUX },
       { action: ACTION_JUMP_NEXT_BLOCKED, combo: KEYBINDING_JUMP_NEXT_BLOCKED },
       { action: ACTION_REFRESH_OVERVIEW, combo: KEYBINDING_REFRESH_OVERVIEW, when: { scope: OVERVIEW_ACTION_SCOPE } },
-      { action: ACTION_REFRESH_QUOTA, combo: KEYBINDING_REFRESH_QUOTA },
     ]);
 
     // 1. open-mux opens overview screen.
