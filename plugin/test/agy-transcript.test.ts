@@ -29,6 +29,7 @@ import {
   parseAgyAutoCompactOverride,
   splitAgyModelEffort,
 } from "../server/harness/agy/models.js";
+import { diffTimeline, emptyTimelineState } from "../server/timeline.js";
 
 let tempDir: string;
 
@@ -1459,5 +1460,68 @@ describe("Antigravity JSONL parser & FIFO pairing", () => {
       query: "skew",
       content: "Overview:\nSources:\nThis is normal prose, not a link list.",
     });
+  });
+
+  it("collapses consecutive identical API retry ERROR_MESSAGE entries in place while splitting distinct errors and turns", () => {
+    const eof = 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF';
+    const timeout = 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": i/o timeout';
+    const lines = [
+      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T08:18:50Z", content: "run" }),
+      JSON.stringify({ step_index: 2, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:18:57Z", error: `API error (attempt 1): ${eof}` }),
+      JSON.stringify({ step_index: 3, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:19:02Z", error: `API error (attempt 2): ${eof}` }),
+      JSON.stringify({ step_index: 4, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:19:09Z", error: `API error (attempt 3): ${eof}` }),
+      // Mid-run different error starts a new error item (zero information loss).
+      JSON.stringify({ step_index: 5, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:19:22Z", error: `API error (attempt 4): ${timeout}` }),
+      // Back to EOF starts its own card after the intervening timeout.
+      JSON.stringify({ step_index: 6, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:19:52Z", error: `API error (attempt 5): ${eof}` }),
+      JSON.stringify({ step_index: 7, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:20:13Z", error: `API error (attempt 6): ${eof}` }),
+      // Intervening user turn resets the retry streak even when the same error recurs at attempt 1.
+      JSON.stringify({ step_index: 8, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T08:21:00Z", content: "retry" }),
+      JSON.stringify({ step_index: 9, type: "ERROR_MESSAGE", source: "SYSTEM", status: "DONE", created_at: "2026-12-25T08:21:05Z", error: `API error (attempt 1): ${eof}` }),
+    ];
+
+    const snap = parseAgySnapshot(lines, "agy:retry", "2026-12-25T08:21:05Z");
+    expect(snap.items).toEqual([
+      { type: "user_message", id: 'agy:retry:[1,"user"]', messageId: "1", text: "run" },
+      { type: "error", id: 'agy:retry:[2,"error"]', message: `API error (attempts 1–3): ${eof}` },
+      { type: "error", id: 'agy:retry:[5,"error"]', message: `API error (attempt 4): ${timeout}` },
+      { type: "error", id: 'agy:retry:[6,"error"]', message: `API error (attempts 5–6): ${eof}` },
+      { type: "user_message", id: 'agy:retry:[8,"user"]', messageId: "8", text: "retry" },
+      { type: "error", id: 'agy:retry:[9,"error"]', message: `API error (attempt 1): ${eof}` },
+    ]);
+    // Collapsed item keeps the first attempt's timestamp.
+    expect(snap.timestamps['agy:retry:[2,"error"]']).toBe("2026-12-25T08:18:57.000Z");
+    expect(snap.timestamps['agy:retry:[6,"error"]']).toBe("2026-12-25T08:19:52.000Z");
+
+    // Incremental fold + diffTimeline upserts the single item in place with the same id and matches full parse at every step.
+    const parser = createAgyIncrementalParser("agy:retry");
+    const incState = parser.createState({ path: "/tmp/agy-retry.jsonl" });
+    const diffState = emptyTimelineState();
+    const emittedErrorIds: string[] = [];
+    const emittedMessages: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      parser.fold(incState, [lines[i]!], i, { updatedAt: "2026-12-25T08:21:05Z", path: "/tmp/agy-retry.jsonl" });
+      const incSnap = parser.toSnapshot(incState, { updatedAt: "2026-12-25T08:21:05Z", path: "/tmp/agy-retry.jsonl" });
+      expect(incSnap).toEqual(parseAgySnapshot(lines.slice(0, i + 1), "agy:retry", "2026-12-25T08:21:05Z"));
+      const rows = diffTimeline({ ...incSnap, extendsPrevious: () => true }, diffState, {}, {
+        onEntry: (entryId, entry) => { diffState.set(entryId, entry); },
+      });
+      for (const row of rows) {
+        if (row.item.type === "error" && row.item.id === 'agy:retry:[2,"error"]') {
+          emittedErrorIds.push(row.item.id);
+          emittedMessages.push(row.item.message);
+        }
+      }
+    }
+    expect(emittedErrorIds).toEqual([
+      'agy:retry:[2,"error"]',
+      'agy:retry:[2,"error"]',
+      'agy:retry:[2,"error"]',
+    ]);
+    expect(emittedMessages).toEqual([
+      `API error (attempt 1): ${eof}`,
+      `API error (attempts 1–2): ${eof}`,
+      `API error (attempts 1–3): ${eof}`,
+    ]);
   });
 });
