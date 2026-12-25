@@ -27,6 +27,7 @@ import { isPlainShellForeground } from "../server/shell.js";
 import { createRexClient, type RexClient } from "../server/rex/client.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import { prepareIsolatedRexShellEnv } from "./support/e2e-sandbox.js";
+import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
 import { parseRexModesPayload, parseRexVersionJson } from "../server/rex/parse.js";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
@@ -475,6 +476,10 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     expect(PaneListResultSchema.parse(await client.listPanes()).panes).toEqual([]);
     expect(await client.rexStatus()).toMatchObject({ running: true, sessions: 0, blocks: 0 });
   }, 60_000);
+
+  it("delivers one guarded shift+tab as a back-tab, and none for a stale screen or another PID (#589)", async () => {
+    await expectGuardedShiftTab(client, workDir);
+  }, 30_000);
 
   it("refuses restartAgent on a direct-launch Rex block while keeping the process and pane alive", async () => {
     const claudeDir = join(workDir, "claude");

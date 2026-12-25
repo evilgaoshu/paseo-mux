@@ -1782,10 +1782,31 @@
       "metaFile": "codex/slash-status-full-viewport-80x24.meta.json",
       "stepCount": 7,
       "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "mode-cycle",
+      "metaFile": "claude/mode-cycle.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "mode-cycle-no-auto",
+      "metaFile": "claude/mode-cycle-no-auto.meta.json",
+      "stepCount": 4,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "mode-cycle-bypass",
+      "metaFile": "claude/mode-cycle-bypass.meta.json",
+      "stepCount": 6,
+      "cliVersion": "2.1.353 (Claude Code)"
     }
   ],
   "cliVersions": {
-    "claude": "2.1.352 (Claude Code)",
+    "claude": "2.1.353 (Claude Code)",
     "codex": "codex-cli 0.180.0",
     "agy": "1.6.4",
     "pi": "1.10.0"

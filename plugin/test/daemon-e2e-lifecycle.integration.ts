@@ -64,9 +64,9 @@ import {
 const RUNTIME_PERMISSION_MODE_REFUSAL_ALLOWLIST: LogAllowlistEntry = {
   id: "intentional_runtime_permission_mode_refusal",
   pattern:
-    /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
+    /session: set_agent_mode_request error.*(?:This session's Shift\+Tab cycle may include Bypass|A permission mode that skips approvals can only be turned on in the terminal|The terminal input is not empty)/,
   reason:
-    "Test 7b intentionally calls setAgentMode on a running mux-claude session to verify runtime mode-change refusal.",
+    "Test 7b intentionally asks for permission modes that a running mux-claude session must refuse.",
 };
 
 const execFileAsync = promisify(execFile);
@@ -137,6 +137,7 @@ interface FakeClaudeEvent {
   oldSessionId?: string | null;
   newSessionId?: string;
   reason?: string;
+  mode?: string;
 }
 
 function sandboxEnv(
@@ -1268,7 +1269,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect((await readEvents(ctx.eventLogPath)).filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
     }, 60_000);
 
-    it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and refuses runtime setAgentMode", async () => {
+    it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and switches or refuses runtime setAgentMode (#589)", async () => {
       const panesBefore = await driver.countBackendPanes(ctx);
 
       // Invalid permission mode must fail cleanly before spawning any pane.
@@ -1332,15 +1333,32 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
           return extractAgentModeId(snap) === "plan" ? true : undefined;
         });
 
-        // Runtime mode change from Paseo MUST be refused with the friendly message (never the raw capability error)
-        // and keep live mode untouched with zero side effects.
-        await expect(ctx.client.setAgentMode(launched.id, "auto")).rejects.toThrow(
-          /The permission mode of a running terminal session can only be changed in the terminal/,
-        );
+        // A session whose Shift+Tab cycle contains Bypass is never switched: no key is sent.
+        const cycled = async (pid: number) =>
+          (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "mode_cycled" && e.pid === pid).map((e) => e.mode);
+        await expect(ctx.client.setAgentMode(launched.id, "auto")).rejects.toThrow(/Shift\+Tab cycle may include Bypass/);
+        expect(await cycled(modeInit.pid)).toEqual([]);
         const snapAfterRefusal = await ctx.client.fetchAgent(launched.id);
         expect(extractAgentModeId(snapAfterRefusal)).toBe("plan");
-
         await ctx.client.archiveAgent(launched.id).catch(() => undefined);
+
+        // Started with an explicit safe mode, the idle session is switched through the real backend, one key per mode.
+        const pidsBefore = new Set((await readEvents(ctx.eventLogPath)).map((e) => e.pid));
+        const safe = await ctx.client.createAgent({ provider: "mux-claude", cwd: ctx.workDir, modeId: "default" });
+        const safeInit = await waitFor("fake-claude launched with --permission-mode default", async () =>
+          (await readEvents(ctx.eventLogPath)).find(
+            (e) => e.event === "session_init" && e.reason === "startup" && !pidsBefore.has(e.pid),
+          ),
+        );
+        const modeOf = async () => extractAgentModeId(await ctx.client.fetchAgent(safe.id));
+        await waitFor("seeded currentModeId=default", async () => ((await modeOf()) === "default" ? true : undefined));
+        await ctx.client.setAgentMode(safe.id, "plan");
+        expect(await cycled(safeInit.pid)).toEqual(["acceptEdits", "plan"]);
+        await waitFor("currentModeId=plan after the switch", async () => ((await modeOf()) === "plan" ? true : undefined));
+        await expect(ctx.client.setAgentMode(safe.id, "bypassPermissions")).rejects.toThrow(/skips approvals can only be turned on in the terminal/);
+        await ctx.client.setAgentMode(safe.id, "default");
+        expect(await cycled(safeInit.pid)).toEqual(["acceptEdits", "plan", "auto", "default"]);
+        await ctx.client.archiveAgent(safe.id).catch(() => undefined);
       } finally {
         if (driver.backend === "tmux") {
           await ctx.tmux(["set-option", "-gu", "default-command"]).catch(() => undefined);

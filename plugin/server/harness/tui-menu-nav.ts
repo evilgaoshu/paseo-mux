@@ -95,7 +95,7 @@ function normalizeExpectedInstanceId(instanceId: string): string {
  *   otherwise rely on uncached remote `pane.process_info` + `pane.guarded_send_keys`.
  */
 export async function verifyLiveApprovalProcessIdentity(params: {
-  readonly paneId: string; readonly terminalId: string; readonly target: ConfigTarget;
+  readonly paneId: string; readonly terminalId: string; readonly target: Pick<ConfigTarget, "pid" | "instanceId">;
   readonly request: BackendRequestFn; readonly capabilities?: BackendCapabilities; readonly signal?: AbortSignal;
   readonly readProcessInstanceId?: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
 }): Promise<LiveProcessIdentityCheckResult> {

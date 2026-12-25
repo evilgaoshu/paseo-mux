@@ -310,6 +310,26 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(api.userTexts().filter((text) => text === "after double compact")).toHaveLength(1);
     }, 90_000);
 
+    // Claude Code writes an idle switch to its transcript only with the next prompt (#589).
+    it("the mode selector switches the idle session with Shift+Tab", async () => {
+      const mode = async () => (await snapshot())?.currentModeId;
+      const screen = async () => sandbox.readScreen((await overviewRow())!.terminalId!);
+      const sent = api.userTexts().length;
+      await sandbox.client.setAgentMode(agentId, "plan");
+      expect(await screen()).toContain("plan mode on");
+      expect(await waitFor("Plan in Paseo", async () => ((await mode()) === "plan" ? true : undefined))).toBe(true);
+      expect(api.userTexts()).toHaveLength(sent);
+
+      await send("while planning");
+      await waitForReply("reply: while planning");
+      await waitForIdle();
+      expect(await mode()).toBe("plan");
+
+      await sandbox.client.setAgentMode(agentId, "default");
+      expect(await screen()).toContain("manual mode on");
+      await waitFor("Always Ask in Paseo", async () => ((await mode()) === "default" ? true : undefined));
+    }, 90_000);
+
     // herdr-core and Rex pass on Claude's own report, which stays `working` until the last background shell exits.
     it("a background shell is counted, and does not keep the chat running", async () => {
       await send("bg: sleep 300");

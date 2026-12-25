@@ -227,6 +227,8 @@ export interface TranscriptSnapshot {
    * - `null`: transcript explicitly recorded an unrecognized/custom mode or policy combo (clears any seeded/stale mode).
    */
   readonly mode?: string | null;
+  /** How many permission-mode records the transcript holds, so a newer record can be told from the same old one. */
+  readonly modeRecords?: number;
   /** Token usage and active context-window fill derived from the transcript. */
   usage?: TranscriptUsage;
   /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */
@@ -273,13 +275,10 @@ export type {
   ConfigureResult,
   ConfigureTarget,
   ConfigureTransport,
+  ModeSwitchResult,
+  ModeSwitchSupport,
 } from "./config-types.js";
-import type {
-  ConfigureCapabilities,
-  ConfigureContext,
-  ConfigureResult,
-  ConfigureTarget,
-} from "./config-types.js";
+import type { ConfigureCapabilities, ConfigureContext, ConfigureResult, ConfigureTarget, ModeSwitchSupport } from "./config-types.js";
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
 export type ApprovalAllowScope = "once" | "trust" | "none";
@@ -597,7 +596,7 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter extends Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable {
+export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;

@@ -25,6 +25,7 @@ import {
   supportsLiveReadConfig,
   validateConfigureChanges,
 } from "./config-capabilities.js";
+import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -253,6 +254,7 @@ export class ConfigController {
   private publishedModel: string | undefined;
   private publishedThinkingOption: string | undefined;
   private publishedMode: string | undefined;
+  private readonly screenMode = new ScreenModeEvidence();
   private publishedAuthoritative = false;
   private lastScreenConfigAt = -Infinity;
   private readonly answers = new Map<PendingRequest, (message: string, code: string) => void>();
@@ -296,12 +298,6 @@ export class ConfigController {
       return undefined;
     }
     return raw;
-  }
-
-  private resolveSnapshotMode(snapshot: TranscriptSnapshot | null | undefined, fallback: string | null): string | null {
-    if (snapshot?.mode === null) return null;
-    if (typeof snapshot?.mode === "string") return snapshot.mode;
-    return fallback;
   }
 
   /** Seed inherited (or authoritative post-reset) model/thinking/mode so Turn 0 publishes them before transcript evidence arrives. */
@@ -509,7 +505,7 @@ export class ConfigController {
     this.resetSeedAuthoritative = false;
     if (config.models.length > 0) this.config = config;
     const snapshot = this.session.state.snapshot;
-    const mode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
+    const mode = this.screenMode.resolve(snapshot, this.selection?.mode ?? this.initialMode ?? null);
     if (snapshot?.mode === null) this.initialMode = undefined;
     this.selection = { model: config.model, thinkingLevel: config.thinkingLevel, mode };
     this.cache.observeRuntime(config.model, config.thinkingLevel);
@@ -540,7 +536,7 @@ export class ConfigController {
     } else if (this.session.state.outcome === "active") {
       // Read-only model/thinking/mode reporting from transcript for harnesses without `session.configure` (or backend-fallback panes).
       const snapshot = this.session.state.snapshot;
-      const resolvedMode = this.resolveSnapshotMode(snapshot, this.selection?.mode ?? this.initialMode ?? null);
+      const resolvedMode = this.screenMode.resolve(snapshot, this.selection?.mode ?? this.initialMode ?? null);
       if (snapshot?.mode === null) this.initialMode = undefined;
       if (snapshot && (snapshot.model !== undefined || snapshot.thinkingLevel !== undefined)) {
         this.resetSeed = null;
@@ -571,7 +567,7 @@ export class ConfigController {
       const normalized = this.normalizeSelection(seed);
       const rawLevel = normalized.thinkingOption === "off" ? null : (normalized.thinkingOption ?? null);
       const resolvedLevel = this.isNonReasoningCatalogModel(normalized.model) ? null : rawLevel;
-      const resolvedMode = this.resolveSnapshotMode(snapshot, seed.mode ?? this.initialMode ?? null);
+      const resolvedMode = this.screenMode.resolve(snapshot, seed.mode ?? this.initialMode ?? null);
       if (snapshot?.mode === null) this.initialMode = undefined;
       const selection: Selection = { model: normalized.model ?? null, thinkingLevel: resolvedLevel, mode: resolvedMode };
       const state = this.stateOf(selection, mergedPatch);
@@ -665,7 +661,7 @@ export class ConfigController {
       snapshot.thinkingLevel !== undefined &&
       snapNorm.thinkingOption === undefined &&
       level(snapshot.thinkingLevel) !== level(previous?.thinkingLevel);
-    const modeChanged = snapshot.mode !== undefined && snapshot.mode !== previous?.mode;
+    const modeChanged = this.screenMode.transcriptChanged(previous, snapshot);
     if (!modelChanged && !thinkingChanged && !rawThinkingCleared && !modeChanged) return;
     const current = this.selection ?? { model: null, thinkingLevel: null, mode: this.initialMode ?? null };
     const nextModel = modelChanged && snapNorm.model !== undefined ? snapNorm.model : current.model;
@@ -696,6 +692,14 @@ export class ConfigController {
     this.publish();
   }
 
+  /** Announce the mode the terminal shows now (`null` = unknown). */
+  private showScreenMode(mode: string | null): void {
+    this.screenMode.record(mode, this.session.state.snapshot);
+    if (mode === null) this.initialMode = undefined;
+    this.selection = { ...(this.selection ?? { model: null, thinkingLevel: null }), mode };
+    this.publish(true);
+  }
+
   /** `session.configure`: answers the request exactly once, success only after the fresh config was announced. */
   async configure(requestId: string, changes: ProviderConfigChanges): Promise<void> {
     const session = this.session;
@@ -717,32 +721,35 @@ export class ConfigController {
     try {
       if (session.isAborted) return fail("The conversation was closed", "closed");
       const caps = configureCapabilitiesOf(this.adapter);
-      const preCheck = validateConfigureChanges(changes, caps);
+      const preCheck = validateConfigureChanges(changes, caps, switchableModes(this.adapter));
       if (preCheck) return fail(preCheck.message, preCheck.code);
-      if (state.outcome !== "active") return fail("This conversation is read-only; model and thinking level cannot be changed", "read_only");
+      const mode = changes.mode ?? undefined;
+      const text = mode === undefined ? MODEL_CHANGE_TEXT : MODE_CHANGE_TEXT;
+      const throughTui = caps.transport === "tui-slash" || mode !== undefined;
+      if (state.outcome !== "active") return fail(text.readOnly, "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
-      if (caps.transport === "tui-slash") {
+      if (throughTui) {
         if (
           remoteHostOf(state.binding.terminalId) !== null ||
           (state.paneId !== null && remoteHostOf(state.paneId) !== null)
         ) {
-          return fail("Runtime model switching is only supported for local terminal panes", "unsupported");
+          return fail(text.remote, "unsupported");
         }
         const paneCaps = session.deps.capabilities?.(state.paneId ?? undefined);
         if (!paneCaps || paneCaps.guardedWrite === "none") {
-          return fail("This terminal backend does not support guarded runtime model switching", "unsupported");
+          return fail(text.unguarded, "unsupported");
         }
       }
       const overlayMessage = terminalOverlayBlockMessage(state.terminalOverlay);
       if (overlayMessage) return fail(overlayMessage, "not_written");
-      if (state.admitting || state.tracker.activeTurn || state.pending) return fail("The agent is working; change the model between turns", "busy");
+      if (state.admitting || state.tracker.activeTurn || state.pending) return fail(text.busy, "busy");
       const model = changes.model ?? undefined;
       const thinkingLevel = changes.thinkingOption ?? undefined;
       // Same reservation as a prompt: nothing else may start while the change is applied.
       state.admitting = true;
       reserved = true;
       const generation = state.generation;
-      if (caps.transport === "tui-slash") {
+      if (throughTui) {
         state.configuring = true;
         configuring = true;
         await session.live.drain();
@@ -753,7 +760,7 @@ export class ConfigController {
         const postDrainOverlay = terminalOverlayBlockMessage(state.terminalOverlay);
         if (postDrainOverlay) return fail(postDrainOverlay, "not_written");
         if (state.tracker.activeTurn || state.pending) {
-          return fail("The agent is working; change the model between turns", "busy");
+          return fail(text.busy, "busy");
         }
       }
       const agent = await session.validateAgent();
@@ -776,16 +783,11 @@ export class ConfigController {
         transcriptReadFailed: session.live.transcriptReadFailed,
       });
       if (verdict.kind !== "idle") {
-        return fail(
-          verdict.reason === "status_blocked"
-            ? "The agent is waiting for approval in the terminal; change the model between turns"
-            : "The agent is working or its turn state is unknown; change the model between turns",
-          "busy",
-        );
+        return fail(verdict.reason === "status_blocked" ? text.blocked : text.notIdle, "busy");
       }
       let target: ConfigureTarget | null;
       let ctx: ConfigureContext | undefined;
-      if (caps.transport === "tui-slash") {
+      if (throughTui) {
         const occupant = state.binding.occupant;
         const paneId = state.paneId;
         if (!occupant || !paneId || remoteHostOf(state.binding.terminalId) !== null || remoteHostOf(paneId) !== null) {
@@ -793,10 +795,10 @@ export class ConfigController {
         }
         const postPaneCaps = session.deps.capabilities?.(paneId);
         if (!postPaneCaps || postPaneCaps.guardedWrite === "none") {
-          return fail("This terminal backend does not support guarded runtime model switching", "unsupported");
+          return fail(text.unguarded, "unsupported");
         }
         target = { pid: occupant.pid, ref: state.binding.sessionRef, instanceId: occupant.instanceId };
-        await this.ensureCatalogLoaded();
+        if (mode === undefined) await this.ensureCatalogLoaded();
         if (session.isAborted) return fail("The conversation was closed", "closed");
         const catalogModelIds = this.cache.catalog().models.map((entry) => entry.id).filter((id) => id !== NATIVE_DEFAULT_MODEL);
         ctx = {
@@ -824,6 +826,12 @@ export class ConfigController {
       } else {
         target = this.target();
         if (!target) return fail("The native process identity could not be validated", "disconnected");
+      }
+      if (mode !== undefined && ctx && this.adapter.switchMode) {
+        const switched = await this.adapter.switchMode(target, mode, session.signal, ctx);
+        if (session.isAborted) return fail("The conversation was closed", "closed");
+        if ("overlayReason" in switched) applyTerminalOverlayFromRejection(session, { reason: switched.overlayReason });
+        return settleModeSwitch(switched, { show: (shown) => this.showScreenMode(shown), complete, fail });
       }
       if (model === undefined && thinkingLevel === undefined) { complete(); return; }
       const preConfigureEmittedKey = this.emittedKey;
