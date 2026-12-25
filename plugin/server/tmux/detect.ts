@@ -15,7 +15,7 @@ import { createLogger } from "../log.js";
 import { isShellProcess } from "../shell.js";
 import { isLaunchSettled, nextLaunchSettle, type LaunchObservation, type LaunchSettle } from "./launch-settle.js";
 import type { PanelChange } from "./panel-change.js";
-import { hasOpenCompletionPopup, locateTmuxPanelChange } from "./panel-popup.js";
+import { hasOpenCompletionPopup, locateTmuxPanelChange, screenBehindCodexPopup } from "./panel-popup.js";
 
 const statusLog = createLogger("status");
 
@@ -326,6 +326,8 @@ export interface TrackedPaneState {
   screenHash: string | null;
   /** The last readable screen, kept to locate the next change; never logged or returned. */
   screen: string | null;
+  /** The last idle screen before a still-open Codex completion popup covered its bottom rows; never logged or returned. */
+  screenBehindPopup: string | null;
   /** A live `pane.read` toggled `panelOpen`, so the next sample re-evaluates it even on an unchanged screen. */
   panelRecheck: boolean;
   stateChangeSeq: number;
@@ -367,6 +369,7 @@ export class TmuxStateTracker {
       panelChangeSeq: 0,
       screenHash: null,
       screen: null,
+      screenBehindPopup: null,
       panelRecheck: false,
       stateChangeSeq: 0,
       completionSeq: null,
@@ -389,6 +392,7 @@ export class TmuxStateTracker {
       panelChangeSeq: existing?.panelChangeSeq ?? 0,
       screenHash: existing?.screenHash ?? null,
       screen: existing?.screen ?? null,
+      screenBehindPopup: null,
       panelRecheck: false,
       stateChangeSeq: (existing?.stateChangeSeq ?? 0) + 1,
       completionSeq: existing?.completionSeq ?? null,
@@ -473,7 +477,9 @@ export class TmuxStateTracker {
     let screenStatus: AgentStatus;
     let screenRule: string;
     let panelOpen: boolean;
+    let screenBehindPopup: string | null = null;
     const probes = options?.probes ?? getDefaultAgentProbes();
+    const prevIdle = prev?.agent === agent && prev.screenStatus === "idle" ? prev : null;
     if (agent === null) {
       screenStatus = "unknown";
       screenRule = "no_agent";
@@ -482,8 +488,8 @@ export class TmuxStateTracker {
       // Only a pane that was idle can change inside its panel without that being a turn.
       const panelChange = !changedSinceLastSample
         ? undefined
-        : prev?.agent === agent && prev.screenStatus === "idle" && prev.screen !== null
-          ? locateTmuxPanelChange(agent, prev.screen, screenText)
+        : prevIdle !== null && prevIdle.screen !== null
+          ? locateTmuxPanelChange(agent, prevIdle.screen, screenText, prevIdle.screenBehindPopup)
           : "outside";
       const classified = classifyTmuxScreenStatus(agent, screenText, {
         changedSinceLastSample,
@@ -492,6 +498,7 @@ export class TmuxStateTracker {
       });
       screenStatus = classified.status;
       screenRule = classified.rule;
+      if (screenStatus === "idle") screenBehindPopup = screenBehindCodexPopup(agent, prevIdle, screenText);
       if (screenStatus !== "idle") {
         panelOpen = false;
       } else if (prev?.agent === agent && prev.screenHash !== null && !changedSinceLastSample && !prev.panelRecheck) {
@@ -503,6 +510,7 @@ export class TmuxStateTracker {
       screenStatus = prev.screenStatus;
       screenRule = "screen_unreadable_preserved";
       panelOpen = prev.panelOpen;
+      screenBehindPopup = prev.screenBehindPopup;
     } else {
       screenStatus = "unknown";
       screenRule = "screen_unreadable_unknown";
@@ -604,6 +612,7 @@ export class TmuxStateTracker {
       panelChangeSeq,
       screenHash: screenHash ?? prev?.screenHash ?? null,
       screen: screenText ?? prev?.screen ?? null,
+      screenBehindPopup,
       panelRecheck: screenText === null && prev?.panelRecheck === true,
       stateChangeSeq,
       completionSeq,

@@ -1721,6 +1721,13 @@
       "metaFile": "claude/question-multi-question-flow.meta.json",
       "stepCount": 4,
       "cliVersion": "2.1.345 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-status-full-viewport-80x24",
+      "metaFile": "codex/slash-status-full-viewport-80x24.meta.json",
+      "stepCount": 7,
+      "cliVersion": "codex-cli 0.180.0"
     }
   ],
   "cliVersions": {

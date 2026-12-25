@@ -257,3 +257,94 @@ describe("tmux mid-turn slash popups and Codex /status tab switches (#565)", () 
     expect(noContextTracker.observe("tmux:%1", "codex", stripAbove(config)).state.status).toBe("working");
   });
 });
+
+describe("Codex /status over a full viewport (#603)", () => {
+  const SEQ = "codex/slash-status-full-viewport-80x24";
+  const COMPOSER = `${SEQ}.00-initial`;
+  const SLASH_POPUP = `${SEQ}.01-after-type-slash`;
+  const STATUS_POPUP = `${SEQ}.02-after-type-status`;
+  const TABS = [`${SEQ}.03-after-enter`, `${SEQ}.04-after-right`, `${SEQ}.05-after-right-2`, `${SEQ}.06-after-left`];
+
+  const RULE = "─".repeat(80);
+  const composer = (...history: string[]) =>
+    [...history, "", RULE, "› Ask Codex to do anything", RULE, "  gpt-fixture default · /tmp/x", "  ← for agents · ? for shortcuts"].join("\n");
+  const popup = (...history: string[]) =>
+    [...history, "› /status      show current session configuration and token usage", RULE, "› /status", RULE, "  gpt-fixture default"].join("\n");
+  const status = (...history: string[]) =>
+    [
+      ...history,
+      "",
+      "",
+      "  >_ Session status                                                   v0.180.0",
+      "",
+      "   Overview   Configuration   Session",
+      "",
+      "  Model:               gpt-fixture",
+      "",
+      "  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close",
+    ].join("\n");
+  const observeAll = (screens: readonly string[]) => {
+    const tracker = new TmuxStateTracker();
+    const states = screens.map((screen) => tracker.observe("tmux:%1", "codex", screen).state);
+    return { statuses: states.map((state) => state.status), completion: states.at(-1)!.completionSeq };
+  };
+
+  it("stays idle whichever steps of opening /status and switching its tabs a poll samples", async () => {
+    for (const opening of [[], [SLASH_POPUP], [STATUS_POPUP], [SLASH_POPUP, STATUS_POPUP], [SLASH_POPUP, SLASH_POPUP, STATUS_POPUP]]) {
+      const names = [COMPOSER, ...opening, ...TABS];
+      const { statuses, completions } = await replay("codex", names);
+      expect(statuses, names.join(" ")).toEqual(names.map(() => "idle"));
+      expect(completions, names.join(" ")).toEqual(names.map(() => null));
+    }
+  });
+
+  it("accepts a prompt that gets pinned as it scrolls off, also when the pin cuts a wrapped prompt", () => {
+    const reply = ["", "• reply 1", "  reply 2", "  reply 3"];
+    const before = composer("› first", "• old reply", "", "› second question", ...reply);
+    expect(observeAll([before, status("› second question", ...reply.slice(2))])).toEqual({ statuses: ["idle", "idle"], completion: null });
+
+    const wrapped = composer("› please word word", "  word end", ...reply);
+    expect(observeAll([wrapped, status("› please word word wo…", ...reply.slice(2))]).statuses).toEqual(["idle", "idle"]);
+    expect(observeAll([wrapped, status("› please word word xx…", ...reply.slice(2))]).statuses).toEqual(["idle", "working"]);
+  });
+
+  it("still reports working when a row above the panel is new or the pinned row is not the prompt of those rows", () => {
+    const before = composer("› first", "• old reply", "", "› second", "", "• reply 1", "  reply 2", "  reply 3");
+    for (const above of [
+      ["› second", "  reply 2", "  reply 3", "  reply 4"],
+      ["› second", "  reply 3", "  reply 2"],
+      ["› first", "  reply 2", "  reply 3"],
+      ["› third", "  reply 2", "  reply 3"],
+      ["• reply 1", "  reply 3"],
+      ["› second", "", "• Working (1s • esc to interrupt)"],
+      // Only the pin is left, so nothing shows whether the reply below it moved.
+      ["› secon…"],
+    ]) {
+      expect(observeAll([before, status(...above)]).statuses, above.join("|")).toEqual(["idle", "working"]);
+    }
+  });
+
+  it("still reports working when a reply streams on under the pinned prompt", async () => {
+    const { statuses } = await replay("codex", [TABS[0]!, "codex/slash-status-midturn-a-80x24", "codex/slash-status-midturn-b-80x24"]);
+    expect(statuses).toEqual(["idle", "working", "working"]);
+
+    // The prompt was sent from the composer: the panel over its first rows is a running turn.
+    const tracker = new TmuxStateTracker();
+    tracker.observe("tmux:%1", "codex", await read(COMPOSER));
+    tracker.markPromptSubmitted("tmux:%1");
+    const { state } = tracker.observe("tmux:%1", "codex", await read(TABS[0]!));
+    expect(state).toMatchObject({ status: "working", completionSeq: null });
+  });
+
+  it("uses the screen behind a popup only for rows it really showed, and only while that popup stays open", () => {
+    const shown = ["› ask", "  line 1", "  line 2", "  line 3"];
+    const covered = popup(...shown.slice(0, 2));
+    expect(observeAll([composer(...shown), covered, popup(...shown)]).statuses).toEqual(["idle", "idle", "idle"]);
+    expect(observeAll([composer(...shown), covered, popup(...shown, "  line 4")]).statuses).toEqual(["idle", "idle", "working"]);
+    expect(observeAll([composer(...shown), covered, status(...shown, "  line 4")]).statuses).toEqual(["idle", "idle", "working"]);
+    // No sample before the popup: the uncovered rows may be new.
+    expect(observeAll([covered, popup(...shown)]).statuses).toEqual(["idle", "working"]);
+    // The popup closed in between, so the older screen says nothing about this one.
+    expect(observeAll([composer(...shown), covered, composer("› ask", "  line 1"), status(...shown)]).statuses.at(-1)).toBe("working");
+  });
+});

@@ -1,0 +1,23 @@
+› stream-now
+  streamed line 9 of the answer
+
+  streamed line 10 of the answer
+
+  streamed line 11 of the answer
+
+  streamed line 12 of the answer
+
+  Worked for 6s • 11:38
+
+
+  >_ Session status                                                   v0.180.0
+
+   Overview   Configuration   Session
+
+  Model:               gpt-fixture (reasoning none, summaries auto)
+  Model provider:      fixture
+  Directory:           /tmp/pmx-workspace
+  Permissions:         Workspace (Ask for approval)
+  Agents.md:           <none>
+
+  ←/→ tabs · ↑/↓/j/k select · c copy all · esc close
