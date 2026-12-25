@@ -17,7 +17,6 @@ import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { claudeCatalogCacheKey } from "../server/harness/claude/models.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { codexCatalogCacheKey } from "../server/harness/codex/models.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter, HarnessConfig, TranscriptReader } from "../server/harness/types.js";
 import type { LaunchResult } from "../server/launch.js";
@@ -45,7 +44,6 @@ const ALL_PRODUCTION_ADAPTERS: readonly HarnessAdapter[] = [
   codexAdapter,
   agyAdapter,
   piAdapter,
-  genericAdapter,
 ];
 
 const tempDirs: string[] = [];
@@ -117,13 +115,12 @@ afterEach(async () => {
 });
 
 describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => {
-  it("exposes expected docsUrl, installation.installUrl, and zero checkForUpdates/update on all 5 providers", () => {
-    const expectedInstallUrls: Record<string, string | undefined> = {
+  it("exposes expected docsUrl, installation.installUrl, and zero checkForUpdates/update on every provider", () => {
+    const expectedInstallUrls: Record<string, string> = {
       "mux-claude": "https://docs.anthropic.com/en/docs/claude-code/setup",
       "mux-codex": "https://github.com/openai/codex#installing-and-running-codex-cli",
       "mux-agy": "https://antigravity.google/docs",
       "mux-pi": "https://github.com/earendil-works/pi",
-      "mux-generic": undefined,
     };
 
     for (const adapter of ALL_PRODUCTION_ADAPTERS) {
@@ -131,15 +128,11 @@ describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => 
       expect(provider.docsUrl, provider.id).toBe(DOCS_URL);
 
       const expectedUrl = expectedInstallUrls[provider.id];
-      if (expectedUrl === undefined) {
-        expect(provider.installation, provider.id).toBeUndefined();
-      } else {
-        expect(provider.installation, provider.id).toBeDefined();
-        expect(provider.installation?.installUrl, provider.id).toBe(expectedUrl);
-        expect(typeof provider.installation?.inspect, provider.id).toBe("function");
-        expect(provider.installation?.checkForUpdates, provider.id).toBeUndefined();
-        expect(provider.installation?.update, provider.id).toBeUndefined();
-      }
+      expect(expectedUrl, provider.id).toBeDefined();
+      expect(provider.installation?.installUrl, provider.id).toBe(expectedUrl);
+      expect(typeof provider.installation?.inspect, provider.id).toBe("function");
+      expect(provider.installation?.checkForUpdates, provider.id).toBeUndefined();
+      expect(provider.installation?.update, provider.id).toBeUndefined();
     }
   });
 
@@ -372,19 +365,11 @@ describe("provider metadata (docsUrl, installation, getCatalogCacheKey)", () => 
     expect(piKey1).toMatch(SHA256_HEX_RE);
     expect(piKey2).toMatch(SHA256_HEX_RE);
     expect(piKey1).not.toBe(piKey2);
-
-    const genericProvider = createMuxProvider(genericAdapter, async () => "/tmp/unused.sock");
-    const g1 = await genericProvider.getCatalogCacheKey!({ scope: "global" });
-    const g2 = await genericProvider.getCatalogCacheKey!({ scope: "workspace", cwd: "/work" });
-    const g3 = await genericProvider.getCatalogCacheKey!({ scope: "workspace", cwd: "/other" });
-    expect(g1).toMatch(SHA256_HEX_RE);
-    expect(g1).toBe(g2);
-    expect(g2).toBe(g3);
   });
 });
 
 describe("request.cancel capability and propagation", () => {
-  it("advertises and negotiates request.cancel on all 5 production providers", async () => {
+  it("advertises and negotiates request.cancel on every production providers", async () => {
     for (const adapter of ALL_PRODUCTION_ADAPTERS) {
       expect(capabilitiesFor(adapter), adapter.id).toContain("request.cancel");
       const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
@@ -537,22 +522,17 @@ describe("request.cancel capability and propagation", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(eventsA).toEqual([]);
 
-    // Part B: cancel while discoverSessions is reading reader.snapshot(signal) (and verify paneScope abort for pane-mode).
+    // Part B: cancel while discoverSessions is reading reader.snapshot(signal).
     let snapshotSignal: AbortSignal | undefined;
     let readerClosed = false;
-    let paneSignal: AbortSignal | undefined;
     const snapGate = makeDeferred<never>();
     const backendB = makeBackend(async (method) => {
       if (method === "agent.list") return { type: "agent_list", agents: [makeAgent()] };
       return { type: "unknown" };
     });
-    const paneAdapter: HarnessAdapter = {
+    const slowAdapter: HarnessAdapter = {
       ...makeFakeAdapter(),
-      binding: "pane",
-      resolveTranscript: async (_ref, ctx) => {
-        paneSignal = ctx.pane?.signal;
-        return { path: "mux-pane:term-1", nativeSessionKey: "term-1", pane: ctx.pane };
-      },
+      resolveTranscript: async () => ({ path: "memory://slow", nativeSessionKey: "slow" }),
       openTranscript: (): TranscriptReader => ({
         snapshot: (signal) => {
           snapshotSignal = signal;
@@ -564,7 +544,7 @@ describe("request.cancel capability and propagation", () => {
         },
       }),
     };
-    const providerB = createMuxProvider(paneAdapter, async () => "/tmp/unused.sock", {
+    const providerB = createMuxProvider(slowAdapter, async () => "/tmp/unused.sock", {
       createClient: async () => backendB,
     });
     const connB = await providerB.connect({
@@ -578,11 +558,9 @@ describe("request.cancel capability and propagation", () => {
     await connB.send({ type: "sessions", requestId: "sess-snap" });
     await vi.waitFor(() => expect(snapshotSignal).toBeDefined());
     expect(snapshotSignal!.aborted).toBe(false);
-    expect(paneSignal?.aborted).toBe(false);
 
     await connB.send({ type: "request.cancel", requestId: "sess-snap" });
     expect(snapshotSignal!.aborted).toBe(true);
-    expect(paneSignal?.aborted).toBe(true);
     snapGate.reject(new DOMException("Aborted", "AbortError"));
     await vi.waitFor(() => expect(readerClosed).toBe(true));
     await new Promise((resolve) => setTimeout(resolve, 30));

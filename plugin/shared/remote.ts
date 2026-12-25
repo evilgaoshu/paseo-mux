@@ -1,4 +1,5 @@
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "./contracts.js";
+import { RETIRED_PROVIDER_ID } from "./persisted-names.js";
 
 const SAFE_HC_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_REX_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
@@ -286,7 +287,7 @@ export interface RemoteBoundChat {
   readonly agentId: string;
   /** Harness adapter id (`claude`, `pi`, ...); the pane's provider must be `mux-<harness>`. */
   readonly harness: string;
-  /** The native session the chat was bound to; null for pane-mode bindings or a lazy ref not yet adopted. */
+  /** The native session the chat was bound to; null for a lazy ref not yet adopted. */
   readonly sessionRef: RemoteSessionRef | null;
   /** From `metadata.mux.outcome`; null when the remote host never mirrored metadata (binding read from persistence). */
   readonly outcome: "active" | "readonly" | null;
@@ -485,6 +486,8 @@ export function summarizeRemoteMuxProviders(entries: readonly RemoteProviderEntr
   for (const entry of entries) {
     if (typeof entry?.provider !== "string" || !entry.provider.startsWith("mux-")) continue;
     listed = true;
+    // Always available on its own host, so it says nothing about the terminal backends there and nothing can attach to it.
+    if (entry.provider === RETIRED_PROVIDER_ID) continue;
     if (entry.available !== false) {
       available.add(entry.provider);
     } else if (unavailableReason === null && typeof entry.error === "string" && entry.error.trim()) {

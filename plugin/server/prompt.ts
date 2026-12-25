@@ -81,7 +81,7 @@ function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean 
 
 export interface PromptExpectation {
   terminalId: string;
-  /** The bound native session the reply must name; null (pane-bound sessions) accepts whatever ref the agent reports. */
+  /** The bound native session the reply must name; null (a lazy ref not reported yet) accepts whatever ref the agent reports. */
   sessionRef: AgentSessionRef | null;
   /** Whether the backend's `agent` kind in the reply belongs to the bound adapter. */
   accepts(kind: string | null | undefined): boolean;
@@ -374,11 +374,9 @@ export class PromptController {
         },
       );
     if (state.outcome !== "active") {
-      return fail(session.adapter.binding === "pane"
-          ? "This pane conversation is read-only. Open the current agent from the Mux screen to continue in a new chat."
-          : state.binding.sessionRef === null
-            ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
-            : "This conversation is read-only; import the current native session separately to continue",
+      return fail(state.binding.sessionRef === null
+          ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
+          : "This conversation is read-only; import the current native session separately to continue",
         "not_written", "session_readonly");
     }
     if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");
@@ -591,7 +589,7 @@ export class PromptController {
       const ref = state.binding.sessionRef;
       let activeAgent = agent;
       let processInfo = state.process;
-      if (!occupant || !processInfo || (session.adapter.binding === "native-ref" && !session.lazySessionRef && !ref)) {
+      if (!occupant || !processInfo || (!session.lazySessionRef && !ref)) {
         return fail("The native process identity could not be validated", "not_written", "identity_unvalidated");
       }
       let savedImagePaths: string[] = [];

@@ -286,7 +286,6 @@ describe("fixture gate (Issue #151 Phase 5)", () => {
 
   it("enforces the minimum required TUI scenario matrix for every dedicated harness in registry.ts", () => {
     const dedicatedHarnessIds = harnesses
-      .filter((adapter) => adapter.nativeKinds !== "any")
       .map((adapter) => adapter.id)
       .sort();
 

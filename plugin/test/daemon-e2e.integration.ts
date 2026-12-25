@@ -10,7 +10,7 @@
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { z, ZodType } from "zod";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DECISION_ROW_KIND } from "../shared/decision.js";
+import { RETIRED_PROVIDER_ID } from "../shared/persisted-names.js";
 import {
   muxOverviewRpc,
   muxOverviewSub,
@@ -50,6 +51,11 @@ const DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
       id: "intentional_broken_plugin_fixture",
       pattern: /Plugin server bundle must default export a function/,
       reason: "Test intentionally installs e2e-broken-plugin fixture and asserts rejection.",
+    },
+    {
+      id: "intentional_retired_chat_prompt",
+      pattern: /This chat is read-only\. Mux no longer chats with this kind of agent/,
+      reason: "Test intentionally prompts a chat of the retired provider and asserts refusal; Paseo logs the refused send.",
     },
   ],
 };
@@ -321,8 +327,8 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     expect(withComponent.filter((c) => c.componentType !== "function")).toEqual([]);
   }, 60_000);
 
-  it("registers one mux-* provider per harness adapter", async () => {
-    const expected = harnesses.map((adapter) => `mux-${adapter.id}`).sort();
+  it("registers one mux-* provider per harness adapter, plus the retired one", async () => {
+    const expected = [...harnesses.map((adapter) => `mux-${adapter.id}`), RETIRED_PROVIDER_ID].sort();
     expect(expected).toEqual(expect.arrayContaining(["mux-agy", "mux-claude", "mux-codex", "mux-generic", "mux-pi"]));
     const providers = await waitFor("mux providers", async () => {
       const snapshot = await client.getProvidersSnapshot();
@@ -618,6 +624,48 @@ describe.skipIf(!runnable)("paseo daemon + real tmux end-to-end (test:e2e:daemon
     } finally {
       await tmux(["kill-pane", "-t", rawA]).catch(() => {});
       await tmux(["kill-pane", "-t", rawB]).catch(() => {});
+    }
+  }, 60_000);
+
+  it("lists a CLI without an adapter as a terminal, and opens its old chat read-only without typing into the pane", async () => {
+    const workspaceId = (await call(muxOverviewRpc, {})).workspaces.find((w) => w.label === "e2e")!.workspaceId;
+    const pane = await call(muxPaneCreateRpc, { workspaceId });
+    const raw = pane.paneId.slice("tmux:".length);
+    // Echoes whatever reaches its terminal, so a stray write would change the screen.
+    const stub = join(root, "opencode");
+    await writeFile(stub, 'console.log("stub-ready"); process.stdin.pipe(process.stdout);\n');
+    const screen = async () => (await tmux(["capture-pane", "-p", "-t", raw])).stdout;
+    try {
+      await tmux(["respawn-pane", "-k", "-t", raw, process.execPath, stub]);
+      await waitFor("stub program", async () => ((await screen()).split("\n").some((line) => line.trim() === "stub-ready") ? true : undefined), 15_000);
+      const row = await waitFor("terminal row", async () => {
+        const rows = (await call(muxOverviewRpc, {})).workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents));
+        return rows.find((r) => r.terminalId === pane.terminalId && r.program === "opencode");
+      }, 15_000);
+      expect(row).toMatchObject({ plain: true, isShell: false, kind: null, provider: null, paseoAgentId: null, canRestart: false, finishedUnseen: false });
+      expect(row.attach).not.toBeNull();
+
+      const before = await screen();
+      const chat = await client.resumeAgent({
+        provider: RETIRED_PROVIDER_ID,
+        sessionId: "retired-1",
+        metadata: {
+          provider: RETIRED_PROVIDER_ID,
+          cwd: workDir,
+          pluginProviderPersistence: {
+            version: 1,
+            data: { harness: "generic", terminalId: pane.terminalId, agentName: null, sessionRef: null, cwd: workDir, submittedMessages: {} },
+          },
+        },
+      });
+      expect(chat.provider).toBe(RETIRED_PROVIDER_ID);
+      await waitFor("read-only notice", async () =>
+        JSON.stringify(await client.fetchAgentTimeline(chat.id)).includes("This chat is read-only") ? true : undefined, 15_000);
+      await expect(client.sendMessage(chat.id, "must-not-reach-the-pane", { messageId: "retired-m1" })).rejects.toThrow(/This chat is read-only/);
+      await new Promise((r) => setTimeout(r, 1_000));
+      expect(await screen()).toBe(before);
+    } finally {
+      await tmux(["kill-pane", "-t", raw]).catch(() => {});
     }
   }, 60_000);
 

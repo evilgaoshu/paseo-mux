@@ -440,7 +440,7 @@ export async function buildOverviewSnapshot(
                     plain,
                     agentKind: plain ? null : (agent.agent ?? null),
                     sessionRef: plain ? null : sessionRefOf(agent),
-                    ...(plain ? { isShell: program?.isShell ?? false, program: program?.name ?? null } : {}),
+                    ...(plain ? { isShell: program?.isShell ?? false, program: program?.processName ?? null } : {}),
                     pid: fgPid,
                     processInstanceId: isLocal && fgPid !== null ? (localInstanceIds.get(fgPid) ?? null) : null,
                     shellPid,

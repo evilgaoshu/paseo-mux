@@ -134,7 +134,7 @@ export function main(argv, env, home) {
     agentDir = resolvePiAgentDir(env, home);
   } catch (error) {
     if (optional && !printPath && !uninstall) {
-      console.error(`Skipped the Pi input companion: invalid PI_CODING_AGENT_DIR (${errorDetail(error)}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: invalid PI_CODING_AGENT_DIR (${errorDetail(error)}). Other agents work without it.`);
       return 0;
     }
     throw error;
@@ -145,7 +145,7 @@ export function main(argv, env, home) {
     console.log(target);
     return 0;
   }
-  // A skip, not a failure: the plugin installs without Pi, and Generic agents keep working.
+  // A skip, not a failure: the plugin installs without Pi, and other agents keep working.
   if (insideOmpProfile(extensionDir, home)) {
     console.log(`Skipped the Pi input companion: ${agentDir} is inside ~/.omp. Point PI_CODING_AGENT_DIR at a separate Pi profile, then run this again.`);
     return 0;
@@ -155,7 +155,7 @@ export function main(argv, env, home) {
     current = inspectTarget(target);
   } catch (error) {
     if (optional) {
-      console.error(`Skipped the Pi input companion: could not inspect ${target} (${errorDetail(error)}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: could not inspect ${target} (${errorDetail(error)}). Other agents work without it.`);
       return 0;
     }
     throw error;
@@ -175,7 +175,7 @@ export function main(argv, env, home) {
     return 0;
   }
   if (!fs.existsSync(agentDir)) {
-    console.log(`Skipped the Pi input companion: no Pi profile at ${agentDir}. Generic agents work without it. After setting up Pi, run \`node scripts/install-pi-companion.mjs\` from the plugin directory.`);
+    console.log(`Skipped the Pi input companion: no Pi profile at ${agentDir}. Other agents work without it. After setting up Pi, run \`node scripts/install-pi-companion.mjs\` from the plugin directory.`);
     return 0;
   }
   const source = fs.readFileSync(SOURCE, "utf8");
@@ -190,7 +190,7 @@ export function main(argv, env, home) {
     else {
       console.error(`Refusing to overwrite ${target}: it is not a paseo-mux Pi companion.${current.directory ? "" : " Rerun with --force to replace it."}`);
       if (optional) {
-        console.error("Continuing without the Pi input companion; Generic agents work without it.");
+        console.error("Continuing without the Pi input companion; Other agents work without it.");
         return 0;
       }
       return 1;
@@ -202,7 +202,7 @@ export function main(argv, env, home) {
     writeAtomic(target, source);
   } catch (error) {
     if (optional) {
-      console.error(`Skipped the Pi input companion: could not write ${target} (${errorDetail(error)}). Generic agents work without it.`);
+      console.error(`Skipped the Pi input companion: could not write ${target} (${errorDetail(error)}). Other agents work without it.`);
       return 0;
     }
     throw error;

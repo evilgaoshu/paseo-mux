@@ -5,6 +5,7 @@ import { isShellsOnlyWorkingMsg, titleMsgOfReport } from "../backend/osc-status.
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
 import { isPlainShellForeground } from "../shell.js";
+import { isTerminalProgramForeground } from "../terminal-programs.js";
 import { toHcPaneId } from "./ids.js";
 
 export const DEFAULT_SPACE_ID = "default";
@@ -178,7 +179,7 @@ export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProc
 
 export function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
   if (isPlainShellForeground(proc)) return null;
-  return probes.detectFromProcess(proc) ?? probes.mapAppHint(term.status?.app);
+  return probes.detectFromProcess(proc) ?? (isTerminalProgramForeground(proc) ? null : probes.mapAppHint(term.status?.app));
 }
 
 export function mapKeyNameForHc(key: string): string {

@@ -919,7 +919,6 @@ describe("resetAgentInPane with freshSessionRef", () => {
     const transcript = new FakeTranscript();
     const adapter = {
       ...makeFakeAdapter(transcript, { launch: { kind: "agy", args: () => [] } }),
-      binding: "native-ref" as const,
       sessionRefTiming: "lazy" as const,
     };
     let phase: "old" | "fresh" = "old";

@@ -8,13 +8,12 @@ import type {
   ProviderInstallationContext,
   ProviderStatus,
 } from "@getpaseo/plugin/server/provider";
-import type { HarnessAdapter, HarnessConfig, PaneObservation } from "./harness/types.js";
+import type { HarnessAdapter, HarnessConfig } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
 import { probeCliVersions } from "./cli-versions.js";
 import { checkBackendStatus } from "./backend/status.js";
 import type { PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
-import type { AgentInfo } from "./backend/protocol.js";
 import { discoverSessions } from "./discovery.js";
 import type { MuxHarnessSession } from "./session.js";
 import type { ModelCache } from "./config.js";
@@ -243,22 +242,6 @@ export async function handleSessionsDiscovery(
   const summaries = await discoverSessions(ctx.adapter, agents, input, {
     resolver: ctx.resolver,
     signal: reqSignal,
-    // A pane-mode adapter reads panes through a discovery-scoped observation on this connection.
-    ...(ctx.adapter.binding === "pane"
-      ? {
-          observe: (agent: AgentInfo, signal: AbortSignal): PaneObservation => ({
-            terminalId: agent.terminal_id,
-            paneId: () => agent.pane_id,
-            // The discovery scope must still abort a read whose adapter passed its own, longer-lived signal.
-            request: (method, params, options) =>
-              backend.request(method, params, {
-                ...options,
-                signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal,
-              }),
-            signal,
-          }),
-        }
-      : {}),
   });
   if (ctx.isClosed() || reqSignal.aborted) return;
   ctx.emit({ type: "sessions", requestId: input.requestId, sessions: summaries });

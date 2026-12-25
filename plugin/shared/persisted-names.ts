@@ -70,3 +70,5 @@ export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 export const MUX_SETTINGS_ID = "mux-connection";
 /** Experimental setting key controlling hook-first status detection (defaults to `false`). */
 export const PREFER_HOOK_STATUS_SETTING_KEY = "preferHookStatus";
+/** Provider id of the removed screen-sample chats. Kept registered (`server/retired-provider.ts`) so Paseo can still open them, read-only. */
+export const RETIRED_PROVIDER_ID = "mux-generic";

@@ -42,7 +42,7 @@ export interface ResetOrigin {
  * A missing ref alone proves nothing: some panes never report one.
  */
 export function matchesEagerFreshOrigin(params: {
-  adapter: Pick<HarnessAdapter, "binding" | "sessionRefTiming">;
+  adapter: Pick<HarnessAdapter, "sessionRefTiming">;
   origin: Pick<ResetOrigin, "freshSessionRef" | "freshProcess">;
   liveRef: AgentSessionRef | null;
   sessionUnreadable?: boolean;
@@ -59,7 +59,6 @@ export function matchesEagerFreshOrigin(params: {
     freshProc &&
       !(liveRef && sameRef(liveRef, freshProc.previousRef)) &&
       !sessionUnreadable &&
-      adapter.binding === "native-ref" &&
       adapter.sessionRefTiming === "lazy" &&
       pid === freshProc.pid &&
       liveInstanceId !== null &&

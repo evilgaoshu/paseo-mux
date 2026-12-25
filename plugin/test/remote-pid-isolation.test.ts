@@ -226,13 +226,12 @@ describe("Issue #16: remote pane PID isolation", () => {
   });
 
   describe("discovery & muxBind", () => {
-    it("filters remote hc and rex panes out of Import discovery without resolving transcripts or observing panes", async () => {
+    it("filters remote hc and rex panes out of Import discovery without resolving transcripts", async () => {
       const store = new FakeTranscript();
       store.set([{ id: "u1", kind: "user", text: "local prompt" }]);
       const baseAdapter = makeFakeAdapter(store);
       const resolveSpy = vi.fn(baseAdapter.resolveTranscript);
       const adapter = { ...baseAdapter, resolveTranscript: resolveSpy };
-      const observeSpy = vi.fn();
 
       const localHc = makeAgent({
         terminal_id: "hc:t1",
@@ -263,7 +262,7 @@ describe("Issue #16: remote pane PID isolation", () => {
         adapter,
         [localHc, remoteHc, localRex, remoteRex],
         { type: "sessions", requestId: "req-1", cwd: "/work", limit: 20 },
-        { resolver: createResolver([adapter]), observe: observeSpy },
+        { resolver: createResolver([adapter]) },
       );
 
       expect(summaries).toHaveLength(2);
@@ -273,7 +272,6 @@ describe("Issue #16: remote pane PID isolation", () => {
       ]);
       expect(resolveSpy).toHaveBeenCalledTimes(2);
       expect(resolveSpy.mock.calls.map((c) => c[0]?.value)).toEqual(["local-hc", "local-rex"]);
-      expect(observeSpy).not.toHaveBeenCalled();
     });
 
     it("muxBind rejects remote hc and rex panes before opening a session or calling inspectInput/pane.process_info", async () => {

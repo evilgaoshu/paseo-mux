@@ -141,7 +141,6 @@ export function HealthCheckResults({
                   <View style={[styles.wrap, { justifyContent: "space-between" }]}>
                     <View style={[styles.row, styles.grow, { flexWrap: "wrap" }]}>
                       <Text style={styles.strong}>{agent.label}</Text>
-                      {agent.experimental ? <Badge label={EXPERIMENTAL_TAG} size="xs" styles={styles} /> : null}
                     </View>
                     <Badge label={agent.statusLabel} tone={agent.tone} dot size="xs" styles={styles} />
                   </View>

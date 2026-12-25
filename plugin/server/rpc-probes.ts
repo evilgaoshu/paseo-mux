@@ -3,6 +3,7 @@ import type { BlockingSubprocess, CliVersions, CompanionStatus, InputMode, Paseo
 import { remoteHostOf } from "../shared/remote.js";
 import { probeCliVersions } from "./cli-versions.js";
 import { isShellProcess } from "./shell.js";
+import { terminalProgramOf } from "./terminal-programs.js";
 import {
   isDefaultBlockingSubprocessReaderDisabled,
   readLocalBlockingSubprocess,
@@ -27,6 +28,12 @@ export interface AgentFacts {
   lastActivity: ReturnType<typeof pickLastActivity>;
 }
 
+export interface PaneProgram {
+  name: string;
+  processName: string;
+  isShell: boolean;
+}
+
 /** Read-only probes of agents, panes, companions and CLIs that feed `mux.overview` and `mux.diagnostics`. */
 export interface StatusProbes {
   /** Session-file facts for one agent; a missing or unreadable file is just "no facts". */
@@ -41,14 +48,15 @@ export interface StatusProbes {
     capabilities?: (paneId?: string) => BackendCapabilities,
   ): Promise<Map<string, InputMode | null>>;
   /**
-   * The foreground program of each pane with no agent (one `pane.process_info` each, bounded). A pane the backend can't read, or one
+   * The foreground program of each pane with no agent (one `pane.process_info` each, bounded): `name` for display and
+   * `processName`, the kernel's name, which close verification compares with the live process. A pane the backend can't read, or one
    * that answers too slowly, has no entry: the row then says "Terminal" instead of a program name.
    */
   readPrograms(
     req: BackendRequestFn,
     plain: readonly AgentInfo[],
     processCache?: Map<string, Promise<PaneProcessInfo | null>>,
-  ): Promise<Map<string, { name: string; isShell: boolean }>>;
+  ): Promise<Map<string, PaneProgram>>;
   /**
    * Display-only longest-running descendant subprocess for each local agent in `candidates`.
    * Reuses any `PaneProcessInfo` already fetched in the same RPC call and skips remote panes.
@@ -183,14 +191,16 @@ export function createStatusProbes({
     req: BackendRequestFn,
     plain: readonly AgentInfo[],
     processCache?: Map<string, Promise<PaneProcessInfo | null>>,
-  ): Promise<Map<string, { name: string; isShell: boolean }>> => {
-    const entries = await Promise.all(plain.map(async (agent): Promise<[string, { name: string; isShell: boolean }] | null> => {
+  ): Promise<Map<string, PaneProgram>> => {
+    const entries = await Promise.all(plain.map(async (agent): Promise<[string, PaneProgram] | null> => {
       const info = await fetchCachedPaneProcess(req, agent.pane_id, processCache);
       if (!info) return null;
       const leader = info.foreground_processes.find((candidate) => candidate.pid === info.foreground_process_group_id) ?? info.foreground_processes[0];
       const rawName = leader?.name ?? (info.foreground_unknown ? info.foreground_command_hint ?? undefined : undefined);
-      const name = rawName?.replace(/^-/, "").trim();
-      return name ? [agent.terminal_id, { name: name.slice(0, 80), isShell: isShellProcess({ name: rawName! }) }] : null;
+      const processName = rawName?.replace(/^-/, "").trim().slice(0, 80);
+      if (!processName) return null;
+      const name = (leader && terminalProgramOf(leader)) ?? processName;
+      return [agent.terminal_id, { name, processName, isShell: isShellProcess({ name: rawName! }) }];
     }));
     return new Map(entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
   };

@@ -145,7 +145,6 @@ async function setupFakePiSession(opts: {
     settingKey: "enablePi",
     nativeKinds: ["pi"],
     muxIntegration: "pi",
-    binding: "native-ref",
     turnEvidence: "transcript",
     nativeSessionKey: (ref) => ref.value,
     resolveTranscript: async () => ({ path: file, nativeSessionKey: file }),

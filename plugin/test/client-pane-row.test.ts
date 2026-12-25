@@ -1193,40 +1193,13 @@ describe("PaneRow pendingDecision and lastReply summaries (#280)", () => {
     }
   });
 
-  it("renders a compact Experimental badge on Generic rows (desktop & mobile) and overflows to line 2 when compact line 1 is full", async () => {
-    const genericItem = makeItem({
-      kind: "opencode",
-      harness: "Generic",
-      provider: "mux-generic",
-      title: "Fix routing",
-      status: "idle",
-    });
-
-    // Desktop (wide): title + harness label + Experimental badge on line 1.
-    const wide = await renderPaneRow({ item: genericItem, compact: false });
-    const wideBadges = collectElements(wide.metaTree, (el) => el.type === Badge);
-    expect(wideBadges.map((b) => [b.props?.label, b.props?.size])).toEqual([["Experimental", "xs"]]);
-
-    // Compact mobile without competing line-1 badge: Experimental badge fits in the 1 line-1 slot.
-    const compactClean = await renderPaneRow({ item: genericItem, compact: true });
-    const compactCleanBadges = collectElements(compactClean.metaTree, (el) => el.type === Badge);
-    expect(compactCleanBadges.map((b) => [b.props?.label, b.props?.size])).toEqual([["Experimental", "xs"]]);
-
-    // Compact mobile with project badge taking line 1: Experimental overflows cleanly to line 2 extraContext.
-    const compactWithProject = await renderPaneRow({ item: genericItem, compact: true, showRowProject: true });
-    const compactProjectBadges = collectElements(compactWithProject.metaTree, (el) => el.type === Badge);
-    expect(compactProjectBadges.map((b) => b.props?.label)).not.toContain("Experimental");
-    expect(compactWithProject.contentNode?.props?.extraContext).toContain("Experimental");
-
-    // When grouped by Agent (section header already displays Experimental), hideRowExperimental suppresses duplication.
-    const groupedByAgent = await renderPaneRow({ item: genericItem, compact: false, hideRowHarness: true, hideRowExperimental: true });
-    expect(collectElements(groupedByAgent.metaTree, (el) => el.type === Badge)).toEqual([]);
-
-    // Dedicated adapter rows never show an Experimental badge.
-    const dedicated = await renderPaneRow({
-      item: makeItem({ kind: "claude", harness: "Claude Code", provider: "mux-claude", title: "Review PR" }),
-      compact: false,
-    });
-    expect(collectElements(dedicated.metaTree, (el) => el.type === Badge && el.props?.label === "Experimental")).toEqual([]);
+  it("shows a CLI without an adapter as a terminal row with no Experimental or status badge", async () => {
+    for (const program of ["opencode", "gemini"]) {
+      const { metaTree } = await renderPaneRow({
+        item: makeItem({ plain: true, isShell: false, program, kind: null, harness: null, provider: null, title: null, name: null, status: "unknown" }),
+        compact: false,
+      });
+      expect(collectElements(metaTree, (el) => el.type === Badge)).toEqual([]);
+    }
   });
 });

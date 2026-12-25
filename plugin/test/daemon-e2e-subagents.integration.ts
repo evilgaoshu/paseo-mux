@@ -203,7 +203,7 @@ describe.skipIf(!runnable)("paseo daemon + real tmux live sub-agent timelines (t
     const read = (await invoke(`settings.${SETTINGS_ID}.read`, {})) as { revision: string; values: Record<string, unknown> };
     const saved = (await invoke(`settings.${SETTINGS_ID}.write`, {
       revision: read.revision,
-      values: { ...read.values, backendMode: "tmux", enableClaude: true, enableCodex: false, enableAgy: false, enablePi: false, enableGeneric: false },
+      values: { ...read.values, backendMode: "tmux", enableClaude: true, enableCodex: false, enableAgy: false, enablePi: false },
     })) as { status: string };
     expect(saved.status).toBe("saved");
   }, 90_000);

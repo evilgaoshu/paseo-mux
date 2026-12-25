@@ -149,7 +149,7 @@ Prompt failed
 ### Start here
 
 1. Check `paseo plugin logs paseo-mux` for structured `[paseo-mux:session]` lines (plus uncaught exceptions or `[paseo-mux] failed to mirror agent metadata`):
-   - `level=warn event=session_frozen` — fields: `paneId`, `terminalId`, `adapter`, `reason` (`remote_unsupported`, `session_changed`, `agent_kind_changed`, `wrong_provider`, `agent_unavailable`, `missing_session_ref`, `transcript_unresolvable`, `occupant_replaced`, `pid_or_tty_changed`, `input_identity_changed`, `already_claimed`, `transcript_oversized`, `transcript_unsafe`, `conversation_branched`, `agent_restarted`, or an `InputValidationFreezeError` code), `prevPid`, `nextPid`, `ttyChanged`, `instanceChanged`, `refChanged`, `hasRef`
+   - `level=warn event=session_frozen` — fields: `paneId`, `terminalId`, `adapter`, `reason` (`remote_unsupported`, `session_changed`, `agent_kind_changed`, `agent_unavailable`, `missing_session_ref`, `transcript_unresolvable`, `occupant_replaced`, `pid_or_tty_changed`, `input_identity_changed`, `already_claimed`, `transcript_oversized`, `transcript_unsafe`, `conversation_branched`, `agent_restarted`, or an `InputValidationFreezeError` code), `prevPid`, `nextPid`, `ttyChanged`, `instanceChanged`, `refChanged`, `hasRef`
    - `level=warn event=session_disconnected` (rate-limited per terminal + reason) — fields: `paneId`, `terminalId`, `adapter`, `reasonCode` (`extractErrorCode(err)`, `observer_disconnected`, `events_lost`, `pane_moved`)
    - `level=info event=session_reconnected` — fields: `paneId`, `terminalId`, `adapter`
    - `level=warn event=foreground_unknown` (rate-limited per pane) — fields: `paneId`, `terminalId`, `adapter`
@@ -187,8 +187,8 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 ├─ "This <label> agent is already open in another conversation"
 │  └─ Another live Paseo chat already holds the claim for this pane (`plugin/server/session.ts`)
 │
-├─ "This pane is handled by another provider"
-│  └─ Pane resolved to a different `mux-*` adapter on initial validation (`plugin/server/session.ts`)
+├─ "This chat is read-only"
+│  └─ Chat of the removed `mux-generic` provider; not a freeze (`plugin/server/retired-provider.ts`)
 │
 ├─ "<label> agent unavailable" ("The bound agent is no longer present or recovery is ambiguous...")
 │  └─ Bound terminal vanished and recovery by `sessionRef` found 0 or >1 matching agents, or the chat never held an `occupant` (`plugin/server/session.ts`)
@@ -197,7 +197,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 │  └─ Remote pane whose backend does not support remote process identity (`buildRemoteProcessIdentity` returns `supported: false` in `plugin/server/backend/process-identity.ts`; frozen in `plugin/server/session.ts`)
 │
 ├─ "History unavailable"
-│  └─ Missing `sessionRef` for non-lazy `native-ref` adapter, `resolveTranscript` returned `null` on open, or deferred reader failed (`plugin/server/session.ts`, `plugin/server/live-session.ts`) → also see Section 5
+│  └─ Missing `sessionRef` for a non-lazy adapter, `resolveTranscript` returned `null` on open, or deferred reader failed (`plugin/server/session.ts`, `plugin/server/live-session.ts`) → also see Section 5
 │
 ├─ "The <label> transcript is too large for Mux to follow" / "The <label> transcript cannot be read safely"
 │  └─ Transcript exceeded caps (>64 MiB / 50k lines or >4 MiB line) or failed `O_NOFOLLOW` / symlink / regular-file check (`plugin/server/live-session.ts`, `plugin/server/harness/transcript-unreadable.ts`, `plugin/server/file-tail.ts`)
@@ -229,7 +229,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 
 ## 3. Approval card shows only `[Deny]`, or `Allow` is refused
 
-TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource` and synchronous hook approval decisions on Claude `>= 2.1.332`), `codex`, and `agy`. `pi` and `generic` *(Experimental)* do not implement `snapshotApprovals`/`resolveApproval`.
+TUI approval support (`createTuiApprovalSupport` in `plugin/server/harness/tui-approvals.ts`) is wired for `claude` (plus optional `claudeHookApprovalDetailSource` and synchronous hook approval decisions on Claude `>= 2.1.332`), `codex`, and `agy`. `pi` does not implement `snapshotApprovals`/`resolveApproval`.
 
 ### Start here
 
@@ -431,7 +431,7 @@ Overview pane list is wrong
 
 ## 5. History not loaded (session not identified / unresolved)
 
-`claude`, `codex`, `agy`, and `pi` all use `binding: "native-ref"`, `sessionRefTiming: "lazy"`, `turnEvidence: "transcript"`. A pane can open with `sessionRef === null` in `"status"` mode and lazily adopt its native `sessionRef` on turn 1 (`commitValidated` in `plugin/server/session.ts` → `attachDeferredReader` in `plugin/server/live-session.ts`).
+`claude`, `codex`, `agy`, and `pi` all use `sessionRefTiming: "lazy"`, `turnEvidence: "transcript"`. A pane can open with `sessionRef === null` in `"status"` mode and lazily adopt its native `sessionRef` on turn 1 (`commitValidated` in `plugin/server/session.ts` → `attachDeferredReader` in `plugin/server/live-session.ts`).
 
 ### Start here
 
@@ -492,8 +492,8 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ Partial/missing tail rows without freeze
 │     └─ Incomplete trailing JSONL line is held in `partial` until `\n`; malformed JSON lines are skipped (`plugin/server/harness/jsonl-tail.ts`; logs rate-limited `transcript_jsonl_parse_errors` `count=<N>` without raw line text and increments `observability.transcript.parseErrors`).
 │
-└─ Generic adapter *(Experimental)* (`plugin/server/harness/generic/adapter.ts`)
-   └─ Uses `binding: "pane"` and `openScreenReader` (screen sample only — never loads native transcript history).
+└─ Chat of the removed `mux-generic` provider (`plugin/server/retired-provider.ts`)
+   └─ Shows only the rows Paseo already stored; it never reads the pane.
 ```
 
 #### Transcript & bind-history logs and diagnostics (`[paseo-mux:transcript]`)
@@ -509,7 +509,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
   - `transcript_path_unsafe` (`warn`, rate-limited): `{ adapter: "pi", reason: "unsafe_file_path" | "unsafe_session_root" }` (`pi/session-path.ts`)
   - `transcript_oversized` (`warn`, rate-limited): `{ adapter: "pi" }` (`pi/session-path.ts`)
   - `transcript_resolve_failed` (`warn`, rate-limited): `{ adapter: "pi", reason: "bad_header" | "duplicate_session_id" | "unexpected_error", errno? }` (`pi/session-path.ts`)
-  - `deferred_reader_attach_failed` (`warn`, rate-limited): `{ paneId, terminalId, adapter, mode: "pane" | "lazy_ref", backendErrorCode }` (`plugin/server/live-session.ts`)
+  - `deferred_reader_attach_failed` (`warn`, rate-limited): `{ paneId, terminalId, adapter, mode: "lazy_ref", backendErrorCode }` (`plugin/server/live-session.ts`)
   - `bind_history_ready` (`info`): `{ terminalId, flushed }` (`plugin/server/rpc-reconnect.ts`)
   - `bind_history_fallback_flushed` (`warn`): `{ paneId, terminalId, adapter, delayMs }` (`plugin/server/session.ts`)
 - **Diagnostics counters (`mux.diagnostics` → `observability.transcript`):**

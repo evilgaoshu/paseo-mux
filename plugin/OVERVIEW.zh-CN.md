@@ -2,11 +2,11 @@
 
 在桌面端或手机端使用 Paseo，与运行在 `herdr-core`、**Rex (Experimental)** 和 `tmux` 面板中的 Claude Code、Codex、Antigravity（`agy`）、Pi 以及部分其他 CLI Agent 进行对话。每个 Agent 都会继续在各自的终端面板中运行，同时 Paseo 为你提供附着式对话，并在支持终端附着的后端上提供连接到同一进程的实时终端标签页。
 
-**Rex (Experimental)** 和 **Generic (Mux · Experimental)** 功能可用，但覆盖面和稳定性低于 `herdr-core`、`tmux`、Claude Code、Codex、Antigravity 和 Pi。Rex 是受支持的后端，覆盖核心场景（Agent 发现与状态、Chat、发送消息、审批与 Stop、**+ New** 与关闭、断线恢复）；Generic 已功能冻结（仅修复安全问题）。
+**Rex (Experimental)** 功能可用，但覆盖面和稳定性低于 `herdr-core` 和 `tmux`。Rex 是受支持的后端，覆盖核心场景（Agent 发现与状态、Chat、发送消息、审批与 Stop、**+ New** 与关闭、断线恢复）。
 
 ## 工作原理
 
-该插件新增了一个 **Mux** 总览界面以及五个 Agent 提供方（**Claude Code (Mux)**、**Codex (Mux)**、**Antigravity (Mux)**、**Pi (Mux)** 和 **Generic (Mux · Experimental)**）。在默认的 Auto 后端模式下，插件会同时连接所有检测到的终端后端（`herdr-core`、**Rex (Experimental)** 和 `tmux`），对跨多个后端发现的同一面板自动去重（优先级为 `herdr-core` 高于 Rex 高于 `tmux`），且绝不会启动或停止任何后端守护进程。
+该插件新增了一个 **Mux** 总览界面以及四个 Agent 提供方（**Claude Code (Mux)**、**Codex (Mux)**、**Antigravity (Mux)** 和 **Pi (Mux)**）。在默认的 Auto 后端模式下，插件会同时连接所有检测到的终端后端（`herdr-core`、**Rex (Experimental)** 和 `tmux`），对跨多个后端发现的同一面板自动去重（优先级为 `herdr-core` 高于 Rex 高于 `tmux`），且绝不会启动或停止任何后端守护进程。
 
 对于 Claude Code、Codex、Antigravity 和 Pi，Mux 会持续追踪每个 Agent 的本地会话记录来构建 Paseo 对话时间线，并将提示词、图片、文件、运行中 Steer 和停止指令投递回实时面板。在 `herdr-core` 和 `tmux` 上，你还可以将任意 Agent 面板或普通 Shell 面板作为实时 Paseo 终端打开；关闭终端标签页仅会断开查看端。
 
@@ -36,7 +36,7 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 
 - **Mux 总览界面**：汇总所有活跃后端与主机上的实时面板，支持按项目、状态、主机、Agent、后端或活跃度分组与排序，提供行内状态筛选（**Needs you**、**Finished**、**Working**、**Idle**、**Terminals**）、搜索、主机与后端过滤、面向阻塞 Agent 的 **Needs you** 提示横幅、跨设备同步的 **Finished** 未读标记，以及用于启动本地 Agent 或终端的 **+ New**。点击任意行可打开 **Chat**，或在 `herdr-core` 和 `tmux` 上打开 **Terminal**。
 - **专用提供方**：**Claude Code (Mux)**、**Codex (Mux)** 和 **Antigravity (Mux)** 支持原生时间线、工具调用、图片与文件附件、运行中 Steer、停止（Stop）、斜杠命令、上下文与配额遥测、标注授权范围的审批卡片以及在启动会话时选择权限模式（运行中会话的权限模式变更仍在终端内完成）；**Claude Code (Mux)** 和 **Antigravity (Mux)** 还在本地面板上提供关联的只读子 Agent 时间线（支持历史回放、实时流式更新、并行与嵌套子 Agent 及多轮恢复）；**Claude Code (Mux)** 和 **Codex (Mux)** 还可从会话记录实时显示当前权限模式变化，**Codex (Mux)** 另支持在本地面板空闲时进行会话级实时切换模型（思考级别仍在终端内调整）。**Pi (Mux)** 可读取 Pi 会话文件，并在加载 Pi Input Companion 后额外提供实时模型与思考控制以及原生中止。
-- **Generic (Mux · Experimental)**：为四个白名单 CLI（`omp`、`opencode`、`gemini`、`aider`）提供仅附着模式的屏幕采样支持。
+- **其他 CLI Agent**：`omp`、`opencode`、`gemini` 和 `aider` 面板作为普通终端列出，不支持 Chat。
 - **设置项**：在 **Settings → Plugins → Mux** 中，可配置 **Backends**（**Backend mode**、**Default launch backend**、自定义 `herdr-core` Socket 路径和 Rex 可执行文件路径）、**Remote host aliases**（远程主机别名）、已启用的 **Agents**、**Timeline**（**Compact tool & thinking activity**）、**Notifications**（**Native notifications**）、**Approvals**（**Hook approval wait (seconds)**）、**Experimental**（**Hook-first status detection (Experimental)**，默认关闭）、**Session hooks**、**Pi input companion**，以及 **Diagnostics**（**Health check** / **Run check** 以及脱敏报告 **Bug report info** / **Copy diagnostics**）。
 
 ## 审批与安全
@@ -71,6 +71,5 @@ Pi 面板开箱即用，默认运行在降级后端回退模式（基于可见�
 - **Codex 守护模式**：在 `tmux` 中手动启动且连接到共享后台守护进程的 Codex 会话（或携带跳过审批标志启动的会话）无法上报会话 ID，从而导致 Chat 中隐藏回复；请通过 **+ New** 启动（会自动附加 `--no-daemon`），或手动使用 `codex --no-daemon` 启动。
 - **远程面板**：附着到远程 `herdr-core` 面板的交互式对话，要求该远程主机已安装包含 `paseo-mux` 插件的 Paseo，并通过精确主机名或 **Remote host aliases** 完成匹配。无法从本地 Daemon 启动、重启远程面板或向其发送本地附件。**Rex (Experimental)** 仅列出本地面板。
 - **未安装 Companion 时的 Pi**：回退到降级后端投递模式，不具备精确草稿与弹窗防护、原生中止以及实时模型与思考控制。在 `tmux` 和 Rex 中若未安装 Companion 或可选会话 Hook，Pi 无法上报会话文件，对话会显示提示并隐藏历史与回复，直到安装 Companion、执行 `/reload`（或重启 Pi）并从 **Mux** 重新打开。带 `--no-session` 启动的 Pi 不会保存任何会话，请不带该参数重启。
-- **Generic (Mux · Experimental)**：仅支持附着模式的屏幕采样，不支持原生时间线、**+ New** 启动、附件、运行中 Steer 或审批卡片。
 - **附件**：仅支持本地面板，涵盖图片（PNG、JPEG、WEBP、GIF，单张上限 10 MiB，每次提示词最多 8 张）、上传文件以及结构化文本附件（单个上限 128 KiB）。
 - **子 Agent 时间线**：仅支持本地 **Claude Code (Mux)** 与 **Antigravity (Mux)** 面板；子会话严格只读（零终端写入），且设有每父会话最多 32 个子 Agent、每个子 Agent 最多 200 条时间线项或 2 MiB 的上限。

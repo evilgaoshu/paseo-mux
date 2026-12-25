@@ -228,7 +228,6 @@ export const agyAdapter: AgyAdapter = {
   readPidSessionId: (pid, ctx) => readAgyPidSessionId(pid, ctx),
   pidSessionStrategy: "fg-first",
   muxIntegration: "antigravity-cli",
-  binding: "native-ref",
   sessionRefTiming: "lazy",
   unresolvedSessionNotice: {
     title: "Antigravity history and replies are hidden in this chat",

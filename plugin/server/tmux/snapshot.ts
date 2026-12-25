@@ -29,6 +29,7 @@ import { remoteHostOf } from "../../shared/remote.js";
 import type { HookStatusResolution } from "../../shared/observability.js";
 import type { HookStatusComparison } from "../../shared/rpc.js";
 import { isPlainShellForeground, isShellProcess } from "../shell.js";
+import { terminalProgramOf } from "../terminal-programs.js";
 import { detectTmuxAgentKind, type TmuxStateTracker } from "./detect.js";
 import { TmuxHookShadowTracker } from "./hook-shadow.js";
 import {
@@ -373,7 +374,8 @@ export class TmuxSnapshotStore {
       detectedKind === null &&
       proc.foreground_unknown &&
       !raw.paneDead &&
-      !isShellProcess({ name: raw.command })
+      !isShellProcess({ name: raw.command }) &&
+      terminalProgramOf({ name: raw.command }) === null
     ) {
       const prevAgent = this.tracker.get(nsPaneId)?.agent ?? null;
       if (prevAgent !== null) {

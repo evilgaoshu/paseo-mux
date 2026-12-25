@@ -6,7 +6,6 @@ import { stripAnsi } from "../server/backend/shell-quote.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { parseDialog } from "../server/harness/tui-approval-dialog.js";
 import type { HarnessAdapter, TerminalOverlayState } from "../server/harness/types.js";
@@ -148,11 +147,10 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     expect(source).not.toMatch(forbidden);
   });
 
-  it("exposes detectTerminalPanelMarker on all 4 dedicated adapters and leaves generic without markers", () => {
+  it("exposes detectTerminalPanelMarker on every adapter", () => {
     for (const agent of ["claude", "codex", "agy", "pi"] as const) {
       expect(typeof ADAPTERS[agent].detectTerminalPanelMarker, `${agent} detectTerminalPanelMarker`).toBe("function");
     }
-    expect(genericAdapter.detectTerminalPanelMarker).toBeUndefined();
   });
 
   it("detectTerminalPanelMarker has zero false positives on all non-panel fixtures, approvals, trust prompts, popups, and adversarial prose", async () => {

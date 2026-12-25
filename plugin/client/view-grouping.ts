@@ -146,27 +146,15 @@ export function groupDescriptorForPane(pane: IndexedPane, by: OverviewGroupBy, r
           agentBadge: null,
         };
       }
-      if (pane.agentBadge.id !== "generic") {
-        const label = KNOWN_AGENT_LABELS[pane.agentBadge.id];
-        return {
-          key: `known:${pane.agentBadge.id}`,
-          title: label,
-          tier: 0,
-          alwaysLast: false,
-          sortText: label,
-          sortRank: 0,
-          agentBadge: { ...pane.agentBadge, label },
-        };
-      }
-      const label = pane.agentBadge.label;
+      const label = KNOWN_AGENT_LABELS[pane.agentBadge.id];
       return {
-        key: `generic:${label.toLowerCase()}`,
+        key: `known:${pane.agentBadge.id}`,
         title: label,
-        tier: 1,
+        tier: 0,
         alwaysLast: false,
         sortText: label,
-        sortRank: 1,
-        agentBadge: pane.agentBadge,
+        sortRank: 0,
+        agentBadge: { ...pane.agentBadge, label },
       };
     }
     case "backend": {

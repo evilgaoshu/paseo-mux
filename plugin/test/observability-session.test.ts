@@ -128,7 +128,6 @@ interface RigOptions {
   procInfo?: () => PaneProcessInfo;
   subscribe?: () => Promise<BackendSubscription>;
   claimPane?: (terminalId: string) => boolean;
-  routesNewWork?: (kind: string | null | undefined) => boolean;
   capabilities?: () => BackendCapabilities;
 }
 
@@ -167,7 +166,6 @@ function createRig(options: RigOptions = {}) {
     subscribe: options.subscribe ?? (async () => emptySub()),
     emit: (event) => events.push(event),
     ...(options.claimPane ? { claimPane: options.claimPane } : {}),
-    ...(options.routesNewWork ? { routesNewWork: options.routesNewWork } : {}),
     ...(options.capabilities ? { capabilities: options.capabilities } : {}),
   });
   cleanups.push(() => session.close());
@@ -441,18 +439,7 @@ describe("Session validation, freeze, and disconnect observability (#304)", () =
       expect(rig.session.state.outcome).toBe("readonly");
     }
 
-    // 7. wrong_provider
-    {
-      const rig = createRig({
-        id: "f-wrong-prov",
-        agent: makeAgent({ terminal_id: "hc:wp1", pane_id: "hc:wp1" }),
-        routesNewWork: () => false,
-      });
-      await rig.session.open(BASE_CONFIG, "skip");
-      expect(rig.session.state.outcome).toBe("readonly");
-    }
-
-    // 8. remote_unsupported
+    // 7. remote_unsupported
     {
       const rig = createRig({
         id: "f-remote",
@@ -469,7 +456,7 @@ describe("Session validation, freeze, and disconnect observability (#304)", () =
       expect(rig.session.state.outcome).toBe("readonly");
     }
 
-    // 9. agent_kind_changed
+    // 8. agent_kind_changed
     {
       const rig = createRig({ id: "f-kind", agent: makeAgent({ terminal_id: "hc:ak1", pane_id: "hc:ak1" }) });
       await rig.session.open(BASE_CONFIG, "skip");
@@ -479,7 +466,7 @@ describe("Session validation, freeze, and disconnect observability (#304)", () =
     }
 
     const snap = observability.snapshot();
-    expect(snap?.sessions?.freezes).toBe(10);
+    expect(snap?.sessions?.freezes).toBe(9);
     expect(snap?.sessions?.recentFreezes?.map((f) => f.reason)).toEqual([
       "conversation_branched",
       "transcript_oversized",
@@ -488,7 +475,6 @@ describe("Session validation, freeze, and disconnect observability (#304)", () =
       "transcript_unresolvable",
       "companion_incompatible",
       "already_claimed",
-      "wrong_provider",
       "remote_unsupported",
       "agent_kind_changed",
     ]);

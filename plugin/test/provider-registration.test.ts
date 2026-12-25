@@ -4,7 +4,6 @@ import { fileURLToPath } from "node:url";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { describe, expect, it, vi } from "vitest";
 import { ModelCache } from "../server/config.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createMuxProvider } from "../server/provider.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -63,33 +62,20 @@ describe("mux provider registration metadata", () => {
     }
   });
 
-  it("sets accurate labels and descriptions for launchable and attach-only adapters", () => {
-    const launchableIds = new Set(["pi", "claude", "codex", "agy"]);
-
+  it("sets accurate labels and descriptions for every adapter", () => {
     for (const adapter of harnesses) {
       const provider = createMuxProvider(adapter, async () => "/tmp/unused.sock");
       expect(provider.id).toBe(`mux-${adapter.id}`);
 
-      if (launchableIds.has(adapter.id)) {
-        expect(adapter.launch).toBeDefined();
-        expect(adapter.experimental).toBeUndefined();
-        expect(provider.label).toBe(`${adapter.label} (Mux)`);
-        expect(provider.description).toBe(
-          `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex (Experimental), or tmux)`,
-        );
-      } else {
-        expect(adapter.id).toBe("generic");
-        expect(adapter.launch).toBeUndefined();
-        expect(adapter.experimental).toBe(true);
-        expect(provider.label).toBe("Generic (Mux · Experimental)");
-        expect(provider.description).toBe(
-          "Experimental — attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux",
-        );
-      }
+      expect(adapter.launch).toBeDefined();
+      expect(provider.label).toBe(`${adapter.label} (Mux)`);
+      expect(provider.description).toBe(
+        `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex (Experimental), or tmux)`,
+      );
     }
   });
 
-  it("uses attach-only fallback model label for Generic (Mux) while preserving Configured default for launchable adapters", async () => {
+  it("uses attach-only fallback model label only when nothing can be launched", async () => {
     expect(new ModelCache().catalog()).toEqual({
       models: [{ id: NATIVE_DEFAULT_MODEL, label: "Configured default", isDefault: true }],
       modes: [],
@@ -103,14 +89,7 @@ describe("mux provider registration metadata", () => {
       modes: [],
     });
 
-    const genericCatalog = await readProviderCatalog(genericAdapter);
-    expect(genericCatalog).toEqual({
-      models: [{ id: NATIVE_DEFAULT_MODEL, label: "Attach existing terminal pane only", isDefault: true }],
-      modes: [],
-    });
-
     for (const adapter of harnesses) {
-      if (!adapter.launch) continue;
       // Strip readCatalog so the empty-cache fallback is deterministic regardless of local CLI config.
       const catalog = await readProviderCatalog({ ...adapter, readCatalog: undefined });
       expect(catalog).toEqual({

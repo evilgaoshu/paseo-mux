@@ -5,7 +5,6 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { DiscoveredSubagent, ParentSubagentSpawn, SubagentSupport } from "../server/harness/subagent-types.js";
 import type { TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "../server/harness/types.js";
@@ -156,7 +155,6 @@ describe("subsession core contract, routing, isolation & caps", () => {
     expect(capabilitiesFor(agyAdapter)).toContain("session.subsession");
     expect(capabilitiesFor(codexAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(piAdapter)).not.toContain("session.subsession");
-    expect(capabilitiesFor(genericAdapter)).not.toContain("session.subsession");
     expect(capabilitiesFor(makeFakeAdapter())).not.toContain("session.subsession");
   });
 

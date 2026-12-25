@@ -117,12 +117,10 @@ export function createMuxProvider(
   const installation = buildProviderInstallation(adapter, hooks);
   return {
     id: `mux-${adapter.id}`,
-    label: adapter.experimental ? `${adapter.label} (Mux · Experimental)` : `${adapter.label} (Mux)`,
+    label: `${adapter.label} (Mux)`,
     description: adapter.launch
       ? `Run or attach ${adapter.label} in a live terminal pane (herdr-core, Rex (Experimental), or tmux)`
-      : adapter.experimental
-        ? "Experimental — attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux"
-        : "Attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux",
+      : "Attach an existing terminal agent pane in herdr-core, Rex (Experimental), or tmux",
     ...(adapter.icon ? { icon: adapter.icon } : {}),
     ...(adapter.docsUrl ? { docsUrl: adapter.docsUrl } : {}),
     ...(installation ? { installation } : {}),
@@ -190,7 +188,6 @@ export function createMuxProvider(
             ...(hooks.onApprovalChange ? { onApprovalChange: hooks.onApprovalChange } : {}),
             ...(hooks.onSessionFreeze ? { onSessionFreeze: hooks.onSessionFreeze } : {}),
             ...(hooks.onOverlayChange ? { onOverlayChange: hooks.onOverlayChange } : {}),
-            routesNewWork: (kind) => resolver.select(kind) === adapter,
             ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
             // An adapter without a launch spec is import/bind only; `session.open` refuses to create.
             ...(adapter.launch

@@ -86,10 +86,6 @@ export interface LiveResyncResult {
 /** Scheduling only: binding, turn, connectivity and transcript state live in SessionState. */
 export class LiveSession {
   private running = false;
-  /** At most one outstanding final screen; retries require a fresh read and never replay partial output. */
-  private screenTurn: string | null = null;
-  /** Pane-bound session whose initial screen was deferred until first validation; emit once when fresh. */
-  private needsInitialScreen = false;
   /** True when the most recent `reader.snapshot()` call threw (cleared on the next successful read). */
   private lastTranscriptReadFailed = false;
   /** Reason of the currently active `turn-state-unknown` warning notice, or `null` when none is shown. */
@@ -99,7 +95,6 @@ export class LiveSession {
 
   observeTurn(turnId: string, state: string): void {
     if (state === "started") {
-      this.screenTurn = null;
       if (this.session.state.pending) this.session.state.pending.accepted = true;
       for (const steer of this.session.state.pendingSteers) steer.idleSince = null;
       for (const prompt of this.session.state.uncorrelatedPrompts) prompt.idleSince = null;
@@ -107,7 +102,6 @@ export class LiveSession {
       this.pendingQueueExpireTimer = undefined;
       this.scheduleConnectivityNotice();
     } else if (state === "completed" || state === "failed" || state === "canceled") {
-      this.screenTurn = turnId;
       clearSoftSlashTimer(this.session);
       clearWorkingPulseTimer(this.session);
       if (this.connectivity.hasNoticeTimer) this.scheduleConnectivityNotice();
@@ -187,7 +181,6 @@ export class LiveSession {
   }
   stop(): void {
     this.running = false;
-    this.needsInitialScreen = false;
     this.streamEpoch++;
     this.streamController?.abort();
     this.streamController = null;
@@ -689,12 +682,11 @@ export class LiveSession {
   }
 
   private async attachDeferredReader(generation: number): Promise<void> {
-    const attached = await attachDeferredTranscriptReader(this.session, generation);
-    if (!attached) return;
-    if (attached.needsInitialScreen) this.needsInitialScreen = true;
+    const reader = await attachDeferredTranscriptReader(this.session, generation);
+    if (!reader) return;
     if (this.running) {
       this.readerUnsubscribe?.();
-      this.readerUnsubscribe = attached.reader.subscribe(() => { this.notify(); });
+      this.readerUnsubscribe = reader.subscribe(() => { this.notify(); });
     }
   }
 
@@ -783,22 +775,6 @@ export class LiveSession {
     if (previous && snapshot === previous) {
       if (state.uncorrelatedPrompts.length > 0 || state.pendingSteers.length > 0) this.correlateQueuedPrompts(snapshot);
       if (state.pending) this.reconcilePending(snapshot, previous);
-      const sampledScreen = snapshot.screen;
-      const emitTurnScreen = Boolean(this.screenTurn && !state.tracker.activeTurn);
-      if (sampledScreen?.fresh && (this.needsInitialScreen || emitTurnScreen)) {
-        const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
-        if (screen) {
-          session.emit({
-            type: "timeline.item",
-            sessionId: session.sessionId,
-            item: { ...screen, id: emitTurnScreen ? `${screen.id}:turn:${this.screenTurn}` : screen.id },
-            timestamp: snapshot.timestamps[screen.id],
-          });
-          this.needsInitialScreen = false;
-          if (emitTurnScreen) this.screenTurn = null;
-          state.tracker.noteConversationActivity();
-        }
-      }
       if (this.lastTelemetrySnapshot !== snapshot) {
         this.lastTelemetrySnapshot = snapshot;
         this.lastTelemetryAt = Date.now();
@@ -849,24 +825,10 @@ export class LiveSession {
       state.tracker.observeStatus("working");
       state.tracker.observeStatus(state.status);
     }
-    const sampledScreen = snapshot.screen;
     const updatedEntries: Array<{ id: string; entry: TimelineEntry }> = [];
     const rows = diffTimeline(session.transformSnapshot(snapshot), state.timeline, state.binding.submittedMessages, {
-      excludeId: sampledScreen?.itemId,
       onEntry: (id, entry) => { updatedEntries.push({ id, entry }); },
     });
-    const emitTurnScreen = Boolean(this.screenTurn && !state.tracker.activeTurn);
-    if (sampledScreen?.fresh && (this.needsInitialScreen || emitTurnScreen)) {
-      const screen = snapshot.items.find((item) => item.id === sampledScreen.itemId);
-      if (screen) {
-        rows.push({
-          item: { ...screen, id: emitTurnScreen ? `${screen.id}:turn:${this.screenTurn}` : screen.id },
-          timestamp: snapshot.timestamps[screen.id],
-        });
-        this.needsInitialScreen = false;
-        if (emitTurnScreen) this.screenTurn = null;
-      }
-    }
     for (const row of rows) {
       session.emit({ type: "timeline.item", sessionId: session.sessionId, item: row.item, timestamp: row.timestamp });
     }

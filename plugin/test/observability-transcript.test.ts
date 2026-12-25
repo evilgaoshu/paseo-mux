@@ -512,51 +512,6 @@ describe("observability Area 5: transcript reading, scan caps, and bind history 
       lazySession.close();
     }
 
-    // 2. pane-bound mode: initial open disconnected, then reconcile validates pane and resolveTranscript throws.
-    let listOnline = false;
-    const paneAgent = fakeAgent({ terminal_id: "term-obs-pane", pane_id: "pane-obs-2", agent_session: null });
-    const paneAdapter = {
-      ...makeFakeAdapter(store),
-      binding: "pane" as const,
-      turnEvidence: "status" as const,
-      resolveTranscript: async () => {
-        throw Object.assign(new Error(CANARIES.errorMsg), { code: "hc_timeout" });
-      },
-    };
-    const paneSession = new MuxHarnessSession("obs-pane", bindingOf(paneAgent, paneAdapter), {
-      adapter: paneAdapter,
-      listAgents: async () => {
-        if (!listOnline) throw Object.assign(new Error("offline"), { code: "hc_unavailable" });
-        return [paneAgent];
-      },
-      request: mockBackendRequest(async () => ({
-        type: "pane_process_info",
-        process_info: {
-          pane_id: "pane-obs-2",
-          foreground_process_group_id: 201,
-          tty: "/dev/pts/2",
-          foreground_processes: [{ pid: 201, name: "fake" }],
-        },
-      })),
-      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
-      emit: () => {},
-    });
-    try {
-      await paneSession.open(baseConfig, "replay");
-      listOnline = true;
-      await paneSession.live.reconcile();
-      expect(observability.snapshot()?.transcript?.deferredAttachFailures).toBe(2);
-      const paneLog = logs.stdout.find(
-        (l) => l.includes("event=deferred_reader_attach_failed") && l.includes("mode=pane"),
-      );
-      expect(paneLog).toBeDefined();
-      expect(paneLog).toContain("paneId=pane-obs-2");
-      expect(paneLog).toContain("terminalId=term-obs-pane");
-      expect(paneLog).toContain("backendErrorCode=hc_timeout");
-    } finally {
-      paneSession.close();
-    }
-
     assertNoCanaries(logs.all.join("\n"));
     expect(auditPluginLogs(logs.toPluginLogEntries())).toEqual([]);
   });

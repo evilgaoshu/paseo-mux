@@ -6,7 +6,7 @@
 
 **在桌面端和手机端，同时通过完整 Chat 对话与实时 Terminal 控制你的终端多路复用器 Agent。**
 
-一款 [Paseo](https://paseo.sh) 插件（界面名称 **Mux**），让运行在 **herdr-core**、**[Rex](https://superlogical.ai/rex)** 或 **tmux** 面板中的 Claude Code、Codex、Antigravity（`agy`）、[Pi](https://github.com/earendil-works/pi)、通用终端 Agent 以及普通终端无缝接入 Paseo。
+一款 [Paseo](https://paseo.sh) 插件（界面名称 **Mux**），让运行在 **herdr-core**、**[Rex](https://superlogical.ai/rex)** 或 **tmux** 面板中的 Claude Code、Codex、Antigravity（`agy`）、[Pi](https://github.com/earendil-works/pi)以及普通终端无缝接入 Paseo。
 
 [English](README.md) · **简体中文**
 
@@ -45,9 +45,9 @@
 <td width="33%" valign="top">
 
 ### 2. 主流 CLI Agent 全覆盖
-**`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi` · `Generic / 其他`**
+**`Claude Code` · `Codex` · `Antigravity (agy)` · `Pi`**
 
-为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡、Codex 本地会话级实时切换模型以及 Pi 实时模型/思考控制；同时通过 **Generic (Mux · Experimental)** 发现其他白名单 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）。
+为 Claude Code、Codex、Antigravity 与 Pi 提供原生适配器，支持完整 JSONL 时间线、工具调用、代码 diff、上下文/配额遥测、标注授权范围的终端审批卡、Codex 本地会话级实时切换模型以及 Pi 实时模型/思考控制。其他 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）作为普通终端列出。
 
 </td>
 <td width="33%" valign="top">
@@ -97,21 +97,21 @@
 
 ### Agent
 
-| | Claude Code | Codex | Antigravity | Pi | Generic<br>（Experimental） |
-|---|:---:|:---:|:---:|:---:|:---:|
-| 完整会话记录与工具调用 | ✅ | ✅ | ✅ | ✅ | 屏幕采样 |
-| 从 Paseo **+ New** 启动 | ✅ | ✅ | ✅ | ✅ | ❌ |
-| 图片与文件 | ✅ | ✅ | ✅ | 以文件路径发送 | 以文件路径发送 |
-| 运行中 Steer | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Stop | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 | 在终端处理 |
-| 提问卡片 | 单选题 | 在终端处理 | 只读 | 在终端处理 | 在终端处理 |
-| 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ | ❌ |
-| 实时切换模型 | ❌ | ✅ 本地 | ❌ | 🧩 本地 | ❌ |
-| 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 | ❌ |
-| 套餐配额 | 🪝 | ✅ | 手动刷新 | ❌ | ❌ |
+| | Claude Code | Codex | Antigravity | Pi |
+|---|:---:|:---:|:---:|:---:|
+| 完整会话记录与工具调用 | ✅ | ✅ | ✅ | ✅ |
+| 从 Paseo **+ New** 启动 | ✅ | ✅ | ✅ | ✅ |
+| 图片与文件 | ✅ | ✅ | ✅ | 以文件路径发送 |
+| 运行中 Steer | ✅ | ✅ | ✅ | ✅ |
+| Stop | ✅ | ✅ | ✅ | ✅ |
+| 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 |
+| 提问卡片 | 单选题 | 在终端处理 | 只读 | 在终端处理 |
+| 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ |
+| 实时切换模型 | ❌ | ✅ 本地 | ❌ | 🧩 本地 |
+| 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 |
+| 套餐配额 | 🪝 | ✅ | 手动刷新 | ❌ |
 
-🪝 需要[会话 Hook](#需要-hook-的功能) · 🧩 需要 [Pi Input Companion](#pi-input-companion) · Generic 包括 `omp`、`opencode`、`gemini` 和 `aider`
+🪝 需要[会话 Hook](#需要-hook-的功能) · 🧩 需要 [Pi Input Companion](#pi-input-companion) · 其他 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）作为普通终端列出，不支持 Chat
 
 ### 后端
 
@@ -122,7 +122,7 @@
 | 远程主机 | ❌ | ✅ | ❌ |
 | 发送前拦截终端里残留的单行草稿 | ✅ | ❌ | ✅ |
 
-> **Experimental** 表示可以使用，但覆盖范围较窄、稳定性较低。**Rex** 的核心场景受支持，相关 bug 会修复。**Generic** 已冻结功能，仅修复安全问题。
+> **Experimental** 表示可以使用，但覆盖范围较窄、稳定性较低。**Rex** 的核心场景受支持，相关 bug 会修复。
 
 ---
 
@@ -150,11 +150,11 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | Chat 与你自己的终端操作同一个进程 | ❌ | ✅ | |
 | 附着到正在运行的 Agent | ❌ | ✅ | 内置可以导入已保存的会话，但会另起一个新进程 |
 | 在 Paseo 中打开 Agent 的实时终端 | ❌ | 🟡 | 支持 `tmux` 和 `herdr-core`；Rex 仅支持 Chat |
-| 从 Paseo 启动新 Agent | ✅ | ✅ | Mux 使用 **+ New**；Generic 不支持 |
+| 从 Paseo 启动新 Agent | ✅ | ✅ | Mux 使用 **+ New** |
 | **对话** | | | |
 | 历史记录、工具调用、diff、计划 | ✅ | ✅ | Mux 读取 Agent 自己的会话记录 |
 | 回复逐字输出 | ✅ | ❌ | Mux 在 Agent 写入记录后按条显示 |
-| 图片与文件 | ✅ | 🟡 | Mux：仅限本地面板；Pi 与 Generic 收到的是文件路径 |
+| 图片与文件 | ✅ | 🟡 | Mux：仅限本地面板；Pi 收到的是文件路径 |
 | 斜杠命令与 Stop | ✅ | ✅ | |
 | 运行中 Steer | 🟡 | ✅ | 内置 Antigravity 需等当前回合结束后再发送 |
 | 回退对话 | 🟡 | ❌ | 内置：Claude Code、Codex、Pi；使用 Mux 时在终端里回退 |
@@ -169,7 +169,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题；Antigravity 显示只读提问卡片（在终端中回答） |
 | Paseo 自带工具及由 Paseo 添加的 MCP 服务器 | ✅ | ❌ | 使用 Mux 时，Agent 使用自己的 MCP 配置 |
 | **用量与总览** | | | |
-| 上下文用量 | ✅ | ✅ | Generic 不支持 |
+| 上下文用量 | ✅ | ✅ | |
 | 套餐配额 | ✅ | 🟡 | Mux：Codex 自动显示，Antigravity 手动刷新，Claude Code 🪝。内置轮询会读取 CLI 凭证，建议[关闭](#2-关闭-paseo-自带的用量轮询) |
 | 一屏查看所有面板、后端和主机 | ❌ | ✅ | 分组、筛选、**Needs you**、**Finished** |
 
@@ -219,7 +219,6 @@ Pi 使用的是单独的扩展，不是 Hook。不安装也能对话；安装后
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | 提问界面在 Paseo 中显示为只读提问卡片（无 `Allow once` 或 `Deny`）；只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | 在终端中回答提问；配额用 `/refresh-quota` 或命令中心的 **Refresh Antigravity quota** |
 | **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#pi-input-companion)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
-| **Generic**（Experimental） | 每回合只采样一次屏幕，仅支持附着 | 打开 **Terminal** 查看完整输出。[详情](docs/USAGE.md#generic-experimental-screen-samples) |
 | **审批** | 弹窗显示不完整、无法识别或没有单次允许选项时，不提供 Allow；如果屏幕先发生变化，则不发送任何按键 | 在终端中处理，或点击 **Deny**。[详情](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
 | **附件** | 仅支持图片、文件和文本，且不能发送到远程面板 | 其他资源以文件路径形式发送 |
 | **远程面板**（`herdr-core`） | 对话要求远程主机也运行装有本插件的 Paseo；不能从本机 **+ New** 或重启；首次载入历史约需 5 秒 | 使用 **Map host**。[详情](docs/USAGE.md#remote-hosts-herdr-core) |
@@ -306,7 +305,7 @@ paseo plugin remove paseo-mux
 ![paseo-mux 分层架构图：Paseo 客户端、服务端核心、Composite PaneBackend 与各后端](docs/images/architecture-diagram.svg)
 
 - **中立核心（`plugin/server/`）** — 与具体 Agent 解耦的绑定校验、`TurnTracker`、幂等消息投递、TUI 审批解析与单飞（single-flight）快照缓存。
-- **Agent 适配器（`plugin/server/harness/`）** — 独立封装 `claude`、`codex`、`agy`、`pi` 与 `generic`。
+- **Agent 适配器（`plugin/server/harness/`）** — 独立封装 `claude`、`codex`、`agy` 与 `pi`。
 - **复合后端（`plugin/server/backend/`）** — 统一驱动 `herdr-core`、`Rex`、`tmux`，按前缀（`hc:`、`rex:`、`tmux:`）路由并确定性去重。
 
 ---

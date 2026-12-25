@@ -10,7 +10,6 @@ import { supportsConfigure, supportsConfigureModel, supportsConfigureThinking, s
 import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
-import { genericAdapter } from "../server/harness/generic/adapter.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import type { AgentMetadataPatch, PaseoSessionApi } from "../server/host.js";
@@ -117,7 +116,6 @@ async function setupSession(options: {
   binding?: Binding;
   open?: boolean;
   metadataRetryBaseMs?: number;
-  paneBound?: boolean;
   adapterOverrides?: Partial<HarnessAdapter>;
   capabilities?: (paneId?: string) => BackendCapabilities;
   processIdentity?: PaneProcessIdentityResult;
@@ -128,7 +126,7 @@ async function setupSession(options: {
     { id: "u1", kind: "user", text: "hi" },
     { id: "a1", kind: "assistant", text: "hello" },
   ]);
-  const baseAdapter = makeFakeAdapter(store, options.paneBound ? { binding: "pane" } : {});
+  const baseAdapter = makeFakeAdapter(store);
   const adapter: HarnessAdapter = {
     ...baseAdapter,
     ...(options.lazySessionRef ? { sessionRefTiming: "lazy" as const } : {}),
@@ -533,10 +531,10 @@ describe("MuxHarnessSession metadata mirroring", () => {
     expect(paseo.calls[1]?.patch[MUX_METADATA_KEY]).toMatchObject({ outcome: "readonly" });
   });
 
-  it("does not write before session.opened on a pane-bound open", async () => {
+  it("does not write before session.opened", async () => {
     const paseo = createFakePaseo();
     let openedAtFirstCall: boolean | null = null;
-    const rig = await setupSession({ paseo, open: false, paneBound: true });
+    const rig = await setupSession({ paseo, open: false });
     paseo.onCall = () => {
       openedAtFirstCall ??= rig.events.some((e) => e.type === "session.opened");
     };
@@ -650,7 +648,6 @@ describe("MuxHarnessSession metadata mirroring", () => {
     expect(supportsLiveReadConfig(codexAdapter)).toBe(false);
     expect(supportsConfigure(claudeAdapter)).toBe(false);
     expect(supportsConfigure(agyAdapter)).toBe(false);
-    expect(supportsConfigure(genericAdapter)).toBe(false);
 
     const configureHooks: Partial<HarnessAdapter> = {
       readConfig: async () => ({ model: "anthropic/claude-sonnet-4-6", thinkingLevel: null, models: [] }),

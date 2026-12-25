@@ -320,56 +320,15 @@ export function matchesSessionPaneEvent(
 }
 
 /**
- * Attach a transcript reader that was deferred during `open()` (pane-bound or lazy-ref adapters).
- * Returns the newly opened reader and whether an initial screen should be emitted, or `null`.
+ * Attach the transcript reader a lazy-ref adapter could not open during `open()`.
+ * Returns the newly opened reader, or `null`.
  */
 export async function attachDeferredTranscriptReader(
   session: MuxHarnessSession,
   generation: number,
-): Promise<{ reader: TranscriptReader; needsInitialScreen: boolean } | null> {
+): Promise<TranscriptReader | null> {
   const state = session.state;
   if (state.reader || session.isAborted || state.outcome !== "active") return null;
-  if (session.adapter.binding === "pane") {
-    if (!state.paneId) return null;
-    let locator;
-    try {
-      locator = await session.adapter.resolveTranscript(state.binding.sessionRef, {
-        cwd: state.binding.cwd,
-        pane: session.observation,
-        remote: remoteHostOf(state.paneId) !== null || remoteHostOf(state.binding.terminalId) !== null,
-      });
-    } catch (err) {
-      if (!session.isAborted) {
-        const backendErrorCode = extractErrorCode(err);
-        observability.recordTranscriptEvent("deferred_attach_failed");
-        transcriptLog.warn(
-          "deferred_reader_attach_failed",
-          {
-            paneId: state.paneId,
-            terminalId: state.binding.terminalId,
-            adapter: session.adapter.id,
-            mode: "pane",
-            backendErrorCode,
-          },
-          { key: `deferred_attach:pane:${state.binding.terminalId}:${backendErrorCode}` },
-        );
-      }
-      return null;
-    }
-    if (!session.current(generation) || state.reader || state.outcome !== "active") return null;
-    if (!locator) {
-      session.freeze(
-        "History unavailable",
-        "This agent has no readable native history; the conversation is read-only.",
-        { reason: "transcript_unresolvable" },
-      );
-      return null;
-    }
-    const reader = session.adapter.openTranscript(locator);
-    state.locator = locator;
-    state.reader = reader;
-    return { reader, needsInitialScreen: !state.snapshot };
-  }
   if (!session.lazySessionRef || !state.binding.sessionRef) return null;
   let locator;
   try {
@@ -399,7 +358,7 @@ export async function attachDeferredTranscriptReader(
   const reader = session.adapter.openTranscript(locator);
   state.locator = locator;
   state.reader = reader;
-  return { reader, needsInitialScreen: false };
+  return reader;
 }
 
 export interface ResyncOutcome {
