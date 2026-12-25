@@ -93,7 +93,13 @@ describe("matchSubmittedText", () => {
     expect(match("\u200b", "\u200d")).toBeNull();
     expect(match("\u200b", wrap(""))).toBeNull();
     expect(match("\u200b", "[Image #1]", 1)).toBeNull();
-    expect(match("[Attached image]", "[Image #1]", 1)).toBeNull();
+  });
+
+  it("matches an image-only prompt to a record that is only its images' chips (#603)", () => {
+    expect(match("[Attached image]", "[Image #1]", 1)).toBe("equivalent");
+    expect(match("[Attached 2 images]", "[Image #3] [Image #4]", 2)).toBe("equivalent");
+    expect(match("[Attached image]", "[Image #1] explain", 1)).toBeNull();
+    expect(match("[Attached image]", "[Image #1]", 0)).toBeNull();
   });
 
   it("applies no CLI-specific rule for an adapter without one", () => {

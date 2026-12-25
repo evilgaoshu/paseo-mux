@@ -2,6 +2,7 @@ import { lstat } from "node:fs/promises";
 import type { AgentSessionRef, PaneProcessInfo } from "../../backend/protocol.js";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
 import { openJsonlTranscript } from "../jsonl-tail.js";
+import { stripLeadingImageChips } from "../kit/image-chips.js";
 import { createProcessMatcher } from "../kit/process-match.js";
 import { resolveProcessInputIdentity } from "../../backend/process-identity.js";
 import { posixSingleQuote } from "../../backend/shell-quote.js";
@@ -198,6 +199,7 @@ export const codexAdapter: CodexAdapter = {
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
   pastedImageText: codexPastedImageText,
+  unwrapRecordedPrompt: (recorded, { pastedImages }) => stripLeadingImageChips(recorded.trim(), pastedImages),
   classifyBlockedScreen: createBlockedScreenClassifier(),
   ...createTuiApprovalSupport({ label: "Codex", harness: "codex", allowNonOnceOptionTargets: true }),
   isOccupant: isCodexProcess,

@@ -9,6 +9,7 @@ import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } f
 import type { InputTarget, PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import type { MuxHarnessSession } from "./session.js";
+import { imageOnlyLabel } from "./submitted-prompt.js";
 
 const log = createLogger("prompt");
 
@@ -165,8 +166,7 @@ export async function deliverBracketedImagePrompt(
       };
     }
   } else {
-    const imageOnlyLabel = savedImagePaths.length === 1 ? "[Attached image]" : `[Attached ${savedImagePaths.length} images]`;
-    deliveredLabel = followUpText.trim() ? followUpText : imageOnlyLabel;
+    deliveredLabel = followUpText.trim() ? followUpText : imageOnlyLabel(savedImagePaths.length);
     pastedImages = savedImagePaths.length;
     if (!isSteer && state.pending) {
       state.pending.text = deliveredLabel;

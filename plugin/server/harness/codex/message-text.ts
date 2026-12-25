@@ -140,10 +140,36 @@ export function stripCodexInjectedContext(text: string): string {
   return kept.join("\n").trim();
 }
 
+function isImagePart(block: unknown): boolean {
+  const type = record(block)?.type;
+  return type === "input_image" || type === "image";
+}
+
+function inputText(block: unknown): string | undefined {
+  const part = record(block);
+  return part?.type === "input_text" && typeof part.text === "string" ? part.text : undefined;
+}
+
+/**
+ * The text parts Codex itself adds around an image: an `<image name=[Image #1] path="…">` (or `<image>`) part, the image
+ * and an `</image>` part. Only that whole triplet counts, as in Codex's own rule for telling its labels from user text:
+ * the same words typed by a user are one text part with no image around it.
+ */
+function imageLabelParts(content: readonly unknown[]): Set<number> {
+  const labels = new Set<number>();
+  for (let i = 1; i + 1 < content.length; i++) {
+    if (!isImagePart(content[i]) || inputText(content[i + 1]) !== "</image>") continue;
+    const open = inputText(content[i - 1]);
+    if (open === "<image>" || (open?.startsWith("<image name=") && open.endsWith(">"))) labels.add(i - 1).add(i + 1);
+  }
+  return labels;
+}
+
 /**
  * Extract user-authored message text from a Codex `response_item` `message` (`role: "user"`),
  * stripping confirmed Codex-injected context blocks before bounding so large injections (such as
- * `AGENTS.md`) never truncate user text and injected-only messages return `undefined`.
+ * `AGENTS.md`) never truncate user text and injected-only messages return `undefined`. The labels Codex puts around an
+ * attached image are dropped too; its `[Image #1]` placeholder stays, being part of what was typed into the input box.
  */
 export function extractCodexUserMessageText(content: unknown, limit = 32_768): string | undefined {
   if (typeof content === "string") {
@@ -152,9 +178,10 @@ export function extractCodexUserMessageText(content: unknown, limit = 32_768): s
   }
   if (!Array.isArray(content)) return undefined;
   const parts: string[] = [];
-  for (const block of content) {
+  const labels = imageLabelParts(content);
+  for (const [index, block] of content.entries()) {
     const part = record(block);
-    if (!part) continue;
+    if (!part || labels.has(index)) continue;
     const text = nonEmptyString(part.text);
     if (text && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) {
       const cleaned = stripCodexInjectedContext(text);
@@ -163,10 +190,7 @@ export function extractCodexUserMessageText(content: unknown, limit = 32_768): s
   }
   const joined = parts.join("\n").trim();
   if (joined) return bounded(joined, limit);
-  if (content.some((block) => {
-    const type = record(block)?.type;
-    return type === "input_image" || type === "image";
-  })) {
+  if (content.some(isImagePart)) {
     return "[Image attached]";
   }
   return undefined;
@@ -186,10 +210,7 @@ export function extractMessageText(content: unknown, limit = 32_768): string | u
   }
   const joined = parts.join("\n").trim();
   if (joined) return bounded(joined, limit);
-  if (content.some((block) => {
-    const type = record(block)?.type;
-    return type === "input_image" || type === "image";
-  })) {
+  if (content.some(isImagePart)) {
     return "[Image attached]";
   }
   return undefined;

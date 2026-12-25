@@ -11,6 +11,11 @@ export interface SubmittedPrompt {
   previousUserIds: Set<string>;
 }
 
+/** Stands for a prompt of images only: nothing was typed after them. */
+export function imageOnlyLabel(images: number): string {
+  return images === 1 ? "[Attached image]" : `[Attached ${images} images]`;
+}
+
 /** A transcript user row with its text as recorded, before any display cut. */
 export interface RecordedUserRow {
   readonly id: string;
@@ -46,8 +51,13 @@ export function matchSubmittedText(
   const wanted = comparable(submitted.text);
   if (!wanted) return null;
   if (comparable(recorded) === wanted) return "equivalent";
-  const unwrapped = adapter.unwrapRecordedPrompt?.(recorded, { pastedImages: submitted.pastedImages ?? 0 });
-  return unwrapped !== undefined && comparable(unwrapped) === wanted ? "equivalent" : null;
+  const pastedImages = submitted.pastedImages ?? 0;
+  const unwrapped = adapter.unwrapRecordedPrompt?.(recorded, { pastedImages });
+  if (unwrapped === undefined) return null;
+  const typed = comparable(unwrapped);
+  // An image-only prompt is recorded as nothing but its images' chips.
+  if (!typed) return pastedImages > 0 && submitted.text === imageOnlyLabel(pastedImages) ? "equivalent" : null;
+  return typed === wanted ? "equivalent" : null;
 }
 
 /** User rows that appeared after `prompt` was submitted. */
