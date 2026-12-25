@@ -123,8 +123,13 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       // "Always Ask": the CLI's own default mode runs commands without an approval.
       agentId = (await sandbox.client.createAgent({ provider: "mux-claude", cwd: workDir, modeId: "default" })).id;
       await answerCard(/trust/i, "allow");
-      // The startup dialog counts as a turn, and messages are refused until it has ended.
-      await waitFor("the startup turn to end", async () => ((await overviewRow())?.finishedUnseen ? true : undefined));
+      // The startup dialog counts as a turn, and messages are refused until it has ended. Neither the overview nor Paseo's
+      // status tells when: the overview reads the pane on demand, ahead of the session's next poll, and Paseo can miss a
+      // turn that began while the chat was opening. The plugin logs the completion of the session's own turn.
+      await waitFor("the startup turn to end", async () => {
+        const logs = await sandbox.client.getPluginLogs("paseo-mux");
+        return logs.some((l) => l.message.includes("trigger=markTurnCompleted")) ? true : undefined;
+      });
       await waitForIdle();
     }, 60_000);
 
