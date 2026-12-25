@@ -64,6 +64,8 @@ export interface AgyGenericEntry extends AgyEntryBase {
   content?: string;
   error?: string;
   media?: readonly AgyMediaRef[];
+  /** Set only when the record states one; absent means unknown, never 0. */
+  exitCode?: number;
 }
 
 export interface AgyErrorMessageEntry extends AgyEntryBase {
@@ -77,6 +79,8 @@ export interface AgyBackgroundTaskResultEntry extends AgyEntryBase {
   outcome: "completed" | "failed" | "canceled";
   output?: string;
   error?: string;
+  /** Set only when the result states one; absent means unknown, never 0. */
+  exitCode?: number;
 }
 
 export type AgyEntry =
@@ -174,6 +178,24 @@ const BG_TASK_RESULT_RE = /^(?:[^\n]*?\bcontent=)?Task id "([^"\r\n]+)" (finishe
 const SUBAGENT_MSG_BLOCK_RE = /^\[Message\]\s+(?:timestamp=\S+\s+)?sender=(\S+)(?:\s+priority=\S+)?\s+content=([\s\S]*)$/;
 const COMMAND_OUTPUT_SPLIT_RE = /\r?\nCommand output:\r?\n/;
 const COMMAND_EXIT_CODE_RE = /^Command exited with code (\d+)\./m;
+// Anchored past agy's own header lines only, so the same sentence in command output is not read as a status.
+const HEADER_EXIT_CODE_RE =
+  /^(?:(?:(?:Created At|Completed At):[^\n]*|[ \t\r]*)\n)*Command exited with code (\d+)\.[ \t]*(?:\r?\n|$)/;
+const ERROR_EXIT_CODE_RE = /^Command exited with code (\d+)\.?\s*$/;
+
+function asExitCode(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+}
+
+/** The exit code a foreground `GENERIC` result states: its `exit_code` field, header line, or error sentence. */
+function parseStatedExitCode(record: Record<string, unknown>): number | undefined {
+  const field = asExitCode(record.exit_code);
+  if (field !== undefined) return field;
+  const match =
+    (typeof record.content === "string" ? HEADER_EXIT_CODE_RE.exec(record.content) : null) ??
+    (typeof record.error === "string" ? ERROR_EXIT_CODE_RE.exec(record.error) : null);
+  return match ? asExitCode(Number(match[1])) : undefined;
+}
 
 export interface AgyParseOptions {
   /** Parse as a sub-agent transcript: surface ancestor `SYSTEM_MESSAGE` prompts as turn-opening `USER_INPUT` entries. */
@@ -214,16 +236,17 @@ function parseBackgroundTaskResultChunk(
   }
   const header = output ? (output.split(COMMAND_OUTPUT_SPLIT_RE, 1)[0] ?? "") : "";
   const exitMatch = COMMAND_EXIT_CODE_RE.exec(header);
-  const exitCode = exitMatch ? Number(exitMatch[1]) : 0;
-  if (Number.isSafeInteger(exitCode) && exitCode !== 0) {
+  const exitCode = exitMatch ? asExitCode(Number(exitMatch[1])) : undefined;
+  if (exitCode !== undefined && exitCode !== 0) {
     return {
       taskId,
       outcome: "failed",
       error: `Command exited with code ${exitCode}.`,
+      exitCode,
       ...(output ? { output } : {}),
     };
   }
-  return { taskId, outcome: "completed", ...(output ? { output } : {}) };
+  return { taskId, outcome: "completed", ...(exitCode !== undefined ? { exitCode } : {}), ...(output ? { output } : {}) };
 }
 
 function parseBackgroundTaskResults(
@@ -307,6 +330,7 @@ export function parseAgyEntries(
       }
       case "GENERIC": {
         const toolCallId = parseToolCallId(value, false);
+        const exitCode = parseStatedExitCode(value);
         entries.push({
           ...base,
           type: "GENERIC",
@@ -314,6 +338,7 @@ export function parseAgyEntries(
           content: typeof value.content === "string" ? value.content : undefined,
           error: asNonEmptyString(value.error),
           media: parseMedia(value.media),
+          ...(exitCode !== undefined ? { exitCode } : {}),
         });
         break;
       }
