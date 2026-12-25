@@ -28,6 +28,7 @@ import {
   resolveCodexSessionFile,
   type CodexPathContext,
 } from "./paths.js";
+import { codexPastSessions } from "./past-sessions.js";
 import { createCodexIncrementalParser } from "./transcript.js";
 import { CODEX_UNRESOLVED_SESSION_TITLE, predictCodexUnresolvableSessionRef } from "./session-prediction.js";
 
@@ -176,6 +177,7 @@ export const codexAdapter: CodexAdapter = {
   confirmInProcessReset: confirmCodexNewConversation,
   cliVersion: { command: "codex", args: ["--version"], verifiedBaseline: "0.172.0" },
   resumeArgs,
+  pastSessions: codexPastSessions,
   listCommands: listCodexCommands,
   classifySlashInput: classifyCodexSlashInput,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),

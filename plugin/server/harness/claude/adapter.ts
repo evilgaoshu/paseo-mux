@@ -41,6 +41,7 @@ import {
   resolveClaudeSessionFile,
   type ClaudePathContext,
 } from "./paths.js";
+import { claudePastSessions } from "./past-sessions.js";
 import {
   buildClaudePlanToolItem,
   readConfinedClaudePlanFile,
@@ -452,6 +453,7 @@ export const claudeAdapter: ClaudeAdapter = {
   inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"], verifiedBaseline: "2.1.332" },
   resumeArgs,
+  pastSessions: claudePastSessions,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),
   foldTranscriptLines: foldClaudeTranscriptLines,
