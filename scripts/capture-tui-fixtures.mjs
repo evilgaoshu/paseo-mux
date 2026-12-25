@@ -183,6 +183,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   index: number;
  *   label: string;
  *   keys: string[] | null;
+ *   paste?: string;
  *   tmuxKeys: string[] | null;
  *   screenFile: string;
  *   screenSha256: string;
@@ -4762,23 +4763,30 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         waitFor,
         settleMs: 100,
       });
-      for (const [scenario, description, cols, rows, lines] of [
-        ["image-chips-idle-80x24", "Idle after one reply: empty composer -> paste an image -> paste a second one", 80, 24, 2],
-        ["image-chip-working-30x20", "Turn started: spinner -> paste an image -> the reply streams with no spinner -> turn done", 30, 20, 20],
+      for (const { scenario, description, cols, rows, lines, working } of [
+        {
+          scenario: "image-chips-idle-80x24",
+          description: "Idle after one reply: empty composer -> paste an image -> paste a second one",
+          ...{ cols: 80, rows: 24, lines: 2, working: false },
+        },
+        {
+          scenario: "image-chip-working-30x20",
+          description: "Turn started: spinner -> paste an image -> the reply streams with no spinner -> turn done",
+          ...{ cols: 30, rows: 20, lines: 20, working: true },
+        },
       ]) {
-        const working = scenario.startsWith("image-chip-working");
         specs.push({
           agent: "codex",
-          scenario: String(scenario),
+          scenario,
           description: `${description} (isolated CODEX_HOME + loopback fake API, zero tokens)`,
           captureMode: "safe",
           isolatedConfig: true,
-          cols: Number(cols),
-          rows: Number(rows),
+          cols,
+          rows,
           argv: ["codex", "--no-daemon"],
           extraEnv: ({ configDir }) => ({ CODEX_HOME: configDir }),
           setup: async ({ cwd, configDir }) => {
-            const server = await startStreamingModelServer(Number(lines), working ? { initialDelayMs: 6000 } : {});
+            const server = await startStreamingModelServer(lines, working ? { initialDelayMs: 6000 } : {});
             statusServers.set(configDir, server.close);
             await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl);
             // A model name this long puts the folder on a status line row of its own, so it is redacted on the narrow pane.
@@ -6079,7 +6087,7 @@ async function captureSequenceInIsolatedTmux(spec, opts) {
       );
     }
 
-    /** @type {Array<{ index: number; label: string; keys: string[] | null; tmuxKeys: string[] | null; screenText: string; redactions: string[]; expectedStatus: "idle" | "working" | "blocked"; expectedDialog: boolean; paneDead: boolean }>} */
+    /** @type {Array<{ index: number; label: string; keys: string[] | null; paste?: string; tmuxKeys: string[] | null; screenText: string; redactions: string[]; expectedStatus: "idle" | "working" | "blocked"; expectedDialog: boolean; paneDead: boolean }>} */
     const steps = [];
     /** @type {Set<string>} */
     const allRedactions = new Set();
