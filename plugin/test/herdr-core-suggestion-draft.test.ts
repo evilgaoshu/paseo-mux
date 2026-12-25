@@ -218,6 +218,7 @@ describe.each(["claude", "codex", "agy"] as const)("%s: an ordinary message over
     ["text in a colour that is not grey", colorful(harness, `\x1b[38;2;101;123;131m${SUGGESTION}\x1b[0m`)],
     ["partly dim text", colorful(harness, `run the ${dim("sample tests")}`)],
     ["highlighted text", colorful(harness, `\x1b[7m${SUGGESTION}\x1b[0m`)],
+    ["partly highlighted text, more than a cursor", colorful(harness, `\x1b[7mrun\x1b[0m the sample tests`)],
     ["undimmed text of an agent that uses no colour", screen(harness, SUGGESTION)],
     ["the same with a dim footer", screen(harness, SUGGESTION).replace("? for shortcuts", dim("? for shortcuts"))],
     ["other text than the plain read showed", colorful(harness, "run the other tests")],
