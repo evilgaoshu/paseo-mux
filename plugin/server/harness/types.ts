@@ -9,11 +9,11 @@ import type {
 } from "../../shared/decision.js";
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
+import type { PastSessionCapable } from "./past-session-types.js";
 import type { ParentSubagentSpawn, SubagentSupport } from "./subagent-types.js";
 
 export type {
-  DiscoveredSubagent,
-  ParentSubagentSpawn,
+  DiscoveredSubagent, ParentSubagentSpawn,
   SubagentDiscoveryContext,
   SubagentSupport,
   SubagentTerminalStatus,
@@ -602,7 +602,7 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter extends Pick<AgentProcessProbe, "classifyBlockedScreen"> {
+export interface HarnessAdapter extends Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;
