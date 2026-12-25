@@ -1,0 +1,24 @@
+  Line 22 of the reply.
+
+  Line 23 of the reply.
+
+  Line 24 of the reply.
+
+  Line 25 of the reply.
+
+  Line 26 of the reply.
+
+  Line 27 of the reply.
+
+  Line 28 of the reply.
+
+
+  ❯ /config                     Open settings
+    /update-config              Change settings: hooks, permissions,
+                                environment variables
+    /doctor                     Health-check your setup and fix issues:
+                                installation, unused extensions, duplicated o…
+────────────────────────────────────────────────────────────────────────────────
+❯ /config
+────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on
