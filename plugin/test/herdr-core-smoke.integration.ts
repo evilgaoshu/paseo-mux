@@ -642,6 +642,79 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     await client.request("pane.close", { pane_id: paneId });
   }, 30_000);
 
+  it("refuses an ordinary message over a typed one-line draft, and sends it over a dim suggestion (#587)", async () => {
+    const script = join(workDir, "draft-box.mjs");
+    await writeFile(
+      script,
+      [
+        'process.stdin.setRawMode(true);',
+        'const w = (s) => process.stdout.write(s);',
+        'const rule = "\\x1b[38;5;8m" + "\\u2500".repeat(40) + "\\x1b[39m";',
+        'const state = (s) => w("\\x1b]7501;app=claude:state=" + s + "\\x1b\\\\");',
+        'const draw = (reply, box) => w(["\\x1b[2J\\x1b[H" + reply, "", rule, "\\u276f\\u00a0" + box, rule, "  ? for shortcuts"].join("\\r\\n"));',
+        'let input = "";',
+        'process.stdin.on("data", (data) => {',
+        '  input += data.toString();',
+        '  if (input === "s") { input = ""; draw("suggesting", "\\x1b[7mr\\x1b[27;2mun the sample tests\\x1b[22m"); return; }',
+        '  if (!input.includes("\\r")) return;',
+        '  state("working");',
+        '  draw("received " + JSON.stringify(input), "");',
+        '  setTimeout(() => state("idle"), 1500);',
+        '});',
+        'w("\\x1b[?1004h");',
+        'state("idle");',
+        'draw("typed", "run the sample tests\\x1b[7m \\x1b[27m");',
+      ].join("\n"),
+      "utf8",
+    );
+    const created = await client.request("workspace.create", { cwd: workDir, label: "draft" });
+    const paneId = WorkspaceCreatedResultSchema.parse(created).root_pane.pane_id;
+    await client.request("pane.send_text", { pane_id: paneId, text: `exec ./node-bin ${script}` });
+    await client.request("pane.send_keys", { pane_id: paneId, keys: ["enter"] });
+    const read = async () =>
+      PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: paneId, source: "visible" })).read.text;
+    expect(await waitForOutput(read, "sample tests")).toContain("typed");
+
+    // herdr-core samples the foreground process, so it may still report the shell (or nothing) for a moment.
+    let pid = 0;
+    const deadline = Date.now() + 8_000;
+    while (pid === 0 && Date.now() < deadline) {
+      const info = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: paneId })).process_info;
+      if (JSON.stringify(info.foreground_processes).includes(script)) pid = info.foreground_process_group_id ?? 0;
+      else await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(pid).toBeGreaterThan(0);
+    const target = { pid, ref: null, instanceId: "draft", paneId, terminalId: paneId, agentKind: "claude" };
+    const agentClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([{ kind: "claude", appHints: ["claude"], isProcess: () => false }]),
+    });
+    const ctx = {
+      request: agentClient.request.bind(agentClient),
+      signal: new AbortController().signal,
+      capabilities: (id?: string) => agentClient.capabilities(id),
+    };
+    try {
+      const refusal = { type: "rejected", message: expect.stringContaining('already has a draft ("run the sample tests")') };
+      expect(await claudeAdapter.checkPromptInput!(target, "hello there", ctx)).toEqual(refusal);
+      expect(await claudeAdapter.submitPrompt(target, "hello there", ctx)).toEqual(refusal);
+
+      // The refused message left nothing behind: "s" is the first byte the program reads, or it would not redraw.
+      await client.request("pane.send_text", { pane_id: paneId, text: "s" });
+      expect(await waitForOutput(read, "suggesting")).toContain("\u276f\u00a0run the sample tests");
+      expect(await claudeAdapter.submitPrompt(target, "hello there", ctx)).toEqual({ type: "accepted" });
+      const received = await waitForOutput(read, "received");
+      expect(received.match(/hello there/g)).toHaveLength(1);
+    } finally {
+      agentClient.dispose();
+    }
+    await client.request("pane.close", { pane_id: paneId });
+  }, 30_000);
+
   it("exercises real terminal.interrupt (OSC 7501 esc vs non-7501 ctrl+c) and dedicated mux-app doc subscription alongside terminal events (#193)", async () => {
     const rawRpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> =>
       new Promise((resolve, reject) => {

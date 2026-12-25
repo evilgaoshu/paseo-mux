@@ -66,7 +66,7 @@ Because Mux types into live terminals, it re-checks the live foreground process 
 ## Known limits
 
 - **Read-only freeze on session change.** When a bound agent's native session changes, branches, restarts, or leaves the pane, or when a transcript is oversized or unsafe, its Paseo chat becomes permanently read-only. Open the current session from **Mux**.
-- **`herdr-core` draft guard.** `herdr-core` strips ANSI styling when reading screens, so unrecognized single-line leftover drafts in the terminal are not blocked before sending (multi-line drafts and open menus are still caught).
+- **`herdr-core` draft guard.** `herdr-core` strips ANSI styling when reading screens, so Mux takes one extra watch-only look to tell a leftover single-line draft from a grey hint, and refuses the message only when it is certainly a draft. It does not look while the agent is working, cannot tell when the agent draws without color, and text typed after the check can still mix in (multi-line drafts and open menus are always caught).
 - **Rex (Experimental).** Chat only, with no interactive terminal attach inside Paseo; connect-only and never auto-started.
 - **Codex daemon mode.** Manually started Codex sessions running against its shared background daemon on `tmux` (or started with approval-bypass flags) cannot report their session ID, hiding replies in Chat; launch via **+ New** (which passes `--no-daemon`) or start with `codex --no-daemon`.
 - **Remote panes.** Interactive chats for remote `herdr-core` panes require Paseo with `paseo-mux` installed on that remote host, matched by exact host name or **Remote host aliases**. Remote panes cannot be launched, restarted, or sent local attachments from the local daemon. **Rex (Experimental)** lists local panes only.
