@@ -2,10 +2,8 @@ import type { RequestOptions } from "../backend/types.js";
 import type { PaneListResult, TabListResult, WorkspaceListResult } from "../backend/protocol.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
-import { listHookEventFilesBoundedDetailed, type HookEventDirListing } from "../backend/hook-status.js";
 import type { PollObserverSnapshot } from "../backend/poll-observer.js";
 import { SnapshotCache } from "../backend/snapshot-cache.js";
-import { rexEventsStateDir } from "./hooks.js";
 import { toRexPaneId, parseRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import { REX_ABORT_MESSAGE } from "./transport.js";
 import {
@@ -32,8 +30,6 @@ export interface RexBlockInspectOptions {
   live?: boolean;
   /** Previous known block inspect state, reused (marked stale) after a transient probe failure. */
   prevState?: RexBlockInspectState;
-  /** Pre-fetched `rex-events/` listing result shared across blocks in one snapshot. */
-  hookDirListing?: HookEventDirListing;
 }
 
 /** Inspects one block into its pane, agent, process info, and raw inspect state (`RexInspector.inspectBlock`). */
@@ -193,17 +189,12 @@ export class RexHostSnapshots {
     const windows = layouts.flatMap((layout) => layout.windows);
     const blocks = layouts.flatMap((layout) => layout.blocks);
     const prevSnap = behavior.live ? null : this.last;
-    const hookDirListing =
-      this.config.preferHookStatus() && blocks.length > 0
-        ? await listHookEventFilesBoundedDetailed(rexEventsStateDir(this.config.hookOpts), this.config.hookStatusTimeoutMs)
-        : undefined;
 
     const inspected = await mapConcurrent(blocks, 8, async (block) => {
       if (this.scope.disposed || options.signal?.aborted) throw this.scope.abortError(REX_ABORT_MESSAGE, options.signal);
       return this.inspectBlock(block, options, {
         live: Boolean(behavior.live),
         prevState: prevSnap?.blockStateByPaneId.get(toRexPaneId(block.id)),
-        ...(hookDirListing !== undefined ? { hookDirListing } : {}),
       });
     });
 

@@ -4,11 +4,6 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import { BackendError } from "../backend/types.js";
 import type { AgentStatus } from "../backend/protocol.js";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
-import {
-  HookStatusResolutionTracker,
-  isPreferHookStatusEnabled,
-  type PreferHookStatusSetting,
-} from "../backend/hook-status.js";
 import { createLogger } from "../log.js";
 import type { RexHookStoreOptions } from "./hooks.js";
 import { DEFAULT_POLL_MS } from "../backend/poll-observer.js";
@@ -35,8 +30,6 @@ export interface RexClientOptions {
   execRex?: RexExecFn;
   /** Override `~/.local/state/paseo-mux/rex-sessions` for `$REX_BLOCK` hooks. */
   hookStateDir?: string;
-  /** Override `~/.local/state/paseo-mux/rex-events` for local lifecycle hook events. */
-  hookEventsDir?: string;
   /** Override home directory for tests. */
   home?: string;
   /** Override environment variables for tests. */
@@ -57,12 +50,6 @@ export interface RexClientOptions {
   readProcTty?: (pid: number) => Promise<string | null>;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
-  /** Injectable local process start-time reader (ms since epoch) for hook event validation. */
-  readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
-  /** Experimental opt-in (default `false`): prefer validated local lifecycle hook events over OSC 7501 status. */
-  preferHookStatus?: PreferHookStatusSetting;
-  /** Bounded timeout (ms) for hook-first status reads (default 500ms; `0` disables). */
-  hookStatusTimeoutMs?: number;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
   probes?: AgentProbeTable;
 }
@@ -209,11 +196,6 @@ export interface RexCoreConfig {
   readonly readProcArgv: (pid: number) => Promise<string[] | null>;
   readonly readProcTty: (pid: number) => Promise<string | null>;
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
-  readonly readProcessStartTimeMs?: (pid: number) => Promise<number | null>;
-  readonly hookStatusTimeoutMs?: number;
-  readonly hookResolution: HookStatusResolutionTracker;
-  /** Whether opt-in hook-first status detection is currently enabled. */
-  preferHookStatus(): boolean;
   /** The injected probe table, else the registered default (resolved on every call). */
   getProbes(): AgentProbeTable;
 }
@@ -222,7 +204,6 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
   const homeDir = options.home ?? homedir();
   const injectedRunner = Boolean(options.execRex);
   const explicitProbes = options.probes;
-  const preferHookStatusSetting = options.preferHookStatus;
   return {
     homeDir,
     platform: options.platform ?? process.platform,
@@ -231,7 +212,6 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     injectedExecRex: options.execRex,
     hookOpts: {
       hookStateDir: options.hookStateDir,
-      hookEventsDir: options.hookEventsDir,
       home: options.home,
       env: options.env,
     },
@@ -242,10 +222,6 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     readProcArgv: options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv),
     readProcTty: options.readProcTty ?? (injectedRunner ? async () => null : defaultReadProcTty),
     readProcessInstanceId: options.readProcessInstanceId,
-    readProcessStartTimeMs: options.readProcessStartTimeMs,
-    hookStatusTimeoutMs: options.hookStatusTimeoutMs,
-    hookResolution: new HookStatusResolutionTracker(),
-    preferHookStatus: () => isPreferHookStatusEnabled(preferHookStatusSetting),
     getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
   };
 }

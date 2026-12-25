@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { hookStatusResolutionSchema, observabilityDiagnosticsSchema } from "./observability.js";
+import { observabilityDiagnosticsSchema } from "./observability.js";
 import { TerminalOverlayStateSchema } from "./close-panel.js";
 import { USAGE_GUARD_DISABLE_RPC_NAME } from "./persisted-names.js";
 
@@ -465,34 +465,6 @@ export const sessionHookStatusSchema = z.object({
 export type SessionHookStatus = z.infer<typeof sessionHookStatusSchema>;
 
 /**
- * Privacy-safe aggregate counters from tmux hook-vs-screen shadow comparison (pure integer counts only;
- * never carries commands, prompts, paths, pane IDs, or session IDs).
- */
-export const hookStatusComparisonSchema = z.object({
-  totalObservations: z.number().int().nonnegative().optional(),
-  comparedSamples: z.number().int().nonnegative().optional(),
-  agreementRateBps: z.number().int().min(0).max(10000).optional(),
-  agreementRatePct: z.number().int().min(0).max(100).optional(),
-  agreements: z.number().int().nonnegative(),
-  noData: z.number().int().nonnegative(),
-  transientSkew: z.number().int().nonnegative(),
-  knownDivergences: z.object({
-    /** Hook still reports `blocked` (`PermissionRequest`) while screen is `working` (command running before `PostToolUse`). */
-    postApprovalRunning: z.number().int().nonnegative(),
-  }),
-  disagreements: z.object({
-    total: z.number().int().nonnegative(),
-    hookBlockedScreenIdle: z.number().int().nonnegative(),
-    hookWorkingScreenIdle: z.number().int().nonnegative(),
-    hookWorkingScreenBlocked: z.number().int().nonnegative(),
-    hookIdleScreenWorking: z.number().int().nonnegative(),
-    hookIdleScreenBlocked: z.number().int().nonnegative(),
-    other: z.number().int().nonnegative(),
-  }),
-});
-export type HookStatusComparison = z.infer<typeof hookStatusComparisonSchema>;
-
-/**
  * Privacy-safe aggregate counters from the synchronous hook decision broker (pure integer counts only;
  * never carries commands, tool inputs, prompts, paths, pane IDs, or session IDs).
  */
@@ -543,10 +515,6 @@ export const diagnosticsSchema = z.object({
   cliVersions: cliVersionsSchema.optional(),
   /** Non-blocking compatibility warnings when detected upstream versions drift from verified baselines. */
   compatWarnings: z.array(compatWarningSchema).optional(),
-  /** Optional tmux-only hook-vs-screen shadow comparison counters (omitted when zero samples recorded). */
-  hookStatusComparison: hookStatusComparisonSchema.optional(),
-  /** Optional opt-in hook-first status path & fallback-reason counters (omitted when zero evaluations recorded). */
-  hookStatusResolution: hookStatusResolutionSchema.optional(),
   /** Optional synchronous hook approval decision counters (omitted when all counters are zero). */
   hookDecisions: hookDecisionStatsSchema.optional(),
   /** Optional privacy-safe observability counters and bounded summaries (omitted when empty). */

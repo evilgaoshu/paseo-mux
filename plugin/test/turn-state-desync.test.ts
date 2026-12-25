@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ import {
 } from "../server/busy-verdict.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "../server/harness/types.js";
 import { createHerdrCoreClient } from "../server/herdr-core/client.js";
-import { writeHcSessionHook } from "../server/herdr-core/session-resolve.js";
 import { PendingSteerStore } from "../server/pending-steers.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -656,11 +655,11 @@ describe("LiveSession.resync(), clearPaseoErrorIfIdle(), and turn-state-unknown 
 });
 
 describe("herdr-core status_changed_ms propagation", () => {
-  it("propagates terminal.status_ms, incremental observer status_ms, hook latestEventTs, and agentPrompt timestamp", async () => {
+  it("propagates terminal.status_ms, incremental observer status_ms, and agentPrompt timestamp", async () => {
     const dir = await mkdtemp(join(tmpdir(), "hc-status-ms-"));
     const socketPath = join(dir, "hc.sock");
     const subSockets: Socket[] = [];
-    let currentTerm = {
+    const currentTerm = {
       address: "t1",
       name: "demo",
       pid: 200,
@@ -700,19 +699,11 @@ describe("herdr-core status_changed_ms propagation", () => {
 
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     const fixedNow = 1_700_000_009_999;
-    const hookStateDir = join(dir, "hc-sessions");
-    const hcEventsDir = join(dir, "hc-events");
-    await mkdir(hcEventsDir, { recursive: true });
-    let useHook = false;
 
     const client = createHerdrCoreClient({
       socketPath,
       snapshotCacheTtlMs: 0,
       now: () => fixedNow,
-      preferHookStatus: () => useHook,
-      readProcessStartTimeMs: async () => 1_700_000_000_000,
-      hookStateDir,
-      hookEventsDir: hcEventsDir,
       home: dir,
       env: {},
     });
@@ -744,33 +735,6 @@ describe("herdr-core status_changed_ms propagation", () => {
       expect(statusEv.value?.event).toBe("pane.agent_status_changed");
       expect((statusEv.value?.data as { agent_status?: string })?.agent_status).toBe("working");
       sub.close();
-
-      // 4. preferHookStatus overriding OSC status populates status_changed_ms from hook latestEventTs.
-      const hookTs = 1_700_000_007_777;
-      await writeFile(
-        join(hcEventsDir, `addr-t1-${hookTs}-ev-200-deadbeef.json`),
-        JSON.stringify({
-          v: 1,
-          id: "ev-1",
-          agent: "claude",
-          event: "UserPromptSubmit",
-          sessionId: "sess-1",
-          ts: hookTs,
-          pid: 200,
-          ancestors: [200],
-          address: "t1",
-        }),
-      );
-      // Write session hook file so resolveHcSessionRef resolves sess-1 for address t1.
-      await writeHcSessionHook(
-        { address: "t1", agent: "claude", kind: "id", value: "sess-1", pid: 200 },
-        { hookStateDir, home: dir, env: {} },
-      );
-      useHook = true;
-      currentTerm = { ...currentTerm, status: { app: "claude", state: "idle" }, status_ms: 1_700_000_001_000 };
-      const hookListed = await client.agentList();
-      expect(hookListed.agents[0]?.agent_status).toBe("working");
-      expect(hookListed.agents[0]?.status_changed_ms).toBe(hookTs);
     } finally {
       client.dispose();
       await new Promise<void>((resolve) => server.close(() => resolve()));

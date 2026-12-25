@@ -767,8 +767,7 @@ export class HerdrCoreObserver {
     }
     if (recheck && mapped.authScreen === null) return [];
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
-    // Track last emitted effective status so hook-first transitions emit `pane.agent_status_changed` when a
-    // `herdr-core` event arrives; hook-only transitions without a `herdr-core` socket event are picked up by polling.
+    // The emitted status can differ from the raw report (screen-read dialogs), so compare with the last emitted one.
     const prevStatus: AgentStatus =
       lastStatusByAddr.get(addr) ?? (prevKind !== null ? mapHcStatusState(prev?.status) : "unknown");
     const nextKind = mapped.pane.agent ?? null;
@@ -799,7 +798,7 @@ export class HerdrCoreObserver {
         : nextStatus !== classified.status
           ? nextStatus === "blocked" && nextTerm.reported !== true
             ? "screen_blocked"
-            : "hook_first"
+            : "osc_auth_in_progress"
           : classified.rule;
       statusLog.debug(
         "hc_status_classified",

@@ -126,12 +126,9 @@ export const approvalStatsSchema = z.object({
 });
 export type ApprovalStats = z.infer<typeof approvalStatsSchema>;
 
+/** Hook event records that failed validation, by reason. */
 export const hookStatusStatsSchema = z.object({
-  applied: nonNegInt(),
-  fallbacks: nonNegInt(),
-  fallbacksByReason: z.record(z.string(), nonNegInt()).optional(),
   validationRejections: z.record(z.string(), nonNegInt()).optional(),
-  sustainedDisagreements: z.record(z.string(), nonNegInt()).optional(),
 });
 export type HookStatusStats = z.infer<typeof hookStatusStatsSchema>;
 
@@ -146,70 +143,3 @@ export const observabilityDiagnosticsSchema = z.object({
   hookStatus: hookStatusStatsSchema.optional(),
 });
 export type ObservabilityDiagnostics = z.infer<typeof observabilityDiagnosticsSchema>;
-
-/** Allowlisted fallback reason keys for opt-in hook-first status resolution (integer counters only). */
-export const HOOK_STATUS_FALLBACK_REASONS = [
-  "noEvents",
-  "expired",
-  "sessionMismatch",
-  "ancestorsMismatch",
-  "processStartMismatch",
-  "idOrAgentMismatch",
-  "parseOrReadError",
-  "timeout",
-  "missingSessionId",
-  "foregroundUnknown",
-  "stalePane",
-  "remotePane",
-  "fallbackBlockedGuard",
-  "staleWorkingFallbackIdle",
-  "staleBlockedFallbackIdle",
-  "derivedUnknown",
-] as const;
-
-export type HookStatusFallbackReason = (typeof HOOK_STATUS_FALLBACK_REASONS)[number];
-
-export const hookStatusFallbackReasonsSchema = z.object({
-  noEvents: nonNegInt(),
-  expired: nonNegInt(),
-  sessionMismatch: nonNegInt(),
-  ancestorsMismatch: nonNegInt(),
-  processStartMismatch: nonNegInt(),
-  idOrAgentMismatch: nonNegInt(),
-  parseOrReadError: nonNegInt(),
-  timeout: nonNegInt(),
-  missingSessionId: nonNegInt(),
-  foregroundUnknown: nonNegInt(),
-  stalePane: nonNegInt(),
-  remotePane: nonNegInt(),
-  fallbackBlockedGuard: nonNegInt(),
-  staleWorkingFallbackIdle: nonNegInt(),
-  staleBlockedFallbackIdle: nonNegInt(),
-  derivedUnknown: nonNegInt(),
-});
-export type HookStatusFallbackReasons = z.infer<typeof hookStatusFallbackReasonsSchema>;
-
-export const hookStatusBackendCountsSchema = z.object({
-  hookHit: nonNegInt(),
-  fallback: nonNegInt(),
-});
-export type HookStatusBackendCounts = z.infer<typeof hookStatusBackendCountsSchema>;
-
-/**
- * Privacy-safe aggregate counters for opt-in hook-first status resolution (`preferHookStatus`).
- * Pure integer counts only: never carries commands, prompts, paths, pane IDs, or session IDs.
- */
-export const hookStatusResolutionSchema = z.object({
-  total: nonNegInt(),
-  hookHit: nonNegInt(),
-  fallback: nonNegInt(),
-  fallbackReasons: hookStatusFallbackReasonsSchema,
-  byBackend: z
-    .object({
-      tmux: hookStatusBackendCountsSchema.optional(),
-      herdrCore: hookStatusBackendCountsSchema.optional(),
-      rex: hookStatusBackendCountsSchema.optional(),
-    })
-    .optional(),
-});
-export type HookStatusResolution = z.infer<typeof hookStatusResolutionSchema>;

@@ -188,7 +188,6 @@ You can use both side by side.
 | The full `Bash` command on approval cards | Claude Code `>= 2.1.75` | Only what fits on the terminal screen |
 | Approvals sent straight to Claude, with no keystrokes | Claude Code `>= 2.1.332`, for `Bash`, `Edit`, `Write`, `NotebookEdit` | A guarded keystroke in the terminal dialog |
 | Proof that a hook decision took effect (**Confirmed** / **Unconfirmed** / **Not applied**) | Claude Code `>= 2.1.332` | Not shown |
-| Status from agent events instead of the screen (**Experimental**, off by default) | Claude Code `>= 2.1.75` | Status read from the screen |
 
 **Install:** **Mux → Hooks → Install hooks → Confirm install**, then restart running agents. Mux lists every file first, keeps your own hooks and `statusLine`, and never changes hooks by itself. **Remove hooks** undoes it. Details: [Session hooks](docs/USAGE.md#session-hooks-optional).
 

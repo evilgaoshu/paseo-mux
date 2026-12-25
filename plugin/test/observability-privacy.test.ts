@@ -128,13 +128,8 @@ describe("observability privacy guarantees (#304)", () => {
     store.recordApprovalScreenRefusal("unsafe_selection");
     store.recordApprovalHookFallback(SENTINELS.toolInput);
     store.recordApprovalHookFallback("no_active_viewer");
-    store.recordHookStatusApplied();
-    store.recordHookStatusFallback(SENTINELS.prompt);
-    store.recordHookStatusFallback("sessionMismatch");
     store.recordHookValidationRejection(SENTINELS.toolInput);
     store.recordHookValidationRejection("session_mismatch");
-    store.recordHookSustainedDisagreement(SENTINELS.screen);
-    store.recordHookSustainedDisagreement("hookWorkingScreenIdle");
 
     const snap = store.snapshot();
     expect(snap).toBeDefined();
@@ -147,11 +142,7 @@ describe("observability privacy guarantees (#304)", () => {
     expect(snap?.approvals?.screenRefusals).toEqual({ total: 2, byCode: { unsafe_selection: 1 } });
     expect(snap?.approvals?.hookFallbacks).toEqual({ total: 2, byReason: { no_active_viewer: 1 } });
     expect(snap?.hookStatus).toEqual({
-      applied: 1,
-      fallbacks: 2,
-      fallbacksByReason: { sessionMismatch: 1 },
       validationRejections: { session_mismatch: 1 },
-      sustainedDisagreements: { hookWorkingScreenIdle: 1 },
     });
     expect(snap?.sessions?.freezes).toBe(2);
     expect(snap?.sessions?.recentFreezes?.[0]).toMatchObject({
@@ -256,52 +247,11 @@ describe("observability privacy guarantees (#304)", () => {
           leakedToolInput: SENTINELS.toolInput,
         },
         hookStatus: {
-          applied: 3,
-          fallbacks: 2,
-          fallbacksByReason: {
-            expired: 1,
-            [SENTINELS.prompt]: 7,
-          },
           validationRejections: {
             parse_error: 2,
             [SENTINELS.toolInput]: 9,
           },
-          sustainedDisagreements: {
-            hookBlockedScreenIdle: 1,
-            [SENTINELS.screen]: 4,
-          },
           leakedToolInput: SENTINELS.toolInput,
-        },
-      },
-      hookStatusResolution: {
-        total: 999,
-        hookHit: 3,
-        fallback: 999,
-        leakedPrompt: SENTINELS.prompt,
-        leakedToken: SENTINELS.secretToken,
-        fallbackReasons: {
-          noEvents: 1,
-          expired: 0,
-          sessionMismatch: 0,
-          ancestorsMismatch: 0,
-          processStartMismatch: 0,
-          idOrAgentMismatch: 0,
-          parseOrReadError: 0,
-          timeout: 0,
-          missingSessionId: 0,
-          foregroundUnknown: 0,
-          stalePane: 0,
-          remotePane: 0,
-          fallbackBlockedGuard: 0,
-          staleWorkingFallbackIdle: 0,
-          staleBlockedFallbackIdle: 0,
-          derivedUnknown: 0,
-          [SENTINELS.command]: 5,
-          leakedScreen: SENTINELS.screen,
-        },
-        byBackend: {
-          tmux: { hookHit: 3, fallback: 1, leakedTranscript: SENTINELS.transcript },
-          [SENTINELS.toolInput]: { hookHit: 9, fallback: 9 },
         },
       },
     } as unknown as DiagnosticsInput;
@@ -320,32 +270,6 @@ describe("observability privacy guarantees (#304)", () => {
       },
     ]);
     expect(out.observability?.sessionRef?.misses).toEqual({ no_match: 1 });
-    expect(out.hookStatusResolution).toEqual({
-      total: 4,
-      hookHit: 3,
-      fallback: 1,
-      fallbackReasons: {
-        noEvents: 1,
-        expired: 0,
-        sessionMismatch: 0,
-        ancestorsMismatch: 0,
-        processStartMismatch: 0,
-        idOrAgentMismatch: 0,
-        parseOrReadError: 0,
-        timeout: 0,
-        missingSessionId: 0,
-        foregroundUnknown: 0,
-        stalePane: 0,
-        remotePane: 0,
-        fallbackBlockedGuard: 0,
-        staleWorkingFallbackIdle: 0,
-        staleBlockedFallbackIdle: 0,
-        derivedUnknown: 0,
-      },
-      byBackend: {
-        tmux: { hookHit: 3, fallback: 1 },
-      },
-    });
     expect(out.observability?.approvals).toEqual({
       blindCards: 2,
       degradedByReason: { screen_cutoff: 1 },
@@ -356,11 +280,7 @@ describe("observability privacy guarantees (#304)", () => {
       hookConfirmations: { confirmed: 1, unconfirmed: 0, contradicted: 0 },
     });
     expect(out.observability?.hookStatus).toEqual({
-      applied: 3,
-      fallbacks: 2,
-      fallbacksByReason: { expired: 1 },
       validationRejections: { parse_error: 2 },
-      sustainedDisagreements: { hookBlockedScreenIdle: 1 },
     });
   });
 
