@@ -48,6 +48,9 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | `claude` | `2.1.345 (Claude Code)` | `question-single-esc` | `initial` (`❯ 1. SQLite`) → `esc` (declined & turn cancelled, idle `❯`) | Same |
 | `claude` | `2.1.345 (Claude Code)` | `question-single-other-esc` | `initial` (`❯ 1. SQLite`) → `down`×3 (`❯ 4. Type something else`) → `esc` (declined, idle `❯`) | Same |
 | `claude` | `2.1.345 (Claude Code)` | `question-multi-question-flow` | `initial` (`Database`) → `enter` (`Testing`) → `enter` (`Submit` tab) → `esc` (declined, idle `❯`) | Same |
+| `claude` | `2.1.353 (Claude Code)` | `mode-cycle` | `initial` (`⏸ manual mode on`) → `["shift+tab"]` (`accept edits`) → `["shift+tab"]` (`plan mode`) → `["shift+tab"]` (`auto mode`) → `["shift+tab"]` (`manual mode`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key + `--permission-mode default` (ANSI, no prompt sent; `linux`, tmux 3.6) |
+| `claude` | `2.1.353 (Claude Code)` | `mode-cycle-no-auto` | `initial` (`manual mode`) → `accept edits` → `plan mode` → `manual mode` | Same + `permissions.disableAutoMode` |
+| `claude` | `2.1.353 (Claude Code)` | `mode-cycle-bypass` | `initial` (`⏵⏵ bypass permissions on`) → `auto mode` → `manual mode` → `accept edits` → `plan mode` → `bypass permissions` | Same + `--permission-mode bypassPermissions` (captured as a non-root user) |
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-allow` | `initial` (`› 1. Trust and continue`) → `["enter"]` (idle composer) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
 | `codex` | `codex-cli 0.177.1` | `trust-prompt-deny` | `initial` (`› 1. Trust and continue`) → `["esc"]` (Agent Command Center) | Isolated `CODEX_HOME` + placeholder API key + temp git repo |
 | `pi` | `1.9.0` | `trust-prompt-allow` | `initial` (`→ Trust`) → `["enter"]` (idle prompt) | Isolated `--agent-dir` + `--no-session --no-skills ...` + `.pi/settings.json` |

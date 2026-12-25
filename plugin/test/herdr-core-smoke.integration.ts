@@ -28,6 +28,7 @@ import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-cor
 import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -713,6 +714,10 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       agentClient.dispose();
     }
     await client.request("pane.close", { pane_id: paneId });
+  }, 30_000);
+
+  it("delivers one guarded shift+tab as a back-tab, and none for a stale screen or another PID (#589)", async () => {
+    await expectGuardedShiftTab(client, workDir);
   }, 30_000);
 
   it("exercises real terminal.interrupt (OSC 7501 esc vs non-7501 ctrl+c) and dedicated mux-app doc subscription alongside terminal events (#193)", async () => {

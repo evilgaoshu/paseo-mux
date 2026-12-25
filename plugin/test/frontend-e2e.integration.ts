@@ -80,7 +80,7 @@ const FRONTEND_DAEMON_LOG_GATE_OPTIONS: DaemonLogGateOptions = {
     {
       id: "intentional_runtime_permission_mode_refusal_ui",
       pattern:
-        /session: set_agent_mode_request error.*The permission mode of a running terminal session can only be changed in the terminal/,
+        /session: set_agent_mode_request error.*This session's Shift\+Tab cycle may include Bypass/,
       reason:
         "Intentional UI test exercises runtime permission mode change refusal on a running mux-claude session.",
     },
@@ -1941,6 +1941,7 @@ esac
       );
       await desktopPage.screenshot({ path: shot("05a-running-session-permission-mode-1280.png") });
 
+      // This session was started without `--permission-mode`, so its cycle may contain Bypass (#589).
       // Click the mode control on the running session and attempt to switch to Auto mode; verify Paseo surfaces
       // the refusal toast and keeps `acceptEdits` (`Accept file edits`) unchanged.
       await modeControl.click();
@@ -1952,7 +1953,7 @@ esac
         async () => {
           const text = await readPageText(desktopPage);
           const hasRefusal =
-            text.includes("The permission mode of a running terminal session can only be changed in the terminal");
+            text.includes("This session's Shift+Tab cycle may include Bypass");
           if (!hasRefusal) return undefined;
           expect(text).not.toContain("Provider does not support session.configure");
           // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.

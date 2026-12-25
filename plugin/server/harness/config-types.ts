@@ -51,3 +51,24 @@ export interface ConfigureContext {
   readonly configurePollMs?: number;
   readonly now: () => number;
 }
+
+/**
+ * Outcome of `HarnessAdapter.switchMode`:
+ * - `switched`: the terminal shows the requested mode.
+ * - `rejected`: no key was sent.
+ * - `unavailable`: the session went through every mode it offers without meeting the requested one; it is now in `mode`.
+ * - `uncertain`: a key may have been sent and the switch stopped there. `mode` is what the terminal shows (`null` = unreadable).
+ */
+export type ModeSwitchResult =
+  | { type: "switched"; mode: string }
+  | { type: "rejected"; code: string; message: string; overlayReason?: PromptRejectionReason }
+  | { type: "unavailable"; mode: string; message: string }
+  | { type: "uncertain"; mode: string | null; message: string; overlayReason?: PromptRejectionReason };
+
+export interface ModeSwitchSupport {
+  /**
+   * Optional: change the permission mode of a running idle session through its TUI. Local panes only, one guarded key at
+   * a time; never enters or passes a mode that skips approvals; success is only what the terminal shows afterwards.
+   */
+  switchMode?(target: ConfigureTarget, mode: string, signal: AbortSignal, ctx: ConfigureContext): Promise<ModeSwitchResult>;
+}

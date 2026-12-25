@@ -37,6 +37,11 @@ export const DEFAULT_HEAVY_WS_REQUEST_THRESHOLDS_MS: Readonly<Record<string, num
    * Against the real Rex CLI, Linux CI observes 2.8-3.7s.
    */
   set_agent_model_request: 10_000,
+  /**
+   * A permission-mode switch re-checks status, process and screen around every key and may need several keys (#589).
+   * Against the real Rex CLI, Linux CI observes 2.2-2.8s for two keys.
+   */
+  set_agent_mode_request: 10_000,
 };
 
 export const DEFAULT_CONTEXT_RADIUS = 2;

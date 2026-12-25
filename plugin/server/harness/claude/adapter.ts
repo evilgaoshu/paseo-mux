@@ -19,6 +19,7 @@ import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } from "./context-window.js";
 import { createClaudeConfigureSupport } from "./configure.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
+import { createClaudeModeSwitchSupport } from "./mode-switch.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
   HarnessAdapter,
@@ -153,6 +154,7 @@ export function parseClaudeSnapshot(
     ...(observation.model ? { model: observation.model } : {}),
     ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
     ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+    ...(parsed.modeRecords !== undefined ? { modeRecords: parsed.modeRecords } : {}),
     ...(observation.usage ? { usage: observation.usage } : {}),
   };
 }
@@ -265,6 +267,7 @@ export function createClaudeIncrementalParser(
         ...(observation.model ? { model: observation.model } : {}),
         ...(observation.thinkingLevel !== undefined ? { thinkingLevel: observation.thinkingLevel } : {}),
         ...(state.transcript.mode !== undefined ? { mode: state.transcript.mode } : {}),
+        ...(state.transcript.modeRecords !== undefined ? { modeRecords: state.transcript.modeRecords } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
@@ -457,6 +460,7 @@ export const claudeAdapter: ClaudeAdapter = {
     args: (config: ProviderSessionConfig): string[] => claudeLaunchArgs(config),
   },
   permissionModes: CLAUDE_PERMISSION_MODES,
+  ...createClaudeModeSwitchSupport({ isOccupant: isClaudeProcess, detectPanelMarker: hasClaudePanelMarker }),
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   getCatalogCacheKey: (options) => claudeCatalogCacheKey(options),
   inProcessResetCommand: "/clear",

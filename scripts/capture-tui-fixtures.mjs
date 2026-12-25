@@ -4081,6 +4081,64 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
         ),
       );
 
+      // Shift+Tab permission-mode cycles on an idle session (issue #589). No prompt is ever sent. Claude Code refuses
+      // to start in Bypass as root, so capture `mode-cycle-bypass` as a normal user.
+      for (const cycle of [
+        { scenario: "mode-cycle", launch: "default", settings: {}, modes: ["accept edits", "plan mode", "auto mode", "manual mode"] },
+        {
+          scenario: "mode-cycle-no-auto",
+          launch: "default",
+          settings: { permissions: { disableAutoMode: "disable" } },
+          modes: ["accept edits", "plan mode", "manual mode"],
+        },
+        {
+          scenario: "mode-cycle-bypass",
+          launch: "bypassPermissions",
+          settings: { skipDangerousModePermissionPrompt: true },
+          modes: ["auto mode", "manual mode", "accept edits", "plan mode", "bypass permissions"],
+        },
+      ]) {
+        specs.push({
+          agent: "claude",
+          scenario: cycle.scenario,
+          description: `Idle Shift+Tab permission-mode cycle under --permission-mode ${cycle.launch}: ${cycle.modes.join(" -> ")} (ANSI; isolated pre-trusted CLAUDE_CONFIG_DIR, placeholder API key, zero tokens)`,
+          captureMode: "safe",
+          captureAnsi: true,
+          isolatedConfig: true,
+          gitInit: true,
+          argv: ["claude", "--permission-mode", cycle.launch],
+          extraEnv: ({ configDir }) => ({
+            CLAUDE_CONFIG_DIR: configDir,
+            ANTHROPIC_API_KEY: placeholderAnthropicKey,
+            CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+            DISABLE_AUTOUPDATER: "1",
+          }),
+          setup: async ({ cwd, configDir }) => {
+            await fsp.writeFile(path.join(configDir, "settings.json"), JSON.stringify(cycle.settings));
+            await fsp.writeFile(
+              path.join(configDir, ".claude.json"),
+              JSON.stringify({
+                hasCompletedOnboarding: true,
+                theme: "dark",
+                customApiKeyResponses: { approved: [placeholderAnthropicKey.slice(-20)], rejected: [] },
+                projects: { [cwd]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } },
+              }),
+            );
+          },
+          initialExpectedStatus: "idle",
+          initialExpectedDialog: false,
+          initialWaitFor: /^\s*(?:⏸|⏵⏵) .+ on\b/m,
+          actions: cycle.modes.map((mode, index) => ({
+            label: `after-shift-tab-${index + 1}`,
+            keys: ["shift+tab"],
+            expectedStatus: /** @type {const} */ ("idle"),
+            expectedDialog: false,
+            waitFor: new RegExp(`^\\s*(?:⏸|⏵⏵) ${mode} on\\b`, "m"),
+            settleMs: 600,
+          })),
+        });
+      }
+
       // Safe-mode zero-token tool-approval arrow-navigation sequences (issue #440) using the local loopback
       // fake Anthropic Messages API + isolated CLAUDE_CONFIG_DIR. Dialogs are always dismissed with Esc.
       {
