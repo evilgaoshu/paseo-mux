@@ -109,7 +109,6 @@ describe("client contributions", () => {
       { action: "open-mux", combo: "Mod+Shift+M" },
       { action: "jump-next-blocked", combo: "Mod+Shift+J" },
       { action: "refresh-overview", combo: "R", when: { scope: "mux-overview" } },
-      { action: "refresh-quota", combo: "Mod+Shift+U" },
     ]);
     expect(commands.filter((c) => c.action).map((c) => ({ id: c.id, action: c.action }))).toEqual([
       { id: "open-mux", action: "open-mux" },
