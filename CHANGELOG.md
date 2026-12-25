@@ -41,6 +41,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - tmux: running `/config` from Claude Code's `/` popup on an idle pane whose screen is full of history no longer shows the chat as working. Mux still shows it as working when it cannot tell that nothing new appeared (#603, #636).
 - Codex: a message with images no longer shows twice in the chat, and the `<image …>` labels that Codex records are no longer shown. Claude Code: a message with only images no longer shows twice. Image messages sent before this update are not merged (#603, #637).
 - tmux: Claude Code no longer refuses messages while idle when a custom status line leaves 7 or more rows below the input box (the mode line included), or in `don't ask` mode. Up to 16 rows are recognised, when the mode line is the last one and is not cut off with `…`. There may be other causes of a refused first message in a new chat (#546, #638, thanks @spellyaohui).
+- tmux: a Codex message with only images, one or several, was usually pasted but left unsent with `The agent became busy after images were pasted; Enter was not sent`. It is now sent. With a custom Codex status line that shows no directory, it can still be left unsent (#603, #641).
 
 ### Removed
 
