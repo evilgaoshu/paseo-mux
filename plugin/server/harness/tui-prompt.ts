@@ -52,6 +52,11 @@ export interface TuiPromptOptions {
    * the Enter that follows; `/commands` stay typed so the completion menu opens as usual.
    */
   readonly pasteText?: boolean;
+  /**
+   * Also paste text longer than this, other than `/commands`, as one bracketed paste. For a TUI that takes a long
+   * unmarked write for a paste of its own and can split it into two badges, which cannot be verified (#583).
+   */
+  readonly pasteTextOver?: number;
   /** The TUI draws its cursor as an inverse cell, also over the first character of its grey suggestion. */
   readonly drawnCursor?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
@@ -290,7 +295,8 @@ export function createTuiPromptSupport(
   options: TuiPromptOptions,
 ): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
-  const pastesText = (text: string): boolean => options.pasteText === true && !isSlashInput(text);
+  const pastesText = (text: string): boolean =>
+    !isSlashInput(text) && (options.pasteText === true || text.length > (options.pasteTextOver ?? Infinity));
 
   return {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),

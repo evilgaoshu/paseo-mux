@@ -1503,6 +1503,24 @@
       "cliVersion": "2.1.352 (Claude Code)"
     },
     {
+      "agent": "claude",
+      "scenario": "input-paste-badge-24k",
+      "screenFile": "claude/input-paste-badge-24k.screen.txt",
+      "metaFile": "claude/input-paste-badge-24k.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "input-paste-split-24k",
+      "screenFile": "claude/input-paste-split-24k.screen.txt",
+      "metaFile": "claude/input-paste-split-24k.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
       "agent": "codex",
       "scenario": "input-scrolled-inline",
       "screenFile": "codex/input-scrolled-inline.screen.txt",
