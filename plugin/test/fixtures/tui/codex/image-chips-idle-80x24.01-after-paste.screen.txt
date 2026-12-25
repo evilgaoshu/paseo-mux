@@ -1,0 +1,24 @@
+› stream-now
+  Worked for <1s • 19:37
+
+
+› stream-now
+
+
+• streamed line 1 of the answer
+
+  Worked for <1s • 19:38
+
+
+› stream-now
+
+
+• streamed line 1 of the answer
+
+  Worked for <1s • 19:38
+
+────────────────────────────────────────────────────────────────────────────────
+› [Image #1]
+────────────────────────────────────────────────────────────────────────────────
+  gpt-fixture default · /tmp/pmx-workspace · stream-now
+                                                       ⚠ 1 warning · f2 to view

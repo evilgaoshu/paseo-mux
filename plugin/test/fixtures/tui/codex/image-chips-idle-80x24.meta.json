@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "codex",
+  "scenario": "image-chips-idle-80x24",
+  "description": "Idle under Codex's tip: empty composer -> paste an image -> paste a second one (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.180.0",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-25T19:38:14.139Z",
+  "platform": "linux",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "ebc66bbab93ffd6f13dfa6eb04b5cee69acf1d2eafaca00d78f3246ed28a71c0",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "codex/image-chips-idle-80x24.00-initial.screen.txt",
+      "screenSha256": "db755dfc3d31cc751181e83c1566d30f717c6f2bf5a1f90788feee7534d2cf69",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-paste",
+      "keys": [],
+      "paste": "<CWD>/sample.png",
+      "tmuxKeys": [],
+      "screenFile": "codex/image-chips-idle-80x24.01-after-paste.screen.txt",
+      "screenSha256": "55014215ffe239a31d649ec3033379f94f7e68a292417c8a0c67d11893cc6e97",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-paste-2",
+      "keys": [],
+      "paste": "<CWD>/sample.png",
+      "tmuxKeys": [],
+      "screenFile": "codex/image-chips-idle-80x24.02-after-paste-2.screen.txt",
+      "screenSha256": "70ee18033a82e1cbc7179996b870a38c1725585b2dbfd4222a98ccaf5825593c",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

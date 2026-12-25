@@ -1,4 +1,5 @@
 import { stripAnsi } from "../backend/shell-quote.js";
+import { findCodexImageComposerTop, hasCodexQueueHint, withoutCodexTip } from "./codex-composer.js";
 import { locatePanelChange, type PanelChange } from "./panel-change.js";
 
 const COMPOSER_RULE_RE = /^[─━═]{12,}$/;
@@ -61,6 +62,18 @@ function wasAboveVisible(before: readonly string[], above: readonly string[]): P
   if (!trimmed.some((line) => line !== "")) return "unknown";
   const visible = before.some((_, start) => trimmed.every((line, offset) => before[start + offset] === line));
   return visible ? "inside" : "outside";
+}
+
+/**
+ * {@link wasAboveVisible} for Codex's composer holding pasted images. Pasting removes the tip above it, and a full
+ * screen then shows as many older rows at its top (#603).
+ */
+function wasAboveImageComposerVisible(before: readonly string[], above: readonly string[]): PanelChange {
+  const rest = withoutCodexTip(before);
+  for (let revealed = 0; revealed <= before.length - rest.length; revealed++) {
+    if (wasAboveVisible(rest, above.slice(revealed)) === "inside") return "inside";
+  }
+  return "outside";
 }
 
 /** True when `pinned` is the prompt starting at `before[at]`, possibly unwrapped and cut with `…` as Codex pins it. */
@@ -253,6 +266,16 @@ export function hasOpenCompletionPopup(kind: string, plainScreen: string): boole
   return findCompletionPopupTop(kind, normalizedLines(plainScreen)) !== null;
 }
 
+/** True when the footer of Codex's composer says a turn is running (#603). */
+export function hasCodexRunningFooter(plainScreen: string): boolean {
+  return hasCodexQueueHint(normalizedLines(plainScreen));
+}
+
+/** True when Codex's composer holds only pasted image chips under a footer without a running-turn hint (#603). */
+export function hasCodexImageOnlyComposer(plainScreen: string): boolean {
+  return findCodexImageComposerTop(normalizedLines(plainScreen)) !== null;
+}
+
 /**
  * The screen to remember while a Claude Code or Codex completion popup covers part of an idle pane: the last one
  * without a popup. The popup is drawn over the bottom history rows, so rows that reappear when it shrinks or turns into
@@ -277,6 +300,7 @@ export function screenBehindPopup(
  *   checked before generic rule matching so stray scrollback rules cannot mask streaming above `/status`.
  * - Open Claude/Codex completion popups so typing `/` on an idle pane stays `idle` without hiding
  *   outside streaming.
+ * - Codex's composer holding only pasted images, so pasting one stays inside the composer.
  *
  * `behindPopup` is the {@link screenBehindPopup} of the previous sample; rows found on it are not new either.
  */
@@ -309,6 +333,9 @@ export function locateTmuxPanelChange(
     const change = wasAboveVisible(before, above);
     return change === "outside" && hidden ? wasAboveVisible(hidden, above) : change;
   }
+
+  const composerTop = kind === "codex" ? findCodexImageComposerTop(lines) : null;
+  if (composerTop !== null) return wasAboveImageComposerVisible(before, lines.slice(0, composerTop));
 
   const change = locatePanelChange(previous, current);
   // Only proof counts: a comparison with the covered screen that cannot tell leaves the change outside.

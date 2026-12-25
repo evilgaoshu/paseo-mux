@@ -1288,7 +1288,8 @@ describe("real captured TUI screen fixtures", () => {
             expect(step.tmuxKeys, stepId).toBeNull();
             expect(step.paneDead, stepId).toBe(false);
           } else {
-            expect(Array.isArray(step.keys) && step.keys.length > 0, stepId).toBe(true);
+            // A step either sends keys or a bracketed paste.
+            expect(Array.isArray(step.keys) && (step.keys.length > 0 || typeof step.paste === "string"), stepId).toBe(true);
             expect(step.tmuxKeys, stepId).toEqual(step.keys!.map(mapPluginKeyToTmux));
           }
 
