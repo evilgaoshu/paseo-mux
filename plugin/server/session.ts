@@ -14,7 +14,7 @@ import { PaneProcessInfoResultSchema } from "./backend/protocol.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { ConfigController } from "./config.js";
 import { ApprovalController } from "./approvals.js";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_RESUME_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import { MetadataMirror } from "./metadata-mirror.js";
 import { formatPendingSteerWireText } from "../shared/pending-steers.js";
 import {
@@ -298,8 +298,10 @@ export class MuxHarnessSession {
     this.deps.finishedUnseen?.clearTerminal(launched.terminalId);
     await this.awaitLaunchedInput(launched.paneId);
     if (this.isAborted) return;
+    // Paseo opens creates without history, so a resumed session's earlier conversation is re-sent as live rows.
+    const resumed = (config.providerOptions?.[MUX_RESUME_OPTION] ?? null) !== null;
     try {
-      await this.open(config, history, requestId);
+      await this.open(config, resumed ? "replay-live" : history, requestId);
     } catch (error) {
       // The launch succeeded, so the agent is running; the request fails but must say where it is.
       if (this.isAborted) throw error;
@@ -313,7 +315,7 @@ export class MuxHarnessSession {
     const attach = attachHint(launched.terminalId);
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "attach", severity: "info", title: `${this.adapter.label} agent running in its terminal`,
-      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation.${attach ? ` Attach from a terminal with: ${attach}` : ""}`
+      description: `The agent ${launched.agentName} is running in its terminal and keeps running if you close this conversation.${resumed ? " Earlier messages are shown with the time this conversation was opened." : ""}${attach ? ` Attach from a terminal with: ${attach}` : ""}`
         + (readonly ? ". This conversation is read-only." : ""),
     } });
   }
@@ -452,6 +454,8 @@ export class MuxHarnessSession {
     const optionsPatch: Record<string, NonNullable<ProviderConfigState["providerOptions"]>[string]> = {};
     if (clearMuxBind) optionsPatch[MUX_BIND_OPTION] = null;
     if (clearMuxWorkspace) optionsPatch[MUX_WORKSPACE_OPTION] = null;
+    // Paseo copies options into the draft of `/clear`; a session is never resumed twice from one pick.
+    if ((config.providerOptions?.[MUX_RESUME_OPTION] ?? null) !== null) optionsPatch[MUX_RESUME_OPTION] = null;
     if (originValue !== null) {
       optionsPatch[MUX_ORIGIN_OPTION] = originValue;
     } else if (hasForeignIncomingOrigin) {

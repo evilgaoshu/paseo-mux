@@ -17,3 +17,9 @@ export const MUX_BACKEND_OPTION = "muxBackend";
 
 /** `config.options` / `providerOptions` key targeting an existing backend workspace id on a new launch (creates a tab directly in that workspace). */
 export const MUX_WORKSPACE_OPTION = "muxWorkspaceId";
+
+/**
+ * One-shot `config.options` / `providerOptions` key on a new launch: the id of a saved session of this agent and folder to
+ * resume, as `mux.sessions.list` reported it. The server looks it up again; it is never used as a path or command text.
+ */
+export const MUX_RESUME_OPTION = "muxResume";
