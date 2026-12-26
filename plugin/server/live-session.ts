@@ -267,7 +267,8 @@ export class LiveSession {
     if (this.session.isAborted || this.session.state.outcome !== "active") return;
     const wasConnected = this.session.state.connected;
     this.session.state.connected = false;
-    const terminalId = this.session.state.binding.terminalId || "unknown";
+    const rawTerminalId = this.session.state.binding.terminalId;
+    const terminalId = rawTerminalId || "unknown";
     const paneId = this.session.state.paneId ?? terminalId;
     log.warn(
       "session_disconnected",
@@ -281,6 +282,9 @@ export class LiveSession {
     );
     if (wasConnected) {
       observability.recordTransientDisconnect();
+    }
+    if (rawTerminalId) {
+      this.session.adapter.cancelPendingHookApprovals?.(rawTerminalId, "session_disconnected", "fallback");
     }
     this.session.state.tracker.observeConnectivityLost(reason);
     this.connectivity.onDisconnected(wasConnected);

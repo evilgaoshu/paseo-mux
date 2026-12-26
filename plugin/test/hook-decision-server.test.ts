@@ -219,7 +219,7 @@ describe("HookDecisionServer security hardening & lifecycle", () => {
     expect(sockStat.mode & 0o777).toBe(0o600);
   });
 
-  it("hardens a pre-existing 0755 hook/ directory via chmod(0o700) + re-lstat", async () => {
+  it("hardens a pre-existing 0755 plugin-owned (primary & fallback) directory via chmod(0o700) + re-lstat", async () => {
     const root = makeShortTmpDir();
     const xdgState = path.join(root, "xdg");
     const hookDir = path.join(xdgState, "paseo-mux", "hook");
@@ -236,7 +236,96 @@ describe("HookDecisionServer security hardening & lifecycle", () => {
 
     const started = await server.start();
     expect(started.ok).toBe(true);
+    if (started.ok) expect(started.source).toBe("primary");
     expect(fs.lstatSync(hookDir).mode & 0o777).toBe(0o700);
+
+    // Fallback dir with pre-existing 0755 also auto-tightens to 0700
+    const longXdg = path.join(root, "f".repeat(85));
+    const expectedFallbackDir = computeHookSocketFallbackDir(path.join(longXdg, "paseo-mux"));
+    cleanupDirs.push(expectedFallbackDir);
+    fs.mkdirSync(expectedFallbackDir, { recursive: true, mode: 0o755 });
+    fs.chmodSync(expectedFallbackDir, 0o755);
+    expect(fs.lstatSync(expectedFallbackDir).mode & 0o777).toBe(0o755);
+
+    const fallbackServer = new HookDecisionServer({
+      env: { XDG_STATE_HOME: longXdg },
+      home: root,
+      onRequest: () => {},
+    });
+    cleanupServers.push(fallbackServer);
+
+    const fbStarted = await fallbackServer.start();
+    expect(fbStarted.ok).toBe(true);
+    if (fbStarted.ok) expect(fbStarted.source).toBe("fallback");
+    expect(fs.lstatSync(expectedFallbackDir).mode & 0o777).toBe(0o700);
+  });
+
+  it("refuses existing non-0700 dir for PASEO_MUX_HOOK_SOCKET and explicit socketPath without chmod, and accepts existing 0700 dir", async () => {
+    const root = makeShortTmpDir();
+
+    // 1. PASEO_MUX_HOOK_SOCKET pointing into an existing 0755 dir -> fail closed, mode untouched
+    const overrideSharedDir = path.join(root, "override-755");
+    fs.mkdirSync(overrideSharedDir, { mode: 0o755 });
+    fs.chmodSync(overrideSharedDir, 0o755);
+    const srvOverride755 = new HookDecisionServer({
+      env: { PASEO_MUX_HOOK_SOCKET: path.join(overrideSharedDir, "s") },
+      home: root,
+      onRequest: () => {},
+    });
+    cleanupServers.push(srvOverride755);
+    const resOverride755 = await srvOverride755.start();
+    expect(resOverride755.ok).toBe(false);
+    if (!resOverride755.ok) expect(resOverride755.reason).toBe("unsafe_socket_dir");
+    expect(srvOverride755.isListening).toBe(false);
+    expect(fs.lstatSync(overrideSharedDir).mode & 0o777).toBe(0o755);
+
+    // 2. Explicit options.socketPath pointing into an existing 0755 dir -> fail closed, mode untouched
+    const explicitSharedDir = path.join(root, "explicit-755");
+    fs.mkdirSync(explicitSharedDir, { mode: 0o755 });
+    fs.chmodSync(explicitSharedDir, 0o755);
+    const srvExplicit755 = new HookDecisionServer({
+      socketPath: path.join(explicitSharedDir, "s"),
+      onRequest: () => {},
+    });
+    cleanupServers.push(srvExplicit755);
+    const resExplicit755 = await srvExplicit755.start();
+    expect(resExplicit755.ok).toBe(false);
+    if (!resExplicit755.ok) expect(resExplicit755.reason).toBe("unsafe_socket_dir");
+    expect(srvExplicit755.isListening).toBe(false);
+    expect(fs.lstatSync(explicitSharedDir).mode & 0o777).toBe(0o755);
+
+    // 3. PASEO_MUX_HOOK_SOCKET pointing into an existing 0700 dir -> succeeds
+    const overridePrivateDir = path.join(root, "override-700");
+    fs.mkdirSync(overridePrivateDir, { mode: 0o700 });
+    fs.chmodSync(overridePrivateDir, 0o700);
+    const srvOverride700 = new HookDecisionServer({
+      env: { PASEO_MUX_HOOK_SOCKET: path.join(overridePrivateDir, "s") },
+      home: root,
+      onRequest: () => {},
+    });
+    cleanupServers.push(srvOverride700);
+    const resOverride700 = await srvOverride700.start();
+    expect(resOverride700.ok).toBe(true);
+    if (resOverride700.ok) {
+      expect(resOverride700.source).toBe("override");
+      expect(fs.lstatSync(resOverride700.socketPath).mode & 0o777).toBe(0o600);
+    }
+
+    // 4. Explicit options.socketPath pointing into an existing 0700 dir -> succeeds
+    const explicitPrivateDir = path.join(root, "explicit-700");
+    fs.mkdirSync(explicitPrivateDir, { mode: 0o700 });
+    fs.chmodSync(explicitPrivateDir, 0o700);
+    const srvExplicit700 = new HookDecisionServer({
+      socketPath: path.join(explicitPrivateDir, "s"),
+      onRequest: () => {},
+    });
+    cleanupServers.push(srvExplicit700);
+    const resExplicit700 = await srvExplicit700.start();
+    expect(resExplicit700.ok).toBe(true);
+    if (resExplicit700.ok) {
+      expect(resExplicit700.source).toBe("explicit");
+      expect(fs.lstatSync(resExplicit700.socketPath).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("refuses symlinked socket dir and UID-mismatched dir without listening", async () => {
