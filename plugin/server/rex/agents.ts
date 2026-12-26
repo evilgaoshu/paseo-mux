@@ -357,12 +357,14 @@ export class RexAgents {
     // the emulator reports the primary screen again so `agent.start`'s alternate-screen guard sees the clean state.
     const deadline = Date.now() + REX_RESET_SETTLE_TIMEOUT_MS;
     for (;;) {
-      const modes = await this.inspector.inspectTerminalModes(block, options);
-      if (modes?.screen !== "alternate") return { type: "ok" };
+      const modes = await this.inspector.inspectGuardModes(block, options);
+      if (modes !== "unknown" && modes?.screen !== "alternate") return { type: "ok" };
       if (Date.now() >= deadline) {
         throw new BackendError(
           "rex_error",
-          `Rex block ${nsPaneId} is still in alternate screen mode after the shell was asked to leave it`,
+          modes === "unknown"
+            ? `Could not read the terminal modes of Rex block ${nsPaneId} after the shell was asked to leave the alternate screen`
+            : `Rex block ${nsPaneId} is still in alternate screen mode after the shell was asked to leave it`,
         );
       }
       await sleep(REX_RESET_SETTLE_POLL_MS, options.signal);
@@ -536,9 +538,10 @@ export class RexAgents {
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
       const block = await this.inspector.resolveBlockTarget(params.paneId, options, true);
-      const [inspected, writeState] = await Promise.all([
+      const [inspected, inputMode, modes] = await Promise.all([
         this.inspector.inspectBlock(block, options, { live: true }),
-        this.inspector.inspectWriteState(block, options),
+        this.inspector.inspectInputMode(block, options),
+        this.inspector.inspectGuardModes(block, options),
       ]);
       if (!inspected) {
         throw new BackendError("pane_not_found", `Rex block not found: ${params.paneId}`);
@@ -553,11 +556,17 @@ export class RexAgents {
       if (pane.agent !== null || !isPlainShellForeground(proc)) {
         throw new BackendError("agent_pane_busy", `Rex block ${params.paneId} is not at an idle shell prompt`);
       }
-      const blockReason = rexPaneWriteBlockReason(paneId, writeState.inputMode);
+      const blockReason = rexPaneWriteBlockReason(paneId, inputMode);
       if (blockReason) {
         throw new BackendError("agent_not_ready", blockReason);
       }
-      if (writeState.modes?.screen === "alternate") {
+      if (modes === "unknown") {
+        throw new BackendError(
+          "agent_pane_busy",
+          `Could not read the terminal modes of Rex block ${params.paneId}; nothing was started`,
+        );
+      }
+      if (modes?.screen === "alternate") {
         throw new BackendError(
           "agent_pane_busy",
           `Rex block ${params.paneId} is in alternate screen mode and not at an idle shell prompt`,

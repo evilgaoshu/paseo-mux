@@ -126,6 +126,20 @@ export class RexInspector {
     return parseRexModesPayload(await blockCallJson(this.transport, block.sessionId, block.id, "modes", options));
   }
 
+  /**
+   * `modes` for the alternate-screen guards. `null` means the server reports no modes (no `modes` method, or an
+   * unrecognized payload); `"unknown"` means the read failed, which never proves the primary screen.
+   */
+  async inspectGuardModes(
+    block: Pick<RawRexBlock, "sessionId" | "id">,
+    options: RequestOptions,
+  ): Promise<RexTerminalModes | null | "unknown"> {
+    const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "modes", options);
+    if (res.status === "ok") return parseRexModesPayload(res.value);
+    // Rex 1.0.1 words a missing method as `has no method "<name>"; methods: …`, which reads as a failure above.
+    return res.status === "failed" && !String(res.error).includes('has no method "modes"') ? "unknown" : null;
+  }
+
   /** Query `input_mode` and `modes` in parallel right before automated writes. */
   async inspectWriteState(
     block: Pick<RawRexBlock, "sessionId" | "id">,
