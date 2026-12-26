@@ -1,4 +1,4 @@
-import { DASHED_DIVIDER_RE } from "../backend/approval-anchor.js";
+import { isDashedFrame } from "../backend/approval-anchor.js";
 import type { ApprovalHarnessId } from "./approval-options.js";
 
 /** Box-body prefix (`│`, `┃`, `║`): lines inside a framed body or command box are never normalized. */
@@ -38,12 +38,12 @@ export function normalizeUpperDialogLinesForKey(
   harness: ApprovalHarnessId | null,
   upperRawLines: readonly string[],
 ): string[] {
-  const withoutDashed = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
+  const withoutDashed = upperRawLines.filter((line) => !isDashedFrame(line));
   if (harness !== "claude") return withoutDashed;
 
   let lastDashedIdx = -1;
   for (let i = upperRawLines.length - 1; i >= 0; i--) {
-    if (DASHED_DIVIDER_RE.test(upperRawLines[i]!)) {
+    if (isDashedFrame(upperRawLines[i]!)) {
       lastDashedIdx = i;
       break;
     }
@@ -67,7 +67,7 @@ export function normalizeUpperDialogLinesForKey(
       const normalizedNotice = `${match[1] ?? ""}${match[2]}<countdown>${match[3]}`;
       const beforeLastDashed = upperRawLines
         .slice(0, lastDashedIdx)
-        .filter((line) => !DASHED_DIVIDER_RE.test(line));
+        .filter((line) => !isDashedFrame(line));
       return [...beforeLastDashed, ...tail.slice(0, start), normalizedNotice, ...tail.slice(end)];
     }
   }

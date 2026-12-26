@@ -1,6 +1,6 @@
 import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import {
-  DASHED_DIVIDER_RE,
+  isDashedFrame,
   KNOWN_DIALOG_HEADER_RE,
   type UpperDialogContext,
 } from "../backend/approval-anchor.js";
@@ -45,7 +45,7 @@ function stripCommandBoxBorders(rawLines: readonly string[]): string[] {
 function extractDashedBlock(upperRawLines: readonly string[]): string | null {
   const dividerIndices: number[] = [];
   for (let i = 0; i < upperRawLines.length; i++) {
-    if (DASHED_DIVIDER_RE.test(upperRawLines[i]!)) dividerIndices.push(i);
+    if (isDashedFrame(upperRawLines[i]!)) dividerIndices.push(i);
   }
   if (dividerIndices.length < 2) return null;
   const start = dividerIndices[dividerIndices.length - 2]!;
@@ -104,7 +104,7 @@ export function extractCommandCandidate(
 
   const dividerIndices: number[] = [];
   for (let i = 0; i < upper.upperRawLines.length; i++) {
-    if (DASHED_DIVIDER_RE.test(upper.upperRawLines[i]!)) dividerIndices.push(i);
+    if (isDashedFrame(upper.upperRawLines[i]!)) dividerIndices.push(i);
   }
 
   let rawLines: string[] = [];

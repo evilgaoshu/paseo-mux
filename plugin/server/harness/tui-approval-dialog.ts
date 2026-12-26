@@ -3,10 +3,10 @@ import type { ProviderToolCallDetail } from "@getpaseo/plugin/server/provider";
 import {
   APPROVAL_PROMPT_TITLE_RE,
   APPROVAL_SPINNER_GLYPHS_RE,
-  DASHED_DIVIDER_RE,
   SCROLL_OVERFLOW_INDICATOR_RE,
   collectUpperDialogContext,
   isApprovalDialogScreenCutOff,
+  isDashedFrame,
   isSelfContainedBelowBodyDialog,
   locateApprovalDialog,
   type UpperDialogContext,
@@ -44,7 +44,6 @@ const PROMPT_TITLE_RE = APPROVAL_PROMPT_TITLE_RE;
 /** Selection cursor drawn in front of the highlighted option by Claude Code (❯), Codex (›) and Antigravity (>). */
 const CURSOR_MARKER_RE = /^\s*[❯›>▶➤→]\s*/;
 const NUMBERED_OPTION_RE = /^\s*(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
-const SPINNER_STATUS_LINE_RE = /^\s*[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s+\S/;
 /** A highlighted option Allow may confirm: a one-time yes. ("trust" is never one-time: trusting is saved.) */
 const ONE_TIME_ALLOW_RE = /^(?:yes|allow|approve|proceed|run|confirm|ok)(?=$|[\s,;:!?()[\]]|\.(?:$|\s))/i;
 
@@ -378,7 +377,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
   if (anchor.verdict === "superseded") return unrecognizedDialog(lines, label, "superseded");
   const { titleIdx, lowerEnd, lastOptionOrCursorIdx } = anchor;
 
-  const upper = collectUpperDialogContext(lines, titleIdx);
+  const upper = collectUpperDialogContext(lines, anchor);
   const lowerLines: string[] = [lines[titleIdx]!];
   const below: string[] = [];
   let inOptions = false;
@@ -408,15 +407,12 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     if (lowerNestedBoxDepth === 0) {
       const isScrollIndicator = SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed);
       if (isScrollIndicator) hasLowerScrollIndicator = true;
-      if (i > lastOptionOrCursorIdx) {
-        if (isFooterOrStatusLine(line) || isScrollIndicator) {
-          if (inOptions) {
-            scanResumeIdx = i + 1;
-            break;
-          }
-          continue;
+      // A spinner-glyph row above the options is previewed text like any other, never skipped.
+      if (i > lastOptionOrCursorIdx && (isFooterOrStatusLine(line) || isScrollIndicator)) {
+        if (inOptions) {
+          scanResumeIdx = i + 1;
+          break;
         }
-      } else if (SPINNER_STATUS_LINE_RE.test(line)) {
         continue;
       }
     }
@@ -472,7 +468,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     effectiveUpper = {
       ...upper,
       upperRawLines: recoveredRaw,
-      upperLines: recoveredRaw.filter((line) => !DASHED_DIVIDER_RE.test(line)),
+      upperLines: recoveredRaw.filter((line) => !isDashedFrame(line)),
     };
   } else {
     effectiveUpper = upper;
@@ -485,8 +481,17 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
     parsedOptions.options.length > 0
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
       : previewResult;
-  const detailResult = extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
-  const commandCandidate = extractCommandCandidate(effectiveUpper, titleLine, effectiveBelow, screenCutOff);
+  // Under a displaced title, what reads as "the command" is a fragment: show everything found and offer no candidate.
+  const displaced = upper.stopReason === "displaced";
+  const detailResult = displaced
+    ? {
+        detail: { type: "plain_text" as const, label: "Approval details", text: contextPreviewResult.text },
+        truncated: false,
+      }
+    : extractDialogDetail(effectiveUpper, titleLine, effectiveBelow, contextPreviewResult.text);
+  const commandCandidate = displaced
+    ? null
+    : extractCommandCandidate(effectiveUpper, titleLine, effectiveBelow, screenCutOff);
   // The card shows `contextPreview` and lists the options separately, so only what the card renders counts: the combined
   // preview overflowing MAX_DIALOG_CHARS does not hide anything from the user (per-option cut-offs are `opt.truncated`).
   const cardTruncated = contextPreviewResult.truncated || detailResult.truncated;
