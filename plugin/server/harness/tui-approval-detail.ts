@@ -12,9 +12,11 @@ const NON_COMMAND_QUESTION_RE =
   /\b(?:create|edit|write|make (?:this|these) edits?|modify|overwrite|delete file|read file|fetch|trust)\b/i;
 const COMMAND_QUESTION_RE =
   /\b(?:run (?:this|the following) command|allow (?:this )?(?:\S+ )?command|execute (?:this|the following) command)\b[^?\n]*\?/i;
-export const FOLLOWUP_QUESTION_RE = /^(?:run|execute|allow|proceed|do you|would you)\b.*\?$/i;
+const FOLLOWUP_QUESTION_RE = /^(?:run|execute|allow|proceed|do you|would you)\b.*\?$/i;
 const REQUESTING_INLINE_TARGET_RE = /requesting permission(?:\s+for)?:\s*(.+)$/i;
 const PATH_LINE_RE = /^\s*(?:~\/|\/|[A-Za-z]:\\)/;
+/** A row Codex draws between its question and the `$ …` command. */
+const COMMAND_META_ROW_RE = /^\s*(?:thread|environment|reason|permission rule):/i;
 
 /** Visible command excerpt extracted from a recognised shell/command approval dialog for strict hook matching. */
 export interface ParsedCommandCandidate {
@@ -58,25 +60,37 @@ function extractDashedBlock(upperRawLines: readonly string[]): string | null {
   return body || null;
 }
 
-function extractCommandFromBelow(below: readonly string[]): string | null {
-  const dollarIdx = below.findIndex((line) => /^\s*\$\s+\S/.test(line));
-  if (dollarIdx >= 0) {
-    const cmdLines: string[] = [below[dollarIdx]!.replace(/^\s*\$\s+/, "").trimEnd()];
-    for (let i = dollarIdx + 1; i < below.length; i++) {
-      const line = below[i]!;
-      if (FOLLOWUP_QUESTION_RE.test(line.trim())) break;
-      cmdLines.push(line.trim());
-    }
-    const cmd = cmdLines.join("\n").trim();
-    return cmd || null;
-  }
-  const targetLines: string[] = [];
-  for (const line of below) {
-    const trimmed = line.trim();
-    if (!trimmed || FOLLOWUP_QUESTION_RE.test(trimmed)) break;
-    targetLines.push(trimmed);
-  }
-  return targetLines.length > 0 ? targetLines.join("\n") : null;
+/**
+ * `below` without the follow-up question a CLI draws itself (`Run this command?`). Only the last row can be one, and
+ * only in column 0: a command row that reads like a question stays.
+ */
+export function withoutFollowUpQuestion(below: readonly string[]): string[] {
+  const last = below.at(-1);
+  const drawnByCli = last !== undefined && !/^\s/.test(last) && FOLLOWUP_QUESTION_RE.test(last.trim());
+  return drawnByCli ? below.slice(0, -1) : [...below];
+}
+
+/**
+ * The command rows drawn below the question. Rows are left out only when they are known to be the CLI's own: its
+ * follow-up question, and Codex's (possibly wrapped) meta rows above `$ …`. Anywhere else `$` is command text.
+ */
+function extractCommandFromBelow(titleLine: string, upper: UpperDialogContext, below: readonly string[]): string | null {
+  let rows = withoutFollowUpQuestion(below);
+  const dollarIdx = /requesting permission/i.test(titleLine) ? -1 : rows.findIndex((row) => /^\s*\$(?:\s|$)/.test(row));
+  const afterMeta =
+    dollarIdx === 0 ||
+    (dollarIdx > 0 && [rows[0]!, titleLine, ...upper.upperLines].some((row) => COMMAND_META_ROW_RE.test(row)));
+  if (afterMeta) rows = [rows[dollarIdx]!.replace(/^\s*\$/, ""), ...rows.slice(dollarIdx + 1)];
+  return rows.map((row) => row.trim()).join("\n").trim() || null;
+}
+
+/**
+ * Whether `below` is only the tail of a body that starts above the title: a question-shaped command row can end up as
+ * the title. A framed body is bounded by its dividers instead.
+ */
+export function isBodySplitByTitle(upper: UpperDialogContext, below: readonly string[]): boolean {
+  if (below.length === 0 || upper.upperRawLines.some(isDashedFrame)) return false;
+  return upper.upperLines.some((row) => /^\s*\$(?:\s|$)/.test(row)) || !below.some((row) => /[\p{L}\p{N}]/u.test(row));
 }
 
 export function extractCommandCandidate(
@@ -115,8 +129,9 @@ export function extractCommandCandidate(
   } else if (dividerIndices.length === 1 && screenCutOff) {
     rawLines = upper.upperRawLines.slice(0, dividerIndices[0]!);
   } else if (below.length > 0) {
-    const fromBelow = extractCommandFromBelow(below);
-    if (fromBelow) rawLines = fromBelow.split("\n");
+    const fromBelow = extractCommandFromBelow(titleLine, upper, below);
+    const inline = titleLine.match(REQUESTING_INLINE_TARGET_RE)?.[1]?.trim();
+    if (fromBelow) rawLines = [...(inline ? [inline] : []), ...fromBelow.split("\n")];
   } else if (isCommandHeader) {
     rawLines = (COMMAND_HEADER_RE.test(upperHeader) ? upper.upperLines.slice(1) : upper.upperLines).filter(
       (line) => !/^reason:/i.test(line.trim()),
@@ -150,24 +165,21 @@ export function extractDialogDetail(
       recentUpper.some((line) => COMMAND_QUESTION_RE.test(line)));
 
   if (isCommandHeader || isCommandQuestion) {
-    let command: string | null = null;
-    if (below.length > 0) {
-      command = extractCommandFromBelow(below);
-    }
-    if (!command) {
-      const inlineMatch = questionLine.match(REQUESTING_INLINE_TARGET_RE);
-      if (inlineMatch?.[1]?.trim()) {
-        command = inlineMatch[1].trim();
-      }
-    }
+    // An inline target and the rows below it are one command, as are a framed block and anything drawn after it.
+    const inline = questionLine.match(REQUESTING_INLINE_TARGET_RE)?.[1]?.trim();
+    const fromBelow = extractCommandFromBelow(questionLine, upper, below);
+    const framed = fromBelow ? extractDashedBlock(upper.upperRawLines) : null;
+    let command: string | null = [framed, inline, fromBelow].filter(Boolean).join("\n") || null;
     if (!command && isCommandHeader) {
       command = extractDashedBlock(upper.upperRawLines);
       if (!command) {
         const bodyLines = (COMMAND_HEADER_RE.test(upperHeader) ? upper.upperLines.slice(1) : upper.upperLines)
           .map((line) => line.trim())
-          .filter((line) => line.length > 0 && !/^reason:/i.test(line));
-        if (bodyLines.length > 0) {
-          command = bodyLines.join("\n");
+          .filter(Boolean);
+        // Leading `Reason:` rows are the CLI's; a later one is a row of the command.
+        const start = bodyLines.findIndex((line) => !/^reason:/i.test(line));
+        if (start >= 0) {
+          command = bodyLines.slice(start).join("\n");
         }
       }
     }
@@ -193,14 +205,22 @@ export function extractDialogDetail(
     };
   }
 
+  // With a framed body above the question, rows below it add to that body and never replace it.
+  const hasFramedBody = upper.upperRawLines.some(isDashedFrame);
+  const bodyFromBelow = withoutFollowUpQuestion(below)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
   if (dialogHeader) {
-    const bodyFromBelow = below
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !FOLLOWUP_QUESTION_RE.test(line));
     const bodyFromUpper = (upperHeader === dialogHeader ? upper.upperLines.slice(1) : upper.upperLines)
       .map((line) => line.trim())
       .filter(Boolean);
-    const text = (bodyFromBelow.length > 0 ? bodyFromBelow : bodyFromUpper).join("\n") || questionLine.trim();
+    const body = hasFramedBody
+      ? [...bodyFromUpper, ...bodyFromBelow]
+      : bodyFromBelow.length > 0
+        ? bodyFromBelow
+        : bodyFromUpper;
+    const text = body.join("\n") || questionLine.trim();
     return {
       detail: {
         type: "plain_text",
@@ -211,10 +231,7 @@ export function extractDialogDetail(
     };
   }
 
-  const belowTarget = below
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0 && !FOLLOWUP_QUESTION_RE.test(line))
-    .join("\n");
+  const belowTarget = hasFramedBody ? "" : bodyFromBelow.join("\n");
   const fallbackText = belowTarget || contextPreview.trim() || questionLine.trim();
   if (!fallbackText) return { truncated: false };
   return {

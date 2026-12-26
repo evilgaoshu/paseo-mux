@@ -30,11 +30,12 @@ import {
   type ParsedHarnessOptions,
 } from "./approval-options.js";
 import {
-  FOLLOWUP_QUESTION_RE,
   MAX_DIALOG_CHARS,
   extractCommandCandidate,
   extractDialogDetail,
+  isBodySplitByTitle,
   truncateHead,
+  withoutFollowUpQuestion,
   type ParsedCommandCandidate,
 } from "./tui-approval-detail.js";
 import type { ApprovalAllowScope, ApprovalOptionDescriptor } from "./types.js";
@@ -219,7 +220,7 @@ function formatDialogTitle(label: string, questionLine: string, below: readonly 
   const matched = questionLine.match(PROMPT_TITLE_RE)![0].trim();
   let question = matched;
   if (question.endsWith(":")) {
-    const target = below.find((line) => !FOLLOWUP_QUESTION_RE.test(line.trim()))?.trim().replace(/\s+/g, " ");
+    const target = withoutFollowUpQuestion(below)[0]?.trim().replace(/\s+/g, " ");
     if (target) {
       question = `${question} ${target}`;
     } else {
@@ -482,7 +483,7 @@ export function parseDialog(screenText: string, label: string, harness?: Approva
       ? buildAnchoredPreview(effectiveUpper.upperLines, lowerLines.slice(0, optionStartIdx), -1)
       : previewResult;
   // Under a displaced title, what reads as "the command" is a fragment: show everything found and offer no candidate.
-  const displaced = upper.stopReason === "displaced";
+  const displaced = upper.stopReason === "displaced" || isBodySplitByTitle(effectiveUpper, effectiveBelow);
   const detailResult = displaced
     ? {
         detail: { type: "plain_text" as const, label: "Approval details", text: contextPreviewResult.text },

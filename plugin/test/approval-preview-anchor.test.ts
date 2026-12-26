@@ -231,3 +231,72 @@ describe("a command cannot hide itself behind a look-alike dialog", () => {
     expect(inspect(layout, fixture(name))).toMatchObject({ scope, truncated: false });
   });
 });
+
+describe("the command in the detail keeps every row", () => {
+  const commandOf = (layout: string, screen: string) => {
+    const { dialog, scope } = inspect(layout, screen);
+    const detail = dialog.detail?.type === "shell" ? dialog.detail.command : "";
+    // Boxed rows keep their `│` in the detail.
+    const rows = detail.split("\n").map((row) => row.replace(/^│ ?/, ""));
+    return { scope, command: rows.filter(Boolean).join("\n") };
+  };
+
+  it.each(
+    table(Object.keys(LAYOUTS), {
+      "a row that reads like a follow-up question": ["echo safe", "run HIDDEN-MARKER?", "echo done"],
+      "a last row that reads like a follow-up question": ["echo safe", "run HIDDEN-MARKER?"],
+      "a `$` row after other rows": ["echo HIDDEN-MARKER", "$ echo safe"],
+      "a `$` row after a `Reason:` row": ["Reason: HIDDEN-MARKER", "$ echo safe"],
+      "an empty first row before a `$` row": ["", "echo HIDDEN-MARKER", "$ echo safe"],
+    }),
+  )("%s: %s", (layout, _name, rows) => {
+    const expected = rows.filter(Boolean).join("\n");
+    const screen = LAYOUTS[layout]!.screen(rows);
+    expect(commandOf(layout, screen)).toEqual({ scope: "once", command: expected });
+    expect(inspect(layout, screen).dialog.commandCandidate?.visibleLines.join("\n")).toBe(expected);
+  });
+
+  it.each(Object.keys(LAYOUTS))("%s: leaves out the CLI's own follow-up and meta rows", (layout) => {
+    expect(commandOf(layout, LAYOUTS[layout]!.screen([COMMAND]))).toEqual({ scope: "once", command: COMMAND });
+  });
+
+  it.each(
+    table(CODEX, {
+      "rows above a question that ends the command": ["echo HIDDEN-MARKER", "Do you want to proceed?", "╌╌╌╌"],
+      "an empty `$` row above that question": ["", "echo HIDDEN-MARKER", "Do you want to proceed?", "╌╌╌╌"],
+    }),
+  )("%s: shows the whole card for %s", (layout, _name, rows) => {
+    const { dialog, scope } = inspect(layout, LAYOUTS[layout]!.screen(rows));
+    expect(scope).toBe("once");
+    expect(dialog.detail).toMatchObject({ type: "plain_text", text: dialog.contextPreview });
+    expect(dialog.contextPreview).toContain("echo HIDDEN-MARKER");
+    expect(dialog.commandCandidate).toBeNull();
+  });
+
+  it("agy: joins an inline target with the rows below it", () => {
+    const screen = fixture("agy/approval-command")
+      .replace(AGY_Q, `${AGY_Q} echo HIDDEN-MARKER`)
+      .replace(`   ${COMMAND}`, "   echo done");
+    expect(commandOf("agy", screen)).toEqual({ scope: "once", command: "echo HIDDEN-MARKER\necho done" });
+    expect(inspect("agy", screen).dialog.commandCandidate?.visibleLines).toEqual(["echo HIDDEN-MARKER", "echo done"]);
+  });
+
+  it("agy: keeps a question-shaped row in the body of a non-command dialog", () => {
+    const rows = ["echo safe", "run HIDDEN-MARKER?"];
+    const screen = swap(LAYOUTS.agy!.screen(rows), "Command", ["Edit file"]);
+    expect(inspect("agy", screen).detail).toContain("run HIDDEN-MARKER?");
+  });
+
+  it("claude: rows below the question add to the framed command instead of replacing it", () => {
+    const screen = swap(fixture("claude/approval-bash"), " Do you want to proceed?", [
+      " Do you want to proceed?",
+      " ✶ Working",
+    ]);
+    expect(commandOf("claude", screen).command).toBe(`${COMMAND}\n✶ Working`);
+  });
+
+  it("claude: keeps a `Reason:` row of a command drawn without dashed dividers", () => {
+    const screen = LAYOUTS.claude!.screen(["echo safe", "Reason: HIDDEN-MARKER"]).replace(/^╌+\n/gm, "");
+    expect(inspect("claude", screen).detail).toContain("Reason: HIDDEN-MARKER");
+  });
+});
