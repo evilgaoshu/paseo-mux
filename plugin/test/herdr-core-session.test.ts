@@ -471,7 +471,8 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
       value: rolloutSessionId,
     });
 
-    // Lock-only FD fallback when rollout isn't open
+    // Bare lock FD with no rollout on disk returns null (avoids cold-start aux lock flips);
+    // once its rollout exists on disk, the lock FD resolves it even if the rollout FD is not open.
     const lockSessionId = "01a263bb-2910-72b1-8c8f-111111111111";
     const lockPath = join(locksDir, `${lockSessionId}.lock`);
     await writeFile(lockPath, "");
@@ -479,6 +480,13 @@ describe("herdr-core 3-layer session resolution & HC_TERMINAL_ID hook script", (
     await mkdir(fdDir2, { recursive: true });
     await symlink(lockPath, join(fdDir2, "25"));
 
+    const fromBareLock = await resolveHcSessionRef(
+      { address: "t13", agentKind: "codex", foregroundPid: 912346, foregroundArgv: ["codex", "--no-daemon"] },
+      { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
+    );
+    expect(fromBareLock).toBeNull();
+
+    await writeFile(join(dayDir, `rollout-2026-12-11T07-30-00-${lockSessionId}.jsonl`), "{}\n");
     const fromLock = await resolveHcSessionRef(
       { address: "t13", agentKind: "codex", foregroundPid: 912346, foregroundArgv: ["codex", "--no-daemon"] },
       { hookStateDir, hcStateDir, home: fakeHome, env: {}, procRoot },
