@@ -1465,6 +1465,54 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(collectElements(afterOpen, (el) => el.type === BackendsSheet)[0]!.props?.open).toBe(true);
   });
 
+  it("renders a separate warning pill for unavailable expected/failing backends without tinting healthy backends yellow", async () => {
+    const partialData = {
+      connection,
+      backends: {
+        mode: "auto" as const,
+        herdrCore: { enabled: true, available: true, reason: "ready" as const, configured: false, wasAvailable: true, version: "0.9.4", terminals: 1, error: null },
+        rex: { enabled: true, available: false, reason: "not_running" as const, configured: true, wasAvailable: false, version: null, sessions: 0, error: "no active Rex server running" },
+        tmux: { enabled: true, available: true, reason: "ready" as const, configured: false, wasAvailable: true, version: "3.5a", sessions: 0, error: null },
+      },
+      piEnabled: true,
+      chatError: null,
+      workspaces: twoWorkspaces(),
+    };
+    const tree = await renderOverview(partialData);
+    const header = overviewList(tree).props?.ListHeaderComponent as ElementNode;
+    const backendsBtns = collectElements(
+      header,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"),
+    );
+    expect(backendsBtns).toHaveLength(1);
+    expect(backendsBtns[0]!.props?.accessibilityLabel).toBe("Backends: herdr-core · tmux; unavailable: Rex (Experimental)");
+
+    const badges = collectElements(backendsBtns[0]!, (el) => el.type === Badge);
+    expect(badges.map((b) => ({ label: b.props?.label, tone: b.props?.tone, dot: b.props?.dot, chevron: b.props?.chevron }))).toEqual([
+      { label: "herdr-core · tmux", tone: "success", dot: true, chevron: undefined },
+      { label: "Rex (Experimental)", tone: "warning", dot: true, chevron: true },
+    ]);
+
+    // Unconfigured optional backend previously connected stays muted -> single green pill with chevron.
+    const healthyTree = await renderOverview({
+      ...partialData,
+      backends: {
+        ...partialData.backends,
+        rex: { ...partialData.backends.rex, configured: false, wasAvailable: true },
+      },
+    });
+    const healthyHeader = overviewList(healthyTree).props?.ListHeaderComponent as ElementNode;
+    const healthyBtn = collectElements(
+      healthyHeader,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"),
+    )[0]!;
+    expect(healthyBtn.props?.accessibilityLabel).toBe("Backends: herdr-core · tmux");
+    const healthyBadges = collectElements(healthyBtn, (el) => el.type === Badge);
+    expect(healthyBadges.map((b) => ({ label: b.props?.label, tone: b.props?.tone, dot: b.props?.dot, chevron: b.props?.chevron }))).toEqual([
+      { label: "herdr-core · tmux", tone: "success", dot: true, chevron: true },
+    ]);
+  });
+
   it("renders SearchIcon inside searchBox, toggles searchBoxFocused on input focus/blur, and wires hover/focus on header Pressables", async () => {
     const data = { connection, piEnabled: true, chatError: null, workspaces: twoWorkspaces() };
     const unfocusedTree = await renderOverview(data);

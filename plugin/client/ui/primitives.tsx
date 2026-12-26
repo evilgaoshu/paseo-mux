@@ -174,7 +174,7 @@ export function Chip({ label, count, selected, tone, icon, onPress, styles, them
 }
 
 /** Paseo-native pill badge for status, host, and metadata tags. */
-export function Badge({ label, tone = "muted", size = "sm", dot, wrap, icon, styles, style }: {
+export function Badge({ label, tone = "muted", size = "sm", dot, wrap, icon, chevron, styles, style }: {
   label: string;
   tone?: StatusTone;
   size?: "sm" | "xs";
@@ -182,6 +182,8 @@ export function Badge({ label, tone = "muted", size = "sm", dot, wrap, icon, sty
   /** Let a long label wrap onto more lines instead of ending in an ellipsis (a status that must be read in full). */
   wrap?: boolean;
   icon?: ReactNode;
+  /** Show a subtle trailing chevron to indicate the badge opens a sheet or menu. */
+  chevron?: boolean;
   styles: Styles;
   style?: StyleProp<ViewStyle>;
 }) {
@@ -220,6 +222,11 @@ export function Badge({ label, tone = "muted", size = "sm", dot, wrap, icon, sty
       {dot ? <View style={[styles.badgeDot, toneDot]} /> : null}
       {icon}
       <Text style={[styles.badgeText, size === "xs" && styles.badgeTextXs, toneText]} numberOfLines={wrap ? undefined : 1}>{label}</Text>
+      {chevron ? (
+        <View style={styles.badgeChevron} accessibilityElementsHidden importantForAccessibility="no">
+          <Icon name="ChevronDown" size={12} color={toneText?.color} />
+        </View>
+      ) : null}
     </View>
   );
 }

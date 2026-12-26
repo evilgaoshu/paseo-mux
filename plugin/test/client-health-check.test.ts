@@ -176,7 +176,7 @@ describe("classifyBackendHealth", () => {
       isLegacyUnavailable: false,
     });
 
-    // Unconfigured but wasAvailable earlier -> warning, counts as down
+    // Unconfigured optional backend that wasAvailable earlier -> stays muted, does not count as down
     expect(
       classifyBackendHealth("herdr-core", {
         enabled: true,
@@ -187,10 +187,10 @@ describe("classifyBackendHealth", () => {
       }),
     ).toEqual({
       statusLabel: "Not running",
-      tone: "warning",
-      countsAsDown: true,
+      tone: "muted",
+      countsAsDown: false,
       isError: false,
-      isWarning: true,
+      isWarning: false,
       isLegacyUnavailable: false,
     });
 
@@ -204,10 +204,10 @@ describe("classifyBackendHealth", () => {
       }),
     ).toEqual({
       statusLabel: "Not installed",
-      tone: "warning",
-      countsAsDown: true,
+      tone: "muted",
+      countsAsDown: false,
       isError: false,
-      isWarning: true,
+      isWarning: false,
       isLegacyUnavailable: false,
     });
 
@@ -512,7 +512,7 @@ describe("buildHealthCheckReport", () => {
             enabled: true,
             available: false,
             reason: "not_running",
-            configured: false,
+            configured: true,
             wasAvailable: true,
             version: null,
             terminals: 0,

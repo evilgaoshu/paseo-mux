@@ -50,9 +50,10 @@ export function backendModeLabel(mode: BackendsHealth["mode"]): string {
  * - Disabled backends are always muted and never count as down.
  * - Available backends are success (`Available` for tmux, `Connected` for daemon-backed backends).
  * - Older daemons omitting `reason` keep exact legacy `Unavailable` / `danger` / `countsAsDown: true` semantics.
- * - Newer daemons supplying `reason` read `configured` and `wasAvailable` directly from the server:
- *   unconfigured optional backends that are simply `not_installed` or `not_running` stay muted and do not count as down,
- *   while expected backends (`configured || wasAvailable`) or `failed` probes warn and count as down.
+ * - Newer daemons supplying `reason` read `configured` directly from the server:
+ *   unconfigured optional backends that are simply `not_installed` or `not_running` stay muted and do not count as down
+ *   (even if they were available earlier in the run; that context stays in `formatUnavailableBackendDetail`),
+ *   while explicitly configured backends (`configured`) or `failed` probes warn and count as down.
  */
 export function classifyBackendHealth(
   backend: BackendKind,
@@ -88,7 +89,7 @@ export function classifyBackendHealth(
       isLegacyUnavailable: true,
     };
   }
-  const expected = Boolean(entry.configured) || Boolean(entry.wasAvailable);
+  const expected = Boolean(entry.configured);
   switch (entry.reason) {
     case "not_installed":
       return {

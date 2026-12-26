@@ -15,12 +15,19 @@ export interface BackendSummaryOptions {
   timeZone?: string;
 }
 
-/** The header's one-line backend status: which backends answered, coloured by whether anything enabled is down. */
+export interface BackendSummary {
+  tone: "success" | "warning" | "danger" | "muted";
+  text: string;
+  /** Unavailable expected/failing backends shown as a separate warning pill alongside healthy ones. */
+  downText?: string;
+}
+
+/** The header's backend status: healthy backends in green, and any configured/failing unavailable backends in a separate warning pill. */
 export function backendSummary(
   connection: { status: "connected" } | { status: "unavailable" } | null | undefined,
   backends: BackendsHealth | undefined,
   options?: BackendSummaryOptions,
-): { tone: "success" | "warning" | "danger" | "muted"; text: string } {
+): BackendSummary {
   if (!connection) {
     if (options?.error) return { tone: "danger", text: "Connection error" };
     return { tone: "muted", text: "Connecting…" };
@@ -54,9 +61,14 @@ export function backendSummary(
   if (backends.rex?.enabled) enabled.push({ kind: "rex", label: "Rex (Experimental)", health: backends.rex });
   if (backends.tmux.enabled) enabled.push({ kind: "tmux", label: "tmux", health: backends.tmux });
   const up = enabled.filter((entry) => entry.health.available).map((entry) => entry.label);
-  const down = enabled.filter((entry) => classifyBackendHealth(entry.kind, entry.health).countsAsDown).length;
-  if (down === 0) {
+  const down = enabled
+    .filter((entry) => classifyBackendHealth(entry.kind, entry.health).countsAsDown)
+    .map((entry) => entry.label);
+  if (down.length === 0) {
     return { tone: "success", text: up.join(" · ") || "Connected" };
   }
-  return { tone: "warning", text: [up.join(" · ") || "Connected", `${down} down`].join(" · ") };
+  if (up.length === 0) {
+    return { tone: "warning", text: down.join(" · ") };
+  }
+  return { tone: "success", text: up.join(" · "), downText: down.join(" · ") };
 }

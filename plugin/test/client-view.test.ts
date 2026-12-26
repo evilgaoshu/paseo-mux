@@ -506,8 +506,8 @@ describe("backendSummary", () => {
     expect(backendSummary({ status: "connected" }, autoTmuxOnly)).toEqual({ tone: "success", text: "tmux" });
   });
 
-  it("warns with down count for configured, previously-available, failed, or legacy unavailable backends, and stays red when all unreachable", () => {
-    // Configured backend not running -> warning
+  it("keeps healthy backends green and splits configured, failed, or legacy unavailable backends into downText without sticky wasAvailable warnings", () => {
+    // Configured backend not running -> green up pill + named warning pill
     expect(
       backendSummary(
         { status: "connected" },
@@ -545,9 +545,9 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 1 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core" });
 
-    // Previously available backend dropped -> warning
+    // Unconfigured optional backend that was previously available stays silent; failed backend still splits into downText
     expect(
       backendSummary(
         { status: "connected" },
@@ -585,9 +585,49 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "Rex (Experimental)" });
 
-    // Legacy daemon omitting reason keeps legacy warning behavior unchanged
+    // Unconfigured optional backend previously connected with no failures stays completely green
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "0.9.4",
+            terminals: 1,
+            error: null,
+          },
+          rex: {
+            enabled: true,
+            available: false,
+            reason: "not_running",
+            configured: false,
+            wasAvailable: true,
+            version: null,
+            sessions: 0,
+            error: "no active Rex server running",
+          },
+          tmux: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "3.4",
+            sessions: 0,
+            error: null,
+          },
+        },
+      ),
+    ).toEqual({ tone: "success", text: "herdr-core · tmux" });
+
+    // Legacy daemon omitting reason splits unavailable backends into downText
     expect(
       backendSummary(
         { status: "connected" },
@@ -598,7 +638,7 @@ describe("backendSummary", () => {
           tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental)" });
 
     // All backends unreachable -> danger
     expect(
