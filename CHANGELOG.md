@@ -2,6 +2,13 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## 0.6.3 (unreleased)
+
+### Fixes
+
+- Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
+- Antigravity (`agy`): a shell command whose result states an exit code other than 0 is now marked as failed even when it was not run in the background. Its output is still shown (#646).
+
 ## 0.6.2 (2026-12-26)
 
 ### Features

@@ -14,6 +14,8 @@ const CODE_TEXT_LIMIT = 128;
 const MAX_FILE_PATHS = 200;
 const MAX_WEB_RESULTS = 50;
 const HTTP_URL_RE = /^https?:\/\//i;
+// Anchored to the start of the result text, so the same words inside command output are not read as a status.
+const FAILED_EXIT_CODE_RE = /^Exit code (\d+)(?=\r?\n|$)/;
 
 export function bounded(value: unknown, limit = TEXT_LIMIT): string | undefined {
   const text = string(value);
@@ -93,6 +95,14 @@ function bashOutput(toolUseResult: Row | undefined, resultBlock: Row | undefined
   // An empty stdout must not hide stderr; "" still wins over the result text when both streams are empty.
   const streams = stderr ? (stdout ? `${stdout}\n${stderr}` : stderr) : (stdout ?? stderr);
   return truncateShellOutput(streams ?? contentText(resultBlock?.content, Number.MAX_SAFE_INTEGER), TEXT_LIMIT);
+}
+
+/** Claude Code writes no exit code field: a failed command states it only as the first line of its result. */
+function bashExitCode(toolUseResult: Row | undefined, resultBlock: Row | undefined): number | undefined {
+  if (Number.isSafeInteger(toolUseResult?.exitCode)) return toolUseResult?.exitCode as number;
+  if (resultBlock?.is_error !== true) return undefined;
+  const stated = FAILED_EXIT_CODE_RE.exec(contentText(resultBlock.content) ?? "")?.[1];
+  return stated !== undefined && Number.isSafeInteger(Number(stated)) ? Number(stated) : undefined;
 }
 
 function grepTruncated(
@@ -364,10 +374,7 @@ export function extractToolDetail(
     case "Bash": {
       const command = bounded(args?.command);
       if (command !== undefined) {
-        const exitCode =
-          typeof toolUseResult?.exitCode === "number" && Number.isSafeInteger(toolUseResult.exitCode)
-            ? toolUseResult.exitCode
-            : undefined;
+        const exitCode = bashExitCode(toolUseResult, resultBlock);
         const output = bashOutput(toolUseResult, resultBlock);
         return {
           type: "shell",
