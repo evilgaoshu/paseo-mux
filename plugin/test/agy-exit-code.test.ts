@@ -72,6 +72,36 @@ describe("agy shell exitCode", () => {
     expect(shellDetail(fields).detail).not.toHaveProperty("exitCode");
   });
 
+  it("marks a foreground command that states a non-zero code as failed and keeps its output", () => {
+    const content = result(3, "boom");
+    const items = parseAgySnapshot([call(1, "npm test"), generic(2, { content })], "agy:exit").items;
+    expect(items).toMatchObject([
+      { status: "failed", error: "Command exited with code 3.", detail: { output: content, exitCode: 3 } },
+    ]);
+    const own = parseAgySnapshot([call(1, "x"), generic(2, { exit_code: 2, error: "boom" })], "agy:exit").items;
+    expect(own).toMatchObject([{ status: "failed", error: "boom" }]);
+  });
+
+  it.each([
+    ["exit code 0", { exit_code: 0 }, "completed"],
+    ["no stated code", { content: "FAIL" }, "completed"],
+    ["a canceled command", { status: "CANCELED", exit_code: 1 }, "canceled"],
+    ["a running command", { status: "RUNNING", exit_code: 1 }, "running"],
+  ])("does not fail %s", (_name, fields, status) => {
+    expect(shellDetail(fields).status).toBe(status);
+  });
+
+  it("does not fail a tool that is not a shell command on the same sentence", () => {
+    const read = JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      tool_calls: [{ name: "view_file", args: { AbsolutePath: "/tmp/ci.log" } }],
+    });
+    const items = parseAgySnapshot([read, generic(2, { content: result(1) })], "agy:exit").items;
+    expect(items).toMatchObject([{ status: "completed", error: null }]);
+  });
+
   it("carries the code of a background command only once it has finished and states one", () => {
     const tasks = ["c/task-1", "c/task-2", "c/task-3", "c/task-4"];
     const started = tasks.flatMap((task, i) => [call(i * 2 + 1, task), background(i * 2 + 2, task)]);

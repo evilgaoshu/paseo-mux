@@ -559,9 +559,18 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
         state.lastApiRetry = undefined;
         const pending = pendingQueue.take(entry.toolCallId);
         const isCanceled = isAgyCanceledStatus(entry.status);
-        const isFailed = !isCanceled && (entry.status === "ERROR" || entry.status === "INVALID" || Boolean(entry.error));
+        // Only a shell command fails on its exit code: another tool's content may merely start with that sentence.
+        const exitError =
+          pending?.call.name === "run_command" && entry.status !== "RUNNING" && entry.exitCode
+            ? `Command exited with code ${entry.exitCode}.`
+            : undefined;
+        const isFailed =
+          !isCanceled &&
+          (entry.status === "ERROR" || entry.status === "INVALID" || Boolean(entry.error) || exitError !== undefined);
         const isRunning = !isCanceled && !isFailed && entry.status === "RUNNING";
-        const errorText = isFailed ? (bounded(entry.error ?? entry.content, ERROR_LIMIT) ?? "Tool failed.") : null;
+        const errorText = isFailed
+          ? (bounded(entry.error ?? exitError ?? entry.content, ERROR_LIMIT) ?? "Tool failed.")
+          : null;
 
         if (pending) {
           if (pending.kind === "todo") {
