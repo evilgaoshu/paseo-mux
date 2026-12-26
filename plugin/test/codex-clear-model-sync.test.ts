@@ -12,30 +12,14 @@ import { codexAdapter } from "../server/harness/codex/adapter.js";
 import type { HarnessConfig, HarnessHostContext, HarnessModel } from "../server/harness/types.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
+import { REAL_HERDR_CORE_CAPS, REAL_TMUX_CAPS } from "./support/backend-caps.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 
 const FIXTURES = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "tui", "codex");
 const PICKER_KEEP = readFileSync(join(FIXTURES, "new-worktree-picker-keep.02-after-enter.screen.txt"), "utf8");
 
-const TMUX_CAPS: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-  requireRecognisedInputBox: false,
-  nativeInterrupt: false,
-};
-
-const HERDR_CAPS: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: true },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  requireRecognisedInputBox: true,
-  nativeInterrupt: true,
-};
+const TMUX_CAPS: BackendCapabilities = REAL_TMUX_CAPS;
+const HERDR_CAPS: BackendCapabilities = REAL_HERDR_CORE_CAPS;
 
 const CODEX_MODELS: readonly HarnessModel[] = [
   {

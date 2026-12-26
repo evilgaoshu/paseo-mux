@@ -18,30 +18,17 @@ import type { HarnessAdapter, InputTarget, PromptDeliveryContext } from "../serv
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { REAL_HERDR_CORE_CAPS, REAL_TMUX_CAPS } from "./support/backend-caps.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 
+/** Non-ANSI herdr-core-like backend explicitly disabling `styledObservation` to test the unverified-draft fallback. */
 const HC_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  nativeInterrupt: true,
-  liveSessionRef: true,
-  requireRecognisedInputBox: true,
+  ...REAL_HERDR_CORE_CAPS,
+  styledObservation: false,
 };
 
-const TMUX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-  nativeInterrupt: false,
-  liveSessionRef: false,
-  requireRecognisedInputBox: false,
-};
+const TMUX_CAPABILITIES: BackendCapabilities = REAL_TMUX_CAPS;
 
 const LABELS: Record<GuardedPromptHarnessId, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
 

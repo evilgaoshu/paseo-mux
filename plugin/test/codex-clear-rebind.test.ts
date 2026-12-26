@@ -13,6 +13,7 @@ import { clearCodexRolloutPathCache, readCodexPidSessionId } from "../server/har
 import type { HarnessAdapter, PromptDelivery } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { realBackendCapabilities } from "./support/backend-caps.js";
 
 type BackendKind = "herdr-core" | "rex" | "tmux";
 
@@ -24,46 +25,19 @@ const BACKEND_CONFIGS: Record<
     terminalId: "hc:t1",
     paneId: "hc:t1",
     argvPrefix: "hc",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-      terminalAttach: true,
-      ansiScreenRead: false,
-      nativeInterrupt: true,
-      liveSessionRef: true,
-      requireRecognisedInputBox: true,
-    },
+    caps: realBackendCapabilities("herdr-core", "hc:t1"),
   },
   rex: {
     terminalId: "rex:b1",
     paneId: "rex:b1",
     argvPrefix: "rex",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-      terminalAttach: false,
-      ansiScreenRead: true,
-      nativeInterrupt: false,
-      liveSessionRef: false,
-      requireRecognisedInputBox: false,
-    },
+    caps: realBackendCapabilities("rex", "rex:b1"),
   },
   tmux: {
     terminalId: "tmux:%1",
     paneId: "tmux:%1",
     argvPrefix: "tmux",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "atomic",
-      terminalAttach: true,
-      ansiScreenRead: true,
-      nativeInterrupt: false,
-      liveSessionRef: false,
-      requireRecognisedInputBox: false,
-    },
+    caps: realBackendCapabilities("tmux", "tmux:%1"),
   },
 };
 

@@ -48,6 +48,9 @@ const BASE_CONFIG: ProviderSessionConfig = {
   persist: true,
 };
 
+// Socket-backed provider tests can stall past Vitest's 1s `waitFor` default when the full suite runs concurrently on a busy VM.
+const SOCKET_EVENT_WAIT_OPTS = { timeout: 5_000 } as const;
+
 describe("stripSessionArgsFromArgv", () => {
   it("strips session/resume/continue flags while preserving custom user flags across claude, codex, pi, and agy", () => {
     expect(
@@ -1955,8 +1958,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     const s1Config = events.find((e) => e.type === "session.config" && e.sessionId === "s1");
@@ -1986,8 +1990,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "draft-probe")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "draft-probe")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     // The probe must NOT clear `muxOrigin` and must NOT trigger reset or launch.
     expect(events.some((e) => e.type === "session.config" && e.sessionId === "probe-1")).toBe(false);
@@ -1996,8 +2001,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
 
     archived.add("paseo-1");
     await connection.send({ type: "session.close", requestId: "close-1", sessionId: "s1" });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     // 3. User sends first message in the cleared draft (`paseo-2`): reuses `tmux:%1` in place instead of launching a new pane!
@@ -2012,8 +2018,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-2")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-2")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     expect(resets).toEqual([{ terminalId: "tmux:%1", agentId: "paseo-2" }]);
@@ -2030,7 +2037,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     });
 
     await connection.close();
-  });
+  }, 15_000);
 
   it("does NOT reset the original pane on live Fork or cold unarchived Fork (launches a separate pane instead)", async () => {
     const { connection, events, resets, launches } = await setupProviderRig({
@@ -2049,8 +2056,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     const origin = { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" };
@@ -2067,8 +2075,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-live")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-live")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(resets).toEqual([]);
     expect(launches).toHaveLength(1);
@@ -2083,8 +2092,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     // Cold Fork: `s1` and `s-fork-1` closed (daemon restart simulation), but `paseo-1` is NOT archived (`archivedAt: null`).
     await connection.send({ type: "session.close", requestId: "c1", sessionId: "s1" });
     await connection.send({ type: "session.close", requestId: "c2", sessionId: "s-fork-1" });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "request.completed" && e.requestId === "c2")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "request.completed" && e.requestId === "c2")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     await connection.send({
@@ -2098,14 +2108,15 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-cold")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "fork-cold")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(resets).toEqual([]);
     expect(launches).toHaveLength(2);
 
     await connection.close();
-  });
+  }, 15_000);
 
   it("propagates initial and transcript-updated model/thinkingOption on muxOrigin into resetInPane on /clear", async () => {
     const archived = new Set<string>();
@@ -2126,8 +2137,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     const cfgEvents = events.filter(
@@ -2144,8 +2156,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
 
     archived.add("paseo-cfg-1");
     await connection.send({ type: "session.close", requestId: "close-cfg-1", sessionId: "s-cfg-1" });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-cfg-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-cfg-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     await connection.send({
@@ -2161,8 +2174,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-2")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-cfg-2")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     expect(launches).toEqual([]);
@@ -2188,7 +2202,7 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
     });
 
     await connection.close();
-  });
+  }, 15_000);
 
   it("preserves native-default into resetInPane on /clear while stripping it from session.create and fallback launch", async () => {
     const archived = new Set<string>();
@@ -2207,8 +2221,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     const origin1 = events
       .filter((e): e is Extract<ProviderEvent, { type: "session.config" }> => e.type === "session.config" && e.sessionId === "s-nd-1")
@@ -2217,8 +2232,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
 
     archived.add("paseo-nd-1");
     await connection.send({ type: "session.close", requestId: "close-nd-1", sessionId: "s-nd-1" });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-nd-1")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "request.completed" && e.requestId === "close-nd-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     // /clear replacement selects `native-default`: resetInPane must see `NATIVE_DEFAULT_MODEL`,
@@ -2235,8 +2251,9 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-2")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-2")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
 
     expect(resets).toHaveLength(1);
@@ -2264,14 +2281,15 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-fresh")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-nd-fresh")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(launches).toHaveLength(1);
     expect(launches[0]?.model).toBeUndefined();
 
     await connection.close();
-  });
+  }, 15_000);
 
   it("refreshes muxOrigin on onSnapshot while state.connected is false during reconnect after initial validation (E-P2-1)", async () => {
     const store = new FakeTranscript();
@@ -2691,8 +2709,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "probe-agy")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "probe-agy")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(readCatalogCalls).toBe(0);
     const probeCfg = events.find(
@@ -2718,8 +2737,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-agy-clear")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-agy-clear")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(readCatalogCalls).toBe(0);
 
@@ -2776,7 +2796,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
     expect(
       liveSession.config.cache.catalog().models.find((m) => m.id === "gemini-pro-orchestrator-neon")?.thinkingOptions,
     ).toBeUndefined();
-  });
+  }, 15_000);
 
   it("does NOT seed muxOrigin model when resetInPane returns null and falls back to launching a new pane (#438)", async () => {
     const workDir = await makeTempDir();
@@ -2828,8 +2848,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-fallback")).toBe(true),
+    await vi.waitFor(
+      () => expect(events.some((e) => e.type === "session.ready" && e.requestId === "open-fallback")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     const cfg = events.find(
       (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
@@ -2842,7 +2863,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
       paneId: "tmux:%2",
       agentId: "paseo-fb",
     });
-  });
+  }, 15_000);
 
   it("keeps Stage 1 in-process reset (zero SIGTERM) and Turn-0 publish on claude (configuredModel), codex, and degraded pi, while preserving explicit native-default on claude without configuredModel (#438)", async () => {
     const workDir = await makeTempDir();
@@ -3034,8 +3055,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
         },
         history: "skip",
       });
-      await vi.waitFor(() =>
-        expect(events.some((e) => e.type === "session.ready" && e.requestId === `open-${check.id}`)).toBe(true),
+      await vi.waitFor(
+        () => expect(events.some((e) => e.type === "session.ready" && e.requestId === `open-${check.id}`)).toBe(true),
+        SOCKET_EVENT_WAIT_OPTS,
       );
       expect(
         events.find(
@@ -3066,7 +3088,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
         ).toMatchObject({ model: check.turn1Model, thinkingOption: check.originThinking });
       }
     }
-  });
+  }, 15_000);
 
   it("handleDraftControlsProbe emits normalized model/thinking for non-selectable native-default, missing, or unnormalized draft models and respects selectable native-default (#438)", async () => {
     const workDir = await makeTempDir();
@@ -3101,8 +3123,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(defaultEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-selectable")).toBe(true),
+    await vi.waitFor(
+      () => expect(defaultEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-selectable")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(defaultEvents.some((e) => e.type === "session.config" && e.sessionId === "s-probe-selectable")).toBe(false);
 
@@ -3120,7 +3143,10 @@ describe("preserving model and thinking across /clear (#438)", () => {
     const agyEvents: ProviderEvent[] = [];
     agyConn.onEvent((e) => agyEvents.push(e));
     await agyConn.send({ type: "catalog", requestId: "cat-1" });
-    await vi.waitFor(() => expect(agyEvents.some((e) => e.type === "catalog" && e.requestId === "cat-1")).toBe(true));
+    await vi.waitFor(
+      () => expect(agyEvents.some((e) => e.type === "catalog" && e.requestId === "cat-1")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
+    );
 
     await agyConn.send({
       type: "session.open",
@@ -3137,8 +3163,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-unnorm")).toBe(true),
+    await vi.waitFor(
+      () => expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-unnorm")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     expect(
       agyEvents.find(
@@ -3161,8 +3188,9 @@ describe("preserving model and thinking across /clear (#438)", () => {
       },
       history: "skip",
     });
-    await vi.waitFor(() =>
-      expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-non-reasoning")).toBe(true),
+    await vi.waitFor(
+      () => expect(agyEvents.some((e) => e.type === "session.ready" && e.requestId === "probe-non-reasoning")).toBe(true),
+      SOCKET_EVENT_WAIT_OPTS,
     );
     const nonReasoningCfg = agyEvents.find(
       (e): e is Extract<ProviderEvent, { type: "session.config" }> =>
@@ -3171,7 +3199,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
     expect(nonReasoningCfg?.model).toBe("gemini-pro-orchestrator-neon");
     expect(nonReasoningCfg?.thinkingOption).toBeUndefined();
     expect(nonReasoningCfg?.providerOptions?.[MUX_ORIGIN_OPTION]).toBeUndefined();
-  });
+  }, 15_000);
 
   it("Stage 2 resetAgentInPane calls pane.reset_terminal only when capabilities.resetTerminal is true, fails closed on reset error, forwards shell expected_pid, and treats post-write BackendErrors as uncertain without retrying (#498, #501)", async () => {
     const workDir = await makeTempDir();

@@ -13,6 +13,7 @@ import { hasApprovalDialogOnScreen } from "../server/harness/tui-approval-dialog
 import type { HarnessAdapter, HarnessModel } from "../server/harness/types.js";
 import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { realBackendCapabilities } from "./support/backend-caps.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 
@@ -117,11 +118,10 @@ describe("Claude & Codex /model panel classification (#500)", () => {
       { adapter: codexAdapter, file: "codex/slash-model-narrow80.screen.txt" },
       { adapter: codexAdapter, file: "codex/slash-model-effort.screen.txt" },
     ];
-    const backends = [
-      { name: "tmux", ansiScreenRead: true, guardedWrite: "best-effort" as const, requireRecognisedInputBox: false },
-      { name: "rex", ansiScreenRead: true, guardedWrite: "best-effort" as const, requireRecognisedInputBox: false },
-      { name: "herdr-core", ansiScreenRead: false, guardedWrite: "best-effort" as const, requireRecognisedInputBox: true },
-    ];
+    const backends = (["tmux", "rex", "herdr-core"] as const).map((name) => ({
+      name,
+      caps: realBackendCapabilities(name),
+    }));
 
     for (const { adapter, file } of cases) {
       const screen = await readFixture(file);
@@ -132,21 +132,12 @@ describe("Claude & Codex /model panel classification (#500)", () => {
           request: mockBackendRequest(async (method) => {
             calls.push(method);
             if (method === "pane.read") {
-              return { type: "pane_read", read: { pane_id: "p1", text: backend.ansiScreenRead ? screen : stripAnsi(screen) } };
+              return { type: "pane_read", read: { pane_id: "p1", text: backend.caps.ansiScreenRead ? screen : stripAnsi(screen) } };
             }
             throw new Error(`Unexpected write/backend call ${method}`);
           }),
           signal: ac.signal,
-          capabilities: () => ({
-            closePane: true,
-            processIdentity: { local: true, remote: false },
-            guardedWrite: backend.guardedWrite,
-            terminalAttach: backend.name !== "rex",
-            ansiScreenRead: backend.ansiScreenRead,
-            nativeInterrupt: backend.name === "herdr-core",
-            liveSessionRef: backend.name === "herdr-core",
-            requireRecognisedInputBox: backend.requireRecognisedInputBox,
-          }),
+          capabilities: () => backend.caps,
         };
         const target = { pid: 100, ref: null, instanceId: "inst-1", paneId: "p1", terminalId: "p1" };
 
