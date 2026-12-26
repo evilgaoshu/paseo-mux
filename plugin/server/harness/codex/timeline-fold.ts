@@ -340,7 +340,8 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           const name = call?.name ?? "tool";
           const itemId = call ? items[call.position]!.id : makeId("tool-result", callId);
           const mapped = mapCodexToolDetail(name, call?.input, payload.output);
-          const row: ToolItem = mapped.failed
+          const outputFailed = mapped.failed || payload.is_error === true || payload.status === "failed";
+          const row: ToolItem = outputFailed
             ? {
                 type: "tool_call",
                 id: itemId,
@@ -348,7 +349,11 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
                 name: bounded(name, 256) ?? "tool",
                 detail: mapped.detail,
                 status: "failed",
-                error: mapped.errorText ?? "Tool failed.",
+                error:
+                  mapped.errorText ??
+                  extractCodexErrorMessage(payload.error) ??
+                  (typeof payload.output === "string" ? bounded(payload.output) : undefined) ??
+                  (mapped.detail.type === "shell" ? "Command failed." : "Tool failed."),
               }
             : {
                 type: "tool_call",
