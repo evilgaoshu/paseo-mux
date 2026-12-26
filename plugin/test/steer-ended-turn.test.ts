@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { bindingOf } from "../server/binding.js";
 import { ENDED_STEER_MAX_AGE_MS, ENDED_STEER_PRIOR_QUIET_MS, EndedTurnLedger } from "../server/ended-turn-ledger.js";
+import { observability } from "../server/observability.js";
 import { MuxHarnessSession } from "../server/session.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import type { HarnessAdapter, PromptDelivery } from "../server/harness/types.js";
@@ -36,6 +37,10 @@ interface Rig {
   clock: { now: number };
   /** Runs inside the steer's first backend listing, i.e. while the steer is being admitted. */
   duringAdmission: { run: (() => Promise<void>) | null; /** Which listing runs it (1 = the first). */ at: number };
+  /** Runs inside `submitPrompt` before returning `outcome.next` (one-shot, cleared when invoked). */
+  duringSubmit: { run: (() => Promise<void>) | null };
+  /** Synchronous hook invoked for every emitted provider event. */
+  onEvent: { run: ((e: ProviderEvent) => void) | null };
   outcome: { next: PromptDelivery };
   setAgent(overrides: Partial<AgentInfo>): void;
   /** The agent finishes the running turn and the session observes it. */
@@ -51,12 +56,19 @@ async function rig(): Promise<Rig> {
   const submissions: Rig["submissions"] = [];
   const outcome = { next: { type: "accepted" } as PromptDelivery };
   const duringAdmission: Rig["duringAdmission"] = { run: null, at: 1 };
+  const duringSubmit: Rig["duringSubmit"] = { run: null };
+  const onEvent: Rig["onEvent"] = { run: null };
   let listings = 0;
   const adapter: HarnessAdapter = {
     ...makeFakeAdapter(transcript),
     supportsSteer: true,
     classifySlashInput: (text) => (text.startsWith("/local") ? "local" : null),
-    submitPrompt: async (_t, text, ctx) => { submissions.push({ text, delivery: ctx.delivery }); return outcome.next; },
+    submitPrompt: async (_t, text, ctx) => {
+      submissions.push({ text, delivery: ctx.delivery });
+      const hook = duringSubmit.run;
+      if (hook) { duringSubmit.run = null; await hook(); }
+      return outcome.next;
+    },
   };
   const events: ProviderEvent[] = [];
   const session = new MuxHarnessSession("s-ended", bindingOf(currentAgent, adapter), {
@@ -70,12 +82,12 @@ async function rig(): Promise<Rig> {
       ? { type: "pane_process_info", process_info: { pane_id: "hc:t1", foreground_process_group_id: 77, tty: "/dev/pts/1", foreground_processes: [{ pid: 77, name: "fake" }] } }
       : {}),
     subscribe: async () => ({ async *[Symbol.asyncIterator]() {}, close() {} }),
-    emit: (e) => events.push(e),
+    emit: (e) => { events.push(e); onEvent.run?.(e); },
     now: () => clock.now,
   });
   await session.open(baseConfig, "skip");
   const r: Rig = {
-    session, events, submissions, transcript, clock, duringAdmission, outcome,
+    session, events, submissions, transcript, clock, duringAdmission, duringSubmit, onEvent, outcome,
     setAgent: (o) => { currentAgent = makeAgent(o); },
     finishTurn: async (seq) => {
       currentAgent = makeAgent({ agent_status: "idle", state_change_seq: seq, completion_seq: seq });
@@ -367,5 +379,191 @@ describe("a steer that reaches a turn which has just ended (#504)", () => {
       expect(resultOf(r, "steer-1")).toEqual([{ type: "steer", turnId: turnX }]);
       expect(r.session.state.pendingSteers).toHaveLength(1);
     } finally { r.session.close(); }
+  });
+
+  describe("concurrent duplicate of an ended-turn steer", () => {
+    it.each(["before_arrival", "during_admission"] as const)(
+      "replays the new turn (not delivery_uncertain) when turn ends %s",
+      async (when) => {
+        const r = await rig();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        try {
+          await r.startTurn("turn-1", "task", 2);
+          const turnX = r.session.state.tracker.activeTurn!;
+          if (when === "before_arrival") {
+            await r.finishTurn(3);
+            r.clock.now += 200;
+          } else {
+            r.duringAdmission.run = () => r.finishTurn(3);
+          }
+          r.duringSubmit.run = () => gate;
+
+          const replaysBefore = observability.snapshot()?.delivery?.byReason?.ended_turn_replay ?? 0;
+          const p1 = steer(r, "steer-dup", "follow up");
+          const p2 = steer(r, "steer-dup", "follow up");
+          release();
+          await Promise.all([p1, p2]);
+
+          const turnY = r.session.state.tracker.activeTurn!;
+          expect(turnY).toBeTruthy();
+          expect(turnY).not.toBe(turnX);
+          expect(r.submissions.filter((s) => s.text === "follow up")).toEqual([{ text: "follow up", delivery: "auto" }]);
+          expect(resultOf(r, "steer-dup")).toEqual([
+            { type: "steer", turnId: turnX },
+            { type: "steer", turnId: turnY },
+          ]);
+          expect(observability.snapshot()?.delivery?.byReason?.ended_turn_replay ?? 0).toBe(replaysBefore);
+
+          // Subsequent cached duplicate while Y is active matches the concurrent duplicate, and after Y completes replays completed.
+          await steer(r, "steer-dup", "follow up");
+          expect(resultOf(r, "steer-dup").at(-1)).toEqual({ type: "steer", turnId: turnY });
+          await r.finishTurn(4);
+          await steer(r, "steer-dup", "follow up");
+          expect(r.submissions.filter((s) => s.text === "follow up")).toHaveLength(1);
+          expect(resultOf(r, "steer-dup").at(-1)).toEqual({ type: "completed" });
+        } finally { release(); r.session.close(); }
+      },
+    );
+
+    it.each(["completed", "failed", "canceled"] as const)(
+      "reflects the new turn's real end state (%s) when it ends before the concurrent waiter runs",
+      async (endState) => {
+        const r = await rig();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        try {
+          await r.startTurn("turn-1", "task", 2);
+          const turnX = r.session.state.tracker.activeTurn!;
+          await r.finishTurn(3);
+          r.clock.now += 200;
+          r.duringSubmit.run = () => gate;
+
+          const replaysBefore = observability.snapshot()?.delivery?.byReason?.ended_turn_replay ?? 0;
+          const p1 = steer(r, "steer-fast-end", "follow up");
+          const p2 = steer(r, "steer-fast-end", "follow up");
+
+          // Trigger the new turn's end synchronously on `session.turn started`, before p2's microtask executes.
+          r.onEvent.run = (e) => {
+            if (e.type !== "session.turn" || e.state !== "started" || e.turnId === turnX) return;
+            r.onEvent.run = null;
+            if (endState === "completed") r.session.state.tracker.observeNativeTurnEnd("completed");
+            else if (endState === "canceled") r.session.state.tracker.observeNativeTurnEnd("aborted");
+            else r.session.freeze("Agent replaced", "The bound foreground agent changed.");
+          };
+          release();
+          await Promise.all([p1, p2]);
+
+          const results = resultOf(r, "steer-fast-end");
+          expect(results).toHaveLength(2);
+          expect(results[0]).toEqual({ type: "steer", turnId: turnX });
+          if (endState === "completed") {
+            expect(results[1]).toEqual({ type: "completed" });
+            expect(observability.snapshot()?.delivery?.byReason?.ended_turn_replay ?? 0).toBe(replaysBefore);
+          } else if (endState === "failed") {
+            expect(results[1]).toEqual({
+              type: "failed",
+              error: {
+                message: "This message was already handled and its turn failed: The bound foreground agent changed. It was not sent again.",
+                code: "delivery_uncertain",
+              },
+            });
+          } else {
+            expect(results[1]).toEqual({
+              type: "failed",
+              error: {
+                message: "This message was already handled and its turn was canceled. It was not sent again.",
+                code: "delivery_uncertain",
+              },
+            });
+          }
+        } finally { release(); r.session.close(); }
+      },
+    );
+
+    it("coalesces uncertain delivery to delivery_uncertain without resending, and keeps not_written retryable", async () => {
+      // A. Uncertain delivery
+      {
+        const r = await rig();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        try {
+          await r.startTurn("turn-1", "task", 2);
+          r.outcome.next = { type: "uncertain", message: "no confirmation" };
+          r.duringAdmission.run = () => r.finishTurn(3);
+          r.duringSubmit.run = () => gate;
+
+          const p1 = steer(r, "steer-unc-dup", "follow up");
+          const p2 = steer(r, "steer-unc-dup", "follow up");
+          release();
+          await Promise.all([p1, p2]);
+
+          const results = resultOf(r, "steer-unc-dup");
+          expect(r.submissions.filter((s) => s.text === "follow up")).toHaveLength(1);
+          expect(results).toHaveLength(2);
+          expect(results[0]).toMatchObject({ type: "failed", error: { code: "delivery_uncertain" } });
+          expect(results[1]).toEqual(results[0]);
+
+          await steer(r, "steer-unc-dup", "follow up");
+          expect(r.submissions.filter((s) => s.text === "follow up")).toHaveLength(1);
+          expect(resultOf(r, "steer-unc-dup")[2]).toEqual(results[0]);
+        } finally { release(); r.session.close(); }
+      }
+
+      // B. Definite rejection (not_written): concurrent duplicates both get not_written, and retry proceeds.
+      {
+        const r = await rig();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        try {
+          await r.startTurn("turn-1", "task", 2);
+          const turnX = r.session.state.tracker.activeTurn!;
+          r.outcome.next = { type: "rejected", message: "Agent has a draft" };
+          r.duringAdmission.run = () => r.finishTurn(3);
+          r.duringSubmit.run = () => gate;
+
+          const p1 = steer(r, "steer-nw-dup", "follow up");
+          const p2 = steer(r, "steer-nw-dup", "follow up");
+          release();
+          await Promise.all([p1, p2]);
+
+          const batch = resultOf(r, "steer-nw-dup");
+          expect(r.submissions.filter((s) => s.text === "follow up")).toHaveLength(1);
+          expect(batch).toEqual([
+            { type: "failed", error: { message: "Agent has a draft", code: "not_written" } },
+            { type: "failed", error: { message: "Agent has a draft", code: "not_written" } },
+          ]);
+
+          r.outcome.next = { type: "accepted" };
+          r.clock.now += 100;
+          await steer(r, "steer-nw-dup", "follow up");
+          expect(r.submissions.filter((s) => s.text === "follow up")).toHaveLength(2);
+          expect(resultOf(r, "steer-nw-dup").at(-1)).toEqual({ type: "steer", turnId: turnX });
+        } finally { release(); r.session.close(); }
+      }
+    });
+
+    it("clears endedSteer before releasing admitting so an immediate auto fallback retry is not misreported as a steer", async () => {
+      const r = await rig();
+      try {
+        await r.startTurn("turn-1", "task", 2);
+        r.outcome.next = { type: "rejected", message: "Agent has a draft" };
+        r.duringAdmission.run = () => r.finishTurn(3);
+        const first = steer(r, "steer-leak", "follow up");
+        for (let i = 0; i < 100_000 && r.session.state.admitting; i++) await Promise.resolve();
+        expect(resultOf(r, "steer-leak")).toMatchObject([{ type: "failed", error: { code: "not_written" } }]);
+
+        // Immediately retry the same id as an ordinary auto prompt (daemon steer->auto fallback) before `first`'s
+        // outer `admit` finally runs: it must return `{ type: "turn" }`, not a stale ended-turn steer.
+        r.outcome.next = { type: "accepted" };
+        const retry = r.session.prompt({
+          clientMessageId: "steer-leak",
+          delivery: "auto",
+          input: { type: "message", content: [{ type: "text", text: "follow up" }] },
+        });
+        await Promise.all([first, retry]);
+        expect(resultOf(r, "steer-leak").at(-1)).toMatchObject({ type: "turn" });
+      } finally { r.session.close(); }
+    });
   });
 });

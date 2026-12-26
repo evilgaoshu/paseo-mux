@@ -521,6 +521,39 @@ describe("clientMessageId idempotency", () => {
     expect(rig.submissions).toHaveLength(66);
   });
 
+  it("preserves turn end state for a concurrent waiter even if maxResultCache evicts the record before its microtask runs", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const rig = await setupRig({
+      promptResultCacheSize: 1,
+      submitPrompt: async () => {
+        await gate;
+        return { type: "accepted" };
+      },
+    });
+    const emitOrig = rig.session.emit.bind(rig.session);
+    let evicted = false;
+    rig.session.emit = (e) => {
+      emitOrig(e);
+      if (!evicted && e.type === "session.turn" && e.state === "started") {
+        evicted = true;
+        // End the turn so `record.end` is populated, then evict it from the 1-entry cache before p2's microtask runs.
+        rig.session.state.tracker.observeNativeTurnEnd("completed");
+        void rig.session.promptFailed(textPrompt("evictor", "other"), "evict cache");
+      }
+    };
+
+    const p1 = rig.session.prompt(textPrompt("evict-race", "hello"));
+    const p2 = rig.session.prompt(textPrompt("evict-race", "hello"));
+    release();
+    await Promise.all([p1, p2]);
+
+    const results = promptResultsOf(rig.events, "evict-race");
+    expect(results).toHaveLength(2);
+    expect(results[0]!.result.type).toBe("turn");
+    expect(results[1]!.result).toEqual({ type: "completed" });
+  });
+
   it("does not cache or deduplicate empty or whitespace-only clientMessageId", async () => {
     const rig = await setupRig();
 
