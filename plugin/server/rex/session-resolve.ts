@@ -1,3 +1,4 @@
+import { classifyBareErrorScreen, isBareErrorReport } from "../backend/osc-status.js";
 import { buildLocalProcessIdentity } from "../backend/process-identity.js";
 import type {
   AgentStatus,
@@ -5,6 +6,8 @@ import type {
   PaneProcessInfo,
   PaneProcessInfoResult,
 } from "../backend/protocol.js";
+import { isScreenBlockedCandidateKind } from "../backend/screen-blocked.js";
+import { stripAnsi } from "../backend/shell-quote.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import { blockCallJson, blockCallJsonResult, blockCallPwdResult, enrichLocalProcess } from "./block-call.js";
 import {
@@ -13,6 +16,7 @@ import {
   type InspectedRexBlock,
   type RexBlockInspectDeps,
 } from "./block-inspect.js";
+import { captureRexViaFormat } from "./capture.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import { parseRexPaneId, toRexPaneId } from "./ids.js";
 import {
@@ -110,25 +114,51 @@ export class RexInspector {
     return inspectRexBlock(this.inspectDeps, block, options, inspectOptions);
   }
 
-  /** Query `com.superlogical.terminal.input_mode` (`echo`, `canonical`, `signals`); `null` when unsupported (e.g. Windows). */
+  /**
+   * Query `com.superlogical.terminal.input_mode` (`echo`, `canonical`, `signals`).
+   * Returns `null` only when the server explicitly reports the method is unsupported (e.g. Windows / older Rex)
+   * or returns a payload without `echo`. Throws `pane_not_found` when the block disappeared and `unavailable`
+   * when the probe fails so callers fail closed instead of bypassing the password-echo guard.
+   */
   async inspectInputMode(
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexInputMode | null> {
-    return parseRexInputModePayload(await blockCallJson(this.transport, block.sessionId, block.id, "input_mode", options));
+    const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "input_mode", options);
+    if (res.status === "ok") return parseRexInputModePayload(res.value);
+    if (res.status === "unsupported") return null;
+    if (res.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${toRexPaneId(block.id)}`, { cause: res.error });
+    }
+    throw new BackendError("unavailable", `Could not read input mode for Rex block ${toRexPaneId(block.id)}`, {
+      cause: res.error,
+    });
   }
 
-  /** Query `com.superlogical.terminal.modes` (`screen: primary|alternate`, `bracketed_paste`); `null` when unsupported. */
+  /**
+   * Query `com.superlogical.terminal.modes` (`screen: primary|alternate`, `bracketed_paste`).
+   * Returns `null` only when unsupported or unrecognized; throws `pane_not_found` when the block disappeared
+   * and `unavailable` when the probe fails so bracketed-paste guards fail closed.
+   */
   async inspectTerminalModes(
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexTerminalModes | null> {
-    return parseRexModesPayload(await blockCallJson(this.transport, block.sessionId, block.id, "modes", options));
+    const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "modes", options);
+    if (res.status === "ok") return parseRexModesPayload(res.value);
+    if (res.status === "unsupported") return null;
+    if (res.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${toRexPaneId(block.id)}`, { cause: res.error });
+    }
+    throw new BackendError("unavailable", `Could not read terminal modes for Rex block ${toRexPaneId(block.id)}`, {
+      cause: res.error,
+    });
   }
 
   /**
    * `modes` for the alternate-screen guards. `null` means the server reports no modes (no `modes` method, or an
-   * unrecognized payload); `"unknown"` means the read failed, which never proves the primary screen.
+   * unrecognized payload); `"unknown"` means the read failed, which never proves the primary screen; a missing
+   * block throws `pane_not_found`.
    */
   async inspectGuardModes(
     block: Pick<RawRexBlock, "sessionId" | "id">,
@@ -136,8 +166,11 @@ export class RexInspector {
   ): Promise<RexTerminalModes | null | "unknown"> {
     const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "modes", options);
     if (res.status === "ok") return parseRexModesPayload(res.value);
-    // Rex 1.0.1 words a missing method as `has no method "<name>"; methods: …`, which reads as a failure above.
-    return res.status === "failed" && !String(res.error).includes('has no method "modes"') ? "unknown" : null;
+    if (res.status === "unsupported") return null;
+    if (res.status === "not_found") {
+      throw new BackendError("pane_not_found", `Rex block not found: ${toRexPaneId(block.id)}`, { cause: res.error });
+    }
+    return "unknown";
   }
 
   /** Query `input_mode` and `modes` in parallel right before automated writes. */
@@ -174,15 +207,6 @@ export class RexInspector {
     return proc;
   }
 
-  /** Live, uncached foreground process group check performed immediately before guarded text writes. */
-  async inspectLiveForegroundPid(
-    block: Pick<RawRexBlock, "sessionId" | "id">,
-    options: RequestOptions,
-  ): Promise<number | null> {
-    const proc = await this.inspectLiveForegroundProcess(block, options);
-    return proc.foreground_process_group_id ?? null;
-  }
-
   /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */
   async inspectLiveForeground(
     block: RawRexBlock,
@@ -201,7 +225,16 @@ export class RexInspector {
     const progStatus = parseProgramStatusPayload(progStatusRaw);
     const probes = this.config.getProbes();
     const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-    const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+    let status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+    if (
+      agentKind !== null &&
+      !proc.foreground_unknown &&
+      isScreenBlockedCandidateKind(agentKind) &&
+      isBareErrorReport(progStatus)
+    ) {
+      const content = await captureRexViaFormat(this.transport, block, { format: "text", unwrap: false }, options);
+      status = content === null ? "unknown" : classifyBareErrorScreen(agentKind, stripAnsi(content));
+    }
     return { proc, agentKind, status };
   }
 

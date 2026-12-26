@@ -32,10 +32,14 @@ import {
   type TabCreatedResult,
   type WorkspaceCreatedResult,
 } from "../backend/protocol.js";
+import { isBareErrorReport } from "../backend/osc-status.js";
+import { isScreenBlockedCandidateKind } from "../backend/screen-blocked.js";
 import { isPlainShellForeground } from "../shell.js";
+import { probeHcBareErrorScreen } from "./auth-screen.js";
 import {
   hcMachineOfAddress,
   isHerdrCoreId,
+  isRemoteHcAddress,
   parseHcPaneId,
   parseHcTabTarget,
   parseHcWorkspaceTarget,
@@ -405,18 +409,10 @@ export class HerdrCoreAgents {
           "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
         );
       }
-      let liveTerm: HcTerminal | undefined;
-      if (options.expectedPid !== undefined) {
-        const fetched = await this.fetchLiveTerminal(addr, options);
-        if (!fetched) {
-          throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
-        }
-        const liveProc = buildProcessInfo(fetched, null);
-        if (liveProc.foreground_process_group_id !== options.expectedPid) {
-          throw new BackendError("process_changed", "The foreground process in the terminal changed");
-        }
-        liveTerm = fetched;
-      }
+      const liveTerm =
+        options.expectedPid !== undefined
+          ? await this.verifyLiveExpectedPid(addr, paneId, options.expectedPid, options)
+          : undefined;
       await this.rpc.sendFramedBracketedPaste(addr, safeText, DEFAULT_REQUEST_TIMEOUT_MS, options.signal, liveTerm);
     } else {
       if (DISALLOWED_CONTROL_CHAR_RE.test(text)) {
@@ -431,18 +427,10 @@ export class HerdrCoreAgents {
           "Literal pane text must not contain newlines; use bracketed paste or pane.send_keys",
         );
       }
-      let liveTerm: HcTerminal | undefined;
-      if (options.expectedPid !== undefined) {
-        const fetched = await this.fetchLiveTerminal(addr, options);
-        if (!fetched) {
-          throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
-        }
-        const liveProc = buildProcessInfo(fetched, null);
-        if (liveProc.foreground_process_group_id !== options.expectedPid) {
-          throw new BackendError("process_changed", "The foreground process in the terminal changed");
-        }
-        liveTerm = fetched;
-      }
+      const liveTerm =
+        options.expectedPid !== undefined
+          ? await this.verifyLiveExpectedPid(addr, paneId, options.expectedPid, options)
+          : undefined;
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
       // deliver literal UTF-8 bytes over the framed `terminal.attach` channel instead.
       await this.rpc.sendFramedInput(
@@ -455,6 +443,26 @@ export class HerdrCoreAgents {
     }
     this.snapshots.invalidate();
     return { type: "ok" };
+  }
+
+  private async verifyLiveExpectedPid(
+    addr: string,
+    paneId: string,
+    expectedPid: number,
+    options: RequestOptions,
+  ): Promise<HcTerminal> {
+    const fetched = await this.fetchLiveTerminal(addr, options);
+    if (!fetched) {
+      throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
+    }
+    const liveProc = buildProcessInfo(fetched, null);
+    if (liveProc.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify the foreground process for herdr-core terminal ${paneId}`);
+    }
+    if (liveProc.foreground_process_group_id !== expectedPid) {
+      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    }
+    return fetched;
   }
 
   private async fetchLiveTerminal(addr: string, options: RequestOptions): Promise<HcTerminal | null> {
@@ -807,14 +815,28 @@ export class HerdrCoreAgents {
     if (!liveTerm) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
-    const liveStatus = mapHcStatusState(liveTerm.status);
+    const liveProc = buildProcessInfo(liveTerm, null);
+    let liveStatus = mapHcStatusState(liveTerm.status);
+    if (
+      !hcAddr &&
+      isBareErrorReport(liveTerm.status) &&
+      !isRemoteHcAddress(addr) &&
+      !liveProc.foreground_unknown &&
+      isScreenBlockedCandidateKind(agent.agent)
+    ) {
+      // Name-targeted `agent.prompt` re-fetches `liveTerm` after `agentGet`; resolve bare OSC `error`
+      // live on screen so a newly opened dialog or active spinner is refused before writing.
+      const errorScreen = await probeHcBareErrorScreen(this.rpc, addr, agent.agent, 1_500);
+      if (errorScreen === "idle" || errorScreen === "blocked" || errorScreen === "working") {
+        liveStatus = errorScreen;
+      }
+    }
     if (liveStatus === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
     if (liveStatus === "working" && !params.allowWorking) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
-    const liveProc = buildProcessInfo(liveTerm, null);
     if (liveProc.foreground_unknown) {
       if (params.expectedPid !== undefined) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");

@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { isShellsOnlyWorkingMsg } from "../backend/osc-status.js";
+import { classifyOscStatus, type OscStatusClassification } from "../backend/osc-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { asNumber, asRecord, asString, parseRexFileUrl } from "./parse.js";
@@ -15,38 +15,11 @@ export interface RexProgramStatus {
   ownerName?: string | null;
 }
 
-export interface RexStatusClassification {
-  status: AgentStatus;
-  rule:
-    | "osc_blocked"
-    | "osc_working"
-    | "osc_working_shells_only"
-    | "osc_done"
-    | "osc_idle"
-    | "osc_error_with_kind_blocked"
-    | "osc_error_idle"
-    | "osc_unknown"
-    | "osc_absent";
-}
+export type RexStatusClassification = OscStatusClassification;
 
 /** Classify Rex OSC 7501 `program_status` record to `AgentStatus` with a static rule ID. */
 export function classifyRexProgramStatus(status: RexProgramStatus | null | undefined): RexStatusClassification {
-  const state = status?.state?.trim().toLowerCase();
-  if (!state) return { status: "unknown", rule: "osc_absent" };
-  if (state === "blocked") return { status: "blocked", rule: "osc_blocked" };
-  if (state === "working") {
-    return isShellsOnlyWorkingMsg(status?.msg)
-      ? { status: "idle", rule: "osc_working_shells_only" }
-      : { status: "working", rule: "osc_working" };
-  }
-  if (state === "done") return { status: "done", rule: "osc_done" };
-  if (state === "idle") return { status: "idle", rule: "osc_idle" };
-  if (state === "error") {
-    return status?.kind
-      ? { status: "blocked", rule: "osc_error_with_kind_blocked" }
-      : { status: "idle", rule: "osc_error_idle" };
-  }
-  return { status: "unknown", rule: "osc_unknown" };
+  return classifyOscStatus(status);
 }
 
 /** Map Rex OSC 7501 `program_status` record to the backend `AgentStatus`. */

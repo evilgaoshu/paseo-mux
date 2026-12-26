@@ -1,3 +1,4 @@
+import type { BareErrorScreen } from "../backend/osc-status.js";
 import type { AuthScreen } from "../backend/screen-blocked.js";
 import { fileURLToPath } from "node:url";
 import type { AgentInfo, AgentSessionInfo, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
@@ -36,6 +37,8 @@ export interface RexBlockInspectState {
   agentSession: AgentSessionInfo | null;
   /** What the screen showed for a sign-in `blocked` report (unset when not probed). Kept with a preserved state. */
   authScreen?: AuthScreen;
+  /** What the screen showed for a bare OSC 7501 `error` report (unset when not probed). Kept with a preserved state. */
+  errorScreen?: BareErrorScreen;
   /** A source of `agentSession` could not be read. */
   sessionUnreadable?: boolean;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */
