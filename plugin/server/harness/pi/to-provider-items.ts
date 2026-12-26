@@ -8,6 +8,31 @@ type Json = Extract<ProviderToolCallDetail, { type: "unknown" }>["input"];
 const PATH_LIMIT = 2048;
 const MAX_SEARCH_FILE_PATHS = 200;
 const PI_FIND_NOTICE_RE = /\r?\n\r?\n\[[^\r\n]+\]\s*$/;
+// Pi's `bash` tool persists no exit-code field on JSONL `toolResult` messages; on non-zero exit
+// (`isError: true`), it appends `\n\nCommand exited with code N` to the result text.
+const FAILED_BASH_EXIT_CODE_RE = /(?:^|\r?\n\r?\n)Command exited with code (\d+)$/;
+
+function safeExitCode(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+}
+
+function bashExitCode(
+  result: Record<string, unknown> | undefined,
+  details: Record<string, unknown> | undefined,
+  fullOutput: string | undefined,
+): number | undefined {
+  const structured =
+    safeExitCode(details?.exitCode) ??
+    safeExitCode(details?.exit_code) ??
+    safeExitCode(result?.exitCode) ??
+    safeExitCode(result?.exit_code);
+  if (structured !== undefined) return structured;
+  if (result?.isError !== true || !fullOutput) return undefined;
+  const stated = FAILED_BASH_EXIT_CODE_RE.exec(fullOutput)?.[1];
+  if (stated === undefined) return undefined;
+  const parsed = Number(stated);
+  return Number.isSafeInteger(parsed) && parsed !== 0 ? parsed : undefined;
+}
 
 function bounded(value: unknown, limit = 8192): string | undefined {
   const text = string(value);
@@ -98,7 +123,15 @@ function toolDetail(name: string, input: unknown, result?: Record<string, unknow
     case "bash": {
       const command = bounded(args?.command);
       const full = contentText(result?.content, Number.MAX_SAFE_INTEGER);
-      if (command !== undefined) return { type: "shell", command, output: truncateShellOutput(full, 8192) };
+      if (command !== undefined) {
+        const exitCode = bashExitCode(result, details, full);
+        return {
+          type: "shell",
+          command,
+          output: truncateShellOutput(full, 8192),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+        };
+      }
       break;
     }
     case "read":

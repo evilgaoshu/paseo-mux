@@ -439,23 +439,27 @@ export function foldAgyTimeline(state: AgyTimelineState, entries: readonly AgyEn
       const tracked = backgroundTasks.get(entry.taskId);
       if (!tracked) continue;
       backgroundTasks.delete(entry.taskId);
+      const isShell = tracked.call.name === "run_command";
+      const outcome =
+        !isShell && entry.outcome === "failed" && entry.exitCode !== undefined ? "completed" : entry.outcome;
+      const exitCode = isShell ? entry.exitCode : undefined;
       const metadata = mapAgyToolMetadata(tracked.call);
       const base = {
         type: "tool_call" as const,
         id: tracked.itemId,
         callId: tracked.itemId,
         name: bounded(tracked.call.name, 256) ?? "tool",
-        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output, entry.outcome, entry.exitCode),
+        detail: mapAgyToolDetail(tracked.call.name, tracked.call.args, entry.output, outcome, exitCode),
         ...(metadata ? { metadata } : {}),
       };
       const updated: ToolItem =
-        entry.outcome === "failed"
+        outcome === "failed"
           ? {
               ...base,
               status: "failed",
               error: bounded(entry.error ?? entry.output, ERROR_LIMIT) ?? "Tool failed.",
             }
-          : entry.outcome === "canceled"
+          : outcome === "canceled"
             ? { ...base, status: "canceled", error: null }
             : { ...base, status: "completed", error: null };
       items[tracked.position] = updated;

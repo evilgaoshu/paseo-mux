@@ -123,6 +123,88 @@ describe("agy shell exitCode", () => {
     expect(done[2]!.detail).not.toHaveProperty("exitCode");
   });
 
+  it("extracts exitCode past agy truncation banners when top-level exit_code is absent", () => {
+    const tooLongWithFile =
+      "Created At: 2026-12-26T22:14:06+08:00\n" +
+      "Completed At: 2026-12-26T22:14:07+08:00\n" +
+      "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\n" +
+      "Here is a preview with the middle of the output truncated:\n" +
+      "Command exited with code 2.\n\n" +
+      "Command output:\nFAIL src/app.test.ts";
+    expect(shellDetail({ content: tooLongWithFile })).toMatchObject({
+      status: "failed",
+      detail: { exitCode: 2, output: tooLongWithFile },
+    });
+
+    const sizedBanner =
+      "Created At: 2026-12-26T22:14:06+08:00\n" +
+      "Completed At: 2026-12-26T22:14:07+08:00\n" +
+      "The tool's output was truncated (16384 bytes, 400 lines). You can find the full output in a file at file:///tmp/output.txt.\n\n" +
+      "Here is a preview with the middle of the output truncated:\n" +
+      "Command exited with code 0.\n\n" +
+      "Command output:\nok";
+    expect(shellDetail({ content: sizedBanner })).toMatchObject({
+      status: "completed",
+      detail: { exitCode: 0 },
+    });
+
+    const bannerNoFile =
+      "The tool's output was truncated due to being too long.\n\n" +
+      "Here is a preview with the middle of the output truncated:\n" +
+      "Command exited with code 127.\n\nCommand output:\nnot found";
+    expect(shellDetail({ content: bannerNoFile })).toMatchObject({
+      status: "failed",
+      detail: { exitCode: 127 },
+    });
+  });
+
+  it.each([
+    [
+      "sentence after Command output: following truncation banner",
+      "Created At: x\nCompleted At: y\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt.\n\nHere is a preview with the middle of the output truncated:\nCommand output:\nCommand exited with code 1.",
+    ],
+    [
+      "sentence after non-header line following truncation banner",
+      "Created At: x\nCompleted At: y\nThe tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nDone.\nCommand exited with code 1.",
+    ],
+    [
+      "extra text on exit code line following truncation banner",
+      "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 2. extra",
+    ],
+  ])("refuses spoofed exit code in body for %s", (_name, content) => {
+    const row = shellDetail({ content });
+    expect(row.status).toBe("completed");
+    expect(row.detail).not.toHaveProperty("exitCode");
+  });
+
+  it("handles truncation banners and anti-spoofing in background task results", () => {
+    const bgLines = [
+      call(1, "npm run build"),
+      background(2, "c/bg-trunc"),
+      call(3, "npm run check"),
+      background(4, "c/bg-spoof"),
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_workflow", args: { Description: "non-shell bg" } }],
+      }),
+      background(6, "c/bg-nonshell"),
+      finished(
+        10,
+        "c/bg-trunc",
+        "Duration: 12s\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/bg.txt.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 3.\n\nCommand output:\nboom",
+      ),
+      finished(11, "c/bg-spoof", "build log without header\nCommand exited with code 7."),
+      finished(12, "c/bg-nonshell", "Command exited with code 2.\nworkflow summary"),
+    ];
+    const items = parseAgySnapshot(bgLines, "agy:bg-edge").items.filter((item) => item.type === "tool_call");
+    expect(items[0]).toMatchObject({ status: "failed", error: "Command exited with code 3.", detail: { exitCode: 3 } });
+    expect(items[1]).toMatchObject({ status: "completed", error: null });
+    expect(items[1]!.detail).not.toHaveProperty("exitCode");
+    expect(items[2]).toMatchObject({ name: "run_workflow", status: "completed", error: null });
+  });
+
   it("reaches ActivityStep.exitCode, the same incrementally as from the full history", () => {
     const lines = [
       call(1, "npm test"),

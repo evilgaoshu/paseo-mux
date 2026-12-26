@@ -11,6 +11,38 @@ const URL_LIMIT = 2048;
 const TITLE_LIMIT = 512;
 const MAX_WEB_RESULTS = 50;
 const HTTP_URL_RE = /^https?:\/\//i;
+const CODEX_SHELL_HEADER_EXIT_RE = /^(?:Process exited with code |Exit code: )(-?\d+)$/;
+const CODEX_SHELL_HEADER_META_RE =
+  /^(?:Chunk ID: \S.*|Wall time: .+|Duration: .+|Process running with session ID .+|Original token count: \d+|Total output lines: \d+)$/;
+const MAX_CODEX_SHELL_HEADER_LINES = 8;
+
+/**
+ * Extract an exit code only from Codex's anchored outer shell metadata header
+ * (known metadata lines from the start of the string up to `Output:`), never
+ * from command stdout/stderr after `Output:` or from unheadered output.
+ */
+function parseCodexShellHeaderExitCode(raw: string): number | null {
+  let pos = 0;
+  let exitCode: number | null = null;
+  for (let lineCount = 0; lineCount < MAX_CODEX_SHELL_HEADER_LINES && pos <= raw.length; lineCount++) {
+    const nl = raw.indexOf("\n", pos);
+    const rawLine = nl === -1 ? raw.slice(pos) : raw.slice(pos, nl);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "Output:") return exitCode;
+    const exitMatch = CODEX_SHELL_HEADER_EXIT_RE.exec(line);
+    if (exitMatch) {
+      if (exitCode !== null) return null;
+      const parsed = Number(exitMatch[1]);
+      if (!Number.isSafeInteger(parsed)) return null;
+      exitCode = parsed;
+    } else if (!CODEX_SHELL_HEADER_META_RE.test(line)) {
+      return null;
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return null;
+}
 
 function count(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -93,6 +125,7 @@ function extractCommandString(args: Record<string, unknown> | undefined): string
 function parseOutputText(
   raw: unknown,
   cut: (value: unknown) => string | undefined,
+  isShell: boolean,
 ): { text?: string; exitCode?: number | null; failed: boolean } {
   if (typeof raw !== "string") {
     const obj = record(raw);
@@ -106,7 +139,8 @@ function parseOutputText(
   const trimmed = raw.trim();
   if (!trimmed) return { failed: false };
 
-  // Codex tool outputs may be JSON `{ output, metadata: { exit_code } }` or plain text with `Exit code: N`.
+  // Codex tool outputs may be JSON `{ output, metadata: { exit_code } }` or (for shell tools)
+  // plain text with an anchored outer metadata header preceding `Output:`.
   if (trimmed.startsWith("{")) {
     try {
       const parsed = record(JSON.parse(trimmed));
@@ -122,9 +156,7 @@ function parseOutputText(
     }
   }
 
-  const exitMatch = /(?:^|\n)(?:Process exited with code|Exit code:?)\s+(-?\d+)/i.exec(raw);
-  const exitCode = exitMatch ? Number(exitMatch[1]) : null;
-  const validExit = exitCode !== null && Number.isSafeInteger(exitCode) ? exitCode : null;
+  const validExit = isShell ? parseCodexShellHeaderExitCode(raw) : null;
   return {
     text: cut(raw),
     exitCode: validExit,
@@ -137,7 +169,7 @@ export function mapCodexToolDetail(name: string, input: unknown, rawOutput?: unk
   const normalized = name.toLowerCase();
   const isShell = normalized === "shell" || normalized === "shell_command" || normalized === "exec_command" || normalized === "container.exec" || normalized === "bash";
   const cutOutput = isShell ? (value: unknown) => truncateShellOutput(nonEmptyString(value), TEXT_LIMIT) : bounded;
-  const parsedOutput = parseOutputText(rawOutput, cutOutput);
+  const parsedOutput = parseOutputText(rawOutput, cutOutput, isShell);
   const output = parsedOutput.text;
 
   if (isShell) {
