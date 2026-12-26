@@ -7,7 +7,6 @@ import {
   FOOTER_OR_STATUS_LINE_RE,
   NUMBERED_OPTION_RE,
   SCROLL_OVERFLOW_INDICATOR_RE,
-  SPINNER_STATUS_LINE_RE,
   collectUpperDialogContext,
   hasMatchingBoxBottom,
   isApprovalDialogScreenCutOff,
@@ -107,15 +106,11 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
       if (SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) {
         hasLowerScrollIndicator = true;
       }
-      if (i > lastOptionOrCursorIdx) {
-        if (FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
-          if (inOptions) {
-            scanResumeIdx = i + 1;
-            break;
-          }
-          continue;
+      if (i > lastOptionOrCursorIdx && FOOTER_OR_STATUS_LINE_RE.test(trimmed)) {
+        if (inOptions) {
+          scanResumeIdx = i + 1;
+          break;
         }
-      } else if (SPINNER_STATUS_LINE_RE.test(line)) {
         continue;
       }
     }
@@ -142,7 +137,7 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
 
   // 2. Collect dialog context above the prompt question using the shared anchor helper so
   //    dialog bounds and cut-off detection stay identical to `parseDialog`.
-  const upper = collectUpperDialogContext(lines, titleIdx);
+  const upper = collectUpperDialogContext(lines, anchor);
   const screenCutOff = isApprovalDialogScreenCutOff(titleLine, upper, {
     hasBelowContext,
     hasLowerScrollIndicator,

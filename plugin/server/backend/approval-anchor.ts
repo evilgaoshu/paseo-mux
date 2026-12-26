@@ -39,11 +39,11 @@ export const UPPER_DIALOG_HEADER_RE =
   /^(?:command|bash command|shell command|run command|edit file|create file|write file|file edit|mcp tool|tool call|web fetch|read file|folder access|accessing workspace:?)$/i;
 /**
  * Scroll-overflow indicator drawn by TUIs when dialog content extends off-screen
- * (e.g. `↑ 55 more lines`, `↓ 12 more lines`, `──── ↑ 2 more ────`, `… +40 lines`).
+ * (e.g. `↑ 55 more lines`, `↓ 12 more lines`, `──── ↑ 2 more ────`, `… +40 lines`, `[… 71 lines] ^a view all`).
  * Used as supplementary cut-off evidence alongside missing top-boundary detection.
  */
 export const SCROLL_OVERFLOW_INDICATOR_RE =
-  /^\s*(?:(?:[─━═]{2,}\s*)?[↑↓▲▼]\s*\d+\s+(?:more(?:\s+lines?)?|lines?\s+(?:above|below|hidden))(?:\s*[─━═]{2,})?|(?:…|\.\.\.)\s*\+?\d+\s+(?:more\s+)?lines?(?:\s+(?:above|below|hidden|omitted))?)\s*$/i;
+  /^\s*(?:(?:[─━═]{2,}\s*)?[↑↓▲▼]\s*\d+\s+(?:more(?:\s+lines?)?|lines?\s+(?:above|below|hidden))(?:\s*[─━═]{2,})?|(?:…|\.\.\.)\s*\+?\d+\s+(?:more\s+)?lines?(?:\s+(?:above|below|hidden|omitted))?|\[(?:…|\.\.\.)\s*\d+\s+lines?\][^\n]*)\s*$/i;
 export const FOOTER_OR_STATUS_LINE_RE =
   /^(?:[↑↓←→/]+\s*(?:to\s+)?(?:navigate|move|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|exit|back|dismiss)|ctrl\+c\s+(?:to\s+)?(?:cancel|exit|abort)|ctrl\+[a-z]\s+(?:to\s+)?(?:edit|expand|review|report|cancel|exit|abort)\b|tab\s+(?:to\s+)?amend|enter\s+(?:to\s+)?(?:confirm|continue|select)|press\s+(?:enter|esc|↑|↓)\b|use\s+(?:arrow|↑|↓)|[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]|(?:auto|plan|manual|normal)\s*·|.*·\s*(?:enter\s+(?:to\s+)?(?:confirm|continue|select)|esc(?:ape)?\s+(?:to\s+)?(?:cancel|back)|tab\s+(?:to\s+)?amend))/i;
 
@@ -55,6 +55,41 @@ export function isDialogFrameBoundary(line: string): boolean {
     BOX_BOTTOM_BORDER_RE.test(line) ||
     BOX_INNER_SEPARATOR_RE.test(line)
   );
+}
+
+/** A row the CLI indented. Previewed commands, diffs and reasons always are, so their text never reaches column 0. */
+const INDENTED_ROW_RE = /^\s/;
+
+/** True for a frame the dialog itself draws: those start in column 0, an indented look-alike is body text. */
+function isDialogOwnFrame(line: string): boolean {
+  return !INDENTED_ROW_RE.test(line) && isDialogFrameBoundary(line);
+}
+
+/** True for the `╌╌╌` divider drawn around a previewed command or diff, not for one inside it. */
+export function isDashedFrame(line: string): boolean {
+  return !INDENTED_ROW_RE.test(line) && line.length > 0 && DASHED_DIVIDER_RE.test(line);
+}
+
+/**
+ * True when nothing shows that the rows above a would-be dialog start are not the dialog's own body (all indented,
+ * e.g. the real question scrolled off the screen).
+ */
+function mayAllBeBody(rows: readonly string[]): boolean {
+  const content = rows.filter((row) => row.trim().length > 0);
+  return content.length > 0 && content.every((row) => INDENTED_ROW_RE.test(row) || isDashedFrame(row));
+}
+
+/** Whether the header or parent question at `idx` can start the dialog, or may be a row of its body. */
+function canStartDialog(lines: readonly string[], idx: number): boolean {
+  if (!INDENTED_ROW_RE.test(lines[idx]!)) return true;
+  for (let i = idx - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!line.trim() || INDENTED_ROW_RE.test(line) || isDashedFrame(line)) continue;
+    // Inside a framed dialog only the row right under the frame is the header.
+    const framed = HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line);
+    return !framed || lines.slice(i + 1, idx).every((row) => !row.trim());
+  }
+  return !mayAllBeBody(lines.slice(0, idx));
 }
 
 /** True when a box bottom border at `bottomIdx` has a matching top border earlier in `lines` before any outer rule. */
@@ -96,7 +131,9 @@ export type UpperStopReason =
   | "header"
   | "spinner"
   | "unmatched_bottom_border"
-  | "screen_top";
+  | "screen_top"
+  /** The title is a row of the body previewed under an earlier question (see {@link findOwningQuestion}). */
+  | "displaced";
 
 export interface UpperDialogContext {
   /** Non-dashed dialog lines collected above `titleIdx`. */
@@ -119,12 +156,47 @@ export interface UpperDialogContext {
 
 const PARENT_COMMAND_QUESTION_RE = /^(?:would you like|do you want) to\b[^?]*\?$/i;
 
+/** Whether the row at `idx` asks a question that previews a body, so that rows below it may be that body. */
+function asksWithBody(lines: readonly string[], idx: number, titleIdx: number): boolean {
+  const row = lines[idx]!.trim();
+  // A narrow pane wraps the question, which then only matches together with its next row.
+  const whole = APPROVAL_PROMPT_TITLE_RE.test(row) && !/^requesting permission(?: for)?$/i.test(row);
+  const wraps = !whole && idx + 1 < titleIdx;
+  const text = wraps ? `${row} ${lines[idx + 1]!.trim()}` : row;
+  const match = text.match(APPROVAL_PROMPT_TITLE_RE);
+  if (!match || match.index! >= row.length) return false;
+  // A dialog's question starts its row; prose and commands that only mention one do not read like that.
+  if (/[^│┃║\s]/.test(text.slice(0, match.index)) || isQuotedQuestion(text)) return false;
+  if (/^requesting permission/i.test(match[0]) && !/^requesting permission(?: for)?:/i.test(match[0])) return false;
+  return questionTakesBody(text) || lines.slice(idx + 1, titleIdx).some((below) => CODEX_BODY_ROW_RE.test(below));
+}
+
+/** A conversation entry or user prompt. No dialog extends above one. */
+const TRANSCRIPT_MARKER_ROW_RE = /^[●•⏺⎿✔✗›❯>]\s/;
+
+/**
+ * Topmost question above `titleIdx` that may own it as a body row, or -1. A command can draw frames and headers, and a
+ * narrow pane may wrap a row of it to column 0, so only a column-0 transcript marker ends the search early.
+ */
+function findOwningQuestion(lines: readonly string[], titleIdx: number, isOwnPart: (idx: number) => boolean): number {
+  let owner = -1;
+  for (let i = titleIdx - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!isOwnPart(i) && asksWithBody(lines, i, titleIdx)) owner = i;
+    if (TRANSCRIPT_MARKER_ROW_RE.test(line)) break;
+  }
+  return owner;
+}
+
 /**
  * Walk upward from `titleIdx` to collect dialog context and locate the dialog's top/start boundary.
  * Shared by `parseDialog` and `normalizeGuardedApprovalScreen` so both agree on dialog bounds and cut-off state.
  */
-export function collectUpperDialogContext(lines: readonly string[], titleIdx: number): UpperDialogContext {
-  const upperRawLines: string[] = [];
+export function collectUpperDialogContext(
+  lines: readonly string[],
+  { titleIdx, bodyEnd }: Pick<ApprovalDialogAnchor, "titleIdx" | "bodyEnd">,
+): UpperDialogContext {
+  let upperRawLines: string[] = [];
   let nestedBoxDepth = 0;
   let headerAboveDivider: string | null = null;
   let rawHeaderAboveDivider: string | null = null;
@@ -133,6 +205,8 @@ export function collectUpperDialogContext(lines: readonly string[], titleIdx: nu
   let dashedCount = 0;
   let hasUpperScrollIndicator = false;
   const titleIsReasonLine = /^\s*reason:/i.test(lines[titleIdx] ?? "");
+  let boundaryIdx = 0;
+  let parentQuestionIdx = -1;
 
   for (let i = titleIdx - 1; i >= 0; i--) {
     const line = lines[i]!;
@@ -150,8 +224,12 @@ export function collectUpperDialogContext(lines: readonly string[], titleIdx: nu
       if (nestedBoxDepth > 0) {
         continue;
       }
+    }
+    // Only a frame the dialog draws itself ends it; an indented one is kept as a body row.
+    if (nestedBoxDepth === 0 && isDialogOwnFrame(line)) {
       if (HORIZONTAL_RULE_RE.test(line) || BOX_TOP_BORDER_RE.test(line)) {
         anchoredUpper = true;
+        boundaryIdx = i;
         stopReason = "top_border";
         if (HORIZONTAL_RULE_RE.test(line) && i > 0) {
           const candidateLine = lines[i - 1]!;
@@ -168,12 +246,12 @@ export function collectUpperDialogContext(lines: readonly string[], titleIdx: nu
       }
       break;
     }
-    if (nestedBoxDepth === 0 && SPINNER_STATUS_LINE_RE.test(line)) {
+    if (nestedBoxDepth === 0 && !INDENTED_ROW_RE.test(line) && SPINNER_STATUS_LINE_RE.test(line)) {
       stopReason = "spinner";
       break;
     }
     if (nestedBoxDepth === 0) {
-      if (DASHED_DIVIDER_RE.test(line)) dashedCount += 1;
+      if (isDashedFrame(line)) dashedCount += 1;
       if (SCROLL_OVERFLOW_INDICATOR_RE.test(trimmed)) hasUpperScrollIndicator = true;
     }
     upperRawLines.unshift(line);
@@ -184,15 +262,38 @@ export function collectUpperDialogContext(lines: readonly string[], titleIdx: nu
         PARENT_COMMAND_QUESTION_RE.test(trimmed) &&
         !/^reason:/i.test(trimmed) &&
         (titleIsReasonLine || upperRawLines.some((row) => CODEX_BODY_ROW_RE.test(row)));
-      if (isUpperHeader || isParentCommandQuestion) {
+      if ((isUpperHeader || isParentCommandQuestion) && canStartDialog(lines, i)) {
         anchoredUpper = true;
+        boundaryIdx = i;
+        if (isParentCommandQuestion) parentQuestionIdx = i;
         stopReason = "header";
         break;
       }
     }
   }
 
-  const upperLines = upperRawLines.filter((line) => !DASHED_DIVIDER_RE.test(line));
+  // A title that neither takes a body nor has one below it closes a dialog, whose own rows may quote anything.
+  const closesDialog =
+    anchoredUpper &&
+    !questionTakesBody(lines[titleIdx]!) &&
+    !lines.slice(titleIdx + 1, bodyEnd).some((line) => /[\p{L}\p{N}]/u.test(line));
+  // A Codex question owns its `Reason:` rows (question-shaped or wrapped): the title is one only above the `$ …` row.
+  const ownerIdx = findOwningQuestion(
+    lines,
+    titleIdx,
+    (i) =>
+      (closesDialog && i >= boundaryIdx) ||
+      (i === parentQuestionIdx && !lines.slice(i + 1, titleIdx + 1).some((row) => /^\s*\$(?:\s|$)/.test(row))),
+  );
+  if (ownerIdx >= 0) {
+    upperRawLines = lines.slice(ownerIdx, titleIdx).filter((line) => line.trim().length > 0);
+    anchoredUpper = false;
+    stopReason = "displaced";
+    headerAboveDivider = null;
+    rawHeaderAboveDivider = null;
+  }
+
+  const upperLines = upperRawLines.filter((line) => !isDashedFrame(line));
   return {
     upperLines,
     upperRawLines,
@@ -211,7 +312,8 @@ const BELOW_BODY_SUBJECT_RE = /\b(?:the following|these)\b/i;
  * True when an unframed dialog is self-contained with its subject drawn below `titleIdx`
  * (e.g. `Would you like to run the following command?` with `$ cmd` below, or
  * `Would you like to make the following edits?` / `apply these changes?` with diff lines below).
- * Such dialogs begin at `titleIdx` itself, so prior scrollback above `titleIdx` is excluded.
+ * Such dialogs begin at `titleIdx` itself, so prior scrollback above `titleIdx` is excluded. That needs rows above
+ * that can be scrollback: not a displaced title, and not a screen of indented rows only.
  */
 export function isSelfContainedBelowBodyDialog(
   titleLine: string,
@@ -219,6 +321,8 @@ export function isSelfContainedBelowBodyDialog(
   hasBelowContext: boolean,
 ): boolean {
   if (!hasBelowContext || upper.anchoredUpper) return false;
+  if (upper.stopReason === "displaced") return false;
+  if (upper.stopReason === "screen_top" && mayAllBeBody(upper.upperRawLines)) return false;
   if (/^\s*reason:/i.test(titleLine)) return false;
   return COMMAND_QUESTION_RE.test(titleLine) || BELOW_BODY_SUBJECT_RE.test(titleLine);
 }
@@ -276,6 +380,8 @@ export interface ApprovalDialogAnchor {
   lowerEnd: number;
   /** Last numbered or cursor row between the question and `lowerEnd`, or -1. */
   lastOptionOrCursorIdx: number;
+  /** First row of the option block, or `lowerEnd` when there is none. */
+  bodyEnd: number;
   verdict: ApprovalAnchorVerdict;
 }
 
@@ -493,5 +599,5 @@ export function locateApprovalDialog(lines: readonly string[]): ApprovalDialogAn
   } else {
     verdict = classifyRowsBelow(lines, menu ? menu.end + 1 : lowerEnd, menu);
   }
-  return { titleIdx, lowerEnd, lastOptionOrCursorIdx, verdict };
+  return { titleIdx, lowerEnd, lastOptionOrCursorIdx, bodyEnd, verdict };
 }
