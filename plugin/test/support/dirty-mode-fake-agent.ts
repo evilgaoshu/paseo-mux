@@ -25,7 +25,10 @@ export interface DirtyModeFakeCodex {
  * across macOS/Linux without shebang length limits or PATH assumptions, while `argv` matches
  * `codexAdapter.isOccupant` (`node .../codex ...`).
  */
-export async function createDirtyModeFakeCodex(rootDir: string): Promise<DirtyModeFakeCodex> {
+export async function createDirtyModeFakeCodex(
+  rootDir: string,
+  { startupDelayMs = 0 }: { startupDelayMs?: number } = {},
+): Promise<DirtyModeFakeCodex> {
   const binDir = join(rootDir, "dirty-codex-bin");
   const implDir = join(rootDir, "dirty-codex-impl");
   const logPath = join(rootDir, "dirty-codex-launches.jsonl");
@@ -41,11 +44,14 @@ export async function createDirtyModeFakeCodex(rootDir: string): Promise<DirtyMo
     "  try { process.stdin.setRawMode(true); } catch {}",
     "}",
     "process.stdin.resume();",
+    // A slow TUI start: the process is visible before it has written anything to the terminal.
+    "setTimeout(() => {",
     // Enable all dirty modes real Codex enables (plus Kitty flag 15 / report-all-keys for Enter defense).
     // Do NOT install a SIGTERM handler: exit with 0 cleanup bytes written.
     'process.stdout.write("\\x1b[?1049h\\x1b[?2004h\\x1b[>7u\\x1b[>15u\\x1b[>4;2m\\x1b[?1004h");',
     'process.stdout.write("\\x1b]7501;app=codex:state=idle\\x1b\\\\");',
     'process.stdout.write("\\x1b[2J\\x1b[HFake Codex Dirty Modes\\n› \\n");',
+    `}, ${startupDelayMs});`,
     "setInterval(() => {}, 30_000);",
   ].join("\n");
   await writeFile(jsPath, jsSource + "\n", "utf8");

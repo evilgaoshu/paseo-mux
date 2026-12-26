@@ -600,7 +600,9 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
   }, 30_000);
 
   it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh on Rex (clearing alternate screen + Kitty + bracketed paste) with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
-    const fakeCodex = await createDirtyModeFakeCodex(workDir);
+    // Rex keeps the stopped agent's `idle` status record, so a relaunched process looks ready before it has touched
+    // the terminal. The delay makes that window certain: `waitForCodexPid` must wait for the new process's own modes.
+    const fakeCodex = await createDirtyModeFakeCodex(workDir, { startupDelayMs: 500 });
     const sessionUuid = "66666666-7777-4888-8999-aaaaaaaaaaaa";
     const codexClient = createRexClient({
       rexBin: REX_BIN,
@@ -630,6 +632,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       const deadline = Date.now() + 12_000;
       let lastAgent: unknown = null;
       let lastProc: unknown = null;
+      let lastModes: unknown = null;
       while (Date.now() < deadline) {
         const listed = await codexClient.agentList({}, paneId, true);
         const agent = listed.agents.find((a) => a.pane_id === paneId);
@@ -639,8 +642,14 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
           .catch(() => null);
         lastAgent = agent ?? null;
         lastProc = proc;
+        const modes = await rexJson(["block", "call", "-s", sessionId, "-b", blockId, "modes"])
+          .then(parseRexModesPayload)
+          .catch(() => null);
+        lastModes = modes;
         const pid = proc?.foreground_process_group_id ?? 0;
         if (
+          modes?.screen === "alternate" &&
+          modes.bracketedPaste === true &&
           agent?.agent === "codex" &&
           agent.agent_status === "idle" &&
           pid > 0 &&
@@ -654,7 +663,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
         await new Promise((r) => setTimeout(r, 150));
       }
       const screen = await readText(paneId).catch(() => "");
-      throw new Error(`Timed out waiting for fake codex on ${paneId}: agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; screen=${JSON.stringify(screen)}`);
+      throw new Error(`Timed out waiting for fake codex on ${paneId}: agent=${JSON.stringify(lastAgent)}; proc=${JSON.stringify(lastProc)}; modes=${JSON.stringify(lastModes)}; screen=${JSON.stringify(screen)}`);
     };
 
     try {
@@ -763,6 +772,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
       );
       expect(restarted.pid).not.toBe(pid1b);
       trackedPids.add(restarted.pid);
+      expect(await waitForCodexPid(pid1b, sessionUuid)).toBe(restarted.pid);
       await stopAgentAndExpectScrollback(restarted.pid, "after Restart");
       const pid2 = await relaunchCodex(restarted.pid);
 
