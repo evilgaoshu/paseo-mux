@@ -36,7 +36,7 @@ Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in an
 - **Harness icon**: each agent row shows Paseo's official icon and the name of the adapter that drives its chat: Claude Code, Codex, Antigravity or Pi. Any other CLI agent (`omp`, `opencode`, `gemini`, `aider`) is listed as a terminal, with its program name and, for opencode and omp, its icon; use it with **Terminal**.
 - **Tap a row (or click Chat)** to open the agent's chat. If it has none yet, Mux attaches a chat to the running process (nothing new is started) and loads its earlier conversation.
 - **Panes with no agent** (a shell, an editor, a build) are listed in each group along with the agents; the **Terminals** chip shows only them. On `tmux` and `herdr-core`, tapping **Terminal** opens the pane as a Paseo terminal (also reachable via the **Terminal** pill in any Mux chat composer; Rex (Experimental) blocks are GUI-managed and have no interactive CLI attach command — open them in the Rex app). Mux never types into a plain shell.
-- **⋯** on a row opens its details (`PaneSheet`): exact times and ids (`Process` PID/TTY and unified `Pane ID`), the attach command (or quoted `rex` focus command) with **Copy**, **Open in terminal** (on compact viewports for `tmux` and `herdr-core`; desktop rows already show inline **Terminal** buttons), **Restart** (asks first, local panes only), **Close pane** (asks first; supports local panes and remote `herdr-core` / `Rex` panes — linked chats on a remote host's Paseo daemon are not archived), and **Archive duplicate chats**. Before closing a pane, the daemon re-verifies live (uncached) that `terminalId` and `paneId` still match and that the pane still runs the same agent/session or process instance (PID + start time); for a plain interactive shell, running a command that finishes and returns to the same shell prompt still matches, while a running foreground program or restarted shell counts as changed. If the pane changed, nothing is closed or archived and the overview refreshes; if live process inspection fails, Mux reports why and asks for an explicit **Close anyway** confirmation.
+- **⋯** on a row opens its details (`PaneSheet`): exact times and ids (`Process` PID/TTY and unified `Pane ID`), the attach command (or quoted `rex` focus command) with **Copy**, **Open in terminal** (on compact viewports for `tmux` and `herdr-core`; desktop rows already show inline **Terminal** buttons), **Restart** (asks first, local panes only), **Close pane** (asks first; supports local panes and remote `herdr-core` panes — linked chats on a remote host's Paseo daemon are not archived), and **Archive duplicate chats**. Before closing a pane, the daemon re-verifies live (uncached) that `terminalId` and `paneId` still match and that the pane still runs the same agent/session or process instance (PID + start time); for a plain interactive shell, running a command that finishes and returns to the same shell prompt still matches, while a running foreground program or restarted shell counts as changed. If the pane changed, nothing is closed or archived and the overview refreshes; if live process inspection fails, Mux reports why and asks for an explicit **Close anyway** confirmation.
 - **Closing a terminal opened from Mux** only detaches. The Paseo terminal runs the backend's attach command (`tmux attach`, `herdr-core attach`), so when Paseo warns that closing will stop the running process, the process it stops is that attach client. The pane and its agent keep running; reopen it from the Mux screen. Paseo shows this warning for every terminal and plugins can't change it.
 - **+ New** (header, or **+** on a workspace) picks what to run (Claude Code, Codex, Antigravity, Pi, or a plain **Terminal**) and where (an existing workspace from the grouped radio card, or **New folder…** at the bottom). An agent opens in its chat; a terminal opens as a Paseo terminal (`tmux` / `herdr-core` only).
   - **Resume session** (optional, local folders only) lists that agent's saved sessions in the chosen folder, newest first, and starts the agent in a new pane on the one you pick, like `claude --resume <id>`. Its earlier conversation appears in the chat. The list is read from local files when you open it, and leaves out sub-agent sessions.
@@ -190,6 +190,75 @@ Important semantics:
 - **Last value observed by the plugin, not live liveness.** `metadata.mux` is updated when an open chat validates its pane, whenever the session freezes to `"readonly"`, when `sessionRef` or the bound terminal changes, and when `terminalOverlay` transitions. A closed or archived chat keeps its last value, so `outcome: "active"` alone does not mean a live, bound chat: check Paseo's own agent `status` (and `archivedAt`) for that.
 - **No live polled runtime state.** Transient state such as `inputReady` or working/idle status is intentionally excluded to avoid stale or misleading metadata.
 - **Best-effort mirroring.** Writing `metadata.mux` requires Paseo host support for entity metadata. A failed write is retried a few times with backoff; if the host does not support it, the session continues unaffected and `metadata.mux` may be absent or stale.
+
+### Read-only or idle
+
+Use `metadata.mux.outcome === "readonly"`. `paseo ls` and `paseo inspect --json` (checked with paseo 0.22.4) do not print `metadata`, so a frozen chat can look `idle` there. An empty `AvailableModes` is not a read-only signal: Paseo also returns an empty list for any agent whose session is not loaded, and Pi chats never have modes.
+
+### Pending approvals and questions
+
+Each Mux permission request in `agent.pendingPermissions` has its own `metadata.mux`, with `kind: "tool"` or `"question"`.
+
+For a **tool card**, the request's `actions` list is what Paseo can choose. If no action has `behavior: "allow"`, the card can only be denied from Paseo; allow it in the terminal.
+
+| `metadata.mux` field | Meaning | When absent |
+|---|---|---|
+| `allowScope` | What the primary `allow` action may confirm: `"once"`, `"trust"` (**Trust folder**, saved for that folder) or `"none"` (Deny only) | Go by `actions` |
+| `truncated` | `true`: the request is incomplete (`truncationReason` is `"screen_cutoff"` or `"card_truncated"`) and `allowScope` is `"none"` | Not truncated |
+| `transport` | `"screen"` (Mux types into the terminal) or `"hook"` (Claude Code hook, which falls back to the terminal dialog when its wait ends) | — |
+| `options` | The terminal dialog's options: `index`, `label`, `scope` (`"once"`, `"session"`, `"persistent"`, `"deny"`, or `null` for unrecognised), `highlighted`, `readOnly` | No option list; the terminal may still offer more choices |
+| `options[].readOnly` | `true`: the primary action never confirms this option, and it has no button of its own | — |
+| `options[].modeChange` | `true`: switches the agent's mode or stops it prompting; terminal only | `false` |
+
+- `{ behavior: "allow" }` without `selectedActionId` is the primary action (id `allow`). It never picks a session or persistent rule, but on a `"trust"` card it is **Trust folder**, so check `allowScope` before allowing.
+- To use another button, send its action `id` as `selectedActionId`. An id the card does not have is refused.
+- On a `"screen"` card with `allowScope: "once"`, the primary action works only while the terminal highlights a one-time yes.
+- An allow on a Deny-only card types nothing; the card comes back with a warning.
+
+A **question card** has no `actions`:
+
+- `answerable: false` means terminal only: allow and deny both type nothing. When the field is absent, the card is answerable.
+- Answer with `{ behavior: "allow", updatedInput: { answers: { [header]: optionLabel } } }`, using the `header` from `metadata.mux.headers` and a listed option label.
+- `deny` does not dismiss a Mux question; it types nothing.
+- A Claude Code call with several questions that can be answered from Paseo arrives as one card per step, then a Submit card.
+
+A successful response call does not mean the decision reached the agent. Mux can refuse it (the card comes back or is withdrawn) or be unable to confirm the write (the card can reappear a few seconds later). Read `pendingPermissions` again before answering a second time.
+
+### CLI limits
+
+As of paseo 0.22.4:
+
+- `paseo permit ls --json` returns only `id`, `agentId`, `agentShortId`, `name` and `description`.
+- `paseo permit allow` cannot choose an action, so only the primary one is reachable. `--input '{"answers":{"<header>":"<label>"}}'` answers a question card. An `allowed` result does not mean Mux delivered it.
+- `paseo wait` returns when a permission is pending. A chat that shows only a notice and no card (Pi chats never have cards) has no pending permission, so the notice does not wake `paseo wait`.
+
+### Closing the pane of a finished worker
+
+Deleting or archiving a chat never closes its pane. An orchestrator can close it with the `mux.pane.close` plugin RPC. This **ends whatever runs in the pane**, and Mux does not record who started a pane, so close only panes your orchestrator started.
+
+The plugin id is `paseo-mux`, unless the plugin was installed with another `--id`. Here `client` is a connected `createHostClient` client from `@getpaseo/client/node`, `agentId` is the worker's Paseo agent and `mux` is its `metadata.mux`:
+
+```ts
+const overview = (await client.invokePluginRpc("paseo-mux", "mux.overview", {})) as any;
+// Only a pane that your worker's chat still owns.
+const row = overview.workspaces
+  .flatMap((w: any) => w.tabs.flatMap((t: any) => t.agents))
+  .find((r: any) => r.terminalId === mux.terminalId && r.paseoAgentId === agentId);
+
+if (row?.closeIdentity) {
+  const result = await client.invokePluginRpc("paseo-mux", "mux.pane.close", {
+    terminalId: row.terminalId,
+    paneId: row.paneId,
+    expected: row.closeIdentity,
+    archiveChat: true, // optional: also archive the chats bound to this terminal
+  });
+  // { closed, status?: "changed" | "unverified", reason?, archived, archiveFailures }
+}
+```
+
+If the worker's CLI has already exited, no row matches: leave that pane to a person.
+
+Always send `expected`: without it, only the terminal and pane ids are checked. If `closed` is `false`, leave the pane. `"changed"` means something else is there now. `"unverified"` means Mux could not check it; do not retry with `confirmUnverified: true` automatically, which closes the pane without that check. If the call throws, read the overview again before doing anything else.
 
 ## Limits
 

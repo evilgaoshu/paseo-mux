@@ -130,7 +130,7 @@ export function RemoteHostAliasesSection({
         {aliasEntries.length === 0 ? (
           <SettingsRow
             label="No remote host aliases"
-            hint="Map a herdr-core or Rex (Experimental) machine name to a configured Paseo host when its label doesn't match exactly."
+            hint="Map a herdr-core machine name to a configured Paseo host when its label doesn't match exactly."
           />
         ) : (
           aliasEntries.map(([machine, serverId]) => (
@@ -151,7 +151,7 @@ export function RemoteHostAliasesSection({
             <SettingsInput
               key={`remote-alias-machine:${aliasFormKey}`}
               label="Remote machine name"
-              hint="Exact, case-sensitive machine name reported by herdr-core or Rex (Experimental) (for example homelab or user@10.0.0.5)."
+              hint="Exact, case-sensitive machine name reported by herdr-core (for example homelab or user@10.0.0.5)."
               initialValue={aliasMachine}
               placeholder="homelab"
               disabled={saving}
