@@ -4,7 +4,7 @@ Find the message or symptom below. Normal behaviour is described in [USAGE.md](U
 
 ## No terminal backend is reachable
 
-The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough — unconfigured optional backends that are simply **Not installed** or **Not running** stay muted in **Backends** and **Diagnostics** without turning the header yellow. A backend shows a warning if it **Failed** (timeout, permission error, connection refused, or unparsable output), if you explicitly configured it (single-backend mode, socket/binary path, default launch backend, or `HC_SOCKET`), or if it was previously connected during the current plugin run and later dropped. If no backend is reachable at all, the header shows **No backend reachable** in red.
+The Mux screen or a provider status lists each enabled backend with its error, for example `herdr-core: …; Rex: …; tmux: …`. With **Backend mode** `Auto`, one answering backend is enough — unconfigured optional backends that are simply **Not installed** or **Not running** stay muted in **Backends** and **Diagnostics** without showing a warning pill in the header (even if they were connected earlier in the same run). A backend shows a separate warning pill in the header (and warns in **Backends** and **Diagnostics**) if it **Failed** (timeout, permission error, connection refused, or unparsable output) or if you explicitly configured it (single-backend mode, socket/binary path, default launch backend, or `HC_SOCKET`). If no backend is reachable at all, the header shows **No backend reachable** in red.
 
 | Backend | Check, as the daemon's user |
 |---|---|
