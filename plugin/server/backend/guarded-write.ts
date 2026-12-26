@@ -185,10 +185,11 @@ function errorMessage(error: unknown): string {
 /**
  * Shared best-effort guarded keystroke delivery for backends without server-side atomic CAS write.
  *
- * Order: read and compare the screen, then `paneSendKeys` probes the live, uncached foreground process
- * (`expectedPid`), then the screen is read and compared once more right before the write command. The process
- * probe can take ~80-90 ms (tmux/Rex on macOS), long enough for the same agent to draw another dialog, so the
- * screen comparison has to be the last step. Without `expectedPid` there is no probe and one comparison is enough.
+ * Order: read and compare the screen, then `paneSendKeys` checks live pane writability (`checkWritable: true`)
+ * and probes the live, uncached foreground process (`expectedPid`), then the screen is read and compared once
+ * more right before the write command. The process probe can take ~80-90 ms (tmux/Rex on macOS), long enough
+ * for the same agent to draw another dialog, so the screen comparison has to be the last step. Without
+ * `expectedPid` there is no probe and one comparison is enough.
  *
  * Only failures proven to occur strictly before the write (screen read/hash mismatch or a
  * `BackendError` tagged `preWrite: true` from `paneSendKeys`'s pre-write guard phase) return a
@@ -235,8 +236,8 @@ export async function runBestEffortGuardedSendKeys(
 
   const sendKeysOptions: SendKeysOptions =
     typeof options.expectedPid === "number"
-      ? { ...reqOptions, expectedPid: options.expectedPid, confirmBeforeWrite: confirmScreen }
-      : reqOptions;
+      ? { ...reqOptions, checkWritable: true, expectedPid: options.expectedPid, confirmBeforeWrite: confirmScreen }
+      : { ...reqOptions, checkWritable: true };
   try {
     await confirmScreen();
     await backend.paneSendKeys(paneId, keys, sendKeysOptions);

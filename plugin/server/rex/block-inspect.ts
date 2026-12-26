@@ -1,5 +1,11 @@
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { blockedOnOfReport, titleMsgOfReport } from "../backend/osc-status.js";
+import {
+  blockedOnOfReport,
+  classifyBareErrorScreen,
+  isBareErrorReport,
+  titleMsgOfReport,
+  type BareErrorScreen,
+} from "../backend/osc-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import {
   classifyAuthScreen,
@@ -73,7 +79,17 @@ export function buildInspectedBlock(
   const classified =
     state.authScreen === "in_progress" && rawClassified.status === "blocked"
       ? { status: "working" as const, rule: "osc_auth_in_progress" }
-      : rawClassified;
+      : rawClassified.rule === "osc_error_unknown" && state.errorScreen && state.errorScreen !== "unknown"
+        ? {
+            status: state.errorScreen,
+            rule:
+              state.errorScreen === "blocked"
+                ? ("osc_error_screen_blocked" as const)
+                : state.errorScreen === "working"
+                  ? ("osc_error_screen_working" as const)
+                  : ("osc_error_screen_idle" as const),
+          }
+        : rawClassified;
   const status: AgentStatus = classified.status;
 
   const persistedName = rexBlockLabelName(block.label, block.id);
@@ -193,6 +209,17 @@ async function probeRexAuthScreen(
   return content === null ? "unconfirmed" : classifyAuthScreen(agentKind, stripAnsi(content));
 }
 
+/** Screen check for a bare OSC 7501 `error` report; a failed or partial read stays `"unknown"`. */
+async function probeRexBareErrorScreen(
+  transport: RexTransport,
+  block: RawRexBlock,
+  agentKind: string,
+  options: RequestOptions,
+): Promise<BareErrorScreen> {
+  const content = await captureRexViaFormat(transport, block, { format: "text", unwrap: false }, options);
+  return content === null ? "unknown" : classifyBareErrorScreen(agentKind, stripAnsi(content));
+}
+
 /**
  * Inspect one block. A live inspection (validation and write checks) throws on a failed probe; an overview
  * inspection reuses the block's previous state, marked stale, for up to {@link MAX_STALE_PROBE_FAILURES} failures,
@@ -235,9 +262,22 @@ export async function inspectRexBlock(
         startWriteEpoch,
       );
     }
+    // After MAX_STALE_PROBE_FAILURES consecutive failed probes, drop stale status/PID to `unknown`
+    // while keeping `stale: true` and retaining any previously known agent kind (a failed read never proves exit).
     const proc = parseProcessPayload(paneId, null, pwd);
-    const state = { block, pwd, titleRaw, progStatus: null, proc, agentKind: null, agentSession: null };
-    return buildInspectedBlock(deps, { ...state, stale: false, consecutiveFailures: nextFailures }, startWriteEpoch);
+    const state: RexBlockInspectState = {
+      block,
+      pwd,
+      titleRaw,
+      progStatus: null,
+      proc,
+      agentKind: prevState?.agentKind ?? null,
+      agentSession: prevState?.agentSession ?? null,
+      ...(prevState?.agentKind ? { sessionUnreadable: true } : {}),
+      stale: true,
+      consecutiveFailures: nextFailures,
+    };
+    return buildInspectedBlock(deps, state, startWriteEpoch);
   }
 
   const procRaw = procRes.status === "ok" ? procRes.value : null;
@@ -248,6 +288,7 @@ export async function inspectRexBlock(
   let progStatus: RexBlockInspectState["progStatus"] = null;
   let stale = false;
   let failures = 0;
+  let preserveAgentKind = false;
   if (progStatusRes.status === "failed") {
     const confirmedChildExited =
       procRes.status === "ok" && proc.foreground_processes.length === 0 && asRecord(procRaw)?.last_exit != null;
@@ -256,7 +297,10 @@ export async function inspectRexBlock(
       const kindConflict = Boolean(detectedFromProc && prevState?.agentKind && detectedFromProc !== prevState.agentKind);
       if (canPreserve && !kindConflict) {
         progStatus = prevState.progStatus;
+      }
+      if (!kindConflict) {
         stale = true;
+        preserveAgentKind = Boolean(prevState?.agentKind);
       }
       failures = kindConflict ? 0 : nextFailures;
     }
@@ -265,12 +309,21 @@ export async function inspectRexBlock(
     progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
   }
 
-  const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-  const authScreen = stale
-    ? prevState?.authScreen
-    : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isAuthBlockedReport(progStatus)
-      ? await probeRexAuthScreen(transport, block, agentKind, options)
-      : undefined;
+  const agentKind =
+    detectRexAgentKind(proc, progStatus?.app, probes) ??
+    (preserveAgentKind && !isTerminalProgramForeground(proc) ? (prevState?.agentKind ?? null) : null);
+  const authScreen =
+    stale && progStatus
+      ? prevState?.authScreen
+      : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isAuthBlockedReport(progStatus)
+        ? await probeRexAuthScreen(transport, block, agentKind, options)
+        : undefined;
+  const errorScreen =
+    stale && progStatus
+      ? prevState?.errorScreen
+      : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isBareErrorReport(progStatus)
+        ? await probeRexBareErrorScreen(transport, block, agentKind, options)
+        : undefined;
   let sessionUnreadable = false;
   const agentSession = agentKind
     ? await resolveBlockSessionRef(config, block, agentKind, proc, () => { sessionUnreadable = true; })
@@ -284,6 +337,7 @@ export async function inspectRexBlock(
     agentKind,
     agentSession,
     authScreen,
+    errorScreen,
     sessionUnreadable,
     stale,
     consecutiveFailures: failures,

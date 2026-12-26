@@ -33,6 +33,10 @@ import { classifyAuthScreen } from "../server/backend/screen-blocked.js";
 import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { classifyPromptDelivery } from "../server/prompt.js";
 import { loadStaticTuiFixture } from "./support/tui-replay.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { bindingOf } from "../server/binding.js";
+import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 
 interface RpcCall {
   id: number | string;
@@ -2444,7 +2448,7 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
       expect(fake.frames.length).toBe(framesBefore);
       expect(fake.calls.filter((c) => c.method === "terminal.attach").length).toBe(attachesBefore);
 
-      // 3. Missing foreground PID, finished terminal, and RPC failure all reject with zero frames written.
+      // 3. Missing foreground PID (foreground_unknown) returns `unavailable`, finished terminal returns `pane_not_found`, and RPC failure rejects with zero frames written.
       mode = "missing-pid";
       await expect(
         client.request("pane.send_text", {
@@ -2453,7 +2457,15 @@ describe("herdr-core remote workspace machine dimension (issue #154 Fix A)", () 
           bracketed: true,
           expected_pid: 7070,
         }),
-      ).rejects.toMatchObject({ code: "process_changed" });
+      ).rejects.toMatchObject({ code: "unavailable" });
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "hc:t6",
+          text: "missing-literal",
+          bracketed: false,
+          expected_pid: 7070,
+        }),
+      ).rejects.toMatchObject({ code: "unavailable" });
 
       mode = "finished";
       await expect(
@@ -2926,5 +2938,370 @@ describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
     await close();
     expect(dispose).toHaveBeenCalled();
     dispose.mockRestore();
+  });
+});
+
+describe("bare OSC 7501 error recovery (Pi 429 lockup)", () => {
+  const PI_IDLE_AFTER_429 = [
+    "Error: 429 Rate limit exceeded (TPM limit reached after 3 retries)",
+    "",
+    "─".repeat(80),
+    "",
+    "─".repeat(80),
+    "/repo (main)",
+    "↑12.3k ↓450 $0.050 (sub) 15.2%/200k (auto)                    claude-sonnet-4 • high",
+  ].join("\n");
+  const PI_WORKING = loadStaticTuiFixture("pi", "working-hc").screen;
+  const PI_TRUST = loadStaticTuiFixture("pi", "trust-prompt").screen;
+  const PI_MODEL_PANEL = loadStaticTuiFixture("pi", "slash-model-1.5s").screen;
+
+  it("classifies local bare OSC error from screen (idle/working/blocked/unknown), keeps failed reads and remote panes unknown, and maps error+kind to blocked", async () => {
+    let screenMode: "idle" | "working" | "trust" | "panel" | "garbled" | "read_error" = "idle";
+    const readAddrs: string[] = [];
+
+    fake
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t2f") {
+          return {
+            address: "t2f",
+            pid: 500,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "slot-pi-2",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+            status: { app: "pi", state: "error", msg: "429 TPM retries exhausted" },
+            foreground: { pid: 501, name: "pi", argv: ["pi"], cwd: "/repo" },
+          };
+        }
+        if (p.terminal === "t2auth") {
+          return {
+            address: "t2auth",
+            pid: 600,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "slot-pi-auth",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb2" },
+            status: { app: "pi", state: "error", kind: "auth", msg: "Token expired" },
+            foreground: { pid: 601, name: "pi", argv: ["pi"], cwd: "/repo" },
+          };
+        }
+        if (p.terminal === "homelab/t2f") {
+          return {
+            address: "homelab/t2f",
+            pid: 700,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "remote-pi",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb3" },
+            status: { app: "pi", state: "error", msg: "429 TPM retries exhausted" },
+            foreground: { pid: 701, name: "pi", argv: ["pi"], cwd: "/repo" },
+          };
+        }
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.read", (p) => {
+        readAddrs.push(String(p.terminal));
+        if (screenMode === "read_error") throw { kind: "internal", message: "terminal.read failed" };
+        if (screenMode === "working") return { text: PI_WORKING, complete: true, how: "screen" };
+        if (screenMode === "trust") return { text: PI_TRUST, complete: true, how: "screen" };
+        if (screenMode === "panel") return { text: PI_MODEL_PANEL, complete: true, how: "screen" };
+        if (screenMode === "garbled") return { text: "Fatal error without prompt", complete: true, how: "screen" };
+        return { text: PI_IDLE_AFTER_429, complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+    });
+
+    try {
+      // 1. Bare error + Pi idle prompt -> recovers to idle + interactive_ready.
+      const idle = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(idle.agent.agent).toBe("pi");
+      expect(idle.agent.agent_status).toBe("idle");
+      expect(idle.agent.interactive_ready).toBe(true);
+      expect(idle.agent.completion_seq).toBe(1);
+      expect(readAddrs).toEqual(["t2f"]);
+
+      // 2. Bare error + Pi working spinner border -> working (not idle).
+      screenMode = "working";
+      const working = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(working.agent.agent_status).toBe("working");
+      expect(working.agent.interactive_ready).toBe(false);
+
+      // 3. Bare error + blocking trust prompt -> blocked.
+      screenMode = "trust";
+      const blocked = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(blocked.agent.agent_status).toBe("blocked");
+      expect(blocked.agent.interactive_ready).toBe(false);
+
+      // 4. Bare error + open /model panel -> fails closed to unknown.
+      screenMode = "panel";
+      const panel = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(panel.agent.agent_status).toBe("unknown");
+      expect(panel.agent.interactive_ready).toBe(false);
+
+      // 5. Bare error + garbled screen -> fails closed to unknown.
+      screenMode = "garbled";
+      const garbled = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(garbled.agent.agent_status).toBe("unknown");
+
+      // 6. Bare error + failed terminal.read -> MUST stay unknown (failed read is unknown).
+      screenMode = "read_error";
+      const readFailed = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" }));
+      expect(readFailed.agent.agent_status).toBe("unknown");
+      expect(readFailed.agent.interactive_ready).toBe(false);
+
+      // 7. Categorized error+kind ("auth") -> blocked without reading screen, and agent.prompt refuses.
+      const readsBefore = readAddrs.length;
+      const authErr = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2auth" }));
+      expect(authErr.agent.agent_status).toBe("blocked");
+      await expect(
+        client.request("agent.prompt", { target: "hc:t2auth", text: "hi" }),
+      ).rejects.toMatchObject({ code: "agent_blocked" });
+
+      // 8. Remote pane with bare error stays unknown and never issues terminal.read.
+      const remote = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:homelab/t2f" }));
+      expect(remote.agent.agent_status).toBe("unknown");
+      expect(readAddrs.length).toBe(readsBefore);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("recovers a live MuxHarnessSession on herdr-core after Pi 429 bare OSC error while still refusing prompts on failed screen reads", async () => {
+    let oscState: "idle" | "working" | "done" | "error" = "idle";
+    let termTurn = 0;
+    let screenMode: "idle" | "read_error" = "idle";
+
+    const liveTerm = () => ({
+      address: "t2f",
+      pid: 500,
+      cwd: "/repo",
+      state: "live",
+      turn: termTurn,
+      reported: true,
+      title: "slot-pi-2",
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: {
+        app: "pi",
+        state: oscState,
+        ...(oscState === "error" ? { msg: "429 TPM limit exceeded after 3 retries" } : {}),
+      },
+      foreground: { pid: 501, name: "pi", argv: ["pi"], cwd: "/repo" },
+    });
+
+    fake
+      .on("terminal.list", () => ({ terminals: [liveTerm()] }))
+      .on("terminal.get", (p) => {
+        if (p.terminal === "t2f") return liveTerm();
+        throw { kind: "not_found", message: "not found" };
+      })
+      .on("terminal.read", () => {
+        if (screenMode === "read_error") throw { kind: "internal", message: "read failed" };
+        return { text: PI_IDLE_AFTER_429, complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+      resolveTty: async () => "/dev/ttys001",
+    });
+
+    const store = new FakeTranscript();
+    store.set([]);
+    const submitted: string[] = [];
+    const adapter = {
+      ...makeFakeAdapter(store),
+      id: "pi",
+      nativeKinds: ["pi"],
+      isOccupant: (proc: { foreground_processes: Array<{ name: string }> }) =>
+        proc.foreground_processes.some((p) => p.name === "pi"),
+      inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst:${pid}` }),
+      submitPrompt: async (_target: unknown, text: string) => {
+        submitted.push(text);
+        return { type: "accepted" as const };
+      },
+    };
+
+    const initial = AgentInfoResultSchema.parse(await client.request("agent.get", { target: "hc:t2f" })).agent;
+    const binding = bindingOf(
+      {
+        ...initial,
+        agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: "pi-sess-1" },
+      },
+      adapter,
+    );
+    const events: ProviderEvent[] = [];
+    const session = new MuxHarnessSession("pi-429-e2e", binding, {
+      adapter,
+      listAgents: async (signal, terminalId) => {
+        const res = await client.request("agent.list", terminalId ? { terminal_id: terminalId } : {}, { signal });
+        return res.agents.map((a) => ({
+          ...a,
+          agent_session: { source: "herdr:pi", agent: "pi", kind: "id" as const, value: "pi-sess-1" },
+        }));
+      },
+      request: (method, params, options) => client.request(method, params, options),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (ev) => events.push(ev),
+    });
+
+    try {
+      await session.open({ cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+      expect(session.state.outcome).toBe("active");
+
+      // 1. Send Turn 1 -> Pi works -> hits 429 TPM -> OSC stays bare "error", transcript ends with "error", screen is idle prompt.
+      await session.prompt({
+        clientMessageId: "m-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "first prompt" }] },
+      });
+      oscState = "working";
+      await session.live.reconcile();
+      expect(session.state.tracker.isActive).toBe(true);
+
+      oscState = "error";
+      termTurn = 1;
+      store.set([
+        { id: "u1", kind: "user", text: "first prompt" },
+        { id: "a1", kind: "assistant", text: "429 TPM exhausted", end: "error" },
+      ]);
+      await session.live.reconcile();
+
+      // Turn 1 settled cleanly as failed (no 30s unknown_status_expired lockup).
+      expect(session.state.tracker.activeTurn).toBeNull();
+      expect(
+        events.some((e) => e.type === "session.turn" && e.state === "failed"),
+      ).toBe(true);
+
+      // 2. Subsequent send succeeds even while OSC 7501 is STILL on bare "error"!
+      await session.prompt({
+        clientMessageId: "m-2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "retry after 429" }] },
+      });
+      expect(submitted).toEqual(["first prompt", "retry after 429"]);
+      expect(
+        events.some(
+          (e) => e.type === "session.prompt_result" && e.clientMessageId === "m-2" && e.result.type === "turn",
+        ),
+      ).toBe(true);
+
+      // Settle Turn 2 cleanly.
+      oscState = "done";
+      termTurn = 2;
+      store.set([
+        { id: "u1", kind: "user", text: "first prompt" },
+        { id: "a1", kind: "assistant", text: "429 TPM exhausted", end: "error" },
+        { id: "u2", kind: "user", text: "retry after 429" },
+        { id: "a2", kind: "assistant", text: "ok", end: "completed" },
+      ]);
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+
+      // 3. Genuine unreadable screen during bare OSC "error" MUST stay unknown and refuse writes!
+      oscState = "error";
+      screenMode = "read_error";
+      await session.live.reconcile();
+      await session.prompt({
+        clientMessageId: "m-3",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "must refuse" }] },
+      });
+      expect(submitted).toEqual(["first prompt", "retry after 429"]);
+      const refusal = events.find(
+        (e) => e.type === "session.prompt_result" && e.clientMessageId === "m-3",
+      );
+      expect(refusal?.type === "session.prompt_result" ? refusal.result : null).toMatchObject({
+        type: "failed",
+        error: { code: "not_written" },
+      });
+    } finally {
+      session.close();
+      client.dispose();
+    }
+  });
+
+  it("name-targeted agent.prompt probes bare OSC error live and refuses newly blocked or working screens", async () => {
+    let liveScreenMode: "blocked" | "working" = "blocked";
+    let sendCalls = 0;
+
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          {
+            address: "t2name",
+            pid: 800,
+            cwd: "/repo",
+            state: "live",
+            turn: 1,
+            reported: true,
+            title: "pi-named",
+            labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": "pi-named" },
+            status: { app: "pi", state: "idle" },
+            foreground: { pid: 801, name: "pi", argv: ["pi"], cwd: "/repo" },
+          },
+        ],
+      }))
+      .on("terminal.get", (p) => {
+        if (p.terminal !== "t2name") throw { kind: "not_found", message: "not found" };
+        // Cold-cache agentGet resolves from terminal.list ("idle"); live pre-write terminal.get sees bare OSC error.
+        return {
+          address: "t2name",
+          pid: 800,
+          cwd: "/repo",
+          state: "live",
+          turn: 1,
+          reported: true,
+          title: "pi-named",
+          labels: { "herdr.space": "sp1", "herdr.tab": "tb1", "paseo.name": "pi-named" },
+          status: { app: "pi", state: "error", msg: "429 TPM retries exhausted" },
+          foreground: { pid: 801, name: "pi", argv: ["pi"], cwd: "/repo" },
+        };
+      })
+      .on("terminal.read", () => ({
+        text: liveScreenMode === "blocked" ? PI_TRUST : PI_WORKING,
+        complete: true,
+        how: "screen",
+      }))
+      .on("terminal.send", () => {
+        sendCalls++;
+        return { turn: 2, started: true };
+      });
+
+    const client = createHerdrCoreClient({
+      socketPath: fake.socketPath,
+      home: tempDir,
+      env: {},
+      snapshotCacheTtlMs: 0,
+    });
+
+    try {
+      // Name-targeted agent.prompt: agentGet sees idle, then live terminal.get sees bare OSC error + trust dialog -> agent_blocked.
+      await expect(
+        client.request("agent.prompt", { target: "pi-named", text: "should refuse" }),
+      ).rejects.toMatchObject({ code: "agent_blocked" });
+      expect(sendCalls).toBe(0);
+
+      // Same transition to bare OSC error + live working spinner -> agent_not_ready (unless allowWorking).
+      liveScreenMode = "working";
+      await expect(
+        client.request("agent.prompt", { target: "pi-named", text: "should refuse working" }),
+      ).rejects.toMatchObject({ code: "agent_not_ready" });
+      expect(sendCalls).toBe(0);
+    } finally {
+      client.dispose();
+    }
   });
 });

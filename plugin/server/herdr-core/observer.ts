@@ -760,12 +760,14 @@ export class HerdrCoreObserver {
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
     // Keep probing while downgraded to `working` (or while that cannot be told); any other result stops the timer.
-    if (mapped.authScreen === "in_progress" || (mapped.authScreen === null && rechecks.has(addr))) {
+    const keepRecheckingAuth = mapped.authScreen === "in_progress" || (mapped.authScreen === null && rechecks.has(addr));
+    const keepRecheckingError = mapped.errorScreen === "working" || (mapped.errorScreen === null && rechecks.has(addr));
+    if (keepRecheckingAuth || keepRecheckingError) {
       rechecks.arm(addr, nextTerm.foreground?.pid ?? null);
     } else {
       rechecks.cancel(addr);
     }
-    if (recheck && mapped.authScreen === null) return [];
+    if (recheck && (mapped.authScreen === null || mapped.errorScreen === null)) return [];
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
     // The emitted status can differ from the raw report (screen-read dialogs), so compare with the last emitted one.
     const prevStatus: AgentStatus =
@@ -796,9 +798,15 @@ export class HerdrCoreObserver {
       const rule = !classified
         ? "no_agent"
         : nextStatus !== classified.status
-          ? nextStatus === "blocked" && nextTerm.reported !== true
-            ? "screen_blocked"
-            : "osc_auth_in_progress"
+          ? mapped.errorScreen === "idle"
+            ? "osc_error_screen_idle"
+            : mapped.errorScreen === "blocked"
+              ? "osc_error_screen_blocked"
+              : mapped.errorScreen === "working"
+                ? "osc_error_screen_working"
+                : nextStatus === "blocked" && nextTerm.reported !== true
+                  ? "screen_blocked"
+                  : "osc_auth_in_progress"
           : classified.rule;
       statusLog.debug(
         "hc_status_classified",

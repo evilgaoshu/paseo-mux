@@ -125,6 +125,8 @@ describe("Rex ids, helpers, and $REX_BLOCK hook store", () => {
     expect(mapRexProgramStatus({ state: "done" })).toBe("done");
     expect(mapRexProgramStatus({ state: "idle" })).toBe("idle");
     expect(mapRexProgramStatus({ state: "error", kind: "auth" })).toBe("blocked");
+    expect(mapRexProgramStatus({ state: "error" })).toBe("unknown");
+    expect(mapRexProgramStatus({ state: "error", msg: "429 rate limit" })).toBe("unknown");
     expect(mapRexProgramStatus(null)).toBe("unknown");
 
     expect(mapRexKeyName("esc")).toBe("escape");
@@ -3386,7 +3388,15 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
           bracketed: true,
           expected_pid: 5050,
         }),
-      ).rejects.toMatchObject({ code: "process_changed" });
+      ).rejects.toMatchObject({ code: "unavailable" });
+      await expect(
+        client.request("pane.send_text", {
+          pane_id: "rex:block:b-1",
+          text: "hello",
+          bracketed: false,
+          expected_pid: 5050,
+        }),
+      ).rejects.toMatchObject({ code: "unavailable" });
       expect(writeCalls().length).toBe(writesBefore);
 
       // 4. Invalid expected_pid rejects with `invalid_params` and writes zero bytes.
@@ -3627,6 +3637,118 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
       screenMode = "error";
       const failed = AgentListResultSchema.parse(await client.request("agent.list"));
       expect(failed.agents[0]?.agent_status).toBe("blocked");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("maps bare OSC 7501 error to unknown by default, recovers to idle only on positive idle prompt chrome, and fails closed on read errors or dialogs", async () => {
+    const piIdleScreen = [
+      "Error: 429 TPM rate limit exceeded (3 retries exhausted)",
+      "────────────────────────────────────────────────────────────",
+      " ",
+      "────────────────────────────────────────────────────────────",
+      "~/repo (main)",
+      "↑1.2k ↓420 $0.03 12.4%/200k (auto)   claude-sonnet-4",
+    ].join("\n");
+    const blockedDialogScreen = [
+      "Do you want to run this command?",
+      "❯ 1. Yes",
+      "  2. No",
+      "Esc to cancel",
+    ].join("\n");
+    const unknownTextScreen = "Error: 429 TPM rate limit exceeded\nstack trace...";
+    let screenMode: "idle" | "blocked" | "unknown_text" | "read_error" = "idle";
+    const writes: string[] = [];
+
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "bare-error-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      readProcArgv: async () => ["pi"],
+      readProcTty: async () => "/dev/pts/9",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: "session:s-1", label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal", label: "pi" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "pwd") return { stdout: JSON.stringify("file://host/repo"), stderr: "" };
+          if (method === "title") return { stdout: JSON.stringify({ title: "pi" }), stderr: "" };
+          if (method === "process") {
+            return {
+              stdout: JSON.stringify({
+                child: { pid: 9100, name: "bash" },
+                foreground: { pid: 9101, name: "pi", argv0: "pi", argv: ["pi"], cwd: "/repo" },
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "program_status") {
+            return {
+              stdout: JSON.stringify({
+                records: [{ app: "pi", state: "error", msg: "429 TPM rate limit" }],
+              }),
+              stderr: "",
+            };
+          }
+          if (method === "input_mode") return { stdout: JSON.stringify({ echo: false, canonical: false, signals: true }), stderr: "" };
+          if (method === "modes") return { stdout: JSON.stringify({ screen: "primary", modes: [] }), stderr: "" };
+          if (method === "format") {
+            if (screenMode === "read_error") throw new Error("format failed");
+            const content =
+              screenMode === "idle"
+                ? piIdleScreen
+                : screenMode === "blocked"
+                  ? blockedDialogScreen
+                  : unknownTextScreen;
+            return { stdout: JSON.stringify({ content, eof: true }), stderr: "" };
+          }
+        }
+        if (rest[0] === "send" || rest[0] === "send-key" || (rest[0] === "api" && rest.includes("block.event"))) {
+          writes.push(rest.join(" "));
+        }
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+
+    try {
+      // 1. Positive idle prompt screen recovers bare OSC `error` -> `idle`.
+      const idle = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(idle.agents[0]?.agent_status).toBe("idle");
+      expect(idle.agents[0]?.interactive_ready).toBe(true);
+
+      // 2. Visible approval/selection menu -> `blocked`, and live `agentPrompt` refuses with `agent_blocked`.
+      screenMode = "blocked";
+      const blocked = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(blocked.agents[0]?.agent_status).toBe("blocked");
+      await expect(
+        client.agentPrompt({ target: "rex:block:b-1", text: "hi", expectedPid: 9101 }),
+      ).rejects.toMatchObject({ code: "agent_blocked" });
+      expect(writes).toEqual([]);
+
+      // 3. Unrecognised screen text -> stays `unknown` (never blindly `idle`).
+      screenMode = "unknown_text";
+      const unknownText = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(unknownText.agents[0]?.agent_status).toBe("unknown");
+      expect(unknownText.agents[0]?.interactive_ready).toBe(false);
+
+      // 4. Failed screen read -> stays `unknown` (`failed read -> unknown`).
+      screenMode = "read_error";
+      const readError = AgentListResultSchema.parse(await client.request("agent.list"));
+      expect(readError.agents[0]?.agent_status).toBe("unknown");
+      expect(readError.agents[0]?.interactive_ready).toBe(false);
     } finally {
       client.dispose();
     }

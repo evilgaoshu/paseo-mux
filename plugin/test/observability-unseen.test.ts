@@ -637,15 +637,23 @@ describe("Area 6 observability: all 3 sibling backend status classifiers", () =>
     }
   });
 
-  it("classifies herdr-core and Rex OSC status rules consistently (including Rex error+kind -> blocked vs herdr-core error -> unknown)", () => {
+  it("classifies herdr-core and Rex OSC status rules consistently (error+kind -> blocked, bare error -> unknown)", () => {
     // herdr-core sibling
     expect(classifyHcStatusState({ state: "idle" })).toEqual({ status: "idle", rule: "osc_idle" });
     expect(classifyHcStatusState({ state: "working" })).toEqual({ status: "working", rule: "osc_working" });
     expect(classifyHcStatusState({ state: "blocked" })).toEqual({ status: "blocked", rule: "osc_blocked" });
     expect(classifyHcStatusState({ state: "done" })).toEqual({ status: "done", rule: "osc_done" });
-    expect(classifyHcStatusState({ state: "error", kind: "auth" })).toEqual({ status: "unknown", rule: "osc_error_unknown" });
+    expect(classifyHcStatusState({ state: "error", kind: "auth" })).toEqual({
+      status: "blocked",
+      rule: "osc_error_with_kind_blocked",
+    });
+    expect(classifyHcStatusState({ state: "error" })).toEqual({
+      status: "unknown",
+      rule: "osc_error_unknown",
+    });
     expect(classifyHcStatusState(null)).toEqual({ status: "unknown", rule: "osc_absent" });
-    expect(mapHcStatusState({ state: "error", kind: "auth" })).toBe("unknown");
+    expect(mapHcStatusState({ state: "error", kind: "auth" })).toBe("blocked");
+    expect(mapHcStatusState({ state: "error" })).toBe("unknown");
 
     // Rex sibling
     expect(classifyRexProgramStatus({ state: "idle" })).toEqual({ status: "idle", rule: "osc_idle" });
@@ -657,11 +665,11 @@ describe("Area 6 observability: all 3 sibling backend status classifiers", () =>
       rule: "osc_error_with_kind_blocked",
     });
     expect(classifyRexProgramStatus({ state: "error" })).toEqual({
-      status: "idle",
-      rule: "osc_error_idle",
+      status: "unknown",
+      rule: "osc_error_unknown",
     });
     expect(classifyRexProgramStatus(null)).toEqual({ status: "unknown", rule: "osc_absent" });
     expect(mapRexProgramStatus({ state: "error", kind: "auth" })).toBe("blocked");
-    expect(mapRexProgramStatus({ state: "error" })).toBe("idle");
+    expect(mapRexProgramStatus({ state: "error" })).toBe("unknown");
   });
 });

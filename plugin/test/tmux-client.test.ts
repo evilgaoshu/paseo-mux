@@ -2307,4 +2307,146 @@ describe("TmuxClient (mocked tmux runner)", () => {
     }
     expect(alive).toBe(false);
   });
+
+  it("agentPrompt enforces allowWorking (initial and live screen) and fails closed when pre-write readPane fails", async () => {
+    const writes: string[][] = [];
+    let captureCount = 0;
+    let captureMode: "idle" | "working" | "idle_then_working" | "idle_then_error" | "idle_then_no_server" | "idle_then_abort" = "working";
+    const ac = new AbortController();
+
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      snapshotCacheTtlMs: 0,
+      hookStore: { stateDir: join(dir, "hooks-prompt-fail-closed"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              "%5", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/5", "claude",
+              "0", "0", "0", "120", "40", "worker",
+            ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        if (args[0] === "capture-pane") {
+          captureCount += 1;
+          if (captureMode === "working") {
+            return { stdout: "⠋ Working...\nesc to interrupt\n", stderr: "" };
+          }
+          if (captureMode === "idle") {
+            return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+          }
+          if (captureCount === 1) {
+            return { stdout: "Ready\n? for shortcuts\n", stderr: "" };
+          }
+          if (captureMode === "idle_then_working") {
+            return { stdout: "⠋ Working...\nesc to interrupt\n", stderr: "" };
+          }
+          if (captureMode === "idle_then_no_server") {
+            throw Object.assign(new Error("no server running on /tmp/tmux"), { stderr: "no server running" });
+          }
+          if (captureMode === "idle_then_abort") {
+            ac.abort();
+            throw new BackendError("aborted", "tmux request aborted");
+          }
+          throw new Error("tmux capture-pane timed out");
+        }
+        if (args[0] === "send-keys" || args[0] === "set-buffer" || args[0] === "paste-buffer") {
+          writes.push([...args]);
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 205,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 205, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+      }),
+    });
+
+    // 1. Working agent without allowWorking rejects with agent_not_ready and zero writes.
+    captureMode = "working";
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "nope" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+    });
+    expect(writes).toEqual([]);
+
+    // 2. Idle on getAgent, then transitions to working before live readPane -> refuses without allowWorking.
+    captureCount = 0;
+    captureMode = "idle_then_working";
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "nope live" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+    });
+    expect(writes).toEqual([]);
+
+    // 3. Working agent with allowWorking: true succeeds.
+    captureMode = "working";
+    await expect(
+      client.request("agent.prompt", { target: "tmux:%5", text: "steer ok", allowWorking: true }),
+    ).resolves.toMatchObject({ type: "agent_prompted" });
+    expect(writes.length).toBe(2);
+    writes.length = 0;
+
+    // 4. Pre-write readPane failure fails closed (agent_not_ready, preWrite: true) with zero writes.
+    captureCount = 0;
+    captureMode = "idle_then_error";
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "blind write?" })).rejects.toMatchObject({
+      code: "agent_not_ready",
+      preWrite: true,
+    });
+    expect(writes).toEqual([]);
+
+    // 5. Pre-write readPane no-server error surfaces pane_not_found with zero writes.
+    captureCount = 0;
+    captureMode = "idle_then_no_server";
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "gone?" })).rejects.toMatchObject({
+      code: "pane_not_found",
+    });
+    expect(writes).toEqual([]);
+
+    // 6. Pre-write readPane abort rethrows aborted instead of swallowing and writing.
+    captureCount = 0;
+    captureMode = "idle_then_abort";
+    await expect(
+      client.request("agent.prompt", { target: "tmux:%5", text: "aborted?" }, { signal: ac.signal }),
+    ).rejects.toMatchObject({ code: "aborted" });
+    expect(writes).toEqual([]);
+  });
+
+  it("sendText returns unavailable (not process_changed) with zero writes when foreground_unknown is true and expected_pid is provided", async () => {
+    const writes: string[][] = [];
+    const client = createTmuxClient({
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          return {
+            stdout: [
+              "%2", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/2", "claude",
+              "0", "0", "0", "120", "40", "claude",
+            ].join(SEP) + "\n",
+            stderr: "",
+          };
+        }
+        writes.push([...args]);
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: null,
+        tty: seed.paneTty,
+        foreground_processes: [],
+        foreground_unknown: true,
+        foreground_command_hint: "claude",
+      }),
+    });
+
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: "hello", bracketed: false, expected_pid: 4040 }),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    await expect(
+      client.request("pane.send_text", { pane_id: "tmux:%2", text: "/tmp/img.png", bracketed: true, expected_pid: 4040 }),
+    ).rejects.toMatchObject({ code: "unavailable" });
+    expect(writes).toEqual([]);
+  });
 });

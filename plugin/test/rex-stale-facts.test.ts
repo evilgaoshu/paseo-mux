@@ -216,7 +216,7 @@ describe("Rex stale facts, probe failure resilience, and stale-status safety (#2
     expect(recovered.agents[0]?.stale).toBeUndefined();
   });
 
-  it("degrades after MAX_STALE_PROBE_FAILURES consecutive block-probe failures", async () => {
+  it("degrades to unknown+stale (never evicting agentKind to null/fresh) after MAX_STALE_PROBE_FAILURES consecutive failures", async () => {
     let clock = 100_000;
     const { state, execRex } = makeFixture();
     const client = createRexClient({
@@ -231,7 +231,8 @@ describe("Rex stale facts, probe failure resilience, and stale-status safety (#2
     // Warm up cleanly.
     expect(AgentListResultSchema.parse(await client.request("agent.list", {})).agents).toHaveLength(1);
 
-    // Consecutive block-level failures: failures 1..MAX-1 preserve, failure #MAX degrades.
+    // Consecutive block-level failures: failures 1..MAX-1 preserve prior working status (stale);
+    // failure #MAX degrades status to `unknown` while keeping `stale: true` and retaining `agent: "claude"`.
     const probeErr = Object.assign(new Error("rex: broken pipe"), { code: 1 });
     state.blockErrors["block:b-claude"] = { process: probeErr, program_status: probeErr };
 
@@ -239,13 +240,60 @@ describe("Rex stale facts, probe failure resilience, and stale-status safety (#2
       clock += 5_000;
       const res = AgentListResultSchema.parse(await client.request("agent.list", {}));
       expect(res.agents).toHaveLength(1);
-      expect(res.agents[0]).toMatchObject({ pane_id: AGENT_PANE, agent: "claude", stale: true });
+      expect(res.agents[0]).toMatchObject({
+        pane_id: AGENT_PANE,
+        agent: "claude",
+        agent_status: "working",
+        stale: true,
+      });
     }
 
-    // Failure #3 (= MAX_STALE_PROBE_FAILURES): degrades cleanly (no stale claude left).
+    // Failure #3 (= MAX_STALE_PROBE_FAILURES): status degrades to `unknown`, `stale` remains true,
+    // agent identity is NOT falsely evicted to `null` as if the agent exited.
     clock += 5_000;
     const degraded = AgentListResultSchema.parse(await client.request("agent.list", {}));
-    expect(degraded.agents).toEqual([]);
+    expect(degraded.agents).toHaveLength(1);
+    expect(degraded.agents[0]).toMatchObject({
+      pane_id: AGENT_PANE,
+      agent: "claude",
+      agent_status: "unknown",
+      stale: true,
+      agent_session_unreadable: true,
+      interactive_ready: false,
+    });
+    const degradedPanes = PaneListResultSchema.parse(await client.request("pane.list", {}));
+    expect(degradedPanes.panes.find((p) => p.pane_id === AGENT_PANE)).toMatchObject({
+      agent: "claude",
+      agent_status: "unknown",
+      stale: true,
+    });
+
+    // Recovery after >= MAX failures restores fresh state and clears `stale`.
+    clock += 5_000;
+    state.blockErrors = {};
+    state.blocks[1]!.programStatusPayload = { records: [{ app: "claude", state: "done", title: "Done" }] };
+    const recovered = AgentListResultSchema.parse(await client.request("agent.list", {}));
+    expect(recovered.agents).toHaveLength(1);
+    expect(recovered.agents[0]).toMatchObject({
+      pane_id: AGENT_PANE,
+      agent: "claude",
+      agent_status: "done",
+    });
+    expect(recovered.agents[0]?.stale).toBeUndefined();
+
+    // `program_status`-only failures for >= MAX attempts also degrade to `unknown` with `stale: true`.
+    state.blockErrors["block:b-claude"] = { program_status: probeErr };
+    for (let attempt = 1; attempt <= MAX_STALE_PROBE_FAILURES; attempt++) {
+      clock += 5_000;
+      const res = AgentListResultSchema.parse(await client.request("agent.list", {}));
+      expect(res.agents).toHaveLength(1);
+      expect(res.agents[0]).toMatchObject({
+        pane_id: AGENT_PANE,
+        agent: "claude",
+        agent_status: attempt < MAX_STALE_PROBE_FAILURES ? "done" : "unknown",
+        stale: true,
+      });
+    }
   });
 
   it("updates/clears state immediately on genuine process exit or block disappearance (never confuses empty/exit with failure)", async () => {

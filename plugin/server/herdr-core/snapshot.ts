@@ -6,7 +6,7 @@ import {
   isScreenBlockedCandidateKind,
   type AuthScreen,
 } from "../backend/screen-blocked.js";
-import { blockedOnOfReport } from "../backend/osc-status.js";
+import { blockedOnOfReport, isBareErrorReport, type BareErrorScreen } from "../backend/osc-status.js";
 import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -54,7 +54,7 @@ import {
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
-import { probeHcAuthScreen } from "./auth-screen.js";
+import { probeHcAuthScreen, probeHcBareErrorScreen } from "./auth-screen.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
@@ -518,7 +518,7 @@ export class HerdrCoreSnapshots {
 
   async mapTerminal(
     term: HcTerminal,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null }> {
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null; errorScreen?: BareErrorScreen | null }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -532,6 +532,7 @@ export class HerdrCoreSnapshots {
     const isRemote = isRemoteHcAddress(term.address);
     let status: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
     let authScreen: AuthScreen | null | undefined;
+    let errorScreen: BareErrorScreen | null | undefined;
     if (
       agentKind !== null &&
       status === "unknown" &&
@@ -555,6 +556,20 @@ export class HerdrCoreSnapshots {
       // CLIs report `blocked`/`auth` while verifying saved credentials by themselves (`⣷ Signing in...`).
       authScreen = await probeHcAuthScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
       if (authScreen === "in_progress") status = "working";
+    } else if (
+      agentKind !== null &&
+      isBareErrorReport(term.status) &&
+      term.state !== "finished" &&
+      !isRemote &&
+      !proc.foreground_unknown &&
+      isScreenBlockedCandidateKind(agentKind)
+    ) {
+      // CLIs can rest on bare OSC 7501 `error` after an unretried turn error (e.g. 429 retries exhausted)
+      // while sitting at an idle prompt. Confirm positively on screen; failed or unrecognised reads stay `unknown`.
+      errorScreen = await probeHcBareErrorScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
+      if (errorScreen === "idle" || errorScreen === "blocked" || errorScreen === "working") {
+        status = errorScreen;
+      }
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
@@ -681,7 +696,12 @@ export class HerdrCoreSnapshots {
           }
         : null;
 
-    return { pane, agent, ...(authScreen !== undefined ? { authScreen } : {}) };
+    return {
+      pane,
+      agent,
+      ...(authScreen !== undefined ? { authScreen } : {}),
+      ...(errorScreen !== undefined ? { errorScreen } : {}),
+    };
   }
 
   async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {

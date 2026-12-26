@@ -266,6 +266,9 @@ export class TmuxPaneIo {
       if (blockReason) {
         throw new BackendError("agent_not_ready", blockReason);
       }
+      if (proc.foreground_unknown) {
+        throw new BackendError("unavailable", `Could not verify the foreground process for tmux pane ${paneId}`);
+      }
       if (proc.foreground_process_group_id !== options.expectedPid) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
@@ -439,6 +442,9 @@ export class TmuxPaneIo {
         throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
       }
       if (!proc.foreground_unknown && isPlainShellForeground(proc)) {
+        // Intentionally do not reject `pane.alternateOn` here: any live fullscreen TUI is already blocked by
+        // `isPlainShellForeground(proc)`, while a SIGTERM'd alternate-screen agent during restart/`/clear` reset
+        // leaves `#{alternate_on}=1` on the idle shell because tmux declares `resetTerminal: false` (#498, #501).
         break;
       }
       const canRetryNewPane =
@@ -520,6 +526,7 @@ export class TmuxPaneIo {
     params: AgentPromptParams & { allowWorking?: boolean },
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
+    const allowWorking = params.allowWorking === true;
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
@@ -537,7 +544,7 @@ export class TmuxPaneIo {
     if (agent.agent_status === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
-    if (agent.launch_pending || !agent.agent) {
+    if ((agent.agent_status === "working" && !allowWorking) || agent.launch_pending || !agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
@@ -571,15 +578,26 @@ export class TmuxPaneIo {
       throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
 
-    // Re-check live screen right before writing in case an approval dialog just appeared.
-    const liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options).catch(
-      () => null,
-    );
-    if (liveScreen && detectTmuxAgentKind(proc, probes) === agent.agent) {
-      const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
-      if (liveStatus === "blocked") {
-        throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
-      }
+    // Re-check live screen right before writing in case an approval dialog or running turn just appeared.
+    // Fail closed if the screen cannot be read (a failed read is unknown, never idle).
+    let liveScreen: PaneReadResult;
+    try {
+      liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options);
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      if (error instanceof BackendError && error.code === "pane_not_found") throw error;
+      throw new BackendError(
+        "agent_not_ready",
+        `Could not read terminal screen for agent ${params.target} before sending prompt`,
+        { cause: error, preWrite: true },
+      );
+    }
+    const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text, { probes }).state.status;
+    if (liveStatus === "blocked") {
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+    }
+    if (liveStatus === "working" && !allowWorking) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
     // A literal newline acts as Enter (submitting the first line early) and a literal Tab can trigger

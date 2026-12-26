@@ -396,13 +396,16 @@ export class RexAgents {
     }
     const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined);
     const nsPaneId = toRexPaneId(block.id);
-    const [{ inputMode, modes }, livePid] = await Promise.all([
+    const [{ inputMode, modes }, liveProc] = await Promise.all([
       bracketed
         ? this.inspector.inspectWriteState(block, options)
         : this.inspector.inspectInputMode(block, options).then((mode) => ({ inputMode: mode, modes: null })),
-      expectedPid !== undefined ? this.inspector.inspectLiveForegroundPid(block, options) : Promise.resolve(undefined),
+      expectedPid !== undefined ? this.inspector.inspectLiveForegroundProcess(block, options) : Promise.resolve(undefined),
     ]);
-    if (expectedPid !== undefined && livePid !== expectedPid) {
+    if (liveProc?.foreground_unknown) {
+      throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
+    }
+    if (expectedPid !== undefined && liveProc?.foreground_process_group_id !== expectedPid) {
       throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
     const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
