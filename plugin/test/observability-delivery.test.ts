@@ -20,14 +20,9 @@ import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { auditPluginLogs, type PluginLogEntryLike } from "./support/e2e-log-gate.js";
+import { REAL_TMUX_CAPS } from "./support/backend-caps.js";
 
-const TMUX_CAPS: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-};
+const TMUX_CAPS: BackendCapabilities = REAL_TMUX_CAPS;
 
 const BASE_CONFIG: ProviderSessionConfig = {
   cwd: "/work",

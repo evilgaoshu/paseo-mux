@@ -23,6 +23,7 @@ import { HerdrCoreRpc } from "../server/herdr-core/rpc.js";
 import { encodeHcFrame, HC_FRAME_KIND, HC_OBSERVE_MAX_BYTES } from "../server/herdr-core/transport.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { REAL_HERDR_CORE_CAPS } from "./support/backend-caps.js";
 
 const SUGGESTION = "run the sample tests";
 const RULE = "─".repeat(40);
@@ -48,17 +49,7 @@ const PREAMBLE = "\x18\x1b[!p\x1b[?2026l\x1b[?1049l\x1b[H\x1b[2J\x1b[?2004h\x1b[
 const TRAILER = "\x1b[4;3H\x1b[0m\x1b[>4;2m\x1b[=5;1u\x1b(B\x1b]2;sample\x1b\\\x1b[?9001l\x1b]7501;state=done:app=x\x1b\\";
 const paint = (lines: readonly string[]) => `${PREAMBLE}${lines.join("\r\n")}${TRAILER}`;
 
-const HC: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  styledObservation: true,
-  nativeInterrupt: true,
-  liveSessionRef: true,
-  requireRecognisedInputBox: true,
-};
+const HC: BackendCapabilities = REAL_HERDR_CORE_CAPS;
 
 const OLD_MESSAGE = (text = SUGGESTION) =>
   `Terminal input already has a draft ("${text}"); clear or send it in the terminal before sending from Paseo.`;
