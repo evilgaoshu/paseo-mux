@@ -61,6 +61,7 @@ export default function contribute(server: PluginServerContext) {
       broker: hookBroker,
       openSessions,
       hasActiveViewer: (terminalId, paseoAgentId) => finishedUnseen.hasActiveViewerLease(terminalId, paseoAgentId),
+      onViewerLeaseChange: (listener) => finishedUnseen.onViewerLeaseChange(listener),
       getWaitSeconds: async () => (await readSettings()).hookApprovalWaitSeconds,
       host: runtimeHost,
     });

@@ -27,6 +27,7 @@ export interface ViewerLeaseTrackerOptions {
   baselines: ReadonlyMap<string, PaneBaseline>;
   clearTerminal: (terminalId: string) => boolean;
   invalidateBaselineSignals: (terminalId: string) => void;
+  onLeaseRemoved?: () => void;
   viewerLeases?: Map<string, Map<string, number>>;
   subscriptionLeases?: Map<string, Set<string>>;
   agentTerminalHint?: Map<string, string>;
@@ -52,6 +53,7 @@ export class ViewerLeaseTracker {
   private readonly baselines: ReadonlyMap<string, PaneBaseline>;
   private readonly clearTerminal: (terminalId: string) => boolean;
   private readonly invalidateBaselineSignals: (terminalId: string) => void;
+  private readonly onLeaseRemoved?: () => void;
 
   /** Active viewing leases: targetKey (`terminal:<id>` or `agent:<id>`) -> (viewerId -> expiresAtMs). */
   private readonly viewerLeases: Map<string, Map<string, number>>;
@@ -75,6 +77,7 @@ export class ViewerLeaseTracker {
     this.baselines = options.baselines;
     this.clearTerminal = options.clearTerminal;
     this.invalidateBaselineSignals = options.invalidateBaselineSignals;
+    this.onLeaseRemoved = options.onLeaseRemoved;
     this.viewerLeases = options.viewerLeases ?? new Map();
     this.subscriptionLeases = options.subscriptionLeases ?? new Map();
     this.agentTerminalHint = options.agentTerminalHint ?? new Map();
@@ -144,10 +147,11 @@ export class ViewerLeaseTracker {
       return cleared;
     }
 
+    let removed = false;
     for (const target of targetKeys) {
       const viewers = this.viewerLeases.get(target);
       if (!viewers) continue;
-      viewers.delete(vid);
+      if (viewers.delete(vid)) removed = true;
       if (viewers.size === 0) this.viewerLeases.delete(target);
     }
     // Invalidate stale seq/timestamp baselines so turns watched while viewing don't falsely trigger
@@ -155,6 +159,7 @@ export class ViewerLeaseTracker {
     for (const tid of matchedTerminals) {
       this.invalidateBaselineSignals(tid);
     }
+    if (removed) this.onLeaseRemoved?.();
     return false;
   }
 
@@ -241,15 +246,17 @@ export class ViewerLeaseTracker {
           }
         }
       }
+      let removed = false;
       for (const key of attachedKeys) {
         const leases = this.subscriptionLeases.get(key);
         if (!leases) continue;
-        leases.delete(leaseId);
+        if (leases.delete(leaseId)) removed = true;
         if (leases.size === 0) this.subscriptionLeases.delete(key);
       }
       for (const tid of terminalsToInvalidate) {
         this.invalidateBaselineSignals(tid);
       }
+      if (removed) this.onLeaseRemoved?.();
     };
 
     return { cleared, attachTerminal, release };
@@ -340,13 +347,14 @@ export class ViewerLeaseTracker {
    * hint: its `agent:<id>` lease still covers the pane through the baseline's `paseoAgentId`.
    */
   forgetTerminalViewers(terminalId: string, ownerAgentId: string | null): void {
-    this.viewerLeases.delete(`terminal:${terminalId}`);
-    this.subscriptionLeases.delete(`terminal:${terminalId}`);
+    const removedViewer = this.viewerLeases.delete(`terminal:${terminalId}`);
+    const removedSub = this.subscriptionLeases.delete(`terminal:${terminalId}`);
     for (const [agentId, hinted] of this.agentTerminalHint) {
       if (hinted !== terminalId || agentId === ownerAgentId) continue;
       this.agentTerminalHint.delete(agentId);
       this.detachAgent(terminalId, agentId);
     }
+    if (removedViewer || removedSub) this.onLeaseRemoved?.();
   }
 
   pruneViewers({ currentNow, allLiveTerminals, liveWithAgent, mayPrune }: PruneViewersInput): void {
@@ -367,17 +375,20 @@ export class ViewerLeaseTracker {
         if (allLiveTerminals.has(terminalId)) this.detachAgent(terminalId, agentId);
       }
     }
+    let removed = false;
     for (const [targetKey, viewers] of this.viewerLeases) {
       if (targetKey.startsWith("terminal:")) {
         const terminalId = targetKey.slice("terminal:".length);
         if (mayPrune(terminalId) && !keepsViewers(terminalId)) {
           this.viewerLeases.delete(targetKey);
+          removed = true;
           continue;
         }
       }
       for (const [viewerId, expiresAt] of viewers) {
         if (expiresAt <= currentNow) {
           viewers.delete(viewerId);
+          removed = true;
         }
       }
       if (viewers.size === 0) {
@@ -389,11 +400,13 @@ export class ViewerLeaseTracker {
       const terminalId = targetKey.slice("terminal:".length);
       if (mayPrune(terminalId) && !keepsViewers(terminalId)) {
         this.subscriptionLeases.delete(targetKey);
+        removed = true;
       }
     }
     for (const [viewerId, { at }] of this.viewerSeqs) {
       if (currentNow < at || currentNow - at >= VIEWER_SEQ_RETENTION_MS) this.viewerSeqs.delete(viewerId);
     }
+    if (removed) this.onLeaseRemoved?.();
   }
 
   private isStalePlain(terminalId: string, currentNow: number): boolean {

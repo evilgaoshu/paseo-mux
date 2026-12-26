@@ -64,6 +64,7 @@ export {
 
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETAINED_OUTCOMES = 64;
+const DEFAULT_VIEWER_RECHECK_INTERVAL_MS = 1_000;
 
 export interface ClaudeHookApprovalRuntimeDeps extends HookApprovalRuntimeDeps {
   /** Injectable fresh process-instance reader for tests; defaults to `processInstanceId`. */
@@ -77,6 +78,8 @@ export interface ClaudeHookApprovalRuntimeDeps extends HookApprovalRuntimeDeps {
   readonly readHookEvents?: (opts: ReadHookEventsOptions) => Promise<HookEventRecord[] | null>;
   /** Confirmation window in ms before pending hook decisions settle (default `15_000`). */
   readonly confirmWindowMs?: number;
+  /** Interval in ms for periodic re-verification of waiting hooks while any are waiting (default `1_000`). */
+  readonly viewerRecheckIntervalMs?: number;
   /** Injectable TUI approval fallback support for tests; defaults to Claude `createTuiApprovalSupport`. */
   readonly tuiSupport?: Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval">;
   /** Injectable sleep override for tests; defaults to `backend/async.js` sleep. */
@@ -125,6 +128,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
   const sleep = deps.sleep ?? defaultSleep;
   const env = deps.env ?? deps.host?.env ?? process.env;
   const confirmWindowMs = Math.max(1, deps.confirmWindowMs ?? DEFAULT_HOOK_CONFIRM_WINDOW_MS);
+  const viewerRecheckIntervalMs = Math.max(1, deps.viewerRecheckIntervalMs ?? DEFAULT_VIEWER_RECHECK_INTERVAL_MS);
   const readProcInstanceId =
     deps.readProcessInstanceId ?? ((pid: number, opts?: ProcessIdentityReadOptions) => processInstanceId(pid, opts));
   const readProcStartTimeMs = deps.readProcessStartTimeMs ?? ((pid: number) => readLocalProcessStartTimeMs(pid));
@@ -146,6 +150,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     const meta = entry.meta as Partial<ClaudeHookRequestMeta> | undefined;
     return meta && meta.token === runtimeToken ? (meta as ClaudeHookRequestMeta) : null;
   };
+
+  const peekStateForKey = (terminalId: string, instanceId: string): SessionHookState | undefined =>
+    sessions.get(`${terminalId}\0${instanceId}`);
 
   const stateForKey = (terminalId: string, instanceId: string): SessionHookState => {
     const key = `${terminalId}\0${instanceId}`;
@@ -217,7 +224,72 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     });
   };
 
+  let stopped = false;
+  let viewerRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+  const hasOwnedWaiting = (): boolean =>
+    deps.broker.listPending().some((entry) => entry.state === "waiting" && getMeta(entry) !== null);
+  const stopViewerRecheckTimer = (): void => {
+    if (viewerRecheckTimer !== null) {
+      clearTimeout(viewerRecheckTimer);
+      viewerRecheckTimer = null;
+    }
+  };
+  const recheckWaitingHooks = (): void => {
+    for (const entry of deps.broker.listPending()) {
+      if (entry.state !== "waiting") continue;
+      const meta = getMeta(entry);
+      if (!meta) continue;
+      const matchingConnected = deps.openSessions
+        .activeForTerminal(entry.paneId)
+        .filter(
+          (session) =>
+            isEligibleClaudeSession(session) &&
+            resolveClaudeHookSessionId(session.state.binding.sessionRef) === entry.sessionId &&
+            session.state.binding.occupant?.instanceId === meta.instanceId,
+        );
+      if (matchingConnected.length === 0) {
+        const hasDisconnected = deps.openSessions.all().some(
+          (s) =>
+            s.state.outcome === "active" &&
+            !s.state.connected &&
+            s.adapter.id === "claude" &&
+            s.state.binding.terminalId === entry.paneId &&
+            resolveClaudeHookSessionId(s.state.binding.sessionRef) === entry.sessionId &&
+            s.state.binding.occupant?.instanceId === meta.instanceId,
+        );
+        deps.broker.cancel(entry.requestId, hasDisconnected ? "session_disconnected" : "no_active_session", "fallback");
+        continue;
+      }
+      if (!matchingConnected.some((session) => deps.hasActiveViewer(entry.paneId, session.paseoAgentId))) {
+        deps.broker.cancel(entry.requestId, "no_active_viewer", "fallback");
+      }
+    }
+  };
+  const syncViewerRecheckTimer = (): void => {
+    if (stopped || !hasOwnedWaiting()) {
+      stopViewerRecheckTimer();
+      return;
+    }
+    if (viewerRecheckTimer !== null) return;
+    viewerRecheckTimer = setTimeout(() => {
+      viewerRecheckTimer = null;
+      if (stopped) return;
+      recheckWaitingHooks();
+      syncViewerRecheckTimer();
+    }, viewerRecheckIntervalMs);
+    viewerRecheckTimer.unref?.();
+  };
+  const unsubscribeViewerLease = deps.onViewerLeaseChange?.(() => {
+    if (stopped) return;
+    recheckWaitingHooks();
+    syncViewerRecheckTimer();
+  });
+
   const unsubscribeBroker = deps.broker.onChange((event: HookBrokerChangeEvent<unknown>) => {
+    if (event.type === "admitted") {
+      if (getMeta(event.entry)) syncViewerRecheckTimer();
+      return;
+    }
     screenMatchTargets.delete(event.requestId);
     const meta = getMeta(event.entry);
     if (!meta) return;
@@ -229,34 +301,25 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       state.mainThreadTrackers.delete(event.requestId);
       pushWithdrawn(state, activeCardId, "hook", HOOK_TIMEOUT_WITHDRAW_NOTE);
       wakeSessionsForPane(event.paneId, event.sessionId);
-      return;
-    }
-
-    if (event.type === "disconnected") {
+    } else if (event.type === "disconnected") {
       state.mainThreadTrackers.delete(event.requestId);
       pushWithdrawn(state, activeCardId, "hook", HOOK_DISCONNECTED_WITHDRAW_NOTE);
       wakeSessionsForPane(event.paneId, event.sessionId);
-      return;
-    }
-
-    if (event.type === "cancelled") {
+    } else if (event.type === "cancelled") {
       state.mainThreadTrackers.delete(event.requestId);
-      if (event.reason === "non_once_option") {
+      if (event.reason !== "non_once_option") {
         // Non-once handoff / fallback handles outcome emission and wake explicitly so `tuiSupport`
         // cannot race in mid-navigation or poison `card.outcomeSeen`; every non-success exit after
         // `broker.fallback` emits a withdrawn outcome with the real reason.
-        return;
+        if (event.reason !== "resolved_in_terminal") {
+          pushWithdrawn(state, activeCardId, "hook", HOOK_CANCELLED_WITHDRAW_NOTE);
+        }
+        wakeSessionsForPane(event.paneId, event.sessionId);
       }
-      if (event.reason !== "resolved_in_terminal") {
-        pushWithdrawn(state, activeCardId, "hook", HOOK_CANCELLED_WITHDRAW_NOTE);
-      }
-      wakeSessionsForPane(event.paneId, event.sessionId);
-      return;
-    }
-
-    if (event.type === "resolved" || event.type === "uncertain") {
+    } else if (event.type === "resolved" || event.type === "uncertain") {
       state.mainThreadTrackers.delete(event.requestId);
     }
+    syncViewerRecheckTimer();
   });
 
   const handleRequest = async (request: HookWireRequest, connection: HookDecisionConnection): Promise<void> => {
@@ -438,6 +501,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
       });
       if (admitted.admitted) {
         if (matchTarget) screenMatchTargets.set(admitted.entry.requestId, matchTarget);
+        syncViewerRecheckTimer();
         wakeSession(session);
       }
     } catch (error) {
@@ -472,6 +536,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     broker: deps.broker,
     host: deps.host,
     now,
+    confirmWindowMs,
     sleep,
     ...(deps.navSettleDelaysMs ? { navSettleDelaysMs: deps.navSettleDelaysMs } : {}),
     readProcessInstanceId: readProcInstanceId,
@@ -482,6 +547,7 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     getScreenMatchTarget: (requestId) => screenMatchTargets.get(requestId),
     listOwnedMainThreadEntries,
     hasHandoffInFlight,
+    peekStateForKey,
     stateForKey,
     pushOutcome,
     pushWithdrawn,
@@ -803,6 +869,9 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     handleRequest,
     approvalSupport,
     stop() {
+      stopped = true;
+      stopViewerRecheckTimer();
+      unsubscribeViewerLease?.();
       unsubscribeBroker();
       screenMatchTargets.clear();
     },

@@ -84,6 +84,7 @@ export interface ClaudeHookResolverDeps {
   readonly broker: HookApprovalRuntimeDeps["broker"];
   readonly host?: HookApprovalRuntimeDeps["host"];
   readonly now: () => number;
+  readonly confirmWindowMs: number;
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly navSettleDelaysMs?: readonly number[];
   readonly readProcessInstanceId: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
@@ -94,6 +95,7 @@ export interface ClaudeHookResolverDeps {
   readonly getScreenMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined;
   readonly listOwnedMainThreadEntries: (terminalId: string, sessionId: string) => HookScreenCandidateEntry[];
   readonly hasHandoffInFlight: (terminalId: string) => boolean;
+  readonly peekStateForKey?: (terminalId: string, instanceId: string) => SessionHookState | undefined;
   readonly stateForKey: (terminalId: string, instanceId: string) => SessionHookState;
   readonly pushOutcome: (state: SessionHookState, record: DecisionRecord) => void;
   readonly pushWithdrawn: (state: SessionHookState, id: string, transport: "hook" | "screen", note: string) => void;
@@ -109,6 +111,8 @@ export interface ClaudeHookResolverDeps {
 export function createClaudeHookResolver(
   deps: ClaudeHookResolverDeps,
 ): Pick<HookApprovalRuntime["approvalSupport"], "resolveApproval" | "interruptPendingHookApprovals"> {
+  const interruptInFlight = new Map<string, number>();
+
   const verifyBeforeDelivery = async (
     entry: HookPendingEntry<unknown>,
     target: ConfigTarget,
@@ -217,6 +221,7 @@ export function createClaudeHookResolver(
       readonly optionLabel?: string;
       readonly optionScope?: ApprovalOptionScope;
       readonly aliasCardId?: string;
+      readonly interrupt?: boolean;
     },
   ): DecisionRecord => {
     const transport = extra?.transport ?? "hook";
@@ -256,6 +261,8 @@ export function createClaudeHookResolver(
         ...(extra?.optionLabel ? { optionLabel: extra.optionLabel } : {}),
         optionScope,
         transport,
+        ...(extra?.interrupt ? { interrupt: true } : {}),
+        sessionId: entry.sessionId,
         agentId: entry.agentId,
         toolName: entry.toolName,
         ...(toolInputHash ? { toolInputHash } : {}),
@@ -619,59 +626,110 @@ export function createClaudeHookResolver(
     ): Promise<HookInterruptResult> {
       if (!ctx?.pane) return { type: "none" };
       const terminalId = ctx.pane.terminalId;
-      if (deps.hasHandoffInFlight(terminalId)) {
+      const handoffPendingResult = (): HookInterruptResult => {
         logHookInterruptResult(terminalId, "pending", 0);
         return {
           type: "pending",
           message:
             "An approval handoff to the terminal is in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
         };
-      }
+      };
+      if (deps.hasHandoffInFlight(terminalId)) return handoffPendingResult();
       const boundSessionId = resolveClaudeHookSessionId(target.ref);
       if (!boundSessionId) return { type: "none" };
 
-      const waiting = deps.broker
-        .listPending({ paneId: terminalId, sessionId: boundSessionId })
-        .filter((entry) => entry.state === "waiting" && deps.getMeta(entry) !== null);
-      if (waiting.length === 0) return { type: "none" };
+      const inflightKey = `${terminalId}\0${boundSessionId}`;
+      const listOwnedPending = () =>
+        deps.broker
+          .listPending({ paneId: terminalId, sessionId: boundSessionId })
+          .filter((entry) => deps.getMeta(entry) !== null);
+      const hasPendingInterruptConfirmation = (): boolean => {
+        const existingState = deps.peekStateForKey
+          ? deps.peekStateForKey(terminalId, target.instanceId)
+          : deps.stateForKey(terminalId, target.instanceId);
+        if (!existingState || existingState.confirmations.size === 0) return false;
+        const nowMs = deps.now();
+        for (const tracker of existingState.confirmations.values()) {
+          if (
+            tracker.action === "deny" &&
+            tracker.interrupt === true &&
+            tracker.sessionId === boundSessionId &&
+            nowMs - tracker.deliveredAt < deps.confirmWindowMs
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const pendingResult = (hasInFlight: boolean, hasPendingConfirm: boolean): HookInterruptResult => {
+        logHookInterruptResult(terminalId, "pending", 0);
+        return {
+          type: "pending",
+          message:
+            hasPendingConfirm && !hasInFlight
+              ? "A hook interrupt was already sent and is awaiting confirmation; no interrupt key was sent. Check the terminal and try Stop again if needed."
+              : "A hook approval decision is already in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
+        };
+      };
+
+      const owned = listOwnedPending();
+      const waiting = owned.filter((entry) => entry.state === "waiting");
+      if (waiting.length === 0) {
+        const hasInFlight =
+          owned.some((entry) => entry.state === "verifying" || entry.state === "delivering") ||
+          (interruptInFlight.get(inflightKey) ?? 0) > 0;
+        const hasPendingConfirm = hasPendingInterruptConfirmation();
+        if (hasInFlight || hasPendingConfirm) {
+          return pendingResult(hasInFlight, hasPendingConfirm);
+        }
+        return { type: "none" };
+      }
 
       const state = deps.stateForKey(terminalId, target.instanceId);
       const outcomes: DecisionRecord[] = [];
       const uncertainMessages: string[] = [];
       const rejectedMessages: string[] = [];
 
-      for (const entry of waiting) {
-        const activeCardId = state.hookCards.get(entry.requestId)?.cardId ?? entry.requestId;
-        const watchBeforeResolve = state.mainThreadTrackers.get(entry.requestId);
-        let writeStartedAt: number | undefined;
-        const res = await deps.broker.resolve(
-          entry.requestId,
-          { type: "deny", message: DEFAULT_STOP_MESSAGE, interrupt: true },
-          {
-            verify: (pending) =>
-              verifyBeforeDelivery(pending, target, ctx, signal, (ts) => {
-                writeStartedAt = ts;
-              }),
-          },
-        );
-        if (res.type === "resolved") {
-          outcomes.push(
-            recordDeliveredHookDecision(
-              state,
-              entry,
-              activeCardId,
-              "deny",
-              res.deliveredAt,
-              writeStartedAt ?? res.deliveredAt,
-              ctx,
-              watchBeforeResolve,
-            ),
+      interruptInFlight.set(inflightKey, (interruptInFlight.get(inflightKey) ?? 0) + 1);
+      try {
+        for (const entry of waiting) {
+          const activeCardId = state.hookCards.get(entry.requestId)?.cardId ?? entry.requestId;
+          const watchBeforeResolve = state.mainThreadTrackers.get(entry.requestId);
+          let writeStartedAt: number | undefined;
+          const res = await deps.broker.resolve(
+            entry.requestId,
+            { type: "deny", message: DEFAULT_STOP_MESSAGE, interrupt: true },
+            {
+              verify: (pending) =>
+                verifyBeforeDelivery(pending, target, ctx, signal, (ts) => {
+                  writeStartedAt = ts;
+                }),
+            },
           );
-        } else if (res.type === "uncertain") {
-          uncertainMessages.push(res.message);
-        } else {
-          rejectedMessages.push(res.message);
+          if (res.type === "resolved") {
+            outcomes.push(
+              recordDeliveredHookDecision(
+                state,
+                entry,
+                activeCardId,
+                "deny",
+                res.deliveredAt,
+                writeStartedAt ?? res.deliveredAt,
+                ctx,
+                watchBeforeResolve,
+                { interrupt: true },
+              ),
+            );
+          } else if (res.type === "uncertain") {
+            uncertainMessages.push(res.message);
+          } else {
+            rejectedMessages.push(res.message);
+          }
         }
+      } finally {
+        const remaining = (interruptInFlight.get(inflightKey) ?? 1) - 1;
+        if (remaining > 0) interruptInFlight.set(inflightKey, remaining);
+        else interruptInFlight.delete(inflightKey);
       }
 
       if (uncertainMessages.length > 0) {
@@ -682,12 +740,20 @@ export function createClaudeHookResolver(
         logHookInterruptResult(terminalId, "interrupted", outcomes.length);
         return { type: "interrupted", outcomes };
       }
-      if (deps.hasHandoffInFlight(terminalId)) {
-        logHookInterruptResult(terminalId, "pending", 0);
+      if (deps.hasHandoffInFlight(terminalId)) return handoffPendingResult();
+      const postOwned = listOwnedPending();
+      const hasInFlight =
+        postOwned.some((entry) => entry.state === "verifying" || entry.state === "delivering") ||
+        (interruptInFlight.get(inflightKey) ?? 0) > 0;
+      const hasPendingConfirm = hasPendingInterruptConfirmation();
+      if (hasInFlight || hasPendingConfirm) {
+        return pendingResult(hasInFlight, hasPendingConfirm);
+      }
+      if (waiting.some((entry) => deps.broker.get(entry.requestId)?.state === "uncertain")) {
+        logHookInterruptResult(terminalId, "uncertain", 0);
         return {
-          type: "pending",
-          message:
-            "An approval handoff to the terminal is in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
+          type: "uncertain",
+          message: "A hook interrupt write could not be confirmed; no interrupt key was sent. Check the terminal.",
         };
       }
       logHookInterruptResult(terminalId, "rejected", 0);
