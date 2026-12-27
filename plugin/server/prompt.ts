@@ -33,6 +33,7 @@ import {
   classifyVerdictBusyRefusal,
 } from "./prompt-busy.js";
 import { evaluateBusyVerdict, type BusyVerdict } from "./busy-verdict.js";
+import { setSettledWorkingHead } from "./settled-head.js";
 import { answerEndedSteer, EndedTurnLedger } from "./ended-turn-ledger.js";
 import {
   applyTerminalOverlayFromRejection,
@@ -843,7 +844,7 @@ export class PromptController {
         state.pending = null;
         await session.live.reconcile(appliedOverlay ? { skipOverlay: true } : undefined);
       } else {
-        state.settledWorkingHead = null;
+        setSettledWorkingHead(session, null);
         // If the transcript already linked this prompt while post-Enter verification ran, delivery is proven;
         // settle directly via acceptPending() instead of emitting a sticky false prompt-uncertain warning.
         const linkedInTranscript =
@@ -866,7 +867,7 @@ export class PromptController {
       }
       const message = error instanceof Error ? error.message : String(error);
       if (reserved || progress.deliveryStarted) {
-        state.settledWorkingHead = null;
+        setSettledWorkingHead(session, null);
       }
       if (reserved) {
         this.withResultMeta(

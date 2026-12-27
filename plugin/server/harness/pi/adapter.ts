@@ -213,6 +213,8 @@ export const piAdapter: PiAdapter = {
   unresolvedSessionNotice: PI_UNRESOLVED_SESSION_NOTICE,
   predictUnresolvableSessionRef: predictPiUnresolvableSessionRef,
   turnEvidence: "transcript",
+  // Heads are entry ids from an append-only session file, checked for collisions when issued.
+  durableChainHead: true,
   sessionRoots: ({ home, env }) => [join(piAgentDir({ cwd: home, env, home }), "sessions")],
   resolveSessionFile: async (ref, ctx) =>
     ref.kind === "path" ? ref.value : (await resolvePiSession(ref, ctx))?.path ?? null,

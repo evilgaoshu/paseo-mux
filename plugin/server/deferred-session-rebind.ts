@@ -3,6 +3,7 @@ import { sameRef, sessionRefOf } from "./binding.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
+import { setSettledWorkingHead } from "./settled-head.js";
 import { emptyTimelineState } from "./timeline.js";
 
 /**
@@ -97,11 +98,11 @@ export function applyDeferredSessionRebind(
   state.locator = null;
   prevReader?.close();
   session.live.onReaderReplaced();
+  setSettledWorkingHead(session, null);
   state.binding.sessionRef = { kind: newRef.kind, value: newRef.value };
   state.binding.submittedMessages = {};
   state.snapshot = null;
   state.timeline = emptyTimelineState();
-  state.settledWorkingHead = null;
   state.staleWorking = null;
   state.turnBaselineEndId = null;
   state.uncorrelatedPrompts = [];

@@ -48,6 +48,7 @@ const KNOWN_STATE_BASE_PATTERNS = Object.freeze([
   ...HOOK_STATE_BASE_PATTERNS,
   /^agy-quota\.json$/,
   /^finished-unseen\.json$/,
+  /^settled-head-[0-9a-f]{64}\.json(?:\.\d+\.[0-9a-f]+\.tmp)?$/,
   // Orphaned atomic-write temp files from the server's quota cache and finished-unseen state writers.
   /^(?:claude-quota|agy-quota|finished-unseen)\.json\.\d+\.[0-9a-f]+\.tmp$/,
 ]);
