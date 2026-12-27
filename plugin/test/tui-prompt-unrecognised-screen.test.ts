@@ -16,32 +16,14 @@ import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { REAL_HERDR_CORE_CAPS, REAL_TMUX_CAPS } from "./support/backend-caps.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 const EXPECTED_REJECTION_MESSAGE =
   "A panel or dialog is open in the terminal; close it there, then send again.";
 
-const HC_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  nativeInterrupt: true,
-  liveSessionRef: true,
-  requireRecognisedInputBox: true,
-};
-
-const TMUX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-  nativeInterrupt: false,
-  liveSessionRef: false,
-  requireRecognisedInputBox: false,
-};
+const HC_CAPABILITIES: BackendCapabilities = REAL_HERDR_CORE_CAPS;
+const TMUX_CAPABILITIES: BackendCapabilities = REAL_TMUX_CAPS;
 
 const LEGACY_CAPABILITIES: BackendCapabilities = {
   closePane: true,

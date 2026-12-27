@@ -31,7 +31,7 @@ import {
   muxOverviewRpc,
   muxPaneCloseRpc,
 } from "../shared/rpc.js";
-import { writeIsolatedDaemonConfig, writeRexUnreachableStub } from "./support/e2e-sandbox.js";
+import { writeIsolatedDaemonConfig, writeIsolatedShellProfiles, writeRexUnreachableStub } from "./support/e2e-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -290,6 +290,12 @@ describe.skipIf(!runnable)("real-CLI canary E2E (issue #180, stage 2.3 — zero 
     await writeIsolatedDaemonConfig(paseoHome);
 
     env = buildCanaryEnv(root, paseoHome, socket, binDir);
+    // Preserve sandbox `binDir` and host user tool dirs (e.g. `~/.local/bin`) across tmux login `/etc/profile` resets.
+    await writeIsolatedShellProfiles({
+      homeDir,
+      baseEnv: env,
+      pathPrefixDirs: [binDir],
+    });
 
     const out = openSync(daemonLog, "a");
     daemon = spawn("paseo", ["daemon", "run", "--home", paseoHome], {
