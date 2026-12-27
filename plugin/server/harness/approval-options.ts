@@ -173,8 +173,12 @@ export function addsToAffirmative(label: string): boolean {
   return CONJOINED_ADDITION_RE.test(text) && !ONE_TIME_ADDITION_RE.test(text);
 }
 
-/** Wording that limits a grant to the current session / conversation. */
-const SESSION_QUALIFIER_RE = /\b(?:session|conversation)\b/i;
+/**
+ * Wording that limits a grant to the current session / conversation. Requires an explicit scope phrase
+ * so directory paths or command names containing `session` / `conversation` do not turn persistent rules into session ones.
+ */
+const SESSION_QUALIFIER_RE =
+  /\b(?:for|during|in) (?:(?:the )?rest of )?(?:this |the )?(?:session|conversation)(?![\w/-]|\.\w)|\bthis (?:session|conversation) only\b/i;
 /**
  * Wording that widens a "yes" beyond this single action: remembered, automatic, mode-changing or folder-wide grants.
  * An affirmative option carrying any of these is never `"once"`.

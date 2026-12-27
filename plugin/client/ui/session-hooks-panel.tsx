@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Text, View } from "react-native";
 import type { HookAgentStatus, HookInstallState, PlannedHookFile } from "../../shared/rpc.js";
 import { errorMessage, type StatusTone } from "../helpers.js";
 import { useSessionHooksAction, useSessionHooksStatus } from "./hooks.js";
-import { Badge, Banner, Button } from "./primitives.js";
+import { Badge, Banner, Button, RowButton } from "./primitives.js";
 import { SPACE, type Styles, type Theme } from "./styles.js";
 
-type ConfirmAction = "install" | "remove" | null;
+type HookAction = "install" | "remove";
+/** The one open confirmation. A `null` targetId means every agent (the panel-wide buttons). */
+type Confirmation = { action: HookAction; targetId: string | null } | null;
 
 export function hookStateBadge(state: HookInstallState): { label: string; tone: StatusTone } {
   switch (state) {
@@ -42,13 +44,76 @@ function PlannedFilesList({
   );
 }
 
+function HookConfirmBanner({
+  action,
+  agentLabel,
+  files,
+  pending,
+  onConfirm,
+  onCancel,
+  styles,
+  theme,
+}: {
+  action: HookAction;
+  agentLabel: string | null;
+  files: readonly PlannedHookFile[];
+  pending: boolean;
+  onConfirm(): void;
+  onCancel(): void;
+  styles: Styles;
+  theme: Theme;
+}) {
+  const install = action === "install";
+  const title = install ? "Confirm hook installation" : "Confirm hook removal";
+  return (
+    <Banner
+      tone={install ? "warning" : "danger"}
+      title={agentLabel === null ? title : `${title} for ${agentLabel}`}
+      styles={styles}
+      theme={theme}
+      action={(
+        <>
+          <Button
+            kind={install ? "primary" : "destructive"}
+            label={
+              install
+                ? pending ? "Installing…" : "Confirm install"
+                : pending ? "Removing…" : "Confirm remove"
+            }
+            disabled={pending}
+            onPress={onConfirm}
+            styles={styles}
+          />
+          <Button kind="outline" label="Cancel" disabled={pending} onPress={onCancel} styles={styles} />
+        </>
+      )}
+    >
+      <PlannedFilesList
+        intro={
+          install
+            ? "These files will be created, updated, or modified (existing custom hooks and foreign files are preserved):"
+            : "These managed hook files and config entries will be modified or removed (custom hooks and foreign files are preserved):"
+        }
+        files={files}
+        styles={styles}
+      />
+    </Banner>
+  );
+}
+
 function AgentHookRow({
   agent,
   divider,
+  pending,
+  onRequest,
+  confirmation,
   styles,
 }: {
   agent: HookAgentStatus;
   divider: boolean;
+  pending: boolean;
+  onRequest(action: HookAction): void;
+  confirmation: ReactNode;
   styles: Styles;
 }) {
   const badge = hookStateBadge(agent.state);
@@ -57,6 +122,9 @@ function AgentHookRow({
     agent.skippedEvents.length > 0
       ? `Skipped events: ${agent.skippedEvents.map((ev) => `${ev.eventKey} (>=${ev.minVersion})`).join(", ")}`
       : null;
+  const canInstall = agent.installFiles.length > 0;
+  const canRemove = agent.removeFiles.length > 0;
+  const installVerb = agent.state === "not_installed" ? "Install" : "Update";
 
   return (
     <View
@@ -86,13 +154,37 @@ function AgentHookRow({
           {`Foreign files preserved (will not be overwritten): ${agent.foreignFiles.join(", ")}`}
         </Text>
       ) : null}
+      {canInstall || canRemove ? (
+        <View style={[styles.wrap, { justifyContent: "flex-end" }]}>
+          {canInstall ? (
+            <RowButton
+              label={installVerb}
+              accessibilityLabel={`${installVerb} hooks for ${agent.label}`}
+              disabled={pending}
+              onPress={() => onRequest("install")}
+              styles={styles}
+            />
+          ) : null}
+          {canRemove ? (
+            <RowButton
+              label="Remove"
+              accessibilityLabel={`Remove hooks for ${agent.label}`}
+              disabled={pending}
+              onPress={() => onRequest("remove")}
+              styles={styles}
+            />
+          ) : null}
+        </View>
+      ) : null}
+      {confirmation}
     </View>
   );
 }
 
 /**
  * Shared read-only inspection and explicit two-step install/remove UI for optional session hooks.
- * Never writes or deletes files until the user reviews the exact file list and presses Confirm.
+ * Acts on every agent or on one, and never writes or deletes files until the user reviews the exact file list and
+ * presses Confirm.
  */
 export function SessionHooksPanel({
   theme,
@@ -105,7 +197,7 @@ export function SessionHooksPanel({
 }) {
   const status = useSessionHooksStatus(enabled);
   const action = useSessionHooksAction();
-  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation>(null);
 
   const data = status.data;
   const agents = data?.agents ?? [];
@@ -117,20 +209,38 @@ export function SessionHooksPanel({
   const canInstall = installFiles.length > 0;
   const canRemove = removeFiles.length > 0;
 
+  // The listed files and the sent `targets` both come from `confirmation`, so they cannot disagree.
+  const confirmAgent = confirmation ? agents.find((agent) => agent.targetId === confirmation.targetId) : undefined;
+  const confirmScope = confirmation?.targetId === null ? data : confirmAgent;
+  const confirmFiles =
+    (confirmation?.action === "install" ? confirmScope?.installFiles : confirmScope?.removeFiles) ?? [];
+  const hasConfirmFiles = confirmFiles.length > 0;
+
   useEffect(() => {
-    if (confirmAction === "install" && !canInstall) setConfirmAction(null);
-    if (confirmAction === "remove" && !canRemove) setConfirmAction(null);
-  }, [confirmAction, canInstall, canRemove]);
+    if (confirmation && !hasConfirmFiles) setConfirmation(null);
+  }, [confirmation, hasConfirmFiles]);
 
-  const handleConfirmInstall = () => {
-    if (action.isPending) return;
-    action.mutate({ action: "install" }, { onSuccess: () => setConfirmAction(null) });
+  const handleConfirm = () => {
+    if (action.isPending || !confirmation) return;
+    const { targetId } = confirmation;
+    action.mutate(
+      { action: confirmation.action, ...(targetId === null ? {} : { targets: [targetId] }) },
+      { onSuccess: () => setConfirmation(null) },
+    );
   };
 
-  const handleConfirmRemove = () => {
-    if (action.isPending) return;
-    action.mutate({ action: "remove" }, { onSuccess: () => setConfirmAction(null) });
-  };
+  const confirmBanner = confirmation && hasConfirmFiles ? (
+    <HookConfirmBanner
+      action={confirmation.action}
+      agentLabel={confirmAgent?.label ?? null}
+      files={confirmFiles}
+      pending={action.isPending}
+      onConfirm={handleConfirm}
+      onCancel={() => setConfirmation(null)}
+      styles={styles}
+      theme={theme}
+    />
+  ) : null;
 
   return (
     <View style={styles.stack}>
@@ -145,7 +255,15 @@ export function SessionHooksPanel({
       {agents.length > 0 ? (
         <View style={styles.card}>
           {agents.map((agent, index) => (
-            <AgentHookRow key={agent.targetId} agent={agent} divider={index > 0} styles={styles} />
+            <AgentHookRow
+              key={agent.targetId}
+              agent={agent}
+              divider={index > 0}
+              pending={action.isPending}
+              onRequest={(requested) => setConfirmation({ action: requested, targetId: agent.targetId })}
+              confirmation={confirmation?.targetId === agent.targetId ? confirmBanner : null}
+              styles={styles}
+            />
           ))}
         </View>
       ) : null}
@@ -156,7 +274,7 @@ export function SessionHooksPanel({
               kind="primary"
               label="Install hooks"
               disabled={action.isPending}
-              onPress={() => setConfirmAction("install")}
+              onPress={() => setConfirmation({ action: "install", targetId: null })}
               styles={styles}
             />
           ) : null}
@@ -165,76 +283,13 @@ export function SessionHooksPanel({
               kind="destructive"
               label="Remove hooks"
               disabled={action.isPending}
-              onPress={() => setConfirmAction("remove")}
+              onPress={() => setConfirmation({ action: "remove", targetId: null })}
               styles={styles}
             />
           ) : null}
         </View>
       ) : null}
-      {confirmAction === "install" && canInstall ? (
-        <Banner
-          tone="warning"
-          title="Confirm hook installation"
-          styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="primary"
-                label={action.isPending ? "Installing…" : "Confirm install"}
-                disabled={action.isPending}
-                onPress={handleConfirmInstall}
-                styles={styles}
-              />
-              <Button
-                kind="outline"
-                label="Cancel"
-                disabled={action.isPending}
-                onPress={() => setConfirmAction(null)}
-                styles={styles}
-              />
-            </>
-          )}
-        >
-          <PlannedFilesList
-            intro="These files will be created, updated, or modified (existing custom hooks and foreign files are preserved):"
-            files={installFiles}
-            styles={styles}
-          />
-        </Banner>
-      ) : null}
-      {confirmAction === "remove" && canRemove ? (
-        <Banner
-          tone="danger"
-          title="Confirm hook removal"
-          styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={action.isPending ? "Removing…" : "Confirm remove"}
-                disabled={action.isPending}
-                onPress={handleConfirmRemove}
-                styles={styles}
-              />
-              <Button
-                kind="outline"
-                label="Cancel"
-                disabled={action.isPending}
-                onPress={() => setConfirmAction(null)}
-                styles={styles}
-              />
-            </>
-          )}
-        >
-          <PlannedFilesList
-            intro="These managed hook files and config entries will be modified or removed (custom hooks and foreign files are preserved):"
-            files={removeFiles}
-            styles={styles}
-          />
-        </Banner>
-      ) : null}
+      {confirmation?.targetId === null ? confirmBanner : null}
       <Text style={styles.small} selectable>
         Hooks are optional and never modified automatically. Restart running agents after installing or removing hooks (in Codex, approve the /hooks trust prompt if shown).
       </Text>

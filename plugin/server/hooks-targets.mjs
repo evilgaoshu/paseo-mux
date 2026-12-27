@@ -300,6 +300,9 @@ export function planTargets(env, home, options = {}) {
       : null;
 
   const claudeSelection = selectClaudeHookEvents(claudeVer.semver);
+  const claudePermissionDecisions = claudeSelection.registered.some(
+    (spec) => spec.eventKey === "PermissionRequest" && spec.async === false,
+  );
   return [
     {
       agentId: "claude",
@@ -320,7 +323,12 @@ export function planTargets(env, home, options = {}) {
       minVersion: CLAUDE_MIN_HOOK_VERSION,
       unsupportedReason: claudeUnsupportedReason,
       skippedEvents: claudeSelection.skipped,
-      script: buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] }),
+      script: buildShellHookScript({
+        agent: "claude",
+        idFields: ["session_id"],
+        pathFields: ["transcript_path"],
+        permissionDecisions: claudePermissionDecisions,
+      }),
     },
     {
       agentId: "codex",

@@ -11,6 +11,7 @@ import { stripAnsi } from "../server/backend/shell-quote.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { REAL_TMUX_CAPS } from "./support/backend-caps.js";
 
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui", "claude");
 const screen = (scenario: string) => fs.readFileSync(path.join(FIXTURES, `${scenario}.screen.txt`), "utf8");
@@ -33,13 +34,7 @@ const CLAUDE_AGENT: AgentInfo = {
   revision: 1,
 };
 
-const TMUX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-};
+const TMUX_CAPABILITIES: BackendCapabilities = REAL_TMUX_CAPS;
 
 /** Delivers `text` to a tmux pane that shows what Claude Code showed for a marked or unmarked write of it. */
 async function deliver(text: string) {

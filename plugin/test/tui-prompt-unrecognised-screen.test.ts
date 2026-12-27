@@ -16,32 +16,14 @@ import { createHerdrCoreClient } from "../server/herdr-core/client.js";
 import { createRexClient } from "../server/rex/client.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { REAL_HERDR_CORE_CAPS, REAL_TMUX_CAPS } from "./support/backend-caps.js";
 
 const FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
 const EXPECTED_REJECTION_MESSAGE =
   "A panel or dialog is open in the terminal; close it there, then send again.";
 
-const HC_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  nativeInterrupt: true,
-  liveSessionRef: true,
-  requireRecognisedInputBox: true,
-};
-
-const TMUX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-  nativeInterrupt: false,
-  liveSessionRef: false,
-  requireRecognisedInputBox: false,
-};
+const HC_CAPABILITIES: BackendCapabilities = REAL_HERDR_CORE_CAPS;
+const TMUX_CAPABILITIES: BackendCapabilities = REAL_TMUX_CAPS;
 
 const LEGACY_CAPABILITIES: BackendCapabilities = {
   closePane: true,
@@ -472,7 +454,7 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
       expect(writeCallsOf(submitBackend.calls)).toEqual(["agent.prompt"]);
     });
 
-    it("legacy/omitted requireRecognisedInputBox (undefined): bare unknown screen and failed pane.read still pass through", async () => {
+    it("legacy/omitted requireRecognisedInputBox (undefined): bare unknown screen still passes through, while failed pane.read fails closed", async () => {
       const target = makeTarget("codex", "rex:block:b1");
 
       const checkBackend = makeHarnessBackend({
@@ -484,6 +466,16 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
         await codexAdapter.checkPromptInput!(target, "hello", makeCtx(checkBackend.request, LEGACY_CAPABILITIES)),
       ).toBeNull();
 
+      const submitUnknownBackend = makeHarnessBackend({
+        harness: "codex",
+        paneId: "rex:block:b1",
+        readResult: UNRECOGNISED_SCREEN,
+      });
+      expect(
+        await codexAdapter.submitPrompt(target, "hello", makeCtx(submitUnknownBackend.request, undefined)),
+      ).toEqual({ type: "accepted" });
+      expect(writeCallsOf(submitUnknownBackend.calls)).toEqual(["agent.prompt"]);
+
       const failedReadBackend = makeHarnessBackend({
         harness: "codex",
         paneId: "rex:block:b1",
@@ -492,9 +484,80 @@ describe("requireRecognisedInputBox pre-send guard (P0-4)", () => {
         },
       });
       expect(
+        await codexAdapter.checkPromptInput!(target, "hello", makeCtx(failedReadBackend.request, undefined)),
+      ).toEqual({ type: "rejected", message: "Could not read the terminal screen; input was not sent" });
+      expect(
         await codexAdapter.submitPrompt(target, "hello", makeCtx(failedReadBackend.request, undefined)),
-      ).toEqual({ type: "accepted" });
-      expect(writeCallsOf(failedReadBackend.calls)).toEqual(["agent.prompt"]);
+      ).toEqual({ type: "rejected", message: "Could not read the terminal screen; input was not sent" });
+      expect(writeCallsOf(failedReadBackend.calls)).toEqual([]);
+    });
+
+    it("fails closed on screen read failure across claude, codex, and agy on tmux/rex (checkPromptInput, auto, steer, /clear, and post-image attachments)", async () => {
+      const rexCaps: BackendCapabilities = {
+        ...TMUX_CAPABILITIES,
+        terminalAttach: false,
+      };
+      const adapters = [
+        { harness: "claude" as const, adapter: claudeAdapter, paneId: "tmux:%1", caps: TMUX_CAPABILITIES },
+        { harness: "codex" as const, adapter: codexAdapter, paneId: "rex:block:b1", caps: rexCaps },
+        { harness: "agy" as const, adapter: agyAdapter, paneId: "tmux:%2", caps: TMUX_CAPABILITIES },
+      ];
+
+      for (const { harness, adapter, paneId, caps } of adapters) {
+        const target = makeTarget(harness, paneId);
+        for (const [label, readResult] of [
+          ["thrown error", async () => { throw new Error("pane.read failed"); }],
+          ["invalid schema", async () => ({ type: "ok" })],
+        ] as const) {
+          const checkBackend = makeHarnessBackend({ harness, paneId, readResult: readResult as never });
+          expect(
+            await adapter.checkPromptInput!(target, "Run tests", makeCtx(checkBackend.request, caps)),
+            `${harness} checkPromptInput (${label})`,
+          ).toEqual({ type: "rejected", message: "Could not read the terminal screen; input was not sent" });
+          expect(writeCallsOf(checkBackend.calls), `${harness} checkPromptInput writes (${label})`).toEqual([]);
+
+          for (const [text, delivery] of [
+            ["Run tests", "auto"],
+            ["Steer now", "steer"],
+            ["/clear", "auto"],
+          ] as const) {
+            const submitBackend = makeHarnessBackend({ harness, paneId, readResult: readResult as never });
+            expect(
+              await adapter.submitPrompt(target, text, makeCtx(submitBackend.request, caps, { delivery })),
+              `${harness} submitPrompt ${text}/${delivery} (${label})`,
+            ).toEqual({ type: "rejected", message: "Could not read the terminal screen; input was not sent" });
+            expect(writeCallsOf(submitBackend.calls), `${harness} submitPrompt writes (${label})`).toEqual([]);
+          }
+
+          // When images were already pasted, a failed pre-send read must return written_not_submitted (never rejected).
+          const attachBackend = makeHarnessBackend({ harness, paneId, readResult: readResult as never });
+          const attachRes = await adapter.submitPrompt(
+            target,
+            "Describe this image",
+            makeCtx(attachBackend.request, caps, { hasPastedAttachments: true }),
+          );
+          expect(attachRes.type, `${harness} attachments (${label})`).toBe("written_not_submitted");
+          expect(writeCallsOf(attachBackend.calls), `${harness} attachments writes (${label})`).toEqual([]);
+        }
+      }
+    });
+
+    it("preserves herdr-core reason='terminal_screen_unrecognised' when pane.read fails", async () => {
+      const target = makeTarget("claude", "hc:t1");
+      const failedHc = makeHarnessBackend({
+        harness: "claude",
+        paneId: "hc:t1",
+        readResult: async () => {
+          throw new Error("terminal.read timeout");
+        },
+      });
+      expect(
+        await claudeAdapter.checkPromptInput!(target, "hello", makeCtx(failedHc.request, HC_CAPABILITIES)),
+      ).toMatchObject({ type: "rejected", reason: "terminal_screen_unrecognised" });
+      expect(
+        await claudeAdapter.submitPrompt(target, "hello", makeCtx(failedHc.request, HC_CAPABILITIES)),
+      ).toMatchObject({ type: "rejected", reason: "terminal_screen_unrecognised" });
+      expect(writeCallsOf(failedHc.calls)).toEqual([]);
     });
   });
 

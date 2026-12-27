@@ -13,6 +13,7 @@ import {
   prepareIsolatedRexShellEnv,
   type SandboxAgentCliName,
   writeIsolatedDaemonConfig,
+  writeIsolatedShellProfiles,
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./e2e-sandbox.js";
@@ -161,6 +162,13 @@ export async function startRealCliSandbox(options: {
     };
 
     if (backend === "tmux") {
+      // Login shells spawned by tmux (e.g. Debian `-bash` running `/etc/profile`) reset PATH to system defaults,
+      // wiping both `dir("bin")` stubs and host user dirs like `~/.local/bin` where `claude` is installed.
+      await writeIsolatedShellProfiles({
+        homeDir: home,
+        baseEnv: env,
+        pathPrefixDirs: [dir("bin")],
+      });
       cleanups.push(async () => {
         await run("tmux", ["kill-server"]).catch(() => {});
       });

@@ -1,16 +1,28 @@
 import { spawnSync } from "node:child_process";
-import { access, constants, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { access, chmod, constants, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveRexBin } from "../server/rex/transport.js";
 import {
   buildIsolatedDaemonConfig,
   SANDBOX_AGENT_CLI_NAMES,
   writeIsolatedDaemonConfig,
+  writeIsolatedShellProfiles,
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
+
+const BASH_BIN = spawnSync("bash", ["--version"], { stdio: "ignore", timeout: 5_000 }).status === 0 ? "bash" : null;
+
+function parseKeyValues(stdout: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of stdout.split("\n")) {
+    const eq = line.indexOf("=");
+    if (eq > 0) out[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  return out;
+}
 
 describe("e2e-sandbox helpers (#389)", () => {
   const tempDirs: string[] = [];
@@ -134,5 +146,92 @@ describe("e2e-sandbox helpers (#389)", () => {
     await mkdir(binDirAll, { recursive: true });
     const allWritten = await writeUnavailableAgentCliStubs(binDirAll);
     expect(allWritten).toEqual(SANDBOX_AGENT_CLI_NAMES.map((name) => join(binDirAll, name)));
+  });
+
+  it.skipIf(!BASH_BIN)(
+    "writeIsolatedShellProfiles restores sandbox binDir and preserved user PATH dirs after Debian /etc/profile PATH reset in login and interactive bash",
+    async () => {
+      const root = await realpath(await makeTempDir());
+      // Intentionally do not pre-create homeDir: helper must mkdir recursively.
+      const homeDir = join(root, "nested", "home");
+      const binDir = join(root, "bin");
+      const fakeLocalBin = join(root, "user-local-bin");
+      const competingBin = join(root, "competing-bin");
+      await Promise.all([binDir, fakeLocalBin, competingBin].map((d) => mkdir(d, { recursive: true })));
+
+      const sandboxPi = join(binDir, "pi");
+      await writeFile(sandboxPi, "#!/bin/sh\necho SANDBOX_PI\n", "utf8");
+      await chmod(sandboxPi, 0o755);
+
+      const competingPi = join(competingBin, "pi");
+      await writeFile(competingPi, "#!/bin/sh\necho COMPETING_PI\n", "utf8");
+      await chmod(competingPi, 0o755);
+
+      const fakeClaude = join(fakeLocalBin, "claude");
+      await writeFile(fakeClaude, "#!/bin/sh\necho USER_LOCAL_CLAUDE\n", "utf8");
+      await chmod(fakeClaude, 0o755);
+
+      const baseEnv: NodeJS.ProcessEnv = {
+        PATH: [binDir, fakeLocalBin, competingBin, "/usr/local/bin", "/usr/bin", "/bin"].join(delimiter),
+      };
+      const written = await writeIsolatedShellProfiles({
+        homeDir,
+        baseEnv,
+        pathPrefixDirs: [binDir],
+        extraExports: { SANDBOX_MARKER: "ok" },
+      });
+      expect(written.map((p) => p.slice(homeDir.length + 1))).toEqual([
+        ".profile",
+        ".bash_profile",
+        ".bashrc",
+        ".zprofile",
+        ".zshrc",
+      ]);
+
+      const probe =
+        `printf "HOME=%s\\nPATH0=%s\\nCLAUDE=%s\\nPI=%s\\nMARKER=%s\\n" "$HOME" "\${PATH%%:*}" "$(command -v claude || true)" "$(command -v pi || true)" "\${SANDBOX_MARKER:-}"`;
+      // Simulate Debian `/etc/profile` unconditionally resetting PATH to system dirs before user profiles run.
+      const debianResetEnv: NodeJS.ProcessEnv = {
+        HOME: homeDir,
+        PATH: "/usr/local/bin:/usr/bin:/bin",
+      };
+
+      for (const [shell, args] of [
+        [BASH_BIN!, ["-l", "-c", probe]],
+        [BASH_BIN!, ["-l", "-i", "-c", probe]],
+        [BASH_BIN!, ["-i", "-c", probe]],
+        ["/bin/sh", ["-l", "-c", probe]],
+      ] as const) {
+        const res = spawnSync(shell, [...args], { encoding: "utf8", env: debianResetEnv, timeout: 10_000 });
+        expect(res.status, `${shell} ${args.join(" ")}: ${res.stderr}`).toBe(0);
+        expect(parseKeyValues(res.stdout), `${shell} ${args.join(" ")}`).toEqual({
+          HOME: homeDir,
+          PATH0: binDir,
+          CLAUDE: fakeClaude,
+          PI: sandboxPi,
+          MARKER: "ok",
+        });
+      }
+
+      // Idempotency: sourcing `.bash_profile` then `.bashrc` must not grow PATH twice.
+      const idempotent = spawnSync(
+        BASH_BIN!,
+        ["-l", "-c", 'first="$PATH"; . "$HOME/.bashrc"; printf "SAME=%s\\n" "$([ "$first" = "$PATH" ] && echo 1 || echo 0)"'],
+        { encoding: "utf8", env: debianResetEnv, timeout: 10_000 },
+      );
+      expect(idempotent.status, idempotent.stderr).toBe(0);
+      expect(parseKeyValues(idempotent.stdout).SAME).toBe("1");
+    },
+  );
+
+  it("writeIsolatedShellProfiles refuses host HOME and invalid export names", async () => {
+    const hostHome = process.env.HOME || homedir();
+    await expect(writeIsolatedShellProfiles({ homeDir: hostHome })).rejects.toThrow(/host HOME/);
+    await expect(writeIsolatedShellProfiles({ homeDir: homedir() })).rejects.toThrow(/host HOME/);
+
+    const tempHome = join(await makeTempDir(), "h");
+    await expect(
+      writeIsolatedShellProfiles({ homeDir: tempHome, extraExports: { "BAD-KEY": "1" } }),
+    ).rejects.toThrow(/Invalid POSIX env var name/);
   });
 });

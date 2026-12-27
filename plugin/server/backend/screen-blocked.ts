@@ -20,6 +20,17 @@ const CODEX_APPROVAL_ONLY_HINT_RE =
   /\b(?:press\s+enter\s+to\s+confirm|enter\s+continue|yes,\s*proceed|no,\s*and\s+tell\s+codex)\b/i;
 
 const SCREEN_BLOCKED_KINDS = new Set(["agy", "claude", "codex", "pi"]);
+const COMPOSER_RULE_RE = /^[─━═]{8,}$/;
+const COMPOSER_PROMPT_RE: Record<string, RegExp> = {
+  claude: /^[❯!](?:\s|$)/,
+  codex: /^[›!](?:\s|$)/,
+  agy: /^[>!](?:\s|$)/,
+};
+const COMPOSER_FOOTER_RE =
+  /\?\s*for shortcuts|(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypass permissions|don't ask)\b|!\s*for shell mode|\bpaste again to expand\b|\btab to queue\b|\besc to interrupt\b/i;
+const COMPOSER_FOOTER_EXCLUDE_RE =
+  /\besc(?:ape)?\s+(?:to\s+)?(?:cancel|skip|back)\b|\benter\s+(?:to\s+)?(?:confirm|select|submit|continue)\b|\btab\s+(?:to\s+)?amend\b|↑\/↓\s*(?:to\s+)?navigate/i;
+const MAX_COMPOSER_FOOTER_LINES = 6;
 
 function bottomNonEmptyLines(text: string, count: number): string[] {
   return text
@@ -170,6 +181,28 @@ export function isScreenBlockedCandidateKind(kind: string): boolean {
   return SCREEN_BLOCKED_KINDS.has(kind);
 }
 
+/**
+ * True when `plainScreen` ends in a live composer box (horizontal rule, prompt row, horizontal rule)
+ * followed by a recognised idle or running-turn footer (never a dialog cancel/confirm/nav footer).
+ * Keeps echoed numbered lists or quoted prompt text above an active composer from tripping blocked detection.
+ */
+function endsInActiveComposer(kind: string, plainScreen: string): boolean {
+  const promptRe = COMPOSER_PROMPT_RE[kind];
+  if (!promptRe) return false;
+  const lines = bottomNonEmptyLines(plainScreen, 40);
+  const rules = lines.flatMap((line, i) => (COMPOSER_RULE_RE.test(line) ? [i] : []));
+  const [top, bottom] = rules.slice(-2);
+  if (top === undefined || bottom === undefined || bottom <= top + 1) return false;
+  if (!promptRe.test(lines[top + 1]!)) return false;
+  const footer = lines.slice(bottom + 1);
+  if (footer.length < 1 || footer.length > MAX_COMPOSER_FOOTER_LINES) return false;
+  const footerText = footer.join("\n");
+  if (COMPOSER_FOOTER_EXCLUDE_RE.test(footerText)) return false;
+  if (footer.some((line) => APPROVAL_PROMPT_TITLE_RE.test(line))) return false;
+  if (looksLikeSelectionMenu(footer)) return false;
+  return COMPOSER_FOOTER_RE.test(footerText);
+}
+
 export type ScreenBlockedRule = "blocked_prompt" | "selection_menu";
 
 /**
@@ -180,6 +213,7 @@ export type ScreenBlockedRule = "blocked_prompt" | "selection_menu";
 export function detectScreenBlockedPrompt(kind: string, plainScreen: string): ScreenBlockedRule | null {
   const bottom20Lines = bottomNonEmptyLines(plainScreen, 20);
   if (bottom20Lines.length === 0) return null;
+  if (endsInActiveComposer(kind, plainScreen)) return null;
   const bottom12Lines = bottom20Lines.slice(-12);
   const bottom2 = bottom12Lines.slice(-2).join("\n").toLowerCase();
   const bottom3 = bottom12Lines.slice(-3).join("\n").toLowerCase();

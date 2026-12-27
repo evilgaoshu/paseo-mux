@@ -60,6 +60,7 @@ describe("TmuxClient real tmux integration smoke", () => {
   let workDir: string;
   let prevTmuxTmpDir: string | undefined;
   let prevTmux: string | undefined;
+  let prevZdotDir: string | undefined;
 
   beforeAll(async () => {
     smokeRoot = await realpath(await mkdtemp(join(tmpdir(), "paseo-tmux-smoke-")));
@@ -67,10 +68,16 @@ describe("TmuxClient real tmux integration smoke", () => {
     // macOS. os.tmpdir() there is a long /var/folders/... path, so keep the socket directory short under /tmp.
     tmuxTmpDir = await realpath(await mkdtemp("/tmp/pmx-"));
     workDir = await realpath(await mkdtemp(join(smokeRoot, "work-")));
+    // Isolate zsh startup files (write a minimal .zshrc so zsh does not run host ~/.zshrc or zsh-newuser-install).
+    const zdotDir = join(smokeRoot, "zdotdir");
+    await mkdir(zdotDir, { recursive: true });
+    await writeFile(join(zdotDir, ".zshrc"), "# isolated zshrc for tmux smoke tests\n", "utf8");
 
     prevTmuxTmpDir = process.env.TMUX_TMPDIR;
     prevTmux = process.env.TMUX;
+    prevZdotDir = process.env.ZDOTDIR;
     process.env.TMUX_TMPDIR = tmuxTmpDir;
+    process.env.ZDOTDIR = zdotDir;
     delete process.env.TMUX;
   });
 
@@ -91,6 +98,9 @@ describe("TmuxClient real tmux integration smoke", () => {
 
     if (prevTmux === undefined) delete process.env.TMUX;
     else process.env.TMUX = prevTmux;
+
+    if (prevZdotDir === undefined) delete process.env.ZDOTDIR;
+    else process.env.ZDOTDIR = prevZdotDir;
 
     if (smokeRoot) {
       await rm(smokeRoot, { recursive: true, force: true });
@@ -1060,8 +1070,13 @@ describe("TmuxClient real tmux integration smoke", () => {
     };
     try {
       const tty = await ttyOf(holder.root_pane.pane_id);
-      await client.sendText(holder.root_pane.pane_id, "sleep 2; stty raw; sleep 30", {}, false);
+      const readHolderVisible = async () =>
+        PaneReadResultSchema.parse(await client.readPane(holder.root_pane.pane_id, { source: "visible", stripAnsi: true })).read.text;
+      // Wait for user shell startup files (e.g. a slow ~/.zshrc) so `modeBecomes(tty, "line")` observes `sleep 2`
+      // and startup latency does not eat into `modeBecomes(tty, "raw")`'s timeout.
+      await client.sendText(holder.root_pane.pane_id, "printf '%s%s\\n' PASEO_TTY_ READY; sleep 2; stty raw; sleep 30", {}, false);
       await client.paneSendKeys(holder.root_pane.pane_id, ["Enter"]);
+      expect(await waitForOutput(readHolderVisible, "PASEO_TTY_READY")).toContain("PASEO_TTY_READY");
       expect(await modeBecomes(tty, "line")).toBe(true);
       expect(await modeBecomes(tty, "raw")).toBe(true);
       expect(await readTtyInputMode("/dev/pmx-no-such-tty")).toBe("unknown");
@@ -1553,21 +1568,41 @@ describe("TmuxClient real tmux integration smoke", () => {
       const literal = "键盘 é ─ 😀";
       const pasted = "粘贴 é ─ 😀";
       const long = Array.from({ length: 12 }, (_, i) => `${i}${"长文本".repeat(100)}`);
-      await client.sendText(paneId, "cat > received.txt", {}, false);
+      const readVisible = async (stripAnsi: boolean) =>
+        PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi })).read.text;
+      const readReceived = () =>
+        readFile(received, "utf8").catch((err: NodeJS.ErrnoException) => (err.code === "ENOENT" ? "" : Promise.reject(err)));
+      // Wait for user shell startup files (e.g. a slow ~/.zshrc) to finish and `cat` to take the foreground
+      // before sending test input; otherwise kernel PTY echo satisfies `readVisible` before `cat` even starts.
+      await client.sendText(paneId, "printf '%s%s\\n' PASEO_CAT_ READY; cat > received.txt", {}, false);
       await client.paneSendKeys(paneId, ["Enter"]);
-      await new Promise((r) => setTimeout(r, 300));
+      expect(await waitForOutput(() => readVisible(true), "PASEO_CAT_READY")).toContain("PASEO_CAT_READY");
+      const catDeadline = Date.now() + 5000;
+      let catRunning = false;
+      while (Date.now() < catDeadline) {
+        const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
+        const isPrintf = proc.foreground_processes.some((p) => /(?:^|\/)printf$/.test(p.name));
+        const hasCat =
+          !isPrintf &&
+          (proc.foreground_processes.some((p) => /(?:^|\/)cat$/.test(p.name)) ||
+            ((proc.foreground_process_group_id ?? 0) > 0 && proc.foreground_process_group_id !== (proc.shell_pid ?? 0)));
+        if (hasCat && (await readFile(received, "utf8").then(() => true, () => false))) {
+          catRunning = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(catRunning).toBe(true);
       await client.sendText(paneId, literal, {}, false);
       await client.paneSendKeys(paneId, ["Enter"]);
       await client.sendText(paneId, pasted, {}, true);
       await client.paneSendKeys(paneId, ["Enter"]);
-      const readVisible = async (stripAnsi: boolean) =>
-        PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi })).read.text;
       expect(await waitForOutput(() => readVisible(true), pasted)).toContain(literal);
       expect(await readVisible(false)).toContain(pasted);
       await client.sendText(paneId, long.join("\n"), {}, true);
       await client.paneSendKeys(paneId, ["Enter"]);
       const expected = `${[literal, pasted, ...long].join("\n")}\n`;
-      expect(await waitForOutput(() => readFile(received, "utf8"), expected)).toBe(expected);
+      expect(await waitForOutput(readReceived, expected)).toBe(expected);
     } finally {
       client.dispose();
       await rawTmux("kill-server").catch(() => undefined);

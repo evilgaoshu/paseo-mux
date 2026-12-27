@@ -189,7 +189,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 审批结果直接发给 Claude，不模拟按键 | Claude Code `>= 2.1.332`，限 `Bash`、`Edit`、`Write`、`NotebookEdit` | 在终端弹窗中发送经过校验的按键 |
 | 显示 Hook 审批是否生效（**Confirmed** / **Unconfirmed** / **Not applied**） | Claude Code `>= 2.1.332` | 不显示 |
 
-**安装方法：** 依次点击 **Mux → Hooks → Install hooks → Confirm install**，然后重启正在运行的 Agent。Mux 会先列出所有要改动的文件，保留你自己的 Hook 和 `statusLine`，也不会自动修改 Hook。点击 **Remove hooks** 即可移除。详见[可选会话 Hook](docs/USAGE.md#session-hooks-optional)。
+**安装方法：** 依次点击 **Mux → Hooks → Install hooks → Confirm install**，然后重启正在运行的 Agent。Mux 会先列出所有要改动的文件，保留你自己的 Hook 和 `statusLine`，也不会自动修改 Hook。点击 **Remove hooks** 即可移除。也可以在某个 Agent 所在行单独安装、更新或移除它的 Hook。详见[可选会话 Hook](docs/USAGE.md#session-hooks-optional)。
 
 ### Pi Input Companion
 

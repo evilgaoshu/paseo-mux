@@ -176,11 +176,16 @@ const SUBAGENT_SYSTEM_ENVELOPE_RE =
   /(?:^|\r?\n)<SYSTEM_MESSAGE>(?:[ \t]*\r?\n|(?=\[Message\]\s+))([\s\S]*)(?:\r?\n)?<\/SYSTEM_MESSAGE>[ \t]*(?:\r?\n|$)/;
 const BG_TASK_RESULT_RE = /^(?:[^\n]*?\bcontent=)?Task id "([^"\r\n]+)" (finished|was canceled) with result:\r?\n?([\s\S]*)$/;
 const SUBAGENT_MSG_BLOCK_RE = /^\[Message\]\s+(?:timestamp=\S+\s+)?sender=(\S+)(?:\s+priority=\S+)?\s+content=([\s\S]*)$/;
-const COMMAND_OUTPUT_SPLIT_RE = /\r?\nCommand output:\r?\n/;
-const COMMAND_EXIT_CODE_RE = /^Command exited with code (\d+)\./m;
-// Anchored past agy's own header lines only, so the same sentence in command output is not read as a status.
-const HEADER_EXIT_CODE_RE =
-  /^(?:(?:(?:Created At|Completed At):[^\n]*|[ \t\r]*)\n)*Command exited with code (\d+)\.[ \t]*(?:\r?\n|$)/;
+// Anchored past agy's own header/truncation-banner lines only, so the same sentence in command output is not read as a status.
+const AGY_TRUNCATION_BANNER_LINE =
+  "The tool's output was truncated (?:due to being too long|\\(\\d+ bytes, \\d+ lines\\))\\.(?: You can find the full output in a file at [^\\r\\n]*\\.)?[ \\t\\r]*" +
+  "|Here is a preview with the middle of the output truncated:[ \\t\\r]*";
+const HEADER_EXIT_CODE_RE = new RegExp(
+  `^(?:(?:(?:Created At|Completed At):[^\\n]*|${AGY_TRUNCATION_BANNER_LINE}|[ \\t\\r]*)\\n)*Command exited with code (\\d+)\\.[ \\t]*(?:\\r?\\n|$)`,
+);
+const BG_HEADER_EXIT_CODE_RE = new RegExp(
+  `^(?:(?:(?:Created At|Completed At|Duration):[^\\n]*|${AGY_TRUNCATION_BANNER_LINE}|[ \\t\\r]*)\\n)*Command exited with code (\\d+)\\.[ \\t]*(?:\\r?\\n|$)`,
+);
 const ERROR_EXIT_CODE_RE = /^Command exited with code (\d+)\.?\s*$/;
 
 function asExitCode(value: unknown): number | undefined {
@@ -234,8 +239,7 @@ function parseBackgroundTaskResultChunk(
   if (verb === "was canceled") {
     return { taskId, outcome: "canceled", ...(output ? { output } : {}) };
   }
-  const header = output ? (output.split(COMMAND_OUTPUT_SPLIT_RE, 1)[0] ?? "") : "";
-  const exitMatch = COMMAND_EXIT_CODE_RE.exec(header);
+  const exitMatch = output ? BG_HEADER_EXIT_CODE_RE.exec(output) : null;
   const exitCode = exitMatch ? asExitCode(Number(exitMatch[1])) : undefined;
   if (exitCode !== undefined && exitCode !== 0) {
     return {

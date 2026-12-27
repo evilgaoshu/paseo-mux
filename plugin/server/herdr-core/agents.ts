@@ -54,6 +54,7 @@ import {
   DEFAULT_SPACE_ID,
   DEFAULT_TAB_ID,
   detectHcAgentKind,
+  effectiveHcStatus,
   type HcTerminal,
   mapHcStatusState,
   mapKeyNameForHc,
@@ -341,19 +342,30 @@ export class HerdrCoreAgents {
       throw this.abortError(effective);
     }
     const addr = parseHcPaneId(paneId);
-    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`);
+    if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${paneId}`, { preWrite: true });
 
     if (options.expectedPid !== undefined) {
-      const liveTerm = await this.fetchLiveTerminal(addr, options);
-      if (!liveTerm) {
-        throw new BackendError("agent_not_found", `herdr-core terminal not found: ${paneId}`);
-      }
-      const liveProc = buildProcessInfo(liveTerm, null);
-      if (liveProc.foreground_unknown) {
-        throw new BackendError("unavailable", `Could not verify the foreground process for herdr-core terminal ${paneId}`);
-      }
-      if (liveProc.foreground_process_group_id !== options.expectedPid) {
-        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      try {
+        const liveTerm = await this.fetchLiveTerminal(addr, options);
+        if (!liveTerm) {
+          throw new BackendError("agent_not_found", `herdr-core terminal not found: ${paneId}`, { preWrite: true });
+        }
+        const liveProc = buildProcessInfo(liveTerm, null);
+        if (liveProc.foreground_unknown) {
+          throw new BackendError(
+            "unavailable",
+            `Could not verify the foreground process for herdr-core terminal ${paneId}`,
+            { preWrite: true },
+          );
+        }
+        if (liveProc.foreground_process_group_id !== options.expectedPid) {
+          throw new BackendError("process_changed", "The foreground process in the terminal changed", {
+            preWrite: true,
+          });
+        }
+      } catch (error) {
+        if (isAbortError(error)) throw error;
+        throw toPreWriteBackendError(error, "Could not verify herdr-core terminal before interrupting");
       }
     }
 
@@ -807,7 +819,7 @@ export class HerdrCoreAgents {
     if (!liveTerm) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
-    const liveStatus = mapHcStatusState(liveTerm.status);
+    const liveStatus = mapHcStatusState(effectiveHcStatus(liveTerm));
     if (liveStatus === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }

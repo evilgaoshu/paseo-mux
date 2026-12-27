@@ -15,26 +15,7 @@ import { MuxHarnessSession } from "../server/session.js";
 import { MUX_METADATA_KEY } from "../shared/contracts.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { mockBackendRequest } from "./fake-backend.js";
-
-const TMUX_CAPS: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-  requireRecognisedInputBox: false,
-  nativeInterrupt: false,
-};
-
-const HERDR_CAPS: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: true },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-  requireRecognisedInputBox: true,
-  nativeInterrupt: true,
-};
+import { REAL_TMUX_CAPS, realBackendCapabilities } from "./support/backend-caps.js";
 
 const CODEX_MODELS: readonly HarnessModel[] = [
   {
@@ -138,6 +119,7 @@ afterEach(async () => {
 
 async function createCodexRig(options: {
   backend?: "tmux" | "herdr-core" | "none";
+  capabilitiesOverride?: Partial<BackendCapabilities>;
   agent?: Partial<AgentInfo>;
   initialScreen?: string;
   readFails?: boolean;
@@ -153,15 +135,18 @@ async function createCodexRig(options: {
   now?: () => number;
 } = {}) {
   const isHerdr = options.backend === "herdr-core";
-  const caps: BackendCapabilities =
-    options.backend === "none"
-      ? { ...TMUX_CAPS, guardedWrite: "none" }
-      : isHerdr
-        ? HERDR_CAPS
-        : TMUX_CAPS;
   const terminalId = options.agent?.terminal_id ?? (isHerdr ? "hc:t1" : "tmux:%1");
   const paneId = options.agent?.pane_id ?? terminalId;
   const workspaceId = options.agent?.workspace_id ?? (isHerdr ? "hc:ws:main" : "tmux:ws:$0");
+  const baseCaps: BackendCapabilities =
+    options.backend === "none"
+      ? { ...REAL_TMUX_CAPS, guardedWrite: "none" }
+      : isHerdr
+        ? realBackendCapabilities("herdr-core", paneId)
+        : realBackendCapabilities("tmux", paneId);
+  const caps: BackendCapabilities = options.capabilitiesOverride
+    ? { ...baseCaps, ...options.capabilitiesOverride }
+    : baseCaps;
   let pid = options.pid ?? 4242;
   const agent = makeCodexAgent({
     terminal_id: terminalId,
@@ -465,9 +450,13 @@ describe("Codex runtime model switching", () => {
     // ZERO terminal writes across all 16 pre-write rejections!
     expect(rig.writes).toEqual([]);
 
-    // Remote pane -> unsupported, zero writes, metadata false
+    // Remote pane -> unsupported, zero writes, metadata false.
+    // Explicit hypothetical `processIdentity.remote: true` override keeps the remote session active past
+    // validation (real herdr-core reports `remote: false`, which freezes remote panes as `remote_unsupported`)
+    // so this exercises `canConfigureModel` / `configure` refusing remote panes with `unsupported`.
     const remoteRig = await createCodexRig({
       backend: "herdr-core",
+      capabilitiesOverride: { processIdentity: { local: true, remote: true } },
       agent: {
         terminal_id: "hc:remote-box/t1",
         pane_id: "hc:remote-box/t1",
