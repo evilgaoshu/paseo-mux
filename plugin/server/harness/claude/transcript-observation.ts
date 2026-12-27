@@ -9,7 +9,7 @@ import {
   hasToolResultBlocks,
   isClaudeManualCompactCommandEntry,
   isClaudeSuccessfulCompactStdoutEntry,
-  isClaudeTaskNotificationEntry,
+  isClaudeSystemTurnEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -133,7 +133,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
-      } else if (isClaudeTaskNotificationEntry(entry)) {
+      } else if (isClaudeSystemTurnEntry(entry)) {
         state.turnState = "working";
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
@@ -190,7 +190,7 @@ export function foldClaudeObservation(state: ClaudeObservationState, entries: re
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
         state.lastEntryWasRejectedToolResult = false;
-      } else if (isClaudeTaskNotificationEntry(entry)) {
+      } else if (isClaudeSystemTurnEntry(entry)) {
         state.turnState = "working";
         state.lastTurnEnd = undefined;
         state.lastTurnEndId = undefined;
@@ -398,7 +398,7 @@ export function findTrailingUnansweredUser(
     const entry = branch[i];
     if (!entry.uuid) return null;
     if (entry.type === "attachment") {
-      if (extractUserPromptText(entry) !== undefined || isClaudeTaskNotificationEntry(entry)) return null;
+      if (extractUserPromptText(entry) !== undefined || isClaudeSystemTurnEntry(entry)) return null;
       continue;
     }
     if (entry.type === "user") {
@@ -481,7 +481,7 @@ export function isUnansweredTailUserReplacement(
     const nodeParent = node.parentUuid ?? node.logicalParentUuid;
     if (!nodeParent || !descendants.has(nodeParent)) continue;
     const allowedAttachment =
-      node.type === "attachment" && extractUserPromptText(node) === undefined && !isClaudeTaskNotificationEntry(node);
+      node.type === "attachment" && extractUserPromptText(node) === undefined && !isClaudeSystemTurnEntry(node);
     const allowedMeta = node.type === "user" && node.raw.isMeta === true && !hasToolResultBlocks(node);
     if (!allowedAttachment && !allowedMeta) return false;
     if (node.uuid) descendants.add(node.uuid);

@@ -33,7 +33,7 @@ import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
   extractUserPromptText,
-  isClaudeTaskNotificationEntry,
+  isClaudeSystemTurnEntry,
   isRejectedOrInterruptedToolResult,
 } from "./transcript-entry.js";
 
@@ -282,7 +282,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         emitUser(id("queued-user"), messageId, text);
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
-      } else if (isClaudeTaskNotificationEntry(entry)) {
+      } else if (isClaudeSystemTurnEntry(entry)) {
         state.lastApiRetry = undefined;
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
@@ -480,7 +480,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
         emitUser(id("user"), entry.id, text);
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
-      } else if (!sawToolResult && isClaudeTaskNotificationEntry(entry)) {
+      } else if (!sawToolResult && isClaudeSystemTurnEntry(entry)) {
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
       }

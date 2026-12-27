@@ -1,6 +1,6 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
-import { isSyntheticUserEntryText } from "./transcript-entry.js";
+import { isSyntheticUserEntryText, isUserQueuedPrompt } from "./transcript-entry.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -57,8 +57,7 @@ export function foldClaudeTranscriptLines(previous: TranscriptSummary, lines: It
         break;
       }
       case "attachment": {
-        const attachment = record(entry.attachment);
-        if (attachment?.type === "queued_command" && attachment.commandMode === "prompt") {
+        if (isUserQueuedPrompt(record(entry.attachment))) {
           next.lastUserAt = laterIso(next.lastUserAt, at);
         }
         break;

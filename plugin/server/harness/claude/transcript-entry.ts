@@ -138,10 +138,28 @@ export function classifyClaudeInterruptEntry(
   return context.turnActive || context.hasPendingTools ? "esc" : null;
 }
 
+/**
+ * True when a `queued_command` attachment was queued by Claude Code itself, not typed by the user: a sub-agent's report
+ * or another session's message (`<agent-message …>`) that arrived during a turn. Unlike a `user` entry, the markers sit
+ * inside `attachment`. The text alone proves nothing, because a user may paste such a block.
+ */
+function isInjectedQueuedPrompt(attachment: Row): boolean {
+  const originKind = record(attachment.origin)?.kind;
+  if (originKind === "human") return false;
+  return attachment.isMeta === true || originKind === "peer";
+}
+
+/** True when an `attachment` is a prompt the user queued while a turn was running. */
+export function isUserQueuedPrompt(attachment: Row | undefined): attachment is Row {
+  return (
+    attachment?.type === "queued_command" && attachment.commandMode === "prompt" && !isInjectedQueuedPrompt(attachment)
+  );
+}
+
 export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (entry.type === "attachment") {
     const attachment = record(entry.raw.attachment);
-    if (attachment?.type === "queued_command" && attachment.commandMode === "prompt") {
+    if (isUserQueuedPrompt(attachment)) {
       const text = string(attachment.prompt);
       return text && !isSyntheticUserText(text) ? text : undefined;
     }
@@ -176,14 +194,16 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   return undefined;
 }
 
-export function isClaudeTaskNotificationEntry(entry: ClaudeEntry): boolean {
+/**
+ * True when an entry the user did not write still gives the model work: a `<task-notification>`, or a message from
+ * another agent queued during a turn. It keeps the turn working but is never shown as a user message.
+ */
+export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   if (entry.type === "attachment") {
     const attachment = record(entry.raw.attachment);
-    return (
-      attachment?.type === "queued_command" &&
-      typeof attachment.prompt === "string" &&
-      TASK_NOTIFICATION_PREFIX_RE.test(attachment.prompt.trimStart())
-    );
+    if (attachment?.type !== "queued_command" || typeof attachment.prompt !== "string") return false;
+    if (attachment.commandMode === "prompt" && isInjectedQueuedPrompt(attachment)) return true;
+    return TASK_NOTIFICATION_PREFIX_RE.test(attachment.prompt.trimStart());
   }
   if (entry.type !== "user") return false;
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return false;
