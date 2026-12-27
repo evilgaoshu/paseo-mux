@@ -216,6 +216,28 @@ describe("real-cli-tui-eval parser evaluation", () => {
     expect(idle?.untestedReason).toContain("missing");
   });
 
+  it("does not expect scenarios that the default capture run skips because they need an older CLI", async () => {
+    const skipped = buildScenarioSpecs(["claude"]).filter((spec) => spec.onlyWhenNamed);
+    expect(skipped.map((spec) => spec.scenario)).toEqual(["slash-resume-v2.1.332-78x24"]);
+
+    const capturedDir = await copyCheckedInFixturesToTemp();
+    for (const { scenario } of skipped) {
+      await fsp.rm(path.join(capturedDir, "claude", `${scenario}.screen.txt`));
+      await fsp.rm(path.join(capturedDir, "claude", `${scenario}.meta.json`));
+    }
+    const report = await evaluateCapturedDirectory({
+      capturedDir,
+      baselineDir: TUI_FIXTURES_DIR,
+      agents: ["claude"],
+      isolatedOnly: true,
+      canaryResults: makeAllPassCanary(["claude"]),
+    });
+    const claude = report.agents[0]!;
+    expect(claude.scenarios.filter((s) => s.status !== "pass")).toEqual([]);
+    expect(claude.scenarios.some((s) => s.scenario === "slash-resume-60x20")).toBe(true);
+    expect(report.ok).toBe(true);
+  });
+
   it("marks unavailable or install_failed CLIs as untested without affecting other agents", async () => {
     const capturedDir = await copyCheckedInFixturesToTemp();
 

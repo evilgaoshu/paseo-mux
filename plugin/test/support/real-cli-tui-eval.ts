@@ -103,6 +103,7 @@ export interface StaticScenarioEvalSpec {
   expectedInputBox?: ExpectedInputBoxSpec;
   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
   isolatedConfig: boolean;
+  onlyWhenNamed?: boolean;
   captureAnsi?: boolean;
 }
 
@@ -808,7 +809,8 @@ export async function evaluateCapturedDirectory(
 
   const rawStaticSpecs: StaticScenarioEvalSpec[] = buildScenarioSpecs(agents, includePrompts);
   const rawSequenceSpecs: SequenceScenarioEvalSpec[] = buildSequenceSpecs(agents, includePrompts);
-  const staticSpecs = isolatedOnly ? rawStaticSpecs.filter((s) => s.isolatedConfig) : rawStaticSpecs;
+  // `onlyWhenNamed` scenarios need an older CLI: the default capture run skips them, so they are not missing here.
+  const staticSpecs = rawStaticSpecs.filter((s) => !s.onlyWhenNamed && (!isolatedOnly || s.isolatedConfig));
   const sequenceSpecs = isolatedOnly ? rawSequenceSpecs.filter((s) => s.isolatedConfig) : rawSequenceSpecs;
 
   const manifestErrors = Array.isArray(manifest?.errors) ? manifest.errors : [];
