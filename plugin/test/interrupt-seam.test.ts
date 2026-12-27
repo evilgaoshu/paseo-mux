@@ -384,3 +384,242 @@ describe("request.completed when session.freeze() occurs mid-interrupt (#309)", 
     expect(events.filter((e) => e.type === "request.completed")).toEqual([]);
   });
 });
+
+describe("post-write vs pre-write interrupt errors", () => {
+  async function setupInterruptSession(opts: {
+    turnEvidence: "transcript" | "status";
+    nativeInterrupt: boolean;
+    onRequest: (method: string, params: Record<string, unknown> | undefined) => Promise<unknown> | unknown;
+  }) {
+    const store = new FakeTranscript();
+    store.set([
+      { id: "old-user", kind: "user", text: "old" },
+      { id: "old-end", kind: "assistant", text: "old answer" },
+    ]);
+    const adapter = makeFakeAdapter(store, { turnEvidence: opts.turnEvidence });
+    adapter.discardRestoredPrompt = async () => "cleared";
+    const current = structuredClone(agent);
+    const events: ProviderEvent[] = [];
+    const requests: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const session = new MuxHarnessSession("s", bindingOf(current, adapter), {
+      adapter,
+      listAgents: async () => [structuredClone(current)],
+      capabilities: () => ({
+        closePane: true,
+        processIdentity: { local: true, remote: false },
+        terminalAttach: false,
+        ansiScreenRead: true,
+        guardedWrite: "best-effort",
+        nativeInterrupt: opts.nativeInterrupt,
+      }),
+      request: mockBackendRequest(async (method, params) => {
+        requests.push({ method, params: params as Record<string, unknown> | undefined });
+        return opts.onRequest(method, params as Record<string, unknown> | undefined);
+      }),
+      subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
+      emit: (event) => events.push(event),
+    });
+    sessions.push(session);
+    await session.open(config, "skip");
+    await session.live.reconcile();
+    return { session, current, events, requests };
+  }
+
+  const defaultProc = () => ({
+    type: "pane_process_info",
+    process_info: {
+      pane_id: "pane",
+      foreground_process_group_id: 100,
+      tty: "/dev/pts/fake",
+      foreground_processes: [{ pid: 100, name: "fake" }],
+    },
+  });
+
+  const failedTitles = (events: ProviderEvent[]) =>
+    events.flatMap((e) => (e.type === "session.notice" && e.notice.id === "interrupt-failed" ? [e.notice.title] : []));
+  const turnStates = (events: ProviderEvent[]) =>
+    events.flatMap((e) => (e.type === "session.turn" ? [e.state] : []));
+
+  it("arms interruptRequested and settles early transcript-adapter turns after a post-write send_keys error without resending", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { session, current, events, requests } = await setupInterruptSession({
+        turnEvidence: "transcript",
+        nativeInterrupt: false,
+        onRequest: (method) => {
+          if (method === "pane.process_info") return defaultProc();
+          if (method === "pane.send_keys") throw new BackendError("unavailable", "send-keys timed out after writing");
+          return { type: "agent_prompted", agent: current };
+        },
+      });
+      await session.prompt({
+        clientMessageId: "p1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "hello" }] },
+      });
+      const spyRequested = vi.spyOn(session.state.tracker, "interruptRequested");
+
+      await session.interrupt("stop-post-write");
+
+      expect(failedTitles(events)).toEqual(["Interrupt could not be confirmed"]);
+      expect(spyRequested).toHaveBeenCalledTimes(1);
+      expect(requests.filter((r) => r.method === "pane.send_keys")).toHaveLength(1);
+
+      current.agent_status = "idle";
+      for (const step of [500, 1000, 1500]) {
+        vi.setSystemTime(Date.now() + step);
+        await session.live.reconcile();
+      }
+      expect(turnStates(events)).toEqual(["started", "canceled"]);
+      expect(session.state.tracker.activeTurn).toBeNull();
+
+      await session.prompt({
+        clientMessageId: "p2",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "next" }] },
+      });
+      expect(
+        events.flatMap((e) => (e.type === "session.prompt_result" ? [`${e.clientMessageId}:${e.result.type}`] : [])),
+      ).toEqual(["p1:turn", "p2:turn"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ends a status-evidence turn as canceled (not completed) after a post-write send_keys error", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const { session, current, events, requests } = await setupInterruptSession({
+        turnEvidence: "status",
+        nativeInterrupt: false,
+        onRequest: (method) => {
+          if (method === "pane.process_info") return defaultProc();
+          if (method === "pane.send_keys") throw new BackendError("unavailable", "send-keys disconnected");
+          return { type: "agent_prompted", agent: current };
+        },
+      });
+      await session.prompt({
+        clientMessageId: "p1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "hello" }] },
+      });
+      current.agent_status = "working";
+      current.state_change_seq = 1;
+      await session.live.reconcile();
+
+      await session.interrupt("stop-status");
+
+      expect(failedTitles(events)).toEqual(["Interrupt could not be confirmed"]);
+      expect(requests.filter((r) => r.method === "pane.send_keys")).toHaveLength(1);
+
+      current.agent_status = "idle";
+      current.state_change_seq = 2;
+      for (const step of [500, 1500, 2500]) {
+        vi.setSystemTime(Date.now() + step);
+        await session.live.reconcile();
+      }
+      expect(turnStates(events)).toEqual(["started", "canceled"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("arms interruptRequested on a post-write native pane.interrupt timeout without resending or falling back", async () => {
+    const { session, current, events, requests } = await setupInterruptSession({
+      turnEvidence: "status",
+      nativeInterrupt: true,
+      onRequest: (method) => {
+        if (method === "pane.process_info") return defaultProc();
+        if (method === "pane.interrupt") throw new BackendError("hc_timeout", "terminal.interrupt timed out");
+        return { type: "agent_prompted", agent: current };
+      },
+    });
+    await session.prompt({
+      clientMessageId: "p1",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "hello" }] },
+    });
+    current.agent_status = "working";
+    current.state_change_seq = 1;
+    await session.live.reconcile();
+    const spyRequested = vi.spyOn(session.state.tracker, "interruptRequested");
+
+    await session.interrupt("stop-native-timeout");
+
+    expect(failedTitles(events)).toEqual(["Interrupt could not be confirmed"]);
+    expect(spyRequested).toHaveBeenCalledTimes(1);
+    expect(requests.filter((r) => r.method === "pane.interrupt")).toHaveLength(1);
+    expect(requests.filter((r) => r.method === "pane.send_keys")).toHaveLength(0);
+  });
+
+  it.each([
+    ["preWrite unavailable on send_keys", false, "pane.send_keys", new BackendError("unavailable", "fg unknown", { preWrite: true })],
+    ["preWrite unavailable on native pane.interrupt", true, "pane.interrupt", new BackendError("unavailable", "fg unknown", { preWrite: true })],
+    ["process_changed on send_keys", false, "pane.send_keys", new BackendError("process_changed", "changed")],
+    ["agent_not_ready on send_keys", false, "pane.send_keys", new BackendError("agent_not_ready", "copy mode")],
+    ["process_info unavailable before send_keys", false, "pane.process_info", new BackendError("unavailable", "ps failed")],
+  ] as const)("keeps 'Interrupt could not be delivered' and does not arm interruptRequested for %s", async (_label, nativeInterrupt, failMethod, err) => {
+    let failNow = false;
+    const { session, current, events } = await setupInterruptSession({
+      turnEvidence: "status",
+      nativeInterrupt,
+      onRequest: (method) => {
+        if (failNow && method === failMethod) throw err;
+        if (method === "pane.process_info") return defaultProc();
+        return { type: "agent_prompted", agent: current };
+      },
+    });
+    await session.prompt({
+      clientMessageId: "p1",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "hello" }] },
+    });
+    current.agent_status = "working";
+    current.state_change_seq = 1;
+    await session.live.reconcile();
+    const spyRequested = vi.spyOn(session.state.tracker, "interruptRequested");
+    failNow = true;
+
+    await session.interrupt("stop-pre-write");
+
+    expect(failedTitles(events)).toEqual(["Interrupt could not be delivered"]);
+    expect(spyRequested).not.toHaveBeenCalled();
+  });
+
+  it("does not call interruptRequested on a post-write error once session generation is stale", async () => {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => { resolveStarted = resolve; });
+    let rejectKeys!: (reason?: unknown) => void;
+    const keysGate = new Promise<unknown>((_resolve, reject) => { rejectKeys = reject; });
+    const { session, current, events } = await setupInterruptSession({
+      turnEvidence: "status",
+      nativeInterrupt: false,
+      onRequest: (method) => {
+        if (method === "pane.process_info") return defaultProc();
+        if (method === "pane.send_keys") {
+          resolveStarted();
+          return keysGate;
+        }
+        return { type: "agent_prompted", agent: current };
+      },
+    });
+    await session.prompt({
+      clientMessageId: "p1",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "hello" }] },
+    });
+    current.agent_status = "working";
+    current.state_change_seq = 1;
+    await session.live.reconcile();
+    const spyRequested = vi.spyOn(session.state.tracker, "interruptRequested");
+
+    const pending = session.interrupt("stop-stale-gen");
+    await started;
+    session.state.generation += 1;
+    rejectKeys(new BackendError("unavailable", "socket dropped"));
+    await pending;
+
+    expect(failedTitles(events)).toEqual(["Interrupt could not be confirmed"]);
+    expect(spyRequested).not.toHaveBeenCalled();
+  });
+});

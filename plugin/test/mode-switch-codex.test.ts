@@ -1,11 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { hashGuardedScreen } from "../server/backend/guarded-write.js";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
-import { stripAnsi } from "../server/backend/shell-quote.js";
+import { expandCursorForward, stripAnsi } from "../server/backend/shell-quote.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { codexMenuRoute, parseCodexPermissionMenu } from "../server/harness/codex/mode-switch.js";
 import { processInstanceId } from "../server/harness/process-identity.js";
-import { plainModeScreen } from "../server/harness/tui-mode-cycle.js";
 import type { TranscriptSnapshot } from "../server/harness/types.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { loadRecordedTuiSequence } from "./support/tui-replay.js";
@@ -136,7 +135,7 @@ describe("Codex /permissions menu", () => {
   it("reads the menu as Rex writes it, with gaps as cursor moves", () => {
     const rex = frames("80x24")[9]!.replace(/ {2,}/g, (gap) => ` \u001b[${gap.length - 1}C`);
     expect(parseCodexPermissionMenu(stripAnsi(rex))).toBeNull();
-    expect(parseCodexPermissionMenu(plainModeScreen(rex))).toEqual({ modes: MODES, cursor: 0, current: 3 });
+    expect(parseCodexPermissionMenu(stripAnsi(expandCursorForward(rex)))).toEqual({ modes: MODES, cursor: 0, current: 3 });
   });
 
   it("does not guess when any part of the menu differs", () => {

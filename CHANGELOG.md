@@ -4,8 +4,17 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## 0.6.3 (unreleased)
 
+### Features
+
+- **Session hooks** can now be installed, updated or removed for one agent, with its own buttons on that agent's row. The confirmation lists only that agent's files. **Install hooks** and **Remove hooks** still act on every agent.
+
+### Changes
+
+- Claude Code and Antigravity (`agy`): a sub-agent that had already ended when its history is loaded now shows only its task prompt and outcome (final reply, a failed turn's error, last entry and nested sub-agent calls), with a notice counting the omitted entries. Paseo sends every sub-agent row to every connected device, so reopening or attaching a chat could send thousands of rows nobody was viewing. Running sub-agents are unchanged.
+
 ### Fixes
 
+- Claude Code: a `PermissionRequest` hook registered asynchronously (on Claude Code 2.1.75–2.1.331, or when the Claude version cannot be detected) now runs as display-only and no longer connects to the decision socket, so approvals and Stop go directly to the terminal prompt instead of waiting on an ignored hook reply. If you previously installed hooks on an older Claude Code version, reinstall hooks from **Mux → Hooks** (or **Settings → Plugins → Mux → Session hooks**) to update the script.
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
 - Antigravity (`agy`): a shell command whose result states an exit code other than 0 is now marked as failed even when it was not run in the background. Its output is still shown (#646).
 

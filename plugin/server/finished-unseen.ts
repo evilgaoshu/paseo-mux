@@ -49,6 +49,8 @@ export class FinishedUnseenStore {
   private readonly viewerSeqs = new Map<string, ViewerSeqRecord>();
   /** Listeners notified whenever `this.entries` changes. */
   private readonly changeListeners = new Set<() => void>();
+  /** Listeners notified whenever an active-viewer lease is released, forgotten, or pruned. */
+  private readonly viewerLeaseListeners = new Set<() => void>();
 
   private readonly persistence: FinishedUnseenPersistence;
   private readonly leases: ViewerLeaseTracker;
@@ -71,6 +73,7 @@ export class FinishedUnseenStore {
       baselines: this.baselines,
       clearTerminal: (terminalId) => this.clearTerminal(terminalId),
       invalidateBaselineSignals: (terminalId) => this.invalidateBaselineSignals(terminalId),
+      onLeaseRemoved: () => this.notifyViewerLeaseChange(),
       viewerLeases: this.viewerLeases,
       agentTerminalHint: this.agentTerminalHint,
       viewerSeqs: this.viewerSeqs,
@@ -107,6 +110,14 @@ export class FinishedUnseenStore {
     this.changeListeners.add(listener);
     return () => {
       this.changeListeners.delete(listener);
+    };
+  }
+
+  /** Subscribe to viewer-lease removals (`setViewing({ viewing: false })`, `lease.release()`, terminal reset, or prune). */
+  onViewerLeaseChange(listener: () => void): () => void {
+    this.viewerLeaseListeners.add(listener);
+    return () => {
+      this.viewerLeaseListeners.delete(listener);
     };
   }
 
@@ -474,6 +485,18 @@ export class FinishedUnseenStore {
         // Never allow a listener error to disrupt unseen state mutations.
         const errorCode = extractErrorCode(err);
         log.warn("finished_unseen_notify_failed", { errorCode }, { key: `notify_failed:${errorCode}` });
+      }
+    }
+  }
+
+  private notifyViewerLeaseChange(): void {
+    for (const listener of [...this.viewerLeaseListeners]) {
+      try {
+        listener();
+      } catch (err) {
+        // Never allow a listener error to disrupt viewer-lease state mutations.
+        const errorCode = extractErrorCode(err);
+        log.warn("finished_unseen_viewer_notify_failed", { errorCode }, { key: `viewer_notify_failed:${errorCode}` });
       }
     }
   }

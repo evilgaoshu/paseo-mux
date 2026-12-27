@@ -8,6 +8,7 @@ import { prepareIsolatedRexShellEnv } from "./support/e2e-sandbox.js";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const ZSH_BIN = spawnSync("zsh", ["--version"], { stdio: "ignore", timeout: 5_000 }).status === 0 ? "zsh" : null;
+const BASH_BIN = spawnSync("bash", ["--version"], { stdio: "ignore", timeout: 5_000 }).status === 0 ? "bash" : null;
 
 async function collectFiles(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -309,6 +310,58 @@ describe("Rex macOS shell isolation helper (#584)", () => {
       PI: "SANDBOX_FAKE_PI",
     });
   });
+
+  it.skipIf(!BASH_BIN)(
+    "writes bash/sh profiles into homeDir so Debian login -bash and interactive bash keep sandbox binDir first and preserve host user PATH dirs",
+    async () => {
+      const freshHome = join(root, "debian-bash-home");
+      const freshZdot = join(root, "debian-bash-zdot");
+      const fakeLocalBin = join(root, "debian-local-bin");
+      await mkdir(fakeLocalBin, { recursive: true });
+      const fakeClaude = join(fakeLocalBin, "claude");
+      await writeFile(fakeClaude, "#!/bin/sh\nprintf 'LOCAL_BIN_CLAUDE\\n'\n", "utf8");
+      await chmod(fakeClaude, 0o755);
+
+      const env = await prepareIsolatedRexShellEnv({
+        baseEnv: {
+          PATH: `${fakeLocalBin}${delimiter}${competingBinDir}${delimiter}/usr/local/bin:/usr/bin:/bin`,
+        },
+        homeDir: freshHome,
+        zdotDir: freshZdot,
+        pathPrefixDirs: [sandboxBinDir],
+        extraExports: { PI_CODING_AGENT_DIR: join(freshHome, ".pi", "agent") },
+      });
+
+      const probe =
+        `printf "HOME=%s\\nPATH0=%s\\nPI_PATH=%s\\nCLAUDE_PATH=%s\\nPI_DIR=%s\\n" "$HOME" "\${PATH%%:*}" "$(command -v pi || true)" "$(command -v claude || true)" "\${PI_CODING_AGENT_DIR:-}"`;
+      // Simulate Debian `/etc/profile` resetting PATH to system defaults before `$HOME/.bash_profile` runs.
+      const debianResetEnv: NodeJS.ProcessEnv = {
+        ...env,
+        HOME: freshHome,
+        PATH: "/usr/local/bin:/usr/bin:/bin",
+      };
+
+      for (const args of [
+        ["-l", "-i", "-c", probe],
+        ["-l", "-c", probe],
+        ["-i", "-c", probe],
+      ] as const) {
+        const res = spawnSync(BASH_BIN!, [...args], {
+          encoding: "utf8",
+          env: debianResetEnv,
+          timeout: 10_000,
+        });
+        expect(res.status, `bash ${args.join(" ")}: ${res.stderr}`).toBe(0);
+        expect(parseKeyValues(res.stdout), `bash ${args.join(" ")}`).toEqual({
+          HOME: freshHome,
+          PATH0: sandboxBinDir,
+          PI_PATH: join(sandboxBinDir, "pi"),
+          CLAUDE_PATH: fakeClaude,
+          PI_DIR: join(freshHome, ".pi", "agent"),
+        });
+      }
+    },
+  );
 
   it("every test file spawning a real `rex server run` uses prepareIsolatedRexShellEnv", async () => {
     const files = await collectFiles(TEST_DIR);

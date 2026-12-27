@@ -10,12 +10,6 @@ export type PromptResult = Extract<ProviderEvent, { type: "session.prompt_result
 /** Maximum settled `clientMessageId` outcomes retained per session for idempotent deduplication (FIFO eviction). */
 export const MAX_PROMPT_RESULT_CACHE = 64;
 
-export interface InFlightEntry {
-  readonly promise: Promise<PromptResult | null>;
-  resolve(result: PromptResult | null): void;
-  settled: boolean;
-}
-
 /** How a turn named by a recorded `turn`/`steer` result ended. */
 export interface TurnEnd {
   readonly state: "completed" | "failed" | "canceled";
@@ -23,9 +17,15 @@ export interface TurnEnd {
 }
 
 /** The idempotency record of one `clientMessageId`: its settled result and, for a turn or steer, how that turn ended. */
-interface PromptRecord {
+export interface PromptRecord {
   readonly result: PromptResult;
   end?: TurnEnd;
+}
+
+export interface InFlightEntry {
+  readonly promise: Promise<PromptRecord | null>;
+  resolve(record: PromptRecord | null): void;
+  settled: boolean;
 }
 
 /**
@@ -73,7 +73,7 @@ function shouldCachePromptResult(result: PromptResult): boolean {
  * - Settled cache hits re-emit `session.prompt_result` only (no extra `session.turn` or
  *   `session.notice`) without touching the backend.
  * - Concurrent duplicates arriving while the first attempt is admitting or delivering coalesce
- *   onto the in-flight entry and receive the same `session.prompt_result`.
+ *   onto the in-flight entry and replay from the same idempotency record once it settles.
  */
 export class PromptIdempotencyStore {
   private readonly maxResultCache: number;
@@ -135,16 +135,15 @@ export class PromptIdempotencyStore {
     }
     const existing = this.inFlightById.get(key);
     if (!existing) return null;
-    return existing.promise.then((result) => {
-      if (result === null || this.session.isAborted) return;
-      const record = this.results.get(key);
-      this.emitReplay(clientMessageId, result, record?.result === result ? record.end : undefined);
+    return existing.promise.then((record) => {
+      if (record === null || this.session.isAborted) return;
+      this.emitReplay(clientMessageId, record.result, record.end);
     });
   }
 
   beginInFlight(key: string): InFlightEntry {
-    let resolve!: (result: PromptResult | null) => void;
-    const promise = new Promise<PromptResult | null>((r) => { resolve = r; });
+    let resolve!: (record: PromptRecord | null) => void;
+    const promise = new Promise<PromptRecord | null>((r) => { resolve = r; });
     const entry: InFlightEntry = { promise, resolve, settled: false };
     this.inFlightById.set(key, entry);
     return entry;
@@ -175,12 +174,12 @@ export class PromptIdempotencyStore {
     if (this.session.isAborted) return;
     const key = dedupKey(clientMessageId);
     if (key !== null) {
-      this.recordResult(key, recordAs);
+      const record = this.recordResult(key, recordAs);
       const inflight = this.inFlightById.get(key);
       if (inflight) {
         if (!inflight.settled) {
           inflight.settled = true;
-          inflight.resolve(result);
+          inflight.resolve(record);
         }
         this.inFlightById.delete(key);
       }
@@ -193,13 +192,15 @@ export class PromptIdempotencyStore {
     });
   }
 
-  private recordResult(key: string, result: PromptResult): void {
-    if (!shouldCachePromptResult(result)) return;
+  private recordResult(key: string, result: PromptResult): PromptRecord {
+    const record: PromptRecord = { result };
+    if (!shouldCachePromptResult(result)) return record;
     if (!this.results.has(key) && this.results.size >= this.maxResultCache) {
       const oldest = this.results.keys().next().value;
       if (oldest !== undefined) this.results.delete(oldest);
     }
-    this.results.set(key, { result });
+    this.results.set(key, record);
+    return record;
   }
 
   /** Release cached results and wake any pending duplicate waiters when the session closes. */

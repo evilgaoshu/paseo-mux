@@ -547,4 +547,136 @@ describe("Bug C: Pi companion built-in panel detection and send guards", () => {
     expect(session.state.outcome).toBe("active");
     expect(session.state.terminalOverlay).toBe("closed");
   });
+
+  it("degraded Pi submitPiPrompt and reloadPiCompanion fail closed with zero writes when pane.read fails, while keeping readable unrecognised screens passing through", async () => {
+    const degradedTarget = {
+      pid: process.pid,
+      ref: REF,
+      instanceId: `backend:${process.pid}:1`,
+      paneId: "tmux:%9",
+      terminalId: "tmux:%9",
+      agentKind: "pi",
+    };
+
+    // 1. Degraded submitPiPrompt rejects with zero writes when pane.read throws or returns invalid schema.
+    for (const readReply of [
+      () => Promise.reject(new Error("pane.read failed")),
+      () => Promise.resolve({ type: "ok" }),
+    ]) {
+      const calls: string[] = [];
+      const request = mockBackendRequest(async (method) => {
+        calls.push(method);
+        if (method === "pane.read") return readReply();
+        throw new Error(`unexpected write ${method}`);
+      });
+      const res = await submitPiPrompt(degradedTarget, "hello degraded pi", {
+        signal: new AbortController().signal,
+        request,
+        capabilities: () => GUARDED_CAPS,
+      });
+      expect(res).toEqual({
+        type: "rejected",
+        message: "Could not read Pi's terminal screen; input was not sent.",
+      });
+      expect(calls).toEqual(["pane.read"]);
+    }
+
+    // 2. Degraded submitPiPrompt still passes through when pane.read succeeds with an unrecognised screen.
+    const passCalls: string[] = [];
+    const passRequest = mockBackendRequest(async (method) => {
+      passCalls.push(method);
+      if (method === "pane.read") {
+        return { type: "pane_read", read: { pane_id: "tmux:%9", text: "custom screen without editor borders" } };
+      }
+      if (method === "agent.prompt") {
+        return {
+          type: "agent_prompted",
+          agent: {
+            terminal_id: "tmux:%9",
+            pane_id: "tmux:%9",
+            workspace_id: "tmux:ws:$1",
+            tab_id: "tmux:tab:@1",
+            name: "pi-1",
+            agent: "pi",
+            agent_status: "working",
+            focused: true,
+            revision: 1,
+            agent_session: { source: "tmux:pi", agent: "pi", kind: "path", value: REF.value },
+          },
+        };
+      }
+      throw new Error(`unexpected method ${method}`);
+    });
+    const passRes = await submitPiPrompt(degradedTarget, "hello degraded pi", {
+      signal: new AbortController().signal,
+      request: passRequest,
+      capabilities: () => GUARDED_CAPS,
+    });
+    expect(passRes).toEqual({ type: "accepted" });
+    expect(passCalls).toEqual(["pane.read", "agent.prompt"]);
+
+    // 3. reloadPiCompanion without companion skips /reload with zero writes when pane.read fails.
+    const reloadFailCalls: string[] = [];
+    const reloadFailRes = await reloadPiCompanion(
+      { terminalId: "tmux:%9", paneId: "tmux:%9", pid: process.pid, ref: REF },
+      {
+        signal: new AbortController().signal,
+        capabilities: () => GUARDED_CAPS,
+        request: mockBackendRequest(async (method) => {
+          reloadFailCalls.push(method);
+          if (method === "pane.read") throw new Error("pane.read timeout");
+          throw new Error(`unexpected write ${method}`);
+        }),
+      },
+      {
+        probe: async () => ({ reachable: false, current: false }),
+        pollMs: 5,
+        timeoutMs: 30,
+      },
+    );
+    expect(reloadFailRes).toEqual({ status: "skipped", reason: "Could not read Pi's terminal screen." });
+    expect(reloadFailCalls).toEqual(["pane.read"]);
+
+    // 4. reloadPiCompanion without companion still sends /reload on a readable-but-unrecognised screen.
+    const reloadPassCalls: string[] = [];
+    let probed = 0;
+    const reloadPassRes = await reloadPiCompanion(
+      { terminalId: "tmux:%9", paneId: "tmux:%9", pid: process.pid, ref: REF },
+      {
+        signal: new AbortController().signal,
+        capabilities: () => GUARDED_CAPS,
+        request: mockBackendRequest(async (method) => {
+          reloadPassCalls.push(method);
+          if (method === "pane.read") {
+            return { type: "pane_read", read: { pane_id: "tmux:%9", text: "custom screen without editor borders" } };
+          }
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: {
+                terminal_id: "tmux:%9",
+                pane_id: "tmux:%9",
+                workspace_id: "tmux:ws:$1",
+                tab_id: "tmux:tab:@1",
+                name: "pi-1",
+                agent: "pi",
+                agent_status: "idle",
+                focused: true,
+                revision: 1,
+                agent_session: null,
+              },
+            };
+          }
+          throw new Error(`unexpected method ${method}`);
+        }),
+      },
+      {
+        probe: async () => (probed++ === 0 ? { reachable: false, current: false } : { reachable: true, current: true }),
+        pollMs: 5,
+        timeoutMs: 100,
+      },
+    );
+    expect(reloadPassRes).toEqual({ status: "reloaded" });
+    expect(reloadPassCalls).toEqual(["pane.read", "agent.prompt"]);
+  });
 });

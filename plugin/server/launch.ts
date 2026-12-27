@@ -357,7 +357,7 @@ export async function launchAgent(
         created = { workspaceId: reply.tab.workspace_id, tabId: reply.tab.tab_id, paneId: rootPane.pane_id, terminalId: rootPane.terminal_id };
       } else {
         const panes = PaneListResultSchema.parse(
-          await call("pane.list", targetBackend ? { backend: targetBackend } : undefined),
+          await call("pane.list", targetBackend ? { backend: targetBackend, fresh: true } : { fresh: true }),
         ).panes;
         let host: (typeof panes)[number] | undefined;
         for (const pane of panes) {
