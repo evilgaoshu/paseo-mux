@@ -25,6 +25,7 @@ import {
   type HookDecisionConnection,
   type HookWireRequest,
 } from "../server/hook-decision-server.js";
+import { inspectHooksStatus, installHooks, planTargets } from "../server/hooks-installer-core.mjs";
 import {
   computeHookSocketFallbackDir,
   MAX_UNIX_SOCKET_PATH_BYTES,
@@ -68,12 +69,13 @@ function runHookScript(
   });
 }
 
-async function writeClaudeHookScript(targetDir: string): Promise<string> {
+async function writeClaudeHookScript(targetDir: string, permissionDecisions = true): Promise<string> {
   const scriptPath = join(targetDir, HOOK_SCRIPT_NAME);
   const script = buildShellHookScript({
     agent: "claude",
     idFields: ["session_id"],
     pathFields: ["transcript_path"],
+    permissionDecisions,
   });
   await writeFile(scriptPath, script, { mode: 0o755 });
   return scriptPath;
@@ -129,19 +131,40 @@ async function startRawUnixServer(
 }
 
 describe("installer markers, version gating, async<->sync migration, and uninstall", () => {
-  it("exports expected constants and embeds HOOK_APPROVAL_DECISION_MARKER only in Claude hook script", () => {
+  it("exports expected constants and embeds HOOK_APPROVAL_DECISION_MARKER only when Claude sync decisions are enabled", () => {
     expect(HOOK_APPROVAL_DECISION_MARKER).toBe("paseo-mux hook supports permission decisions");
     expect(HOOK_DECISION_SOCKET_SUBDIR).toBe("hook");
     expect(HOOK_DECISION_SOCKET_NAME).toBe("s");
     expect(CLAUDE_PERMISSION_DECISION_MIN_VERSION).toBe("2.1.332");
     expect(CLAUDE_PERMISSION_DECISION_TIMEOUT_SEC).toBe(150);
 
-    const claudeScript = buildShellHookScript({ agent: "claude", idFields: ["session_id"], pathFields: ["transcript_path"] });
-    expect(claudeScript).toContain(`# ${HOOK_EVENTS_MARKER}`);
-    expect(claudeScript).toContain(`# ${HOOK_APPROVAL_DECISION_MARKER}`);
+    const claudeSyncScript = buildShellHookScript({
+      agent: "claude",
+      idFields: ["session_id"],
+      pathFields: ["transcript_path"],
+      permissionDecisions: true,
+    });
+    expect(claudeSyncScript).toContain(`# ${HOOK_EVENTS_MARKER}`);
+    expect(claudeSyncScript).toContain(`# ${HOOK_APPROVAL_DECISION_MARKER}`);
+
+    const claudeAsyncScript = buildShellHookScript({
+      agent: "claude",
+      idFields: ["session_id"],
+      pathFields: ["transcript_path"],
+    });
+    expect(claudeAsyncScript).toContain(`# ${HOOK_EVENTS_MARKER}`);
+    expect(claudeAsyncScript).not.toContain(HOOK_APPROVAL_DECISION_MARKER);
 
     const codexScript = buildShellHookScript({ agent: "codex", idFields: ["session_id"], pathFields: ["transcript_path"] });
     expect(codexScript).not.toContain(HOOK_APPROVAL_DECISION_MARKER);
+    expect(
+      buildShellHookScript({
+        agent: "codex",
+        idFields: ["session_id"],
+        pathFields: ["transcript_path"],
+        permissionDecisions: true,
+      }),
+    ).toBe(codexScript);
 
     const agyScript = buildShellHookScript({
       agent: "agy",
@@ -150,6 +173,15 @@ describe("installer markers, version gating, async<->sync migration, and uninsta
       emitEmptyJson: true,
     });
     expect(agyScript).not.toContain(HOOK_APPROVAL_DECISION_MARKER);
+    expect(
+      buildShellHookScript({
+        agent: "agy",
+        idFields: ["conversationId"],
+        pathFields: ["transcriptPath"],
+        emitEmptyJson: true,
+        permissionDecisions: true,
+      }),
+    ).toBe(agyScript);
   });
 
   it("gates PermissionRequest across <2.1.75 (fail-closed), 2.1.75..2.1.331 (async), and >=2.1.332 (sync timeout: 150)", () => {
@@ -1178,6 +1210,7 @@ describe("agy hooks schema migration and agy/codex Phase 0 guards", () => {
       agent: "claude",
       idFields: ["session_id"],
       pathFields: ["transcript_path"],
+      permissionDecisions: true,
     });
     // Static structural guard: the generated script never references permission/input mutation keys.
     expect(claudeScript).not.toContain("updatedPermissions");
@@ -1271,5 +1304,249 @@ describe("agy hooks schema migration and agy/codex Phase 0 guards", () => {
     } finally {
       await new Promise<void>((resolve) => rawServer.close(() => resolve()));
     }
+  });
+});
+
+describe("Claude async vs sync PermissionRequest script gating and upgrade migration", () => {
+  it("skips decision socket when PermissionRequest is async (2.1.331) or version is unknown, and connects only for sync (>=2.1.332)", async () => {
+    const sockPath = join(dir, "hook", HOOK_DECISION_SOCKET_NAME);
+    const receivedRequests: HookWireRequest[] = [];
+    const server = new HookDecisionServer({
+      socketPath: sockPath,
+      onRequest: async (req, conn) => {
+        receivedRequests.push(req);
+        await conn.send({ action: "allow", requestId: `hook-approval:${receivedRequests.length}` });
+      },
+    });
+    expect((await server.start()).ok).toBe(true);
+
+    const payload = JSON.stringify({
+      hook_event_name: "PermissionRequest",
+      session_id: SESSION_A,
+      tool_name: "Bash",
+      tool_input: { command: "echo hi" },
+    });
+
+    try {
+      // 1. Claude 2.1.331 (async registration): never connects to decision socket, exits 0 with empty stdout, writes perm file
+      const home331 = join(dir, "h-331");
+      await mkdir(join(home331, ".claude"), { recursive: true });
+      const res331Install = installHooks({ home: home331, env: {}, claudeVersion: "2.1.331", targets: ["claude"] });
+      expect(res331Install.ok).toBe(true);
+      const script331Path = join(home331, ".claude", "hooks", HOOK_SCRIPT_NAME);
+      const script331Text = await readFile(script331Path, "utf8");
+      expect(script331Text).toContain(`# ${HOOK_EVENTS_MARKER}`);
+      expect(script331Text).not.toContain(HOOK_APPROVAL_DECISION_MARKER);
+
+      const ev331 = join(dir, "ev-331");
+      const run331 = await runHookScript(script331Path, payload, {
+        HOME: home331,
+        TMUX_PANE: "%7",
+        PASEO_MUX_TMUX_EVENTS_DIR: ev331,
+        PASEO_MUX_HOOK_SOCKET: sockPath,
+      });
+      expect(run331).toEqual({ stdout: "", stderr: "", code: 0 });
+      expect(receivedRequests).toHaveLength(0);
+      expect(await listPermFiles(ev331)).toHaveLength(1);
+
+      // 2. Unknown / unreadable Claude version (null & empty PATH): display-only, never connects to decision socket
+      const homeUnknown = join(dir, "h-unknown");
+      await mkdir(join(homeUnknown, ".claude"), { recursive: true });
+      const resUnknownInstall = installHooks({ home: homeUnknown, env: { PATH: "" }, targets: ["claude"] });
+      expect(resUnknownInstall.ok).toBe(true);
+      const scriptUnknownPath = join(homeUnknown, ".claude", "hooks", HOOK_SCRIPT_NAME);
+      const scriptUnknownText = await readFile(scriptUnknownPath, "utf8");
+      expect(scriptUnknownText).toContain(`# ${HOOK_EVENTS_MARKER}`);
+      expect(scriptUnknownText).not.toContain(HOOK_APPROVAL_DECISION_MARKER);
+
+      const evUnknown = join(dir, "ev-unknown");
+      const runUnknown = await runHookScript(scriptUnknownPath, payload, {
+        HOME: homeUnknown,
+        TMUX_PANE: "%7",
+        PASEO_MUX_TMUX_EVENTS_DIR: evUnknown,
+        PASEO_MUX_HOOK_SOCKET: sockPath,
+      });
+      expect(runUnknown).toEqual({ stdout: "", stderr: "", code: 0 });
+      expect(receivedRequests).toHaveLength(0);
+      expect(await listPermFiles(evUnknown)).toHaveLength(1);
+
+      // 3. Claude 2.1.332 (sync registration): unchanged sync decision behavior
+      const home332 = join(dir, "h-332");
+      await mkdir(join(home332, ".claude"), { recursive: true });
+      const res332Install = installHooks({ home: home332, env: {}, claudeVersion: "2.1.332", targets: ["claude"] });
+      expect(res332Install.ok).toBe(true);
+      const script332Path = join(home332, ".claude", "hooks", HOOK_SCRIPT_NAME);
+      const script332Text = await readFile(script332Path, "utf8");
+      expect(script332Text).toContain(`# ${HOOK_APPROVAL_DECISION_MARKER}`);
+
+      const ev332 = join(dir, "ev-332");
+      const run332 = await runHookScript(script332Path, payload, {
+        HOME: home332,
+        TMUX_PANE: "%7",
+        PASEO_MUX_TMUX_EVENTS_DIR: ev332,
+        PASEO_MUX_HOOK_SOCKET: sockPath,
+      });
+      expect(run332.code).toBe(0);
+      expect(run332.stderr).toBe("");
+      expect(JSON.parse(run332.stdout)).toEqual({
+        hookSpecificOutput: {
+          hookEventName: "PermissionRequest",
+          decision: { behavior: "allow" },
+        },
+      });
+      expect(receivedRequests).toHaveLength(1);
+      expect(await listPermFiles(ev332)).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it("marks previously installed decision-enabled async scripts as outdated and keeps a single PermissionRequest entry across reinstall and upgrade", async () => {
+    const fakeHome = join(dir, "upgrade-home");
+    const claudeDir = join(fakeHome, ".claude");
+    await mkdir(claudeDir, { recursive: true });
+    const hookFile = join(claudeDir, "hooks", HOOK_SCRIPT_NAME);
+    const settingsPath = join(claudeDir, "settings.json");
+
+    // Seed a legacy 2.1.331 install where settings.json registered PermissionRequest async:true
+    // while the installed script still contained the synchronous decision client.
+    expect(installHooks({ home: fakeHome, env: {}, claudeVersion: "2.1.331", targets: ["claude"] }).ok).toBe(true);
+    const legacyScript = buildShellHookScript({
+      agent: "claude",
+      idFields: ["session_id"],
+      pathFields: ["transcript_path"],
+      permissionDecisions: true,
+    });
+    await writeFile(hookFile, legacyScript, { mode: 0o755 });
+
+    // Installer reports Claude as outdated and plans an update of the hook script.
+    const beforeReinstall = inspectHooksStatus({ home: fakeHome, env: {}, claudeVersion: "2.1.331", targets: ["claude"] });
+    const claudeBefore = beforeReinstall.agents.find((a) => a.id === "claude");
+    expect(claudeBefore?.state).toBe("outdated");
+    expect(claudeBefore?.installFiles).toEqual([
+      {
+        path: hookFile,
+        displayPath: `~/.claude/hooks/${HOOK_SCRIPT_NAME}`,
+        action: "update",
+        target: "claude",
+      },
+    ]);
+
+    // Reinstall at 2.1.331 updates script to display-only and leaves a single async PermissionRequest entry.
+    expect(installHooks({ home: fakeHome, env: {}, claudeVersion: "2.1.331", targets: ["claude"] }).ok).toBe(true);
+    expect(
+      inspectHooksStatus({ home: fakeHome, env: {}, claudeVersion: "2.1.331", targets: ["claude"] }).agents[0]?.state,
+    ).toBe("installed");
+    const settingsAfter331 = JSON.parse(await readFile(settingsPath, "utf8")) as {
+      hooks: Record<string, Array<{ hooks: Array<Record<string, unknown>> }>>;
+    };
+    expect(settingsAfter331.hooks.PermissionRequest).toEqual([
+      { hooks: [{ type: "command", command: hookFile, async: true }] },
+    ]);
+
+    // Upgrade to 2.1.332 flags outdated and migrates in place to a single sync PermissionRequest entry.
+    const beforeUpgrade = inspectHooksStatus({ home: fakeHome, env: {}, claudeVersion: "2.1.332", targets: ["claude"] });
+    expect(beforeUpgrade.agents[0]?.state).toBe("outdated");
+    expect(installHooks({ home: fakeHome, env: {}, claudeVersion: "2.1.332", targets: ["claude"] }).ok).toBe(true);
+    const settingsAfter332 = JSON.parse(await readFile(settingsPath, "utf8")) as {
+      hooks: Record<string, Array<{ hooks: Array<Record<string, unknown>> }>>;
+    };
+    expect(settingsAfter332.hooks.PermissionRequest).toEqual([
+      { hooks: [{ type: "command", command: hookFile, timeout: 150 }] },
+    ]);
+    expect(
+      inspectHooksStatus({ home: fakeHome, env: {}, claudeVersion: "2.1.332", targets: ["claude"] }).agents[0]?.state,
+    ).toBe("installed");
+  });
+
+  it("keeps symlinked settings.json untouched and fails closed without default-allow, and leaves Codex and agy scripts unchanged", async () => {
+    const fakeHome = join(dir, "symlink-home");
+    const claudeDir = join(fakeHome, ".claude");
+    await mkdir(claudeDir, { recursive: true });
+    const hookFile = join(claudeDir, "hooks", HOOK_SCRIPT_NAME);
+    const targetSettings = join(dir, "external-settings.json");
+    const externalBody = `${JSON.stringify(
+      {
+        hooks: {
+          PermissionRequest: [{ hooks: [{ type: "command", command: hookFile, async: true }] }],
+        },
+      },
+      null,
+      2,
+    )}\n`;
+    await writeFile(targetSettings, externalBody);
+    const settingsLink = join(claudeDir, "settings.json");
+    await symlink(targetSettings, settingsLink);
+
+    // At 2.1.331: symlink untouched, script does not connect to decision socket and exits 0 with empty stdout.
+    expect(installHooks({ home: fakeHome, env: {}, claudeVersion: "2.1.331", targets: ["claude"] }).ok).toBe(true);
+    expect((await lstat(settingsLink)).isSymbolicLink()).toBe(true);
+    expect(await readFile(targetSettings, "utf8")).toBe(externalBody);
+
+    const sockPath = join(dir, "hook", HOOK_DECISION_SOCKET_NAME);
+    let connected = 0;
+    const server = new HookDecisionServer({
+      socketPath: sockPath,
+      onRequest: async (_req, conn) => {
+        connected++;
+        await conn.send({ action: "allow", requestId: "hook-approval:should-not-run" });
+      },
+    });
+    expect((await server.start()).ok).toBe(true);
+    try {
+      const res331 = await runHookScript(
+        hookFile,
+        JSON.stringify({
+          hook_event_name: "PermissionRequest",
+          session_id: SESSION_A,
+          tool_name: "Bash",
+          tool_input: { command: "echo safe" },
+        }),
+        {
+          HOME: fakeHome,
+          TMUX_PANE: "%7",
+          PASEO_MUX_TMUX_EVENTS_DIR: join(dir, "ev-sym-331"),
+          PASEO_MUX_HOOK_SOCKET: sockPath,
+        },
+      );
+      expect(res331).toEqual({ stdout: "", stderr: "", code: 0 });
+      expect(connected).toBe(0);
+    } finally {
+      await server.stop();
+    }
+
+    // At 2.1.332 with symlinked settings.json: symlink still untouched, status stays outdated/foreignConflict,
+    // and running the script with no listening server fails closed (empty stdout, exit 0 — never default-allow).
+    expect(installHooks({ home: fakeHome, env: {}, claudeVersion: "2.1.332", targets: ["claude"] }).ok).toBe(true);
+    expect(await readFile(targetSettings, "utf8")).toBe(externalBody);
+    const symStatus = inspectHooksStatus({ home: fakeHome, env: {}, claudeVersion: "2.1.332", targets: ["claude"] });
+    expect(symStatus.agents[0]?.foreignConflict).toBe(true);
+    expect(symStatus.agents[0]?.state).toBe("outdated");
+
+    const res332Closed = await runHookScript(
+      hookFile,
+      JSON.stringify({
+        hook_event_name: "PermissionRequest",
+        session_id: SESSION_A,
+        tool_name: "Bash",
+        tool_input: { command: "echo safe" },
+      }),
+      {
+        HOME: fakeHome,
+        TMUX_PANE: "%7",
+        PASEO_MUX_TMUX_EVENTS_DIR: join(dir, "ev-sym-332"),
+        PASEO_MUX_HOOK_SOCKET: join(dir, "missing", "s"),
+      },
+    );
+    expect(res332Closed).toEqual({ stdout: "", stderr: "", code: 0 });
+
+    // Codex and agy generated scripts are unaffected by Claude version / permissionDecisions gating.
+    const t331 = planTargets({}, fakeHome, { cliVersions: { claude: "2.1.331", agy: "1.5.25", codex: "0.172.0" } });
+    const t332 = planTargets({}, fakeHome, { cliVersions: { claude: "2.1.332", agy: "1.5.25", codex: "0.172.0" } });
+    const tNull = planTargets({}, fakeHome, { cliVersions: { claude: null, agy: "1.5.25", codex: "0.172.0" } });
+    expect(t331.find((t) => t.agentId === "codex")?.script).toBe(t332.find((t) => t.agentId === "codex")?.script);
+    expect(tNull.find((t) => t.agentId === "codex")?.script).toBe(t332.find((t) => t.agentId === "codex")?.script);
+    expect(t331.find((t) => t.agentId === "agy")?.script).toBe(t332.find((t) => t.agentId === "agy")?.script);
+    expect(tNull.find((t) => t.agentId === "agy")?.script).toBe(t332.find((t) => t.agentId === "agy")?.script);
   });
 });

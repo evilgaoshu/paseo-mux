@@ -6,6 +6,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- Claude Code: a `PermissionRequest` hook registered asynchronously (on Claude Code 2.1.75–2.1.331, or when the Claude version cannot be detected) now runs as display-only and no longer connects to the decision socket, so approvals and Stop go directly to the terminal prompt instead of waiting on an ignored hook reply. If you previously installed hooks on an older Claude Code version, reinstall hooks from **Mux → Hooks** (or **Settings → Plugins → Mux → Session hooks**) to update the script.
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
 - Antigravity (`agy`): a shell command whose result states an exit code other than 0 is now marked as failed even when it was not run in the background. Its output is still shown (#646).
 
