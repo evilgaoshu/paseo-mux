@@ -10,6 +10,7 @@ import type { DisposeScope } from "../backend/dispose-scope.js";
 import {
   BackendError,
   isAbortError,
+  rethrowAsPreWrite,
   toPreWriteBackendError,
   type AgentPromptParams,
   type RequestOptions,
@@ -408,6 +409,7 @@ export class HerdrCoreAgents {
       throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
     }
     if (!text) return { type: "ok" };
+    const notSent = rethrowAsPreWrite("Could not verify herdr-core terminal before sending text");
     if (bracketed) {
       const safeText = sanitizeBracketedText(text);
       if (!safeText) return { type: "ok" };
@@ -419,7 +421,7 @@ export class HerdrCoreAgents {
       }
       let liveTerm: HcTerminal | undefined;
       if (options.expectedPid !== undefined) {
-        const fetched = await this.fetchLiveTerminal(addr, options);
+        const fetched = await this.fetchLiveTerminal(addr, options).catch(notSent);
         if (!fetched) {
           throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
         }
@@ -445,7 +447,7 @@ export class HerdrCoreAgents {
       }
       let liveTerm: HcTerminal | undefined;
       if (options.expectedPid !== undefined) {
-        const fetched = await this.fetchLiveTerminal(addr, options);
+        const fetched = await this.fetchLiveTerminal(addr, options).catch(notSent);
         if (!fetched) {
           throw new BackendError("pane_not_found", `herdr-core terminal not found: ${paneId}`);
         }
@@ -599,12 +601,9 @@ export class HerdrCoreAgents {
     if (params.paneId) {
       const addr = parseHcPaneId(params.paneId);
       if (!addr) throw new BackendError("pane_not_found", `Invalid herdr-core pane_id: ${params.paneId}`);
-      const term = (await this.rpc.rpcCall(
-        "terminal.get",
-        { terminal: addr },
-        DEFAULT_REQUEST_TIMEOUT_MS,
-        options.signal,
-      )) as HcTerminal | null;
+      const term = (await this.rpc
+        .rpcCall("terminal.get", { terminal: addr }, DEFAULT_REQUEST_TIMEOUT_MS, options.signal)
+        .catch(rethrowAsPreWrite("Could not verify herdr-core terminal before starting the agent"))) as HcTerminal | null;
       if (!term?.address || term.state === "finished") {
         throw new BackendError("pane_not_found", `herdr-core terminal not found: ${params.paneId}`);
       }
@@ -784,9 +783,10 @@ export class HerdrCoreAgents {
     let agent: AgentInfo;
     let addr: string;
     let liveTerm: HcTerminal | null;
+    const notSent = rethrowAsPreWrite(`Could not verify agent ${params.target}; the prompt was not sent`);
 
     if (hcAddr) {
-      liveTerm = await this.fetchLiveTerminal(hcAddr, options);
+      liveTerm = await this.fetchLiveTerminal(hcAddr, options).catch(notSent);
       if (!liveTerm) {
         throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
       }
@@ -794,17 +794,17 @@ export class HerdrCoreAgents {
       if (isPlainShellForeground(proc)) {
         throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
       }
-      const mapped = await this.snapshots.mapTerminal(liveTerm);
+      const mapped = await this.snapshots.mapTerminal(liveTerm).catch(notSent);
       if (!mapped.agent) {
         throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
       }
       agent = mapped.agent;
       addr = hcAddr;
     } else {
-      const resolved = await this.agentGet(params.target, options);
+      const resolved = await this.agentGet(params.target, options).catch(notSent);
       agent = resolved.agent;
       addr = parseHcPaneId(agent.pane_id)!;
-      liveTerm = await this.fetchLiveTerminal(addr, options);
+      liveTerm = await this.fetchLiveTerminal(addr, options).catch(notSent);
     }
 
     if (agent.agent_status === "blocked") {

@@ -92,7 +92,7 @@ export function classifyPromptDelivery(result: unknown, error: unknown, expect: 
   if (error !== undefined) {
     const backendErrorCode = extractErrorCode(error);
     const writtenNotSubmitted = error instanceof BackendError && error.code === "written_not_submitted";
-    const definite = !writtenNotSubmitted && error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code);
+    const definite = !writtenNotSubmitted && error instanceof BackendError && (error.preWrite || DEFINITE_PRE_WRITE_ERRORS.has(error.code));
     const outcome = writtenNotSubmitted ? "written_not_submitted" : definite ? "rejected" : "uncertain";
     log.warn("classify_delivery_error", { terminalId: expect.terminalId, backendErrorCode, outcome });
     if (writtenNotSubmitted) return { type: "written_not_submitted", message: error.message };

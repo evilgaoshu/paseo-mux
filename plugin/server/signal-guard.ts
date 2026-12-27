@@ -1,7 +1,7 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
 import type { LiveLocalProcess } from "./backend/process-instance.js";
 import type { PaneProcessInfo } from "./backend/protocol.js";
-import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "./backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS, isPreWriteBackendError } from "./backend/types.js";
 import { isPlainShellProcess } from "./shell.js";
 
 export type ParentShellCheckResult =
@@ -137,11 +137,14 @@ const DEFINITE_PRE_WRITE_START_EXTRA_ERRORS: ReadonlySet<string> = new Set([
  * True only when `error` is a `BackendError` proven to have rejected `agent.start` before writing
  * any bytes to the target PTY. Transport, timeout, and socket errors (`timeout`, `hc_timeout`,
  * `hc_closed`, `hc_unavailable`, `rex_timeout`, etc.) return `false` so callers observe instead of
- * retrying or misreporting `not_written`.
+ * retrying or misreporting `not_written`, unless the backend tagged them `preWrite` (they failed a lookup
+ * before the launch command was sent).
  */
 export function isDefinitePreWriteStartError(error: unknown): error is BackendError {
   return (
     error instanceof BackendError &&
-    (DEFINITE_PRE_WRITE_ERRORS.has(error.code) || DEFINITE_PRE_WRITE_START_EXTRA_ERRORS.has(error.code))
+    (isPreWriteBackendError(error) ||
+      DEFINITE_PRE_WRITE_ERRORS.has(error.code) ||
+      DEFINITE_PRE_WRITE_START_EXTRA_ERRORS.has(error.code))
   );
 }

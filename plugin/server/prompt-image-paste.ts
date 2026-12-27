@@ -5,7 +5,7 @@ import {
   PaneReadResultSchema,
   type AgentInfo,
 } from "./backend/protocol.js";
-import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError, isPreWriteBackendError } from "./backend/types.js";
 import type { InputTarget, PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -128,7 +128,10 @@ export async function deliverBracketedImagePrompt(
         reason = "image_paste_aborted_pre_write";
         log.warn("image_paste_aborted", { ...logCtx, reason, pastedCount: 0, outcome: "rejected" });
         outcome = { type: "rejected", message: "Prompt delivery was aborted before images were pasted" };
-      } else if (pasteError instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(pasteError.code)) {
+      } else if (
+        isPreWriteBackendError(pasteError) ||
+        (pasteError instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(pasteError.code))
+      ) {
         if (
           !session.signal.aborted &&
           session.current(generation) &&
