@@ -54,6 +54,7 @@ import {
   DEFAULT_SPACE_ID,
   DEFAULT_TAB_ID,
   detectHcAgentKind,
+  effectiveHcStatus,
   type HcTerminal,
   mapHcStatusState,
   mapKeyNameForHc,
@@ -807,7 +808,7 @@ export class HerdrCoreAgents {
     if (!liveTerm) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
-    const liveStatus = mapHcStatusState(liveTerm.status);
+    const liveStatus = mapHcStatusState(effectiveHcStatus(liveTerm));
     if (liveStatus === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
