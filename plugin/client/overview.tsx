@@ -102,10 +102,11 @@ export const OverviewStatusBadge = memo(function OverviewStatusBadge({
     lastUpdatedAt,
     nowMs,
   });
+  const accessibilityLabel = `Backends: ${status.downText ? `${status.text}; ${status.downText}` : status.text}`;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={`Backends: ${status.text}`}
+      accessibilityLabel={accessibilityLabel}
       onPress={onOpenBackends}
       onFocus={recordFocusEvent}
       onBlur={recordBlurEvent}
@@ -119,7 +120,14 @@ export const OverviewStatusBadge = memo(function OverviewStatusBadge({
       ]}
     >
       {/* The full backend list is the point of this pill: wrap it (3 backends overflow a phone) rather than cut it with "…". */}
-      <Badge label={status.text} tone={status.tone} dot wrap styles={styles} />
+      {status.downText ? (
+        <View style={styles.backendsStatusGroup}>
+          <Badge label={status.text} tone={status.tone} dot wrap styles={styles} />
+          <Badge label={status.downText} tone="warning" dot wrap chevron styles={styles} />
+        </View>
+      ) : (
+        <Badge label={status.text} tone={status.tone} dot wrap chevron styles={styles} />
+      )}
     </Pressable>
   );
 });

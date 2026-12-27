@@ -124,6 +124,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       // Header
       header: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       backendsLink: { alignSelf: "flex-start" as const, justifyContent: "center" as const, minHeight: compact ? HIT : 28, borderRadius: RADIUS.pill },
+      backendsStatusGroup: { flexDirection: "row" as const, alignItems: "center" as const, flexWrap: "wrap" as const, gap: 6, maxWidth: "100%" as const },
       searchRow: { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.sm },
       searchBox: {
         flexDirection: "row" as const,
@@ -255,6 +256,7 @@ export function useStyles(theme: Theme, compact: boolean) {
       badgeWarning: { backgroundColor: p.warningTint, borderColor: "transparent" },
       badgeDanger: { backgroundColor: p.dangerTint, borderColor: "transparent" },
       badgeDot: { width: 6, height: 6, borderRadius: RADIUS.pill, flexShrink: 0 },
+      badgeChevron: { flexShrink: 0, opacity: 0.75 },
       badgeDotMuted: { backgroundColor: c.foregroundMuted },
       badgeDotAccent: { backgroundColor: p.readableAccent },
       badgeDotSuccess: { backgroundColor: p.statusSuccess },
