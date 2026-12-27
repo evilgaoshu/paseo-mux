@@ -1,8 +1,15 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it } from "vitest";
+import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import type { BackendCapabilities } from "../server/backend/pane-backend.js";
+import type { AgentInfo, AgentSessionInfo } from "../server/backend/protocol.js";
+import { resolveLayeredSessionRef, type LiveResumeOutcome } from "../server/backend/session-ref.js";
+import { bindingOf } from "../server/binding.js";
 import {
+  clearCodexRolloutPathCache,
   codexSessionCreatedAtMs,
   codexHome,
   codexSessionRoots,
@@ -15,8 +22,13 @@ import {
   resolveCodexSessionFile,
 } from "../server/harness/codex/paths.js";
 import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../server/harness/codex/adapter.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
+import { MuxHarnessSession } from "../server/session.js";
+import { mockBackendRequest } from "./fake-backend.js";
+import { realBackendCapabilities } from "./support/backend-caps.js";
 
 const dirs: string[] = [];
+const activeSessions: MuxHarnessSession[] = [];
 
 async function makeTempDir(): Promise<string> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-mux-codex-paths-")));
@@ -24,7 +36,15 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
+/** A Codex session id (UUIDv7) created at `ms`. */
+function sessionIdAt(ms: number, tail: string): string {
+  const hex = ms.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8)}-7bf0-b36a-${tail}`;
+}
+
 afterEach(async () => {
+  for (const session of activeSessions.splice(0)) session.close();
+  clearCodexRolloutPathCache();
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -412,4 +432,269 @@ describe("codex paths", () => {
       }),
     ).toBe(liveId);
   });
+
+  it("picks the current thread among bare thread-writer-locks by creation time", async () => {
+    const root = await makeTempDir();
+    const procRoot = join(root, "proc-bare");
+    const codexDir = join(root, "codex-home");
+    const dayDir = join(codexDir, "sessions", "2026", "12", "26");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    const fdDir = join(procRoot, "810001", "fd");
+    await mkdir(dayDir, { recursive: true });
+    await mkdir(locksDir, { recursive: true });
+    await mkdir(fdDir, { recursive: true });
+    const ctx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
+    const resolved = () => readCodexPidSessionId(810001, ctx);
+    const startMs = Date.parse("2026-12-26T10:00:00Z");
+    /** Open a bare lock for a thread created `afterMs` after start; its lock mtime is the creation time. */
+    const openThread = async (fd: string, afterMs: number, tail: string) => {
+      const id = sessionIdAt(startMs + afterMs, tail);
+      const lock = join(locksDir, `${id}.lock`);
+      await writeFile(lock, "", "utf8");
+      await utimes(lock, new Date(startMs + afterMs), new Date(startMs + afterMs));
+      await symlink(lock, join(fdDir, fd));
+      return id;
+    };
+
+    // Startup: the CLI's own lock, then a companion lock with a newer mtime
+    const main = await openThread("10", 0, "aaaaaaaaaaaa");
+    expect(await resolved()).toBe(main);
+    await openThread("11", 1_300, "bbbbbbbbbbbb");
+    expect(await resolved()).toBe(main);
+
+    const mainRollout = join(dayDir, `rollout-2026-12-26T10-00-05-${main}.jsonl`);
+    await writeFile(mainRollout, "{}\n", "utf8");
+    await symlink(mainRollout, join(fdDir, "12"));
+
+    // Two `/clear`s with no turn between them, the second with its own companion: the rollout still wins
+    await openThread("13", 60_000, "cccccccccccc");
+    const current = await openThread("14", 62_500, "dddddddddddd");
+    await openThread("15", 63_000, "eeeeeeeeeeee");
+    expect(await resolved()).toBe(main);
+
+    // The thread with a turn is released; the abandoned `/clear` thread stays open
+    await rm(join(fdDir, "10"));
+    await rm(join(fdDir, "12"));
+    await rm(mainRollout);
+    expect(await resolved()).toBe(current);
+  });
+
+  it("breaks a creation-time tie between bare locks independently of fd order", async () => {
+    const root = await makeTempDir();
+    const codexDir = join(root, "codex-home");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    await mkdir(locksDir, { recursive: true });
+    const ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((tail) => sessionIdAt(Date.parse("2026-12-26T10:00:00Z"), tail));
+    const locks = ids.map((id) => join(locksDir, `${id}.lock`));
+    for (const lock of locks) await writeFile(lock, "", "utf8");
+    for (const open of [locks, [...locks].reverse()]) {
+      const ctx = { home: root, env: { CODEX_HOME: codexDir }, listOpenFiles: async () => open };
+      expect(await readCodexPidSessionId(810002, ctx)).toBe(ids[0]);
+    }
+  });
+});
+
+type ColdStartBackend = "herdr-core" | "rex" | "tmux";
+
+const COLD_START_BACKENDS: Record<
+  ColdStartBackend,
+  { terminalId: string; paneId: string; prefix: string; caps: BackendCapabilities }
+> = {
+  "herdr-core": {
+    terminalId: "hc:t1",
+    paneId: "hc:t1",
+    prefix: "hc",
+    caps: realBackendCapabilities("herdr-core", "hc:t1"),
+  },
+  rex: {
+    terminalId: "rex:b1",
+    paneId: "rex:b1",
+    prefix: "rex",
+    caps: realBackendCapabilities("rex", "rex:b1"),
+  },
+  tmux: {
+    terminalId: "tmux:%1",
+    paneId: "tmux:%1",
+    prefix: "tmux",
+    caps: realBackendCapabilities("tmux", "tmux:%1"),
+  },
+};
+
+describe("Codex cold-start dual thread-writer-locks session stability", () => {
+  async function runColdStartScenario(backend: ColdStartBackend, trap: "trap1-late-aux" | "trap2-both-at-open") {
+    const root = await makeTempDir();
+    const codexDir = join(root, "codex-home");
+    const dayDir = join(codexDir, "sessions", "2026", "12", "26");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    const procRoot = join(root, "proc");
+    const pid = 4321;
+    const fdDir = join(procRoot, String(pid), "fd");
+    await mkdir(dayDir, { recursive: true });
+    await mkdir(locksDir, { recursive: true });
+    await mkdir(fdDir, { recursive: true });
+
+    const startMs = Date.parse("2026-12-26T10:00:00Z");
+    const idA = sessionIdAt(startMs, "111111111111");
+    const idB = sessionIdAt(startMs + 500, "222222222222");
+    const lockA = join(locksDir, `${idA}.lock`);
+    const lockB = join(locksDir, `${idB}.lock`);
+    await writeFile(lockA, "", "utf8");
+    await utimes(lockA, new Date("2026-12-26T10:00:00Z"), new Date("2026-12-26T10:00:00Z"));
+    await symlink(lockA, join(fdDir, "10"));
+
+    const openAuxLock = async () => {
+      await writeFile(lockB, "", "utf8");
+      await utimes(lockB, new Date("2026-12-26T10:00:01Z"), new Date("2026-12-26T10:00:01Z"));
+      await symlink(lockB, join(fdDir, "11"));
+    };
+    if (trap === "trap2-both-at-open") await openAuxLock();
+
+    const pathCtx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
+    const probes = createAgentProbeTable([
+      {
+        kind: "codex",
+        isProcess: codexAdapter.isOccupant,
+        pidStrategy: "fg-first",
+        readPidSessionId: (targetPid, ctx) => readCodexPidSessionId(targetPid, { ...ctx, ...pathCtx }),
+      },
+    ]);
+    const cfg = COLD_START_BACKENDS[backend];
+    let oscResume: LiveResumeOutcome = { kind: "absent" };
+    const events: ProviderEvent[] = [];
+
+    const resolveSession = (): Promise<AgentSessionInfo | null> =>
+      resolveLayeredSessionRef({
+        paneId: cfg.paneId,
+        agentKind: "codex",
+        argvSourcePrefix: cfg.prefix,
+        isLocal: true,
+        ...(backend === "herdr-core" ? { readLiveResume: async () => oscResume } : {}),
+        foregroundArgv: ["codex", "--no-daemon"],
+        pid,
+        pidContext: pathCtx,
+        probes,
+      });
+
+    const buildAgent = async (): Promise<AgentInfo> => ({
+      terminal_id: cfg.terminalId,
+      pane_id: cfg.paneId,
+      workspace_id: `${cfg.prefix}:ws:1`,
+      tab_id: `${cfg.prefix}:tab:1`,
+      name: "codex-cold",
+      agent: "codex",
+      display_agent: "codex",
+      title: "Codex",
+      agent_status: "idle",
+      screen_detection_skipped: false,
+      state_labels: {},
+      tokens: {},
+      agent_session: await resolveSession(),
+      focused: true,
+      launch_pending: false,
+      interactive_ready: true,
+      state_change_seq: 1,
+      completion_seq: 0,
+      cwd: root,
+      foreground_cwd: root,
+      revision: 1,
+    });
+
+    const adapter: HarnessAdapter = {
+      ...codexAdapter,
+      resolveTranscript: (ref, ctx) => resolveCodexTranscript(ref, { ...ctx, ...pathCtx }),
+      openTranscript: (locator) => openCodexTranscript(locator, { pollMs: 25 }),
+      inspectInput: async ({ pid: targetPid }) => ({ pid: targetPid, instanceId: `${targetPid}@start-1` }),
+    };
+
+    const initialAgent = await buildAgent();
+    const session = new MuxHarnessSession(`codex-cold-${backend}-${trap}`, bindingOf(initialAgent, adapter), {
+      adapter,
+      capabilities: () => cfg.caps,
+      listAgents: async () => [await buildAgent()],
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.process_info") {
+          return {
+            type: "pane_process_info",
+            process_info: {
+              pane_id: cfg.paneId,
+              foreground_process_group_id: pid,
+              tty: "/dev/ttys001",
+              foreground_processes: [{ pid, name: "codex", argv0: "codex", argv: ["codex", "--no-daemon"] }],
+            },
+          };
+        }
+        if (method === "pane.read") {
+          return {
+            type: "pane_read",
+            read: {
+              pane_id: cfg.paneId,
+              text: "\n› Ask Codex to do anything\n\n  gpt-5.4 default · /work\n  ? for shortcuts\n",
+            },
+          };
+        }
+        return { type: "ok" };
+      }),
+      subscribe: async (_subs, subOpts) => ({
+        async *[Symbol.asyncIterator]() {
+          await new Promise<void>((resolve) => {
+            if (subOpts?.signal?.aborted) resolve();
+            else subOpts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+        close: () => {},
+      }),
+      emit: (event) => events.push(event),
+    });
+    activeSessions.push(session);
+
+    const openCfg: ProviderSessionConfig = {
+      cwd: root,
+      env: { PASEO_AGENT_ID: `paseo-cold-${backend}-${trap}` },
+      mcpServers: {},
+      settings: {},
+      persist: true,
+    };
+    await session.open(openCfg, "skip");
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.connected).toBe(true);
+
+    if (trap === "trap1-late-aux") {
+      await openAuxLock();
+      await session.live.reconcile();
+      expect(session.state.outcome).toBe("active");
+      expect(session.state.connected).toBe(true);
+      expect(events.some((e) => e.type === "session.notice" && e.notice.title === "The native session changed")).toBe(false);
+    }
+
+    // Turn 1 creates rollout for main thread A (and updates OSC 7577 on herdr-core).
+    const rolloutA = join(dayDir, `rollout-2026-12-26T10-00-05-${idA}.jsonl`);
+    await writeFile(
+      rolloutA,
+      `${JSON.stringify({ timestamp: "2026-12-26T10:00:05.000Z", ordinal: 0, type: "session_meta", payload: { id: idA } })}\n`,
+      "utf8",
+    );
+    await symlink(rolloutA, join(fdDir, "12"));
+    oscResume = { kind: "ref", info: { source: "hc:codex", agent: "codex", kind: "id", value: idA } };
+
+    await session.live.reconcile();
+    expect(session.state.outcome).toBe("active");
+    expect(session.state.connected).toBe(true);
+    expect(session.state.binding.sessionRef).toEqual({ kind: "id", value: idA });
+    expect(events.some((e) => e.type === "session.notice" && e.notice.title === "The native session changed")).toBe(false);
+  }
+
+  it.each<ColdStartBackend>(["herdr-core", "rex", "tmux"])(
+    "on %s: Trap 1 (single bare lock A -> late aux lock B -> Turn 1 rollout A) never freezes and adopts A",
+    async (backend) => {
+      await runColdStartScenario(backend, "trap1-late-aux");
+    },
+  );
+
+  it.each<ColdStartBackend>(["herdr-core", "rex", "tmux"])(
+    "on %s: Trap 2 (dual bare locks A+B at open -> Turn 1 rollout A) never freezes and adopts A",
+    async (backend) => {
+      await runColdStartScenario(backend, "trap2-both-at-open");
+    },
+  );
 });

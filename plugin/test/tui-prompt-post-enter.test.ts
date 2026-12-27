@@ -712,6 +712,23 @@ describe("post-Enter check in createTuiPromptSupport", () => {
     expect(hcSuggestion.counts()).toEqual({ sendTextCount: 1, enterCount: 1, postEnterReadCount: 1 });
   });
 
+  it("submits a multi-line agy prompt collapsed to `+N lines` and reports it uncertain if the badge stays", async () => {
+    const prompt = Array.from({ length: 35 }, (_, i) => `step ${i + 1}`).join("\n");
+    const badge = agyScreen("> [Pasted text #1 +34 lines]");
+    const submit = async (postPasteScreen: string, postEnterScreen: string) => {
+      const backend = createMockPaneBackend({ harness: "agy", postPasteScreen, postEnterScreens: [postEnterScreen] });
+      const result = await makeSupport("agy").submitPrompt(makeTarget("agy"), prompt, makeCtx(backend.request));
+      return { result, enterCount: backend.counts().enterCount };
+    };
+
+    expect(await submit(badge, agyScreen("> "))).toEqual({ result: { type: "accepted" }, enterCount: 1 });
+    expect(await submit(badge, badge)).toMatchObject({ result: { type: "uncertain" }, enterCount: 1 });
+    expect(await submit(agyScreen("> [Pasted text #1 +33 lines]"), agyScreen("> "))).toMatchObject({
+      result: { type: "written_not_submitted" },
+      enterCount: 0,
+    });
+  });
+
   it("verifyPostEnterSubmission honours injectable clock and bounds total polls", async () => {
     let clock = 1_000;
     let reads = 0;

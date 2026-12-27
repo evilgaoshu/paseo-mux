@@ -176,7 +176,7 @@ describe("classifyBackendHealth", () => {
       isLegacyUnavailable: false,
     });
 
-    // Unconfigured but wasAvailable earlier -> warning, counts as down
+    // herdr-core that answered earlier in the run -> warning, counts as down
     expect(
       classifyBackendHealth("herdr-core", {
         enabled: true,
@@ -194,6 +194,39 @@ describe("classifyBackendHealth", () => {
       isLegacyUnavailable: false,
     });
 
+    // Optional Rex and tmux that answered earlier -> stay muted, do not count as down
+    for (const backend of ["rex", "tmux"] as const) {
+      expect(
+        classifyBackendHealth(backend, {
+          enabled: true,
+          available: false,
+          reason: "not_running",
+          configured: false,
+          wasAvailable: true,
+        }),
+      ).toEqual({
+        statusLabel: "Not running",
+        tone: "muted",
+        countsAsDown: false,
+        isError: false,
+        isWarning: false,
+        isLegacyUnavailable: false,
+      });
+    }
+
+    // Any explicitly configured backend that is down -> warning
+    for (const backend of ["herdr-core", "rex", "tmux"] as const) {
+      expect(
+        classifyBackendHealth(backend, {
+          enabled: true,
+          available: false,
+          reason: "not_running",
+          configured: true,
+          wasAvailable: false,
+        }),
+      ).toMatchObject({ tone: "warning", countsAsDown: true, isWarning: true });
+    }
+
     expect(
       classifyBackendHealth("rex", {
         enabled: true,
@@ -204,10 +237,10 @@ describe("classifyBackendHealth", () => {
       }),
     ).toEqual({
       statusLabel: "Not installed",
-      tone: "warning",
-      countsAsDown: true,
+      tone: "muted",
+      countsAsDown: false,
       isError: false,
-      isWarning: true,
+      isWarning: false,
       isLegacyUnavailable: false,
     });
 
@@ -512,7 +545,7 @@ describe("buildHealthCheckReport", () => {
             enabled: true,
             available: false,
             reason: "not_running",
-            configured: false,
+            configured: true,
             wasAvailable: true,
             version: null,
             terminals: 0,
