@@ -44,7 +44,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Stop is still finishing for the current turn; nothing was sent. Try again in a moment. | Nothing was written. Wait a moment for the previous **Stop** to finish settling, then send again. If **Stop** does not end the turn, Mux warns **Interrupt has not ended the turn** and later messages get **Agent is already working** until the turn ends. |
 | A panel is open in the terminal; click Close panel or close it in the terminal, then send again. | Nothing was written. An interactive panel (such as `/config`, `/settings`, `/model`, or `/diff`) is open in the terminal. Click **Close panel** above the chat input to send one guarded `Esc`; if the toast reports `Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.`, click **Close panel** once more for two-`Esc` panels or close external editors (such as `vi`) directly in the terminal. |
 | A panel may still be open in the terminal (the screen could not be read); click Close panel or check the terminal before sending. | Nothing was written. The terminal screen could not be read to confirm whether the panel closed. Click **Close panel** to send one guarded `Esc` or check the terminal before sending again. If a press reports `Sent Esc, but the terminal screen could not be read; check the terminal.`, inspect and close the panel in the terminal. |
-| The active conversation has an unfinished or unknown turn; finish it in the terminal | The backend still shows the agent busy; finish or abort in the terminal |
+| The active conversation has an unfinished or unknown turn; finish it in the terminal | Nothing was written. Either the backend still shows the agent busy: finish or abort the turn in the terminal. Or the agent is idle, but its last turn has no recorded end: a Claude Code message stopped before the first reply, followed by a plugin or daemon restart (#658), or on `herdr-core` a Pi run that ended with an API error. **Sync status** does not clear these. In the terminal, clear any restored text, send a short message and let the agent finish its reply. |
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft. … / Pi is showing a dialog; … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
@@ -204,6 +204,8 @@ Mux still resolves daemon-mode Codex deterministically on turn 1 when Codex emit
 - Codex runs in **`tmux`** or **`Rex`** without `--no-daemon` (Mux does not read OSC 7577 resume records from either).
 - Codex is launched with approval/sandbox bypass flags (`--dangerously-bypass-approvals-and-sandbox`, `--yolo`, or `-a never`), for which `codex` suppresses OSC 7577.
 - `herdr-core` runs on a remote host (`terminals.json` is local-only).
+
+With Codex 0.156 to 0.165 installed from npm, the chat can stay empty without any of these messages, because its launcher runs Codex in a child process. Update Codex to 0.166 or newer.
 
 Mux never guesses transcripts by folder or timestamp. To show replies in Paseo Chat:
 
