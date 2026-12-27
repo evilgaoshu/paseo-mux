@@ -420,6 +420,8 @@ export interface HookApprovalRuntimeDeps {
   readonly openSessions: OpenSessions;
   /** Read-only active-viewer lease check (must never create or extend a lease). */
   readonly hasActiveViewer: (terminalId: string, paseoAgentId?: string | null) => boolean;
+  /** Optional subscription notified when a viewer lease is released, forgotten, or pruned. */
+  readonly onViewerLeaseChange?: (listener: () => void) => () => void;
   /** Configured main-thread hook wait duration in seconds (`0` disables waiting; default `30`). */
   readonly getWaitSeconds: () => number | Promise<number>;
   readonly host?: HarnessHostContext;
