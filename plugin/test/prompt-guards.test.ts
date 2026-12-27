@@ -3131,6 +3131,44 @@ describe("scrolled composer parsing & strict tail verification (#583)", () => {
     ).toEqual({ ok: false, reason: "mismatch" });
   });
 
+  it("verifies the agy `+N lines` paste badge only when N matches the pasted newline count", () => {
+    const RULE80 = "─".repeat(80);
+    const box = (line: string) => [RULE80, `> ${line}`, RULE80, "  auto · Gemini Neon · high"].join("\n");
+    const prompt = Array.from({ length: 35 }, (_, i) => `step ${i + 1}`).join("\n");
+    const check = (line: string, text = prompt, allowLeadingAttachments = false) =>
+      verifyPastedInput("agy", box(line), text, { allowLeadingAttachments });
+    const refused = { ok: false, reason: "mismatch" };
+
+    expect(check("[Pasted text #1 +34 lines]")).toEqual({ ok: true });
+    expect(check("[Pasted text #1 +34 lines]", prompt.replace(/\n/g, "\r\n"))).toEqual({ ok: true });
+    expect(check("[Pasted text #2 +1 line]", "first\nsecond")).toEqual({ ok: true });
+    expect(check("[Image #1] [Pasted text #1 +34 lines]", prompt, true)).toEqual({ ok: true });
+    // The character-count form stays accepted for the same text.
+    expect(check(`[Pasted text #1 ${prompt.length} chars]`)).toEqual({ ok: true });
+
+    for (const badge of [
+      "[Pasted text #1 +33 lines]",
+      "[Pasted text #1 +35 lines]",
+      "[Pasted text #1 +0 lines]",
+      "[Pasted text #1 + lines]",
+      "[Pasted text #1 lines]",
+      "[Pasted text #1]",
+      "[Pasted text #1 34 lines]",
+      "[Pasted text #1 +34]",
+      "[Pasted text #1 +34 rows]",
+      `[Pasted text #1 +${prompt.length} chars]`,
+      "leftover [Pasted text #1 +34 lines]",
+      "[Pasted text #1 +34 lines] leftover",
+      "[Pasted text #1 +34 lines][Pasted text #2 +34 lines]",
+    ]) {
+      expect(check(badge), badge).toEqual(refused);
+      expect(check(badge, prompt, true), `${badge} (attachments)`).toEqual(refused);
+    }
+    expect(check("[Image #1] [Pasted text #1 +33 lines]", prompt, true)).toEqual(refused);
+    expect(check("[Image #1] [Pasted text #1 +34 lines]")).toEqual(refused);
+    expect(check("[Pasted text #1 +0 lines]", "x".repeat(300))).toEqual(refused);
+  });
+
   it("enforces every scrolled-tail verification safety invariant (accept & refuse matrix, including 120x40 tall composer)", () => {
     const validScreen = claudeScrolled(topOverflow(7), ASCII_700_VISIBLE);
 
