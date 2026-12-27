@@ -177,41 +177,48 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
     };
     const signal = new AbortController().signal;
 
+    const paneReadOk = { type: "pane_read", read: { pane_id: "w1:p1", text: "" } };
     // 1. Confirmed delivery
     const accepted = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent })),
+      request: mockBackendRequest(async (method) => (method === "pane.read" ? paneReadOk : { type: "agent_prompted", agent })),
     });
     expect(accepted).toEqual({ type: "accepted" });
 
     // 2. Lazy turn-1 delivery (ref is null before SessionStart)
     const lazyAccepted = await claudeAdapter.submitPrompt({ ...baseTarget, ref: null }, "Hello", {
       signal,
-      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: makeAgent({ agent_session: null }) })),
+      request: mockBackendRequest(async (method) =>
+        method === "pane.read" ? paneReadOk : { type: "agent_prompted", agent: makeAgent({ agent_session: null }) },
+      ),
     });
     expect(lazyAccepted).toEqual({ type: "accepted" });
 
     // 3. Definite pre-write the backend rejection
     const rejected = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: async () => {
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return paneReadOk;
         throw new BackendError("agent_blocked", "Claude is waiting for approval");
-      },
+      }),
     });
     expect(rejected).toEqual({ type: "rejected", message: "Claude is waiting for approval" });
 
     // 4. Network/timeout or mismatched agent -> uncertain (never resent)
     const uncertainErr = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: async () => {
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return paneReadOk;
         throw new Error("socket timed out");
-      },
+      }),
     });
     expect(uncertainErr.type).toBe("uncertain");
 
     const uncertainMismatch = await claudeAdapter.submitPrompt(baseTarget, "Fix bug", {
       signal,
-      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: makeAgent({ agent: "codex" }) })),
+      request: mockBackendRequest(async (method) =>
+        method === "pane.read" ? paneReadOk : { type: "agent_prompted", agent: makeAgent({ agent: "codex" }) },
+      ),
     });
     expect(uncertainMismatch.type).toBe("uncertain");
   });
@@ -257,6 +264,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
       };
       sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
     });
+    fake.reply("pane.read", { type: "pane_read", read: { pane_id: "w1:p1", text: "" } });
     fake.reply("pane.send_keys", { type: "ok" });
 
     const events: ProviderEvent[] = [];
@@ -471,6 +479,7 @@ describe("claudeAdapter contract, process detection, launch/resume, and prompt d
       currentAgent = { ...currentAgent, agent_status: "working", state_change_seq: currentAgent.state_change_seq + 1 };
       sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
     });
+    fake.reply("pane.read", { type: "pane_read", read: { pane_id: "w1:p1", text: "" } });
 
     const events: ProviderEvent[] = [];
     const session = new MuxHarnessSession(

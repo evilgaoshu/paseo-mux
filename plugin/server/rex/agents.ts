@@ -26,6 +26,7 @@ import type {
 import { detectScreenBlockedPrompt } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
+  expandCursorForward,
   mapAgentExecutable,
   posixQuote,
   sanitizeBracketedText,
@@ -260,12 +261,15 @@ export class RexAgents {
       rawText = stdout;
     }
 
-    const cleaned = params.stripAnsi === false ? rawText : stripAnsi(rawText);
     const cap = isVisible
       ? Math.min(size?.rows ?? DEFAULT_VISIBLE_MAX_LINES, DEFAULT_CAPTURE_MAX_LINES)
       : DEFAULT_CAPTURE_MAX_LINES;
     const maxLines = params.lines && params.lines > 0 ? Math.min(params.lines, cap) : cap;
-    return { type: "pane_read", read: { pane_id: toRexPaneId(block.id), text: sliceTailLines(cleaned, maxLines) } };
+    const text =
+      params.stripAnsi === false
+        ? expandCursorForward(sliceTailLines(rawText, maxLines))
+        : sliceTailLines(stripAnsi(rawText), maxLines);
+    return { type: "pane_read", read: { pane_id: toRexPaneId(block.id), text } };
   }
 
   async paneSendKeys(paneId: string, keys: readonly string[], options: SendKeysOptions = {}): Promise<{ type: "ok" }> {

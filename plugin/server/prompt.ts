@@ -274,6 +274,7 @@ export class PromptController {
     this.inFlight = null;
     this.writtenNotSubmittedFormat = null;
     this.pendingResultMeta = null;
+    this.endedSteer = null;
     this.interrupts.close();
   }
 
@@ -493,10 +494,7 @@ export class PromptController {
     try {
       await run;
     } finally {
-      if (this.inFlight === run) {
-        this.inFlight = null;
-        this.endedSteer = null;
-      }
+      if (this.inFlight === run) this.inFlight = null;
     }
   }
 
@@ -884,7 +882,10 @@ export class PromptController {
         );
       }
     } finally {
-      if (!handedOver) state.admitting = false;
+      if (!handedOver) {
+        this.endedSteer = null;
+        state.admitting = false;
+      }
     }
   }
 

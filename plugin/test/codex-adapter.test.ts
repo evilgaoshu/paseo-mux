@@ -106,11 +106,13 @@ describe("codexAdapter", () => {
       agentKind: "codex",
     };
 
+    const paneReadOk = { type: "pane_read", read: { pane_id: "pane-1", text: "" } };
     const calls: { method: string; params?: Record<string, unknown> }[] = [];
     const accepted = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
       request: mockBackendRequest(async (method, params) => {
         calls.push({ method, params });
+        if (method === "pane.read") return paneReadOk;
         return { type: "agent_prompted", agent: sampleAgent() };
       }),
     });
@@ -123,23 +125,28 @@ describe("codexAdapter", () => {
     // Definite backend pre-write rejection (e.g. blocked on approval)
     const rejected = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
-      request: async () => {
+      request: mockBackendRequest(async (method) => {
+        if (method === "pane.read") return paneReadOk;
         throw new BackendError("agent_blocked", "Agent is blocked");
-      },
+      }),
     });
     expect(rejected).toEqual({ type: "rejected", message: "Agent is blocked" });
 
     // Wrong agent kind returned -> uncertain (never resend)
     const wrongAgent = await codexAdapter.submitPrompt(target, "Fix lint", {
       signal: new AbortController().signal,
-      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: sampleAgent({ agent: "claude" }) })),
+      request: mockBackendRequest(async (method) =>
+        method === "pane.read" ? paneReadOk : { type: "agent_prompted", agent: sampleAgent({ agent: "claude" }) },
+      ),
     });
     expect(wrongAgent.type).toBe("uncertain");
 
     // Lazy ref (null before turn 1) still accepts valid codex response
     const lazyAccepted = await codexAdapter.submitPrompt({ ...target, ref: null }, "First turn", {
       signal: new AbortController().signal,
-      request: mockBackendRequest(async () => ({ type: "agent_prompted", agent: sampleAgent({ agent_session: null }) })),
+      request: mockBackendRequest(async (method) =>
+        method === "pane.read" ? paneReadOk : { type: "agent_prompted", agent: sampleAgent({ agent_session: null }) },
+      ),
     });
     expect(lazyAccepted).toEqual({ type: "accepted" });
   });
@@ -177,6 +184,7 @@ describe("codexAdapter", () => {
           currentAgent = sampleAgent({ agent_status: "working", state_change_seq: 2, agent_session: null });
           return { type: "agent_prompted", agent: currentAgent };
         }
+        if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-1", text: "" } };
         if (method === "pane.send_keys") return { type: "ok" };
         return { type: "ok" };
       }),

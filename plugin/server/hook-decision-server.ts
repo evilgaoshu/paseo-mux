@@ -92,7 +92,12 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-async function verifyPrivateSocketDir(dirPath: string, stat: Stats, currentUid: number | undefined): Promise<string | null> {
+async function verifyPrivateSocketDir(
+  dirPath: string,
+  stat: Stats,
+  currentUid: number | undefined,
+  allowAutoChmod: boolean,
+): Promise<string | null> {
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     return `Hook socket directory is not a regular directory: ${dirPath}`;
   }
@@ -100,6 +105,9 @@ async function verifyPrivateSocketDir(dirPath: string, stat: Stats, currentUid: 
     return `Hook socket directory is owned by another user: ${dirPath}`;
   }
   if (process.platform !== "win32" && (stat.mode & 0o777) !== 0o700) {
+    if (!allowAutoChmod) {
+      return `Hook socket directory does not have private (0700) permissions: ${dirPath}`;
+    }
     try {
       await fs.chmod(dirPath, 0o700);
     } catch (error) {
@@ -124,10 +132,14 @@ async function verifyPrivateSocketDir(dirPath: string, stat: Stats, currentUid: 
   return null;
 }
 
-async function ensurePrivateSocketDir(dirPath: string, currentUid: number | undefined): Promise<string | null> {
+async function ensurePrivateSocketDir(
+  dirPath: string,
+  currentUid: number | undefined,
+  allowAutoChmod: boolean,
+): Promise<string | null> {
   try {
     const stat = await fs.lstat(dirPath);
-    return await verifyPrivateSocketDir(dirPath, stat, currentUid);
+    return await verifyPrivateSocketDir(dirPath, stat, currentUid, allowAutoChmod);
   } catch (error) {
     if (errorCode(error) !== "ENOENT") {
       return `Failed to inspect hook socket directory (${dirPath}): ${String(error)}`;
@@ -136,7 +148,7 @@ async function ensurePrivateSocketDir(dirPath: string, currentUid: number | unde
   try {
     await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
     const stat = await fs.lstat(dirPath);
-    return await verifyPrivateSocketDir(dirPath, stat, currentUid);
+    return await verifyPrivateSocketDir(dirPath, stat, currentUid, allowAutoChmod);
   } catch (error) {
     return `Failed to create private hook socket directory (${dirPath}): ${String(error)}`;
   }
@@ -399,7 +411,10 @@ export class HookDecisionServer {
       source = resolved.source;
     }
 
-    const dirErr = await ensurePrivateSocketDir(socketDir, currentUid);
+    // Only plugin-owned directories (primary/fallback) may be auto-tightened to 0700;
+    // caller-supplied override/explicit directories must never have their permissions mutated.
+    const allowAutoChmod = source === "primary" || source === "fallback";
+    const dirErr = await ensurePrivateSocketDir(socketDir, currentUid, allowAutoChmod);
     if (dirErr) {
       hookLog.warn("server_start_failed", { reason: "unsafe_socket_dir" });
       return { ok: false, reason: "unsafe_socket_dir", message: dirErr, socketPath };

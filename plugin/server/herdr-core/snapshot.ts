@@ -43,6 +43,7 @@ import {
   DEFAULT_SPACE_ID,
   DEFAULT_TAB_ID,
   detectHcAgentKind,
+  effectiveHcStatus,
   folderLabelFromPanes,
   type HcSpaceDoc,
   type HcTerminal,
@@ -530,7 +531,8 @@ export class HerdrCoreSnapshots {
     const probes = this.config.getProbes();
     const agentKind = detectHcAgentKind(term, proc, probes);
     const isRemote = isRemoteHcAddress(term.address);
-    let status: AgentStatus = agentKind !== null ? mapHcStatusState(term.status) : "unknown";
+    const effectiveStatus = effectiveHcStatus(term);
+    let status: AgentStatus = agentKind !== null ? mapHcStatusState(effectiveStatus) : "unknown";
     let authScreen: AuthScreen | null | undefined;
     if (
       agentKind !== null &&
@@ -546,7 +548,7 @@ export class HerdrCoreSnapshots {
       }
     } else if (
       agentKind !== null &&
-      isAuthBlockedReport(term.status) &&
+      isAuthBlockedReport(effectiveStatus) &&
       term.state !== "finished" &&
       !isRemote &&
       !proc.foreground_unknown &&
@@ -575,13 +577,13 @@ export class HerdrCoreSnapshots {
       typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
     const statusChangedMs: number | null = validTs(term.status_ms);
     // herdr-core counts a turn once its report leaves `working`, which is only when the last background shell exits.
-    const endedTurns = classifyHcStatusState(term.status).rule === "osc_working_shells_only" ? turn + 1 : turn;
+    const endedTurns = classifyHcStatusState(effectiveStatus).rule === "osc_working_shells_only" ? turn + 1 : turn;
     const completionSeq: number | null = (status === "idle" || status === "done") && endedTurns > 0 ? endedTurns : null;
     const revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
     const name = term.labels?.["paseo.name"]?.trim() || term.name?.trim() || null;
     const title = pickHcTitle(term, name);
-    const blockedOn = blockedOnOfReport(term.status);
+    const blockedOn = blockedOnOfReport(effectiveStatus);
     const cwd = term.cwd ?? null;
     const fgCwd = term.foreground?.cwd ?? cwd;
 
@@ -636,7 +638,7 @@ export class HerdrCoreSnapshots {
           tokens: {},
           agent_session: agentSession,
           ...(sessionUnreadable ? { agent_session_unreadable: true } : {}),
-          ...(status === "blocked" && isAuthBlockedReport(term.status) && authScreen !== "prompt"
+          ...(status === "blocked" && isAuthBlockedReport(effectiveStatus) && authScreen !== "prompt"
             ? { blocked_unconfirmed: true }
             : {}),
           ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),

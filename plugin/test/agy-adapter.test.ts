@@ -124,10 +124,13 @@ describe("agyAdapter contract & process identity", () => {
     const ctrl = new AbortController();
 
     // Turn 1: ref is null before PreInvocation hook fires.
-    const req1 = vi.fn(async () => ({
-      type: "agent_prompted",
-      agent: makeAgyAgent({ agent_session: null }),
-    }));
+    const req1 = vi.fn(async (method: string) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } };
+      return {
+        type: "agent_prompted",
+        agent: makeAgyAgent({ agent_session: null }),
+      };
+    });
     const delivery1 = await agyAdapter.submitPrompt(
       { pid: process.pid, ref: null, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello turn 1",
@@ -142,10 +145,13 @@ describe("agyAdapter contract & process identity", () => {
 
     // Turn 2: ref is populated and verified against response.
     const ref = { kind: "id" as const, value: id };
-    const req2 = vi.fn(async () => ({
-      type: "agent_prompted",
-      agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: id } }),
-    }));
+    const req2 = vi.fn(async (method: string) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } };
+      return {
+        type: "agent_prompted",
+        agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: id } }),
+      };
+    });
     const delivery2 = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello turn 2",
@@ -155,10 +161,13 @@ describe("agyAdapter contract & process identity", () => {
 
     // Mid-turn steer passes allowWorking: true to agent.prompt.
     expect(agyAdapter.supportsSteer).toBe(true);
-    const reqSteer = vi.fn(async () => ({
-      type: "agent_prompted",
-      agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: id }, agent_status: "working" }),
-    }));
+    const reqSteer = vi.fn(async (method: string) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } };
+      return {
+        type: "agent_prompted",
+        agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: id }, agent_status: "working" }),
+      };
+    });
     const deliverySteer = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "steer turn 2",
@@ -172,10 +181,13 @@ describe("agyAdapter contract & process identity", () => {
     );
 
     // Mismatched session ref returns uncertain.
-    const reqMismatch = vi.fn(async () => ({
-      type: "agent_prompted",
-      agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: "other-session-id" } }),
-    }));
+    const reqMismatch = vi.fn(async (method: string) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } };
+      return {
+        type: "agent_prompted",
+        agent: makeAgyAgent({ agent_session: { source: "herdr:antigravity_cli", agent: "agy", kind: "id", value: "other-session-id" } }),
+      };
+    });
     const deliveryMismatch = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello mismatch",
@@ -184,13 +196,14 @@ describe("agyAdapter contract & process identity", () => {
     expect(deliveryMismatch.type).toBe("uncertain");
 
     // Definite backend rejection returns rejected.
-    const reqBlocked = vi.fn(async () => {
+    const reqBlocked = vi.fn(async (method: string) => {
+      if (method === "pane.read") return { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } };
       throw new BackendError("agent_blocked", "Agent is awaiting approval");
     });
     const deliveryBlocked = await agyAdapter.submitPrompt(
       { pid: process.pid, ref, instanceId: "inst-1", paneId: "pane-agy-1", terminalId: "term-agy-1", agentKind: "agy" },
       "hello blocked",
-      { signal: ctrl.signal, request: reqBlocked },
+      { signal: ctrl.signal, request: mockBackendRequest(reqBlocked) },
     );
     expect(deliveryBlocked).toEqual({ type: "rejected", message: "Agent is awaiting approval" });
   });
@@ -257,6 +270,7 @@ describe("agyAdapter contract & process identity", () => {
     fake.handle("agent.prompt", (req, sock) => {
       sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
     });
+    fake.reply("pane.read", { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } });
     fake.reply("pane.send_keys", { type: "keys_sent" });
 
     const client = new SocketBackendClient(fake.socketPath);
@@ -365,6 +379,7 @@ describe("agyAdapter contract & process identity", () => {
     fake.handle("agent.prompt", (req, sock) => {
       sock.end(JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } }) + "\n");
     });
+    fake.reply("pane.read", { type: "pane_read", read: { pane_id: "pane-agy-1", text: "" } });
 
     const client = new SocketBackendClient(fake.socketPath);
     const session = new MuxHarnessSession(

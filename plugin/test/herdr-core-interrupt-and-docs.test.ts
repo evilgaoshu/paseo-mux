@@ -268,6 +268,68 @@ describe("herdr-core native terminal.interrupt (#193)", () => {
     errKind = "not_found";
     await expect(hc.interruptPane("hc:t999")).rejects.toMatchObject({ name: "BackendError", code: "agent_not_found" });
   });
+
+  it("tags pre-write guard failures in interruptPane with preWrite: true while leaving terminal.interrupt RPC errors untagged", async () => {
+    const fake = await FakeHcServer.create();
+    cleanups.push(() => fake.close());
+
+    let mode: "missing" | "fg_unknown" | "pid_mismatch" | "get_error" | "ok" = "missing";
+    fake
+      .on("terminal.get", () => {
+        if (mode === "missing") throw { kind: "not_found", message: "missing" };
+        if (mode === "get_error") throw { kind: "internal", message: "socket read failed" };
+        if (mode === "fg_unknown") {
+          return { address: "t7", pid: 100, cwd: "/repo", state: "live", labels: {}, foreground: null };
+        }
+        return {
+          address: "t7",
+          pid: 100,
+          cwd: "/repo",
+          state: "live",
+          labels: {},
+          foreground: { pid: mode === "pid_mismatch" ? 9999 : 4242, name: "claude", argv: ["claude"], cwd: "/repo" },
+        };
+      })
+      .on("terminal.interrupt", () => {
+        throw { kind: "internal", message: "daemon timed out after writing interrupt" };
+      });
+
+    const hc = createHerdrCoreClient({ socketPath: fake.socketPath, snapshotCacheTtlMs: 0 });
+    cleanups.push(() => hc.dispose());
+
+    await expect(hc.interruptPane("tmux:%1")).rejects.toMatchObject({ code: "pane_not_found", preWrite: true });
+
+    mode = "missing";
+    await expect(hc.interruptPane("hc:t7", { expectedPid: 4242 })).rejects.toMatchObject({
+      code: "agent_not_found",
+      preWrite: true,
+    });
+
+    mode = "fg_unknown";
+    await expect(hc.interruptPane("hc:t7", { expectedPid: 4242 })).rejects.toMatchObject({
+      code: "unavailable",
+      preWrite: true,
+    });
+
+    mode = "pid_mismatch";
+    await expect(hc.interruptPane("hc:t7", { expectedPid: 4242 })).rejects.toMatchObject({
+      code: "process_changed",
+      preWrite: true,
+    });
+
+    mode = "get_error";
+    await expect(hc.interruptPane("hc:t7", { expectedPid: 4242 })).rejects.toMatchObject({
+      preWrite: true,
+    });
+    expect(fake.calls.filter((c) => c.method === "terminal.interrupt")).toHaveLength(0);
+
+    // Once pre-write verification passes, errors from terminal.interrupt itself must NOT be marked preWrite.
+    mode = "ok";
+    const postWriteErr = await hc.interruptPane("hc:t7", { expectedPid: 4242 }).catch((e: unknown) => e);
+    expect(postWriteErr).toBeInstanceOf(BackendError);
+    expect((postWriteErr as BackendError).preWrite).toBeUndefined();
+    expect(fake.calls.filter((c) => c.method === "terminal.interrupt")).toHaveLength(1);
+  });
 });
 
 describe("PromptController.interrupt with nativeInterrupt capability (#193)", () => {

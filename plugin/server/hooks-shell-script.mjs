@@ -19,15 +19,53 @@ export const PI_HOOK_EXT_NAME = "paseo-mux-tmux-session.ts";
 
 /**
  * Build a POSIX shell hook script guarded by `HERDR_ENV != 1` and `TMUX_PANE` / `HC_TERMINAL_ID` / `REX_BLOCK` presence.
- * @param {{ agent: string; idFields: readonly string[]; pathFields?: readonly string[]; emitEmptyJson?: boolean }} options
+ * @param {{
+ *   agent: string;
+ *   idFields: readonly string[];
+ *   pathFields?: readonly string[];
+ *   emitEmptyJson?: boolean;
+ *   permissionDecisions?: boolean;
+ * }} options
  * @returns {string}
  */
-export function buildShellHookScript({ agent, idFields, pathFields = [], emitEmptyJson = false }) {
+export function buildShellHookScript({
+  agent,
+  idFields,
+  pathFields = [],
+  emitEmptyJson = false,
+  permissionDecisions = false,
+}) {
   const exitHelper = emitEmptyJson ? "printf '{}\\n'\n  exit 0" : "exit 0";
   const idList = JSON.stringify(idFields);
   const pathList = JSON.stringify(pathFields);
+  const enablePermissionDecisions = agent === "claude" && Boolean(permissionDecisions);
   const eventsMarkerLine =
-    agent === "claude" ? `# ${HOOK_EVENTS_MARKER}\n# ${HOOK_APPROVAL_DECISION_MARKER}\n` : "";
+    agent === "claude"
+      ? enablePermissionDecisions
+        ? `# ${HOOK_EVENTS_MARKER}\n# ${HOOK_APPROVAL_DECISION_MARKER}\n`
+        : `# ${HOOK_EVENTS_MARKER}\n`
+      : "";
+  const permissionDecisionCallBlock =
+    agent === "claude" && !enablePermissionDecisions
+      ? ""
+      : `    tool_name_val = base_event.get("toolName")
+    tool_kind_val = payload.get("tool_kind")
+    if (
+        event_name == "PermissionRequest"
+        and isinstance(tool_name_val, str)
+        and tool_name_val in HOOK_DECISION_ALLOWLIST
+        and tool_name_val not in HOOK_DECISION_DENYLIST
+        and tool_kind_val != "mcp_skill"
+        and not base_event.get("toolInputTruncated")
+    ):
+        try:
+            decision_outcome = try_hook_decision()
+        except Exception:
+            decision_outcome = "fallback"
+        if decision_outcome in ("decided", "cancelled"):
+            raise SystemExit(0)
+
+`;
   const agyPreFilterBlock = agent === "agy" ? `\n${buildAgyShFastExitBlock()}\n` : "";
   const pythonInvokePrefix = agent === "agy" ? "{ printf '%s' \"$PAYLOAD\" | python3 -c '" : "python3 -c '";
   const pythonInvokeSuffix =
@@ -503,24 +541,7 @@ if is_claude_lifecycle:
 
         return "fallback"
 
-    tool_name_val = base_event.get("toolName")
-    tool_kind_val = payload.get("tool_kind")
-    if (
-        event_name == "PermissionRequest"
-        and isinstance(tool_name_val, str)
-        and tool_name_val in HOOK_DECISION_ALLOWLIST
-        and tool_name_val not in HOOK_DECISION_DENYLIST
-        and tool_kind_val != "mcp_skill"
-        and not base_event.get("toolInputTruncated")
-    ):
-        try:
-            decision_outcome = try_hook_decision()
-        except Exception:
-            decision_outcome = "fallback"
-        if decision_outcome in ("decided", "cancelled"):
-            raise SystemExit(0)
-
-    tag = "perm" if event_name == "PermissionRequest" else "ev"
+${permissionDecisionCallBlock}    tag = "perm" if event_name == "PermissionRequest" else "ev"
     rand_hex = secrets.token_hex(4)
 
     def safe_unlink(path):

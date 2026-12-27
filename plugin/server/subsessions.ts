@@ -15,6 +15,7 @@ import {
   DEFAULT_MAX_SUBAGENT_BYTES,
   DEFAULT_MAX_SUBAGENT_ITEMS,
   DEFAULT_MAX_SUBAGENTS,
+  isTerminal,
   LiveSubsessionRunner,
   MAX_SUBAGENT_DEPTH,
   SubagentChildLinks,
@@ -211,7 +212,7 @@ export class SubsessionManager {
 
       const turnId = `${node.sessionId}:turn:1`;
       let settled = false;
-      if (node.turnState === "completed" || node.turnState === "failed" || node.turnState === "canceled") {
+      if (isTerminal(node.turnState)) {
         settled = true;
         this.emitTerminalTurn(node.sessionId, turnId, node.turnState);
       } else if (node.turnState === "running" && parentAlive) {
@@ -280,7 +281,8 @@ export class SubsessionManager {
       return { timeline: new Map(), budget };
     }
     const seeded = seedTimeline(annotateSubagentToolItems(node.snapshot, node.childLinks.unambiguous));
-    for (const row of budget.seed(seeded.rows)) {
+    // Only the child's own evidence counts as ended: one that a dead parent cut off keeps its recent steps.
+    for (const row of budget.seed(seeded.rows, isTerminal(node.turnState))) {
       this.session.emit({ type: "timeline.item", sessionId: node.sessionId, item: row.item, timestamp: row.timestamp });
     }
     return { timeline: seeded.state, budget };

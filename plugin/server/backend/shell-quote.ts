@@ -34,6 +34,22 @@ export function stripAnsi(text: string): string {
     .replace(/\u001b[@-_]/g, "");
 }
 
+/** Cap on spaces expanded from a single CSI Cursor Forward (`ESC[nC`) sequence to bound memory on malformed input. */
+export const MAX_CURSOR_FORWARD_SPACES = 512;
+
+/**
+ * Expand ANSI CSI Cursor Forward (`ESC[nC`) sequences into literal spaces so VT screen captures that encode
+ * untouched cells as cursor moves preserve word boundaries for both plain-text and ANSI-aware parsers.
+ */
+export function expandCursorForward(text: string, maxSpaces = MAX_CURSOR_FORWARD_SPACES): string {
+  const cap = Math.max(1, Math.trunc(maxSpaces));
+  return text.replace(/\u001b\[(\d*)C/g, (_match, raw: string) => {
+    const parsed = raw.length > 0 ? Number.parseInt(raw, 10) : 1;
+    const count = Number.isNaN(parsed) || parsed <= 0 ? 1 : parsed;
+    return " ".repeat(Math.min(count, cap));
+  });
+}
+
 /** Aggregate multiple pane/agent statuses with blocked > working > done > idle > unknown priority. */
 export function rollupStatus(statuses: readonly AgentStatus[]): AgentStatus {
   if (statuses.includes("blocked")) return "blocked";

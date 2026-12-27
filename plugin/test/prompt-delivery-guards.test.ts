@@ -22,37 +22,18 @@ import { MuxHarnessSession } from "../server/session.js";
 import { createTmuxClient } from "../server/tmux/client.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { REAL_HERDR_CORE_CAPS, REAL_REX_CAPS, REAL_TMUX_CAPS, realBackendCapabilities } from "./support/backend-caps.js";
 
-const TMUX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: true,
-};
-
-const REX_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: false,
-  ansiScreenRead: true,
-};
-
-const HC_CAPABILITIES: BackendCapabilities = {
-  closePane: true,
-  processIdentity: { local: true, remote: false },
-  guardedWrite: "best-effort",
-  terminalAttach: true,
-  ansiScreenRead: false,
-};
+const TMUX_CAPABILITIES: BackendCapabilities = REAL_TMUX_CAPS;
+const REX_CAPABILITIES: BackendCapabilities = REAL_REX_CAPS;
+const HC_CAPABILITIES: BackendCapabilities = REAL_HERDR_CORE_CAPS;
 
 const tmuxCaps = (): BackendCapabilities => TMUX_CAPABILITIES;
 
 function capabilitiesForPane(paneId?: string): BackendCapabilities {
-  if (paneId?.startsWith("hc:")) return HC_CAPABILITIES;
-  if (paneId?.startsWith("rex:")) return REX_CAPABILITIES;
-  return TMUX_CAPABILITIES;
+  if (paneId?.startsWith("hc:")) return realBackendCapabilities("herdr-core", paneId);
+  if (paneId?.startsWith("rex:")) return realBackendCapabilities("rex", paneId);
+  return realBackendCapabilities("tmux", paneId);
 }
 
 const TINY_PNG_B64 =
@@ -681,8 +662,11 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
       if (bangRes.type === "rejected") expect(bangRes.message).toContain('starts with "!"');
       expect(bangCalls).toEqual(["pane.read"]);
 
-      // /command -> allowed, falls through to agent.prompt (ANSI-capable backends still run live occupant check first)
-      const hasSplitCaps = capabilitiesForPane(paneId).ansiScreenRead;
+      // /command -> allowed on backends without requireRecognisedInputBox (ANSI backends still run live occupant check);
+      // refused pre-write on herdr-core (requireRecognisedInputBox: true).
+      const paneCaps = capabilitiesForPane(paneId);
+      const hasSplitCaps = paneCaps.ansiScreenRead;
+      const requiresBox = paneCaps.requireRecognisedInputBox === true;
       const cmdCalls: string[] = [];
       const cmdRes = await claudeAdapter.submitPrompt(target, "/compact", {
         signal: new AbortController().signal,
@@ -713,16 +697,23 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
           throw new Error(`unexpected call: ${method}`);
         }),
       });
-      expect(cmdRes).toEqual({ type: "accepted" });
-      expect(cmdCalls).toEqual(
-        hasSplitCaps ? ["pane.read", "agent.get", "agent.prompt"] : ["pane.read", "agent.prompt"],
-      );
+      if (requiresBox) {
+        expect(cmdRes).toMatchObject({ type: "rejected", reason: "terminal_screen_unrecognised" });
+        expect(cmdCalls).toEqual(["pane.read"]);
+      } else {
+        expect(cmdRes).toEqual({ type: "accepted" });
+        expect(cmdCalls).toEqual(
+          hasSplitCaps ? ["pane.read", "agent.get", "agent.prompt"] : ["pane.read", "agent.prompt"],
+        );
+      }
 
-      // Email -> allowed
+      // Email -> allowed on backends without requireRecognisedInputBox; refused pre-write on herdr-core.
+      const emailCalls: string[] = [];
       const emailRes = await claudeAdapter.submitPrompt(target, "contact dev@example.com", {
         signal: new AbortController().signal,
         capabilities: capabilitiesForPane,
         request: mockBackendRequest(async (method) => {
+          emailCalls.push(method);
           if (hasSplitCaps) {
             const occupant = occupantReply(method, { agent: { pane_id: paneId, terminal_id: paneId } });
             if (occupant !== undefined) return occupant;
@@ -744,7 +735,47 @@ describe("lexical pre-check (c) fallback and non-tmux backends", () => {
           };
         }),
       });
-      expect(emailRes).toEqual({ type: "accepted" });
+      if (requiresBox) {
+        expect(emailRes).toMatchObject({ type: "rejected", reason: "terminal_screen_unrecognised" });
+        expect(emailCalls).toEqual(["pane.read"]);
+      } else {
+        expect(emailRes).toEqual({ type: "accepted" });
+      }
+    }
+
+    // Hypothetical non-ANSI backend without `requireRecognisedInputBox` still lets /command and emails through
+    // to `agent.prompt` without an ANSI occupant check.
+    const nonAnsiLegacyCaps: BackendCapabilities = { ...HC_CAPABILITIES, requireRecognisedInputBox: false };
+    const legacyTarget = makeTarget({ paneId: "hc:t1", terminalId: "hc:t1" });
+    for (const allowedText of ["/compact", "contact dev@example.com"]) {
+      const legacyCalls: string[] = [];
+      const legacyRes = await claudeAdapter.submitPrompt(legacyTarget, allowedText, {
+        signal: new AbortController().signal,
+        capabilities: () => nonAnsiLegacyCaps,
+        request: mockBackendRequest(async (method) => {
+          legacyCalls.push(method);
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: "hc:t1", text: unrecognisedScreen } };
+          if (method === "agent.prompt") {
+            return {
+              type: "agent_prompted",
+              agent: makeAgent({
+                pane_id: "hc:t1",
+                terminal_id: "hc:t1",
+                agent: "claude",
+                agent_session: {
+                  source: "herdr:claude",
+                  agent: "claude",
+                  kind: "id",
+                  value: "12345678-1234-1234-1234-1234567890ab",
+                },
+              }),
+            };
+          }
+          throw new Error(`unexpected call: ${method}`);
+        }),
+      });
+      expect(legacyRes).toEqual({ type: "accepted" });
+      expect(legacyCalls).toEqual(["pane.read", "agent.prompt"]);
     }
   });
 
@@ -2843,6 +2874,16 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
     expect(composite.capabilities("tmux:%1").ansiScreenRead).toBe(true);
     expect(composite.capabilities("rex:block:b1").ansiScreenRead).toBe(true);
     expect(composite.capabilities("hc:t1").ansiScreenRead).toBe(false);
+    expect(TMUX_CAPABILITIES).toEqual(composite.capabilities("tmux:%1"));
+    expect(REX_CAPABILITIES).toEqual(composite.capabilities("rex:block:b1"));
+    expect(HC_CAPABILITIES).toEqual(composite.capabilities("hc:t1"));
+    expect(capabilitiesForPane("hc:remote-box/t1")).toEqual(composite.capabilities("hc:remote-box/t1"));
+    expect(capabilitiesForPane("hc:remote-box/t1")).toMatchObject({
+      processIdentity: { local: true, remote: false },
+      styledObservation: true,
+      liveSessionRef: false,
+      requireRecognisedInputBox: true,
+    });
 
     const promptText = "Verify capabilities-driven prompt delivery";
     const postScreen = claudeScreenWith(`❯ ${promptText}`);
@@ -3156,10 +3197,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
 
 describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectPanelMarker", () => {
   const TUI_FIXTURES_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "tui");
-  const HC_PLAIN_CAPS: BackendCapabilities = {
-    ...HC_CAPABILITIES,
-    requireRecognisedInputBox: true,
-  };
+  const HC_PLAIN_CAPS: BackendCapabilities = HC_CAPABILITIES;
   const NO_GUARDED_WRITE_CAPS: BackendCapabilities = {
     ...HC_PLAIN_CAPS,
     guardedWrite: "none",
@@ -3527,7 +3565,7 @@ describe("scrolled composer end-to-end delivery guards (#583)", () => {
     ] as const) {
       for (const [label, caps] of [
         ["tmux", TMUX_CAPABILITIES],
-        ["herdr-core", { ...HC_CAPABILITIES, requireRecognisedInputBox: true }],
+        ["herdr-core", HC_CAPABILITIES],
       ] as const) {
         const calls: string[] = [];
         const result = await claudeAdapter.submitPrompt(makeTarget(), "hello", {
