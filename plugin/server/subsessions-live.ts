@@ -151,7 +151,7 @@ export interface LiveRunnerHost {
   emitTerminalTurn(sessionId: string, turnId: string, state: SubagentTerminalStatus, message?: string): void;
 }
 
-function isTerminal(state: SubagentTurnState): state is SubagentTerminalStatus {
+export function isTerminal(state: SubagentTurnState): state is SubagentTerminalStatus {
   return state === "completed" || state === "failed" || state === "canceled";
 }
 
@@ -625,7 +625,7 @@ export class LiveSubsessionRunner {
       cwd: discovered.cwd || this.session.state.binding.cwd || "/",
     });
     if (snapshot?.unreadable) this.emitNotification(node, "unreadable", "warning", unreadableChildMessage(snapshot, false));
-    else if (snapshot) this.emitRows(node, this.takeRows(node, snapshot));
+    else if (snapshot) this.emitRows(node, this.takeRows(node, snapshot, settled));
     const turnId = `${sessionId}:turn:1`;
     if (isTerminal(turnState)) this.host.emitTerminalTurn(sessionId, turnId, turnState);
     else if (turnState === "running") this.session.emit({ type: "session.turn", sessionId, turnId, state: "started" });
@@ -635,7 +635,7 @@ export class LiveSubsessionRunner {
     if (discovered.parentTimelineItemId) {
       if (parent) {
         if (parent.childLinks.record(discovered.parentTimelineItemId, sessionId) && parent.snapshot) {
-          this.emitRows(parent, this.takeRows(parent, parent.snapshot));
+          this.emitRows(parent, this.takeRows(parent, parent.snapshot, false));
         }
       } else if (this.host.recordRootLink(discovered.parentTimelineItemId, sessionId)) {
         this.session.refreshParentSubagentItems();
@@ -714,7 +714,7 @@ export class LiveSubsessionRunner {
     const parentSpawn = this.parentSpawnFor(node);
     const nextState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn });
     const hasNewPrompt = node.snapshot !== null && snap.items.some((item) => item.type === "user_message" && !node.timeline.has(item.id));
-    const rows = this.takeRows(node, snap);
+    const rows = this.takeRows(node, snap, isTerminal(nextState));
     // Trailing lines of the turn that already ended are not a new turn. A resume prompt may be hidden, so a changed
     // outcome also proves one.
     if (isTerminal(nextState) && !hasNewPrompt && nextState === node.outcome) {
@@ -770,10 +770,10 @@ export class LiveSubsessionRunner {
     if (node.readFailures >= MAX_READ_FAILURES) this.emitNotification(node, "unreadable", "info", "Sub-agent transcript is readable again.");
     node.readFailures = 0;
     node.fileKey = fileKey;
-    this.emitRows(node, this.takeRows(node, snap));
+    const turnState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn: this.parentSpawnFor(node) });
+    this.emitRows(node, this.takeRows(node, snap, isTerminal(turnState)));
     this.applySpawnUpdates(node.sessionId, snap.subagentSpawns);
 
-    const turnState = support.childTurnState({ discovered: node.discovered, childSnapshot: snap, parentSpawn: this.parentSpawnFor(node) });
     if (isTerminal(turnState)) {
       this.settleChild(node, turnState);
     } else if (node.pendingParentCancel) {
@@ -816,15 +816,15 @@ export class LiveSubsessionRunner {
     if (this.blockedByCap) { this.blockedByCap = false; this.scheduleDiscover(); }
   }
 
-  /** Make `snap` the child's current snapshot and return the rows to emit for it, bounded by the child's budget. */
-  private takeRows(node: LiveSubsession, snap: TranscriptSnapshot): TimelineRow[] {
+  /** Make `snap` the child's current snapshot and return the rows to emit for it; `ended` matters on the first read only. */
+  private takeRows(node: LiveSubsession, snap: TranscriptSnapshot, ended: boolean): TimelineRow[] {
     const isFirst = node.snapshot === null;
     node.snapshot = snap;
     const annotated = annotateSubagentToolItems(snap, node.childLinks.unambiguous);
     if (isFirst) {
       const seeded = seedTimeline(annotated);
       node.timeline = seeded.state;
-      return node.budget.seed(seeded.rows);
+      return node.budget.seed(seeded.rows, ended);
     }
     const updated: Array<[string, TimelineEntry]> = [];
     const rows = diffTimeline(annotated, node.timeline, {}, { onEntry: (id, entry) => { updated.push([id, entry]); } });
