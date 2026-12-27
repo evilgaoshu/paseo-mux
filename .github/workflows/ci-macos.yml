@@ -12,6 +12,10 @@ name: CI (macOS)
 # workflow is not a merge gate. Pull requests run it whenever they touch server,
 # harness-extension, shared, script, config, or macOS-sensitive test files;
 # every push to main and a nightly run cover everything else.
+#
+# Everything runs in one job, so that a run waits for one runner only. Once checkout and `npm ci` have succeeded,
+# each later step runs even if an earlier one failed, and any failed step fails the job. A suite whose tool did not
+# install still runs and fails on the missing tool.
 
 on:
   push:
@@ -61,61 +65,47 @@ env:
 
 jobs:
   test:
-    name: Typecheck & test (macos-latest, Node 22)
+    name: Typecheck, tests, smokes & daemon e2e (macos-latest, Node 22)
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: plugin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        timeout-minutes: 5
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: plugin/package-lock.json
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-
-  tmux-smoke:
-    name: Real tmux smoke test (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: plugin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: plugin/package-lock.json
+      - name: Install dependencies
+        id: deps
+        timeout-minutes: 5
+        run: npm ci
+      - name: Typecheck
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        run: npm run typecheck
+      # Before the tool downloads, so that a failed download cannot hide the unit results.
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 10
+        run: npm test
       - name: Install tmux
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 10
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: (command -v tmux || brew install tmux) && tmux -V
-      - run: npm ci
-      - run: npm run test:tmux-smoke
-
-  herdr-core-smoke:
-    name: Real herdr-core smoke test (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: plugin
-    env:
-      PASEO_MUX_E2E_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: plugin/package-lock.json
+      - name: Real tmux smoke test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        run: npm run test:tmux-smoke
       - name: Install herdr-core (macOS, SHA256-verified)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           hc_version="$(node ../scripts/read-compat.mjs herdrCore.version)"
@@ -141,28 +131,18 @@ jobs:
           chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
           echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
-      - run: npm ci
-      - run: npm run test:herdr-core-smoke
-
-  rex-smoke:
-    name: Real Rex smoke test (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: plugin
-    env:
-      PASEO_MUX_E2E_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: plugin/package-lock.json
+      - name: Real herdr-core smoke test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:herdr-core-smoke
       # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable).
       # Rex on macOS starts each block's shell through /usr/bin/login, which Linux does not.
+      # Also required by test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
       - name: Install Rex (macOS, SHA256-verified)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           rex_commit="$(node ../scripts/read-compat.mjs rex.commit)"
@@ -188,86 +168,21 @@ jobs:
           chmod +x "${RUNNER_TEMP}/rex-bin/rex"
           echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
           "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
-      - run: npm ci
-      - run: npm run test:rex-smoke
-
-  e2e-daemon:
-    name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        working-directory: plugin
-    env:
-      PASEO_MUX_E2E_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: plugin/package-lock.json
-      - name: Install tmux
+      - name: Real Rex smoke test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: (command -v tmux || brew install tmux) && tmux -V
-      - name: Install herdr-core (macOS, SHA256-verified)
-        run: |
-          set -euo pipefail
-          hc_version="$(node ../scripts/read-compat.mjs herdrCore.version)"
-          arch="$(uname -m)"
-          case "${arch}" in
-            arm64)
-              hc_arch="aarch64"
-              hc_sha256="${HERDR_CORE_SHA256_ARM64}"
-              ;;
-            x86_64)
-              hc_arch="x86_64"
-              hc_sha256="${HERDR_CORE_SHA256_X86_64}"
-              ;;
-            *)
-              echo "::error::Unsupported macOS architecture for herdr-core: ${arch}" >&2
-              exit 1
-              ;;
-          esac
-          mkdir -p "${RUNNER_TEMP}/herdr-core-bin"
-          curl -fsSL --retry 3 "https://releases.herdr.dev/core/${hc_version}/herdr-core-macos-${hc_arch}.tar.gz" -o "${RUNNER_TEMP}/herdr-core.tar.gz"
-          echo "${hc_sha256}  ${RUNNER_TEMP}/herdr-core.tar.gz" | shasum -a 256 -c -
-          tar -xzf "${RUNNER_TEMP}/herdr-core.tar.gz" -C "${RUNNER_TEMP}/herdr-core-bin" herdr-core
-          chmod +x "${RUNNER_TEMP}/herdr-core-bin/herdr-core"
-          echo "${RUNNER_TEMP}/herdr-core-bin" >> "${GITHUB_PATH}"
-          "${RUNNER_TEMP}/herdr-core-bin/herdr-core" --version
-      # Pinned by release commit (listed with sha256 at https://blob.superlogical.com/api/releases/rex/stable);
-      # required by test:e2e:daemon under PASEO_MUX_E2E_REQUIRED=1.
-      - name: Install Rex (macOS, SHA256-verified)
-        run: |
-          set -euo pipefail
-          rex_commit="$(node ../scripts/read-compat.mjs rex.commit)"
-          arch="$(uname -m)"
-          case "${arch}" in
-            arm64)
-              rex_arch="arm64"
-              rex_sha256="${REX_SHA256_ARM64}"
-              ;;
-            x86_64)
-              rex_arch="amd64"
-              rex_sha256="${REX_SHA256_AMD64}"
-              ;;
-            *)
-              echo "::error::Unsupported macOS architecture for Rex: ${arch}" >&2
-              exit 1
-              ;;
-          esac
-          mkdir -p "${RUNNER_TEMP}/rex-bin"
-          curl -fsSL --retry 3 "https://blob.superlogical.com/download/rex/stable/${rex_commit}/rex-darwin-${rex_arch}.zip" -o "${RUNNER_TEMP}/rex.zip"
-          echo "${rex_sha256}  ${RUNNER_TEMP}/rex.zip" | shasum -a 256 -c -
-          unzip -q -o "${RUNNER_TEMP}/rex.zip" rex -d "${RUNNER_TEMP}/rex-bin"
-          chmod +x "${RUNNER_TEMP}/rex-bin/rex"
-          echo "${RUNNER_TEMP}/rex-bin" >> "${GITHUB_PATH}"
-          "${RUNNER_TEMP}/rex-bin/rex" --autostart=false version --json
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:rex-smoke
       - name: Install Paseo CLI
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 5
         run: |
           PASEO_VERSION="$(node ../scripts/read-compat.mjs paseo.version)"
           npm install -g "@getpaseo/cli@${PASEO_VERSION}" && paseo --version
-      - run: npm ci
-      - run: npm run test:e2e:daemon
+      - name: Isolated paseo daemon + real herdr-core, Rex & tmux e2e
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        timeout-minutes: 25
+        env:
+          PASEO_MUX_E2E_REQUIRED: "1"
+        run: npm run test:e2e:daemon

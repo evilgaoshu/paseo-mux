@@ -12,13 +12,13 @@ const BARE_SLASH_COMMAND_RE = /^\/[A-Za-z][A-Za-z0-9:_-]*$/;
 /** Slash command with a single non-whitespace argument (e.g. `/model gemini-4-neon-high`). */
 const SLASH_COMMAND_WITH_SINGLE_ARG_RE = /^(\/[A-Za-z][A-Za-z0-9:_-]*)\s+(\S+)$/;
 
-/** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`), Codex (`[Pasted Content 1234 chars]`), and Antigravity (`[Pasted text #1 1234 chars]`). */
+/** Collapsed paste badges emitted by Claude Code (`[Pasted text #1 +12 lines]` / `[Pasted text #1]`), Codex (`[Pasted Content 1234 chars]`), and Antigravity (`[Pasted text #1 1234 chars]` / `[Pasted text #1 +12 lines]`). */
 const CLAUDE_PASTED_BADGE_RE = /^\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
 const CLAUDE_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+(?: \+(\d+) lines?)?\]$/;
 const CODEX_PASTED_BADGE_RE = /^\[Pasted Content (\d+) chars?\]$/i;
 const CODEX_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted Content (\d+) chars?\]$/i;
-const AGY_PASTED_BADGE_RE = /^\[Pasted text #\d+ (\d+) chars?\]$/i;
-const AGY_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+ (\d+) chars?\]$/i;
+const AGY_PASTED_BADGE_RE = /^\[Pasted text #\d+ (?:(\d+) chars?|\+(\d+) lines?)\]$/i;
+const AGY_TRAILING_PASTED_BADGE_RE = /^([\s\S]*?)\[Pasted text #\d+ (?:(\d+) chars?|\+(\d+) lines?)\]$/i;
 const LONG_PASTE_COLLAPSE_MIN_CHARS = 200;
 
 /**
@@ -422,19 +422,32 @@ function matchesCodexPasteBadge(
   return false;
 }
 
+/** agy reports either the pasted character count or the number of newlines (`+N lines`, N > 0). */
+function agyBadgeMatchesCount(
+  charGroup: string | undefined,
+  lineGroup: string | undefined,
+  expectedChars: number,
+  expectedExtraLines: number,
+): boolean {
+  if (charGroup !== undefined) return Number.parseInt(charGroup, 10) === expectedChars;
+  const badgeExtraLines = Number.parseInt(lineGroup!, 10);
+  return badgeExtraLines > 0 && badgeExtraLines === expectedExtraLines;
+}
+
 function matchesAgyPasteBadge(
   trimmedActual: string,
   expectedChars: number,
+  expectedExtraLines: number,
   options?: VerifyPastedInputOptions,
 ): boolean {
   const exact = trimmedActual.match(AGY_PASTED_BADGE_RE);
   if (exact) {
-    return Number.parseInt(exact[1]!, 10) === expectedChars;
+    return agyBadgeMatchesCount(exact[1], exact[2], expectedChars, expectedExtraLines);
   }
   if (options?.allowLeadingAttachments === true) {
     const trailing = trimmedActual.match(AGY_TRAILING_PASTED_BADGE_RE);
     if (trailing && isOnlyAttachmentPrefix(trailing[1]!, options.expectedAttachmentPaths)) {
-      return Number.parseInt(trailing[2]!, 10) === expectedChars;
+      return agyBadgeMatchesCount(trailing[2], trailing[3], expectedChars, expectedExtraLines);
     }
   }
   return false;
@@ -454,7 +467,7 @@ function matchesExpectedBoxText(
   const trimmedActual = boxText.trim();
 
   // Handle collapsed paste badges emitted by Claude Code (`+M lines`), Codex (`N chars`), and
-  // Antigravity (`#N M chars`) for multi-line or long pastes, verifying the reported count matches.
+  // Antigravity (`#N M chars` / `#N +M lines`) for multi-line or long pastes, verifying the reported count matches.
   if (isLongOrMultiline) {
     if (harness === "claude" && matchesClaudePasteBadge(trimmedActual, expectedExtraLines, options)) {
       return true;
@@ -462,7 +475,7 @@ function matchesExpectedBoxText(
     if (harness === "codex" && matchesCodexPasteBadge(trimmedActual, expectedChars, options)) {
       return true;
     }
-    if (harness === "agy" && matchesAgyPasteBadge(trimmedActual, expectedChars, options)) {
+    if (harness === "agy" && matchesAgyPasteBadge(trimmedActual, expectedChars, expectedExtraLines, options)) {
       return true;
     }
   }

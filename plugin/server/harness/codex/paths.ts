@@ -476,6 +476,26 @@ export async function readCodexPidSessionIds(pid: number, ctx: CodexPidContext =
   return [...(await openCodexSessions(pid, ctx)).keys()];
 }
 
+/** Startup locks open within about a second of each other; two chat-box `/clear`s are at least the switch wait apart. */
+const SAME_START_MS = 2_000;
+
+/**
+ * The current thread among bare locks (no rollout yet). Codex keeps the lock of a `/clear`ed thread that never had a
+ * turn, so the newest thread is the current one. A startup can open a companion lock right after the CLI's own, so
+ * among threads created together the first wins. `null` when an id carries no creation time.
+ */
+function currentBareThread(ids: readonly string[]): string | null {
+  const threads: { id: string; at: number }[] = [];
+  for (const id of ids) {
+    const at = codexSessionCreatedAtMs({ kind: "id", value: id });
+    if (at === null) return null;
+    threads.push({ id, at });
+  }
+  const newest = Math.max(...threads.map((thread) => thread.at));
+  threads.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  return threads.find((thread) => newest - thread.at <= SAME_START_MS)?.id ?? null;
+}
+
 /**
  * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
  * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
@@ -528,5 +548,5 @@ export async function readCodexPidSessionId(
       bestMtime = mtime;
     }
   }
-  return bestId;
+  return bestHasRollout ? bestId : (currentBareThread([...candidates.keys()]) ?? bestId);
 }

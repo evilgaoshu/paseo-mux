@@ -506,8 +506,8 @@ describe("backendSummary", () => {
     expect(backendSummary({ status: "connected" }, autoTmuxOnly)).toEqual({ tone: "success", text: "tmux" });
   });
 
-  it("warns with down count for configured, previously-available, failed, or legacy unavailable backends, and stays red when all unreachable", () => {
-    // Configured backend not running -> warning
+  it("keeps healthy backends green and splits the unavailable backends that count as down into downText", () => {
+    // Configured backend not running -> green up pill + named warning pill
     expect(
       backendSummary(
         { status: "connected" },
@@ -545,9 +545,9 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 1 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core down" });
 
-    // Previously available backend dropped -> warning
+    // herdr-core that was available earlier warns alongside a failed backend
     expect(
       backendSummary(
         { status: "connected" },
@@ -585,9 +585,49 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental) down" });
 
-    // Legacy daemon omitting reason keeps legacy warning behavior unchanged
+    // Unconfigured Rex previously connected with no failures stays completely green
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "0.9.4",
+            terminals: 1,
+            error: null,
+          },
+          rex: {
+            enabled: true,
+            available: false,
+            reason: "not_running",
+            configured: false,
+            wasAvailable: true,
+            version: null,
+            sessions: 0,
+            error: "no active Rex server running",
+          },
+          tmux: {
+            enabled: true,
+            available: true,
+            reason: "ready",
+            configured: false,
+            wasAvailable: true,
+            version: "3.4",
+            sessions: 0,
+            error: null,
+          },
+        },
+      ),
+    ).toEqual({ tone: "success", text: "herdr-core · tmux" });
+
+    // Legacy daemon omitting reason splits unavailable backends into downText
     expect(
       backendSummary(
         { status: "connected" },
@@ -598,7 +638,33 @@ describe("backendSummary", () => {
           tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
         },
       ),
-    ).toEqual({ tone: "warning", text: "tmux · 2 down" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental) down" });
+
+    // herdr-core never seen, Rex and tmux previously available -> no warning at all
+    const stopped = { enabled: true, available: false, reason: "not_running" as const, configured: false, version: null, error: null };
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: { ...stopped, wasAvailable: false, terminals: 0 },
+          rex: { ...stopped, wasAvailable: true, sessions: 0 },
+          tmux: { ...stopped, available: true, reason: "ready", wasAvailable: true, sessions: 1 },
+        },
+      ),
+    ).toEqual({ tone: "success", text: "tmux" });
+
+    // Nothing up while the connection still reads as connected -> the text itself says "down"
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: { ...stopped, wasAvailable: true, terminals: 0 },
+          tmux: { ...stopped, wasAvailable: true, sessions: 0 },
+        },
+      ),
+    ).toEqual({ tone: "warning", text: "herdr-core down" });
 
     // All backends unreachable -> danger
     expect(
