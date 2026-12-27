@@ -84,7 +84,6 @@ export interface ClaudeHookResolverDeps {
   readonly broker: HookApprovalRuntimeDeps["broker"];
   readonly host?: HookApprovalRuntimeDeps["host"];
   readonly now: () => number;
-  readonly confirmWindowMs: number;
   readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   readonly navSettleDelaysMs?: readonly number[];
   readonly readProcessInstanceId: (pid: number, opts?: ProcessIdentityReadOptions) => Promise<string>;
@@ -95,7 +94,6 @@ export interface ClaudeHookResolverDeps {
   readonly getScreenMatchTarget: (requestId: string) => HookScreenMatchTarget | undefined;
   readonly listOwnedMainThreadEntries: (terminalId: string, sessionId: string) => HookScreenCandidateEntry[];
   readonly hasHandoffInFlight: (terminalId: string) => boolean;
-  readonly peekStateForKey?: (terminalId: string, instanceId: string) => SessionHookState | undefined;
   readonly stateForKey: (terminalId: string, instanceId: string) => SessionHookState;
   readonly pushOutcome: (state: SessionHookState, record: DecisionRecord) => void;
   readonly pushWithdrawn: (state: SessionHookState, id: string, transport: "hook" | "screen", note: string) => void;
@@ -221,7 +219,6 @@ export function createClaudeHookResolver(
       readonly optionLabel?: string;
       readonly optionScope?: ApprovalOptionScope;
       readonly aliasCardId?: string;
-      readonly interrupt?: boolean;
     },
   ): DecisionRecord => {
     const transport = extra?.transport ?? "hook";
@@ -261,8 +258,6 @@ export function createClaudeHookResolver(
         ...(extra?.optionLabel ? { optionLabel: extra.optionLabel } : {}),
         optionScope,
         transport,
-        ...(extra?.interrupt ? { interrupt: true } : {}),
-        sessionId: entry.sessionId,
         agentId: entry.agentId,
         toolName: entry.toolName,
         ...(toolInputHash ? { toolInputHash } : {}),
@@ -643,32 +638,12 @@ export function createClaudeHookResolver(
         deps.broker
           .listPending({ paneId: terminalId, sessionId: boundSessionId })
           .filter((entry) => deps.getMeta(entry) !== null);
-      const hasPendingInterruptConfirmation = (): boolean => {
-        const existingState = deps.peekStateForKey
-          ? deps.peekStateForKey(terminalId, target.instanceId)
-          : deps.stateForKey(terminalId, target.instanceId);
-        if (!existingState || existingState.confirmations.size === 0) return false;
-        const nowMs = deps.now();
-        for (const tracker of existingState.confirmations.values()) {
-          if (
-            tracker.action === "deny" &&
-            tracker.interrupt === true &&
-            tracker.sessionId === boundSessionId &&
-            nowMs - tracker.deliveredAt < deps.confirmWindowMs
-          ) {
-            return true;
-          }
-        }
-        return false;
-      };
-      const pendingResult = (hasInFlight: boolean, hasPendingConfirm: boolean): HookInterruptResult => {
+      const pendingResult = (): HookInterruptResult => {
         logHookInterruptResult(terminalId, "pending", 0);
         return {
           type: "pending",
           message:
-            hasPendingConfirm && !hasInFlight
-              ? "A hook interrupt was already sent and is awaiting confirmation; no interrupt key was sent. Check the terminal and try Stop again if needed."
-              : "A hook approval decision is already in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
+            "A hook approval decision is already in progress; no interrupt key was sent. Check the terminal and try Stop again if needed.",
         };
       };
 
@@ -678,9 +653,8 @@ export function createClaudeHookResolver(
         const hasInFlight =
           owned.some((entry) => entry.state === "verifying" || entry.state === "delivering") ||
           (interruptInFlight.get(inflightKey) ?? 0) > 0;
-        const hasPendingConfirm = hasPendingInterruptConfirmation();
-        if (hasInFlight || hasPendingConfirm) {
-          return pendingResult(hasInFlight, hasPendingConfirm);
+        if (hasInFlight) {
+          return pendingResult();
         }
         return { type: "none" };
       }
@@ -717,7 +691,6 @@ export function createClaudeHookResolver(
                 writeStartedAt ?? res.deliveredAt,
                 ctx,
                 watchBeforeResolve,
-                { interrupt: true },
               ),
             );
           } else if (res.type === "uncertain") {
@@ -745,9 +718,8 @@ export function createClaudeHookResolver(
       const hasInFlight =
         postOwned.some((entry) => entry.state === "verifying" || entry.state === "delivering") ||
         (interruptInFlight.get(inflightKey) ?? 0) > 0;
-      const hasPendingConfirm = hasPendingInterruptConfirmation();
-      if (hasInFlight || hasPendingConfirm) {
-        return pendingResult(hasInFlight, hasPendingConfirm);
+      if (hasInFlight) {
+        return pendingResult();
       }
       if (waiting.some((entry) => deps.broker.get(entry.requestId)?.state === "uncertain")) {
         logHookInterruptResult(terminalId, "uncertain", 0);

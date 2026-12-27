@@ -151,9 +151,6 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     return meta && meta.token === runtimeToken ? (meta as ClaudeHookRequestMeta) : null;
   };
 
-  const peekStateForKey = (terminalId: string, instanceId: string): SessionHookState | undefined =>
-    sessions.get(`${terminalId}\0${instanceId}`);
-
   const stateForKey = (terminalId: string, instanceId: string): SessionHookState => {
     const key = `${terminalId}\0${instanceId}`;
     let state = sessions.get(key);
@@ -536,7 +533,6 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     broker: deps.broker,
     host: deps.host,
     now,
-    confirmWindowMs,
     sleep,
     ...(deps.navSettleDelaysMs ? { navSettleDelaysMs: deps.navSettleDelaysMs } : {}),
     readProcessInstanceId: readProcInstanceId,
@@ -547,7 +543,6 @@ export function createClaudeHookApprovalRuntime(deps: ClaudeHookApprovalRuntimeD
     getScreenMatchTarget: (requestId) => screenMatchTargets.get(requestId),
     listOwnedMainThreadEntries,
     hasHandoffInFlight,
-    peekStateForKey,
     stateForKey,
     pushOutcome,
     pushWithdrawn,

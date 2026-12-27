@@ -19,6 +19,8 @@ export const DEFAULT_FALLBACK_INTERRUPT_CONFIRM_MS = 3_000;
 export const DEFAULT_FALLBACK_INTERRUPT_POLL_MS = 500;
 /** Bounded budget (ms) for an optional read-only adapter hint when Stop leaves the agent still working. */
 export const DEFAULT_STILL_WORKING_HINT_TIMEOUT_MS = 1_500;
+/** Bounded suppression window (ms) after a hook interrupt write (`interrupted` or `uncertain`) on the same turn. */
+export const DEFAULT_HOOK_INTERRUPT_SUPPRESS_MS = 15_000;
 
 function defaultStillWorkingDescription(keyLabel: string): string {
   return `Sent ${keyLabel}, but the agent is still working; check the attached terminal.`;
@@ -31,6 +33,12 @@ export class PromptInterruptController {
   private readonly stoppingTurns = new Map<string, number>();
   /** Count of `interrupt()` calls waiting on an in-flight prompt delivery before arming a turn stop. */
   private awaitingInFlightStops = 0;
+  /** Turn-scoped latch armed after a hook interrupt write (`interrupted` or `uncertain`) so repeat Stop sends no keys. */
+  private hookInterruptLatch: {
+    readonly turnId: string;
+    readonly outcome: "interrupted" | "uncertain";
+    readonly untilMs: number;
+  } | null = null;
 
   constructor(private readonly session: MuxHarnessSession) {}
 
@@ -49,6 +57,18 @@ export class PromptInterruptController {
     this.cancelWatch();
     this.stoppingTurns.clear();
     this.awaitingInFlightStops = 0;
+    this.hookInterruptLatch = null;
+  }
+
+  /** Return the active hook-interrupt latch if it still matches the current turn and bounded time window. */
+  private activeHookInterruptLatch(): { readonly outcome: "interrupted" | "uncertain" } | null {
+    const latch = this.hookInterruptLatch;
+    if (!latch) return null;
+    if (this.session.state.tracker.activeTurn !== latch.turnId || this.session.now() >= latch.untilMs) {
+      this.hookInterruptLatch = null;
+      return null;
+    }
+    return latch;
   }
 
   /** Stop any active post-interrupt confirmation watch without clearing prompt idempotency records. */
@@ -256,6 +276,16 @@ export class PromptInterruptController {
       paneId = agent.pane_id;
       const hookInterrupt = await session.approvals.interruptPendingHook();
       if (!session.current(generation)) return;
+      if (hookInterrupt.type === "interrupted" || hookInterrupt.type === "uncertain") {
+        const turnId = state.tracker.activeTurn;
+        if (turnId !== null) {
+          this.hookInterruptLatch = {
+            turnId,
+            outcome: hookInterrupt.type,
+            untilMs: session.now() + DEFAULT_HOOK_INTERRUPT_SUPPRESS_MS,
+          };
+        }
+      }
       if (hookInterrupt.type === "interrupted") {
         state.tracker.interruptRequested();
         return;
@@ -283,6 +313,23 @@ export class PromptInterruptController {
             severity: "warning",
             title: "Interrupt was not sent",
             description: hookInterrupt.message,
+          },
+        });
+        return;
+      }
+      const latched = this.activeHookInterruptLatch();
+      if (latched !== null) {
+        session.emit({
+          type: "session.notice",
+          sessionId: session.sessionId,
+          notice: {
+            id: "interrupt-pending",
+            severity: "warning",
+            title: "Interrupt was not sent",
+            description:
+              latched.outcome === "uncertain"
+                ? "A previous hook interrupt for this turn could not be confirmed; no interrupt key was sent. Check the terminal and try Stop again if needed."
+                : "A hook interrupt was already sent for this turn; no interrupt key was sent. Check the terminal and try Stop again if needed.",
           },
         });
         return;

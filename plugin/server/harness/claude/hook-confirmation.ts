@@ -17,8 +17,6 @@ export interface HookConfirmationTracker {
   readonly optionLabel?: string;
   readonly optionScope: ApprovalOptionScope;
   readonly transport?: "hook" | "screen";
-  readonly interrupt?: boolean;
-  readonly sessionId?: string;
   readonly agentId: string;
   readonly toolName: string;
   readonly toolInputHash?: string;

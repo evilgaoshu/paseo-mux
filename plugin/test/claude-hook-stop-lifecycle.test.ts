@@ -148,6 +148,7 @@ interface LifecycleRigOptions {
   viewerLeaseTtlMs?: number;
   viewerRecheckIntervalMs?: number;
   useViewerStore?: boolean;
+  nativeInterrupt?: boolean;
 }
 
 async function createRig(opts: LifecycleRigOptions = {}) {
@@ -214,7 +215,7 @@ async function createRig(opts: LifecycleRigOptions = {}) {
       terminalAttach: true,
       ansiScreenRead: true,
       guardedWrite: "best-effort" as const,
-      nativeInterrupt: false,
+      nativeInterrupt: opts.nativeInterrupt ?? false,
       closePane: true,
       processIdentity: { local: true, remote: false },
     }),
@@ -250,6 +251,7 @@ async function createRig(opts: LifecycleRigOptions = {}) {
   cleanups.push(cleanup);
 
   return {
+    store,
     state,
     agent,
     broker,
@@ -326,56 +328,59 @@ describe("Claude hook Stop concurrency & confirmation-window invariants", () => 
     expect((await denyPromise).type).toBe("resolved");
   });
 
-  it("handles two Stops racing on the same waiting hook with one deny+interrupt write and zero Esc", async () => {
-    const rig = await createRig();
-    rig.startBlockedTurn();
-    const conn = new FakeHookConnection("n-race");
-    await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
-    const reqId = rig.broker.listPending({ paneId: TERMINAL_ID })[0]!.requestId;
+  it.each([false, true])(
+    "handles two Stops racing on the same waiting hook with one deny+interrupt write and zero terminal keys (nativeInterrupt=%s)",
+    async (nativeInterrupt) => {
+      const rig = await createRig({ nativeInterrupt });
+      rig.startBlockedTurn();
+      const conn = new FakeHookConnection(`n-race-${String(nativeInterrupt)}`);
+      await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
+      const reqId = rig.broker.listPending({ paneId: TERMINAL_ID })[0]!.requestId;
 
-    // Hold Stop #1 in `verifying` while Stop #2 races through PromptInterruptController.
-    const verifyStarted = deferred();
-    const verifyGate = deferred();
-    rig.state.onInstanceIdRead = () => {
-      rig.state.onInstanceIdRead = null;
-      verifyStarted.resolve();
-    };
-    rig.state.instanceIdGate = verifyGate.promise;
+      // Hold Stop #1 in `verifying` while Stop #2 races through PromptInterruptController.
+      const verifyStarted = deferred();
+      const verifyGate = deferred();
+      rig.state.onInstanceIdRead = () => {
+        rig.state.onInstanceIdRead = null;
+        verifyStarted.resolve();
+      };
+      rig.state.instanceIdGate = verifyGate.promise;
 
-    rig.requestCalls.length = 0;
-    const stop1 = rig.session.interrupt("stop-race-1");
-    await verifyStarted.promise;
-    expect(rig.broker.get(reqId)?.state).toBe("verifying");
+      rig.requestCalls.length = 0;
+      const stop1 = rig.session.interrupt("stop-race-1");
+      await verifyStarted.promise;
+      expect(rig.broker.get(reqId)?.state).toBe("verifying");
 
-    const stop2 = rig.session.interrupt("stop-race-2");
-    await stop2;
-    expect(rig.keyCalls()).toEqual([]);
-    expect(rig.notices().some((n) => n.id === "interrupt-pending" && n.title === "Interrupt was not sent")).toBe(true);
+      const stop2 = rig.session.interrupt("stop-race-2");
+      await stop2;
+      expect(rig.keyCalls()).toEqual([]);
+      expect(rig.notices().some((n) => n.id === "interrupt-pending" && n.title === "Interrupt was not sent")).toBe(true);
 
-    // Also verify post-loop re-check when a racing caller sees `waiting` then hits `already_resolved` on `broker.resolve`.
-    const origListPending = rig.broker.listPending.bind(rig.broker);
-    const fakeWaitingEntry = { ...rig.broker.get(reqId)!, state: "waiting" as const };
-    vi.spyOn(rig.broker, "listPending")
-      .mockReturnValueOnce([fakeWaitingEntry])
-      .mockImplementation(origListPending);
-    const target = { pid: OCCUPANT_PID, instanceId: INSTANCE_ID, ref: { kind: "id" as const, value: VALID_SESSION_ID } };
-    const raceResult = await rig.runtime.approvalSupport.interruptPendingHookApprovals!(
-      target,
-      undefined,
-      { pane: rig.session.observation, status: "blocked" },
-    );
-    expect(raceResult.type).toBe("pending");
+      // Also verify post-loop re-check when a racing caller sees `waiting` then hits `already_resolved` on `broker.resolve`.
+      const origListPending = rig.broker.listPending.bind(rig.broker);
+      const fakeWaitingEntry = { ...rig.broker.get(reqId)!, state: "waiting" as const };
+      vi.spyOn(rig.broker, "listPending")
+        .mockReturnValueOnce([fakeWaitingEntry])
+        .mockImplementation(origListPending);
+      const target = { pid: OCCUPANT_PID, instanceId: INSTANCE_ID, ref: { kind: "id" as const, value: VALID_SESSION_ID } };
+      const raceResult = await rig.runtime.approvalSupport.interruptPendingHookApprovals!(
+        target,
+        undefined,
+        { pane: rig.session.observation, status: "blocked" },
+      );
+      expect(raceResult.type).toBe("pending");
 
-    verifyGate.resolve();
-    await stop1;
+      verifyGate.resolve();
+      await stop1;
 
-    expect(conn.sent).toEqual([
-      { action: "deny", requestId: reqId, message: "Stopped by user in Paseo.", interrupt: true },
-    ]);
-    expect(rig.keyCalls()).toEqual([]);
-  });
+      expect(conn.sent).toEqual([
+        { action: "deny", requestId: reqId, message: "Stopped by user in Paseo.", interrupt: true },
+      ]);
+      expect(rig.keyCalls()).toEqual([]);
+    },
+  );
 
-  it("blocks Stop during pending deny+interrupt confirmation, then allows Stop once settled or for another session", async () => {
+  it("suppresses repeat Stop for the same turn after a hook interrupt write, unblocks after the window, and allows Stop on a new turn", async () => {
     const rig = await createRig({ confirmWindowMs: 15_000 });
     rig.startBlockedTurn();
     const conn = new FakeHookConnection("n-confirm");
@@ -389,9 +394,9 @@ describe("Claude hook Stop concurrency & confirmation-window invariants", () => 
     ]);
     expect(rig.keyCalls()).toEqual([]);
 
-    // Stop #2 within confirmation window -> pending warning, ZERO keys.
+    // Stop #2 on the same active turn within the suppression window -> pending warning, ZERO keys.
     rig.state.nowMs = BASE_NOW + 5_000;
-    await rig.session.interrupt("stop-2-during-confirm");
+    await rig.session.interrupt("stop-2-same-turn");
     expect(rig.keyCalls()).toEqual([]);
     expect(rig.notices().some((n) => n.id === "interrupt-pending" && n.title === "Interrupt was not sent")).toBe(true);
 
@@ -404,46 +409,71 @@ describe("Claude hook Stop concurrency & confirmation-window invariants", () => 
     );
     expect(otherRes).toEqual({ type: "none" });
 
-    // Once confirmWindowMs elapses, Stop works normally again and falls through to Esc.
+    // Once the bounded window elapses, Stop on the same turn works normally again and falls through to Esc.
     rig.state.nowMs = BASE_NOW + 15_000;
     await rig.session.interrupt("stop-3-after-window");
     expect(rig.keyCalls().filter((c) => c.method === "pane.send_keys")).toHaveLength(1);
 
-    // Early confirmation settlement via snapshotApprovals also unblocks Stop before confirmWindowMs.
-    const rigEarly = await createRig({ confirmWindowMs: 15_000 });
-    rigEarly.startBlockedTurn();
-    const connEarly = new FakeHookConnection("n-early");
-    await rigEarly.runtime.handleRequest(makeWireRequest({ nonce: connEarly.nonce }), connEarly);
-    await rigEarly.session.interrupt("stop-early-1");
-    expect(rigEarly.keyCalls()).toEqual([]);
+    // A NEW turn started shortly after the previous turn stopped MUST NOT be blocked by the prior turn's latch.
+    const rigNewTurn = await createRig({ confirmWindowMs: 15_000 });
+    rigNewTurn.startBlockedTurn();
+    const connTurn1 = new FakeHookConnection("n-turn1");
+    await rigNewTurn.runtime.handleRequest(makeWireRequest({ nonce: connTurn1.nonce }), connTurn1);
+    await rigNewTurn.session.interrupt("stop-turn-1");
+    const firstTurnId = rigNewTurn.session.state.tracker.activeTurn;
+    expect(firstTurnId).not.toBeNull();
+    expect(rigNewTurn.keyCalls()).toEqual([]);
 
-    // PostToolUse contradicts the deny -> snapshotApprovals settles and removes the confirmation tracker.
-    rigEarly.state.nowMs = BASE_NOW + 2_000;
-    rigEarly.state.hookEvents = [
-      {
-        v: 1,
-        id: TERMINAL_ID,
-        pid: HOOK_CHILD_PID,
-        event: "PostToolUse",
-        agent: "claude",
-        sessionId: VALID_SESSION_ID,
-        ts: BASE_NOW + 1_000,
-        toolName: "Bash",
-        ancestors: [HOOK_CHILD_PID, OCCUPANT_PID],
-        fileName: "post.json",
-      },
-    ];
-    const target = { pid: OCCUPANT_PID, instanceId: INSTANCE_ID, ref: { kind: "id" as const, value: VALID_SESSION_ID } };
-    await rigEarly.runtime.approvalSupport.snapshotApprovals!(
-      target,
-      null,
-      undefined,
-      { pane: rigEarly.session.observation, status: "working" },
-    );
+    // Turn 1 ends (aborted), then Turn 2 begins 4 s after Stop #1 (still well inside the 15 s window).
+    rigNewTurn.state.nowMs += 2_000;
+    rigNewTurn.agent.agent_status = "idle";
+    rigNewTurn.agent.state_change_seq = 2;
+    rigNewTurn.store.append({ id: "a2", kind: "assistant", text: "[interrupted]", end: "aborted" });
+    rigNewTurn.store.notify();
+    await rigNewTurn.session.live.reconcile();
+    expect(rigNewTurn.session.state.tracker.activeTurn).toBeNull();
 
-    rigEarly.requestCalls.length = 0;
-    await rigEarly.session.interrupt("stop-early-2");
-    expect(rigEarly.keyCalls().filter((c) => c.method === "pane.send_keys")).toHaveLength(1);
+    rigNewTurn.state.nowMs += 2_000;
+    rigNewTurn.agent.agent_status = "working";
+    rigNewTurn.agent.state_change_seq = 3;
+    rigNewTurn.store.append({ id: "u2", kind: "user", text: "second long task" });
+    rigNewTurn.store.notify();
+    await rigNewTurn.session.live.reconcile();
+    const secondTurnId = rigNewTurn.session.state.tracker.activeTurn;
+    expect(secondTurnId).not.toBeNull();
+    expect(secondTurnId).not.toBe(firstTurnId);
+
+    rigNewTurn.requestCalls.length = 0;
+    await rigNewTurn.session.interrupt("stop-turn-2");
+    expect(rigNewTurn.keyCalls().filter((c) => c.method === "pane.send_keys")).toHaveLength(1);
+  });
+
+  it("suppresses repeat Stop for the same turn after an uncertain hook interrupt write, then unblocks after the window", async () => {
+    const rig = await createRig({ confirmWindowMs: 15_000 });
+    rig.startBlockedTurn();
+    const conn = new FakeHookConnection("n-uncertain");
+    await rig.runtime.handleRequest(makeWireRequest({ nonce: conn.nonce }), conn);
+
+    // Fail the socket write after it starts so the hook interrupt outcome is `uncertain`.
+    const writeErr = Promise.reject(new Error("EPIPE"));
+    writeErr.catch(() => {});
+    conn.sendGate = writeErr;
+
+    rig.requestCalls.length = 0;
+    await rig.session.interrupt("stop-uncertain-1");
+    expect(rig.keyCalls()).toEqual([]);
+    expect(rig.notices().some((n) => n.id === "interrupt-failed" && n.title === "Interrupt could not be confirmed")).toBe(true);
+
+    // Repeat Stop on the same turn within the suppression window sends ZERO terminal keys.
+    rig.state.nowMs = BASE_NOW + 1_000;
+    await rig.session.interrupt("stop-uncertain-2");
+    expect(rig.keyCalls()).toEqual([]);
+    expect(rig.notices().some((n) => n.id === "interrupt-pending" && n.title === "Interrupt was not sent")).toBe(true);
+
+    // Once the bounded window expires, Stop is no longer suppressed.
+    rig.state.nowMs = BASE_NOW + 15_000;
+    await rig.session.interrupt("stop-uncertain-after-window");
+    expect(rig.keyCalls().filter((c) => c.method === "pane.send_keys")).toHaveLength(1);
   });
 });
 
