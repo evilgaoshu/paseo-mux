@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import * as approvalAnchor from "../server/backend/approval-anchor.js";
 import * as approvalOptions from "../server/harness/approval-options.js";
 import {
+  grantsBeyondOnce,
   hasContiguousIndices,
   inferApprovalHarness,
   isDialogBoundary,
@@ -17,7 +18,7 @@ import {
   parseHarnessApprovalOptions,
   parsePiApprovalOptions,
 } from "../server/harness/approval-options.js";
-import { parseDialog } from "../server/harness/tui-approval-dialog.js";
+import { isOneTimeAllowOption, parseDialog } from "../server/harness/tui-approval-dialog.js";
 import { HARNESS_LABELS, loadStaticTuiFixture } from "./support/tui-replay.js";
 
 describe("inferApprovalHarness", () => {
@@ -1074,5 +1075,75 @@ describe("mode-changing options (agent-neutral, fail closed)", () => {
       [4, "session", true, true],
       [5, "deny", false, false],
     ]);
+  });
+});
+
+describe("session qualifier scope matching", () => {
+  it("keeps persistent rules persistent when paths or commands contain 'session' or 'conversation'", () => {
+    const persistentLabels = [
+      "Yes, and always allow access to /home/u/session-service from this project",
+      "Yes, and always allow access to /home/u/session from this project",
+      "Yes, and don\u2019t ask again for npm test commands in /home/u/conversation-api",
+      "Yes, and don't ask again for commands that start with `session-ctl` (p)",
+      "Yes, and don't ask again for `npm test` in session/worker",
+      "Yes, and don't ask again for `cat` in session.json",
+      "Yes, and don't ask again for `npm test` in session-service",
+      "Yes, and don't ask again for `npm test` in session_dir",
+      "Yes, and always allow for commands that start with 'conversation'",
+      "Yes, and always allow editing files in /work/session_store",
+    ];
+    for (const label of persistentLabels) {
+      expect(grantsBeyondOnce(label), label).toBe(true);
+      expect(isOneTimeAllowOption(label), label).toBe(false);
+      for (const parse of [parseClaudeApprovalOptions, parseCodexApprovalOptions, parseAgyApprovalOptions, parsePiApprovalOptions]) {
+        const cursor = parse === parseCodexApprovalOptions ? "›" : "❯";
+        const parsed = parse([`${cursor} 1. Yes`, `  2. ${label}`, "  3. No"]);
+        expect(parsed.options[1], `${parse.name}: ${label}`).toMatchObject({
+          index: 2,
+          scope: "persistent",
+          label,
+        });
+        expect(parsed.options[1]?.modeChange, `${parse.name}: ${label}`).toBeUndefined();
+      }
+    }
+  });
+
+  it("still classifies genuine session-scoped wording as session and never once", () => {
+    const sessionLabels = [
+      "Yes, allow this command for this session",
+      "Yes, allow for session",
+      "Yes, allow for the session",
+      "Yes, allow this command for the rest of this session",
+      "Yes, allow this command for the rest of the session",
+      "Yes, allow all edits during this session (shift+tab)",
+      "Yes, and always allow in this conversation for commands that start with 'gh'",
+      "Yes, and allow this host for this conversation (a)",
+      "Yes, allow this command (this session only)",
+      "Yes, allow this command (this conversation only)",
+    ];
+    for (const label of sessionLabels) {
+      expect(grantsBeyondOnce(label), label).toBe(true);
+      expect(isOneTimeAllowOption(label), label).toBe(false);
+      for (const parse of [parseClaudeApprovalOptions, parseCodexApprovalOptions, parseAgyApprovalOptions, parsePiApprovalOptions]) {
+        const cursor = parse === parseCodexApprovalOptions ? "›" : "❯";
+        const parsed = parse([`${cursor} 1. Yes`, `  2. ${label}`, "  3. No"]);
+        expect(parsed.options[1], `${parse.name}: ${label}`).toMatchObject({
+          index: 2,
+          scope: "session",
+          label,
+        });
+      }
+    }
+  });
+
+  it("keeps session-only workspace-trust options read-only rather than workspaceTrust", () => {
+    const trustQuestion = "Do you trust the files in this folder?";
+    const piTrust = parsePiApprovalOptions(
+      ["→ Trust", "  Trust (this session only)", "  Do not trust"],
+      { questionLine: trustQuestion },
+    );
+    expect(piTrust.options[0]).toMatchObject({ scope: "persistent", workspaceTrust: true, readOnly: false });
+    expect(piTrust.options[1]).toMatchObject({ scope: "session", readOnly: true, modeChange: true });
+    expect(piTrust.options[1]?.workspaceTrust).toBeUndefined();
   });
 });

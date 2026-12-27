@@ -14,7 +14,7 @@ import { hashGuardedScreen, isGuardedScreenHashMode } from "../server/backend/gu
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import type { ApprovalHarnessId } from "../server/harness/approval-options.js";
-import { parseDialog } from "../server/harness/tui-approval-dialog.js";
+import { computeAllowScope, parseDialog } from "../server/harness/tui-approval-dialog.js";
 import { createTuiApprovalSupport } from "../server/harness/tui-approvals.js";
 import type { PendingApproval } from "../server/harness/types.js";
 import { observability } from "../server/observability.js";
@@ -892,5 +892,48 @@ describe("approvals-actions & multi-option screen approval cards", () => {
       optionLabel: "Yes, allow edits to `src/index.ts` during this session",
     });
     expect(describeDecisionOption(decided!.data)).toBe("Yes, allow edits to `src/index.ts` during this session (Session)");
+  });
+
+  it("shows persistent warning (not session note) when a persistent rule path or command contains 'session' or 'conversation'", () => {
+    const base = loadStaticTuiFixture("claude", "approval-bash").screen;
+    const baseOption2 = "Yes, and always allow access to /tmp/pmx-workspace from this project";
+
+    for (const label of [
+      "Yes, and always allow access to /home/u/session-service from this project",
+      "Yes, and don\u2019t ask again for npm test commands in /home/u/conversation-api",
+    ]) {
+      const dialog = parseDialog(base.replace(baseOption2, () => label), "Claude Code", "claude");
+      const entry = makeScreenApproval({
+        title: dialog.title,
+        reason: dialog.contextPreview,
+        allowScope: computeAllowScope(dialog),
+        options: dialog.options,
+        optionsKey: dialog.optionsKey ?? undefined,
+        optionsNavigable: dialog.optionsNavigable === true,
+      });
+      expect(dialog.options[1]?.scope, label).toBe("persistent");
+      expect(collectActionableNonOnceOptions(entry, "once"), label).toHaveLength(1);
+      const built = buildPermissionRequest(entry, { canAttachTerminal: true });
+      expect(built.request.actions![1]!.id, label).toMatch(/^allow-opt:2:persistent:[0-9a-f]{8}$/);
+      expect(built.request.actions![1]!.label, label).toBe(label);
+      expect(built.request.description, label).toContain(PERSISTENT_OPTION_WARNING);
+      expect(built.request.description, label).not.toContain(SESSION_OPTION_NOTE);
+    }
+
+    const sessionLabel = "Yes, and always allow in this conversation for commands that start with 'gh'";
+    const sessionDialog = parseDialog(base.replace(baseOption2, () => sessionLabel), "Claude Code", "claude");
+    const sessionEntry = makeScreenApproval({
+      title: sessionDialog.title,
+      reason: sessionDialog.contextPreview,
+      allowScope: computeAllowScope(sessionDialog),
+      options: sessionDialog.options,
+      optionsKey: sessionDialog.optionsKey ?? undefined,
+      optionsNavigable: sessionDialog.optionsNavigable === true,
+    });
+    expect(sessionDialog.options[1]?.scope).toBe("session");
+    const sessionBuilt = buildPermissionRequest(sessionEntry, { canAttachTerminal: true });
+    expect(sessionBuilt.request.actions![1]!.id).toMatch(/^allow-opt:2:session:[0-9a-f]{8}$/);
+    expect(sessionBuilt.request.description).toContain(SESSION_OPTION_NOTE);
+    expect(sessionBuilt.request.description).not.toContain(PERSISTENT_OPTION_WARNING);
   });
 });
