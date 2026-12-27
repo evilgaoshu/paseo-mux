@@ -508,10 +508,12 @@ export class TmuxPaneIo {
    * - Rejects empty prompt (`empty_agent_prompt`)
    * - Rejects missing target (`agent_not_found`)
    * - Rejects blocked dialog (`agent_blocked`) BEFORE sending any keystrokes (both cached and live screen check)
+   * - Rejects (`agent_not_ready`) when the live screen cannot be read
    * - Rejects pane whose foreground process is a shell or non-agent (`agent_not_ready`)
    * - With `expectedPid`, rejects (`process_changed`) when the pane's live foreground process group is not that PID, so a
    *   caller can verify its bound occupant in this one call instead of a separate `agent.get` + `pane.process_info`
-   * - Accepts `allowWorking: true` for mid-turn steering while `agent_status === "working"` (still refusing `blocked` and shells)
+   * - Writes into a running turn (`agent_status === "working"`, cached or live) only with `allowWorking: true`, for
+   *   mid-turn steering (still refusing `blocked` and shells)
    * - Sends plain single-line text up to `TMUX_ARGV_TEXT_MAX_BYTES` via `send-keys -l -- <text>`, longer plain text via a
    *   named buffer (`load-buffer` + `paste-buffer -d -r`), and text with CR/LF/Tab or `bracketed` as one bracketed paste
    *   (`set-buffer` / `load-buffer` + `paste-buffer -p -d`), waits settle delay, then presses `Enter` once.
@@ -520,6 +522,7 @@ export class TmuxPaneIo {
     params: AgentPromptParams & { allowWorking?: boolean },
     options: RequestOptions = {},
   ): Promise<AgentPromptedResult> {
+    const allowWorking = params.allowWorking === true;
     if (!params.text) {
       throw new BackendError("empty_agent_prompt", "agent prompt must not be empty");
     }
@@ -537,7 +540,7 @@ export class TmuxPaneIo {
     if (agent.agent_status === "blocked") {
       throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
     }
-    if (agent.launch_pending || !agent.agent) {
+    if ((agent.agent_status === "working" && !allowWorking) || agent.launch_pending || !agent.agent) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
@@ -571,15 +574,26 @@ export class TmuxPaneIo {
       throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
 
-    // Re-check live screen right before writing in case an approval dialog just appeared.
-    const liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options).catch(
-      () => null,
-    );
-    if (liveScreen && detectTmuxAgentKind(proc, probes) === agent.agent) {
-      const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text).state.status;
-      if (liveStatus === "blocked") {
-        throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
-      }
+    // Re-check live screen right before writing in case an approval dialog or running turn just appeared.
+    let liveScreen: PaneReadResult;
+    try {
+      liveScreen = await this.readPane(agent.pane_id, { source: "visible", stripAnsi: true }, options);
+    } catch (error) {
+      if (error instanceof BackendError && error.code === "pane_not_found") throw error;
+      // A failed read is unknown, never idle. Nothing is written yet, so every failure here, an abort included,
+      // stays a definite pre-write refusal (`aborted` would be reported as uncertain).
+      throw new BackendError(
+        "agent_not_ready",
+        `Could not read the terminal screen for agent ${params.target}; the prompt was not sent`,
+        { cause: error, preWrite: true },
+      );
+    }
+    const liveStatus = this.tracker.observe(agent.pane_id, liveKind, liveScreen.read.text, { probes }).state.status;
+    if (liveStatus === "blocked") {
+      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
+    }
+    if (liveStatus === "working" && !allowWorking) {
+      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
     }
 
     // A literal newline acts as Enter (submitting the first line early) and a literal Tab can trigger

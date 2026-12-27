@@ -2960,6 +2960,63 @@ describe("RexClient capture protection, modal/password guards, tui-prompt alignm
     expect(ops).toEqual([]);
   });
 
+  it("guardedSendKeys lists the block live and re-checks for a password prompt right before sending keys", async () => {
+    let sessionId = "session:s-1";
+    let passwordAfterFirstCheck = false;
+    let passwordChecks = 0;
+    const inputModeSessions: string[] = [];
+    const writes: string[][] = [];
+    const screen = "Ready\n> input\n";
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "guarded-fresh-hooks"),
+      env: {},
+      localCacheTtlMs: 60_000,
+      readProcArgv: async () => null,
+      execRex: async (args) => {
+        const rest = args.filter((arg) => arg !== "--autostart=false");
+        if (rest[0] === "ls") return { stdout: JSON.stringify({ sessions: [{ session_id: sessionId, label: "Work" }] }), stderr: "" };
+        if (rest[0] === "window" && rest[1] === "ls") {
+          return { stdout: JSON.stringify({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] }), stderr: "" };
+        }
+        if (rest[0] === "block" && rest[1] === "ls") {
+          return {
+            stdout: JSON.stringify({
+              blocks: [{ block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal" }],
+            }),
+            stderr: "",
+          };
+        }
+        if (rest[0] === "block" && rest[1] === "call") {
+          const method = rest[rest.indexOf("-b") + 2];
+          if (method === "input_mode") {
+            inputModeSessions.push(rest[rest.indexOf("-s") + 1]!);
+            const password = passwordAfterFirstCheck && ++passwordChecks > 1;
+            return { stdout: JSON.stringify({ echo: false, canonical: password, signals: true }), stderr: "" };
+          }
+          if (method === "format") return { stdout: JSON.stringify({ content: screen, eof: true }), stderr: "" };
+        }
+        if (rest[0] === "send-key") writes.push(rest);
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    try {
+      await client.snapshotState();
+      // The block moved to another session after the cached snapshot.
+      sessionId = "session:s-2";
+      inputModeSessions.length = 0;
+      passwordAfterFirstCheck = true;
+
+      const res = await client.guardedSendKeys("rex:block:b-1", hashGuardedScreen(screen), ["enter"]);
+
+      expect(res).toMatchObject({ type: "rejected", message: expect.stringMatching(/password input|echo disabled/i) });
+      expect(inputModeSessions).toEqual(["session:s-2", "session:s-2"]);
+      expect(writes).toEqual([]);
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("persists agent.rename via session.set_block_label across RexClient reloads, clears default labels on null, and adopts external renames", async () => {
     let persistedLabel = "shell";
     const setLabelPayloads: Array<Record<string, unknown>> = [];

@@ -26,6 +26,7 @@ import { TmuxSnapshotStore } from "../server/tmux/snapshot.js";
 import { TmuxStateTracker } from "../server/tmux/detect.js";
 import { getDefaultAgentProbes } from "../server/backend/agent-probes.js";
 import { launchAgent } from "../server/launch.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import {
   clearTmuxSessionHook,
@@ -2306,5 +2307,136 @@ describe("TmuxClient (mocked tmux runner)", () => {
       }
     }
     expect(alive).toBe(false);
+  });
+});
+
+describe("TmuxClient prompt delivery write guards (adapter level)", () => {
+  const IDLE = "Ready\n? for shortcuts\n";
+  const RUNNING = "⠋ Working...\nesc to interrupt\n";
+  const RULE = "─".repeat(48);
+  const emptyBox = (typed = "") => ["Claude Code v2.1", "", RULE, `❯ ${typed}`, RULE, "  ? for shortcuts"].join("\n");
+
+  function harness() {
+    const state = {
+      screen: IDLE,
+      copyMode: false,
+      /** What `agent.prompt` itself captures: first its agent lookup, then the read right before writing. */
+      promptReads: [] as Array<() => string>,
+      /** Copy mode starts while the guarded Enter is comparing the screen. */
+      copyModeDuringEnter: false,
+    };
+    let method = "";
+    const writes: string[] = [];
+    const client = createTmuxClient({
+      promptEnterDelayMs: 0,
+      snapshotCacheTtlMs: 0,
+      hookStore: { stateDir: join(dir, "hooks-write-guards"), home: dir, env: {} },
+      execTmux: async (args) => {
+        if (args[0] === "list-panes") {
+          const row = [
+            "%5", "$0", "dev", "@0", "main", "0", "1", "/repo", "100", "/dev/pts/5", "claude",
+            state.copyMode ? "1" : "0", "0", "0", "120", "40", "worker",
+          ];
+          return { stdout: `${row.join(SEP)}\n`, stderr: "" };
+        }
+        if (args[0] === "capture-pane") {
+          if (state.copyModeDuringEnter && method === "pane.guarded_send_keys") state.copyMode = true;
+          const next = method === "agent.prompt" ? state.promptReads.shift() : undefined;
+          return { stdout: next ? next() : state.screen, stderr: "" };
+        }
+        if (args[0] === "send-keys") {
+          const sent = args.at(-1)!;
+          writes.push(sent);
+          if (args.includes("-l") && state.screen !== IDLE && state.screen !== RUNNING) state.screen = emptyBox(sent);
+        }
+        return { stdout: "", stderr: "" };
+      },
+      inspectProcess: async (seed) => ({
+        pane_id: seed.paneId,
+        shell_pid: 100,
+        foreground_process_group_id: 205,
+        tty: seed.paneTty,
+        foreground_processes: [{ pid: 205, name: "claude", argv0: "claude", argv: ["claude"], cmdline: "claude", cwd: "/repo" }],
+      }),
+    });
+    const target = {
+      pid: 205,
+      ref: null,
+      instanceId: "inst-205",
+      paneId: "tmux:%5",
+      terminalId: "tmux:%5",
+      agentKind: "claude",
+      pane: {
+        paneId: "tmux:%5",
+        terminalId: "tmux:%5",
+        process: { pane_id: "tmux:%5", shell_pid: 100, foreground_process_group_id: 205, tty: null, foreground_processes: [] },
+      },
+    };
+    const submit = (delivery: "auto" | "steer" = "auto") =>
+      claudeAdapter.submitPrompt(target, "fix bug", {
+        clientMessageId: "msg-guards",
+        delivery,
+        promptSettleMs: 0,
+        capabilities: (paneId?: string) => client.capabilities(paneId),
+        signal: new AbortController().signal,
+        request: ((name, params, opts) => {
+          method = name;
+          return client.request(name, params, opts);
+        }) as Parameters<typeof claudeAdapter.submitPrompt>[2]["request"],
+      });
+    return { state, writes, submit, client };
+  }
+
+  it("accepts a first message and a steer, and refuses as not written when a turn runs or the screen cannot be read", async () => {
+    const { state, writes, submit, client } = harness();
+    const typed = ["fix bug", "Enter"];
+
+    expect(await submit()).toEqual({ type: "accepted" });
+    expect(writes.splice(0)).toEqual(typed);
+
+    state.screen = RUNNING;
+    expect(await submit("steer")).toEqual({ type: "accepted" });
+    expect(writes.splice(0)).toEqual(typed);
+    state.screen = IDLE;
+
+    const refusals: Array<Array<() => string>> = [
+      // Running at the agent lookup only.
+      [() => RUNNING],
+      // A turn starts between the lookup and the write.
+      [() => IDLE, () => RUNNING],
+      [() => IDLE, () => {
+        throw new Error("tmux capture-pane timed out");
+      }],
+      [() => IDLE, () => {
+        throw new BackendError("aborted", "tmux request aborted");
+      }],
+    ];
+    for (const reads of refusals) {
+      state.promptReads = [...reads];
+      expect(await submit()).toMatchObject({ type: "rejected" });
+      expect(state.promptReads).toEqual([]);
+      expect(writes).toEqual([]);
+    }
+
+    state.promptReads = [() => IDLE, () => {
+      throw Object.assign(new Error("no server running on /tmp/tmux"), { stderr: "no server running" });
+    }];
+    await expect(client.request("agent.prompt", { target: "tmux:%5", text: "gone?" })).rejects.toMatchObject({
+      code: "pane_not_found",
+    });
+    expect(writes).toEqual([]);
+
+    // A refusal leaves nothing behind: the same message goes through once the pane reads idle again.
+    expect(await submit()).toEqual({ type: "accepted" });
+    expect(writes).toEqual(typed);
+  });
+
+  it("reports written_not_submitted when copy mode starts before the guarded Enter is sent", async () => {
+    const { state, writes, submit } = harness();
+    state.screen = emptyBox();
+    state.copyModeDuringEnter = true;
+
+    expect(await submit()).toMatchObject({ type: "written_not_submitted" });
+    expect(writes).toEqual(["fix bug"]);
   });
 });
