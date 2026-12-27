@@ -110,12 +110,29 @@ export class RexInspector {
     return inspectRexBlock(this.inspectDeps, block, options, inspectOptions);
   }
 
+  /**
+   * A mode query that guards a write: `null` when the server has no such method. A failed read is unknown and never
+   * "no modes": it throws, so nothing is written on it.
+   */
+  private async readModeMethod(
+    block: Pick<RawRexBlock, "sessionId" | "id">,
+    method: "input_mode" | "modes",
+    options: RequestOptions,
+  ): Promise<unknown> {
+    const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, method, options);
+    if (res.status === "ok") return res.value;
+    if (res.status === "unsupported") return null;
+    const paneId = toRexPaneId(block.id);
+    if (res.status === "not_found") throw new BackendError("pane_not_found", `Rex block not found: ${paneId}`);
+    throw new BackendError("unavailable", `Could not read ${method} of Rex block ${paneId}`, { cause: res.error });
+  }
+
   /** Query `com.superlogical.terminal.input_mode` (`echo`, `canonical`, `signals`); `null` when unsupported (e.g. Windows). */
   async inspectInputMode(
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexInputMode | null> {
-    return parseRexInputModePayload(await blockCallJson(this.transport, block.sessionId, block.id, "input_mode", options));
+    return parseRexInputModePayload(await this.readModeMethod(block, "input_mode", options));
   }
 
   /** Query `com.superlogical.terminal.modes` (`screen: primary|alternate`, `bracketed_paste`); `null` when unsupported. */
@@ -123,12 +140,13 @@ export class RexInspector {
     block: Pick<RawRexBlock, "sessionId" | "id">,
     options: RequestOptions,
   ): Promise<RexTerminalModes | null> {
-    return parseRexModesPayload(await blockCallJson(this.transport, block.sessionId, block.id, "modes", options));
+    return parseRexModesPayload(await this.readModeMethod(block, "modes", options));
   }
 
   /**
    * `modes` for the alternate-screen guards. `null` means the server reports no modes (no `modes` method, or an
-   * unrecognized payload); `"unknown"` means the read failed, which never proves the primary screen.
+   * unrecognized payload); `"unknown"` means the read failed, which never proves the primary screen; a missing
+   * block throws `pane_not_found`, which a caller that has already written must not report as such.
    */
   async inspectGuardModes(
     block: Pick<RawRexBlock, "sessionId" | "id">,
@@ -136,8 +154,9 @@ export class RexInspector {
   ): Promise<RexTerminalModes | null | "unknown"> {
     const res = await blockCallJsonResult(this.transport, block.sessionId, block.id, "modes", options);
     if (res.status === "ok") return parseRexModesPayload(res.value);
-    // Rex 1.0.1 words a missing method as `has no method "<name>"; methods: …`, which reads as a failure above.
-    return res.status === "failed" && !String(res.error).includes('has no method "modes"') ? "unknown" : null;
+    if (res.status === "unsupported") return null;
+    if (res.status === "not_found") throw new BackendError("pane_not_found", `Rex block not found: ${toRexPaneId(block.id)}`);
+    return "unknown";
   }
 
   /** Query `input_mode` and `modes` in parallel right before automated writes. */

@@ -17,7 +17,12 @@ export function isRexMethodNotFoundError(error: unknown): boolean {
   return (
     msg.includes("method_not_found") ||
     msg.includes("no handler for method") ||
-    msg.includes("unknown block method")
+    msg.includes("unknown block method") ||
+    msg.includes("unknown api method") ||
+    // Rex 1.0.1 words a missing method as `has no method "<name>"; methods: …`.
+    /has no method\s+"[^"]+"/.test(msg) ||
+    // Windows Rex reports unsupported terminal-mode calls as `<method> not supported ... (code=not_found)`.
+    /\b(?:input_mode|modes)\s+not supported\b/.test(msg)
   );
 }
 
