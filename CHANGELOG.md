@@ -4,6 +4,10 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## 0.6.3 (unreleased)
 
+### Changes
+
+- Claude Code and Antigravity (`agy`): a sub-agent that had already ended when its history is loaded now shows only its task prompt and outcome (final reply, a failed turn's error, last entry and nested sub-agent calls), with a notice counting the omitted entries. Paseo sends every sub-agent row to every connected device, so reopening or attaching a chat could send thousands of rows nobody was viewing. Running sub-agents are unchanged.
+
 ### Fixes
 
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
