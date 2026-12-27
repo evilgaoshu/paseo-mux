@@ -26,7 +26,7 @@ Paseo Daemon 自带的用量轮询会读取 Agent 的 OAuth 凭证。使用个�
 
 ### 可选会话 Hook
 
-可选会话 Hook 可提升同目录多 Agent 场景下的面板与会话绑定准确度，启用 Claude Code 生命周期与同步审批 Hook，并添加 Claude `statusLine` 配额辅助脚本（已有自定义命令型 `statusLine` 时会串联在它前面，原命令照常运行，输入输出不变，移除时恢复原样）。Mux 绝不会自动安装或修改 Hook。在 **Mux** 界面点击 **Hooks**，或前往 **Settings → Plugins → Mux → Session hooks**，点击 **Install hooks**，确认所有将创建或修改的完整文件列表后，再点击 **Confirm install**。支持安装 Hook 的目标包括 Claude Code（`>= 1.0.62`）、Codex、Antigravity（`agy >= 1.5.22`）和 Pi。所有 Hook 脚本均为内置打包或本地生成，不会从网络下载任何内容。
+可选会话 Hook 可提升同目录多 Agent 场景下的面板与会话绑定准确度，启用 Claude Code 生命周期与同步审批 Hook，并添加 Claude `statusLine` 配额辅助脚本（已有自定义命令型 `statusLine` 时会串联在它前面，原命令照常运行，输入输出不变，移除时恢复原样）。Mux 绝不会自动安装或修改 Hook。在 **Mux** 界面点击 **Hooks**，或前往 **Settings → Plugins → Mux → Session hooks**，点击 **Install hooks**，确认所有将创建或修改的完整文件列表后，再点击 **Confirm install**。每个 Agent 所在行还有单独的 **Install**、**Update** 和 **Remove** 按钮，只列出并修改该 Agent 的文件。支持安装 Hook 的目标包括 Claude Code（`>= 1.0.62`）、Codex、Antigravity（`agy >= 1.5.22`）和 Pi。所有 Hook 脚本均为内置打包或本地生成，不会从网络下载任何内容。
 
 ### 可选 Pi Input Companion
 

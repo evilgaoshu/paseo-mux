@@ -26,7 +26,7 @@ Paseo's daemon usage polling reads agent OAuth credentials. When using consumer 
 
 ### Optional session hooks
 
-Optional session hooks improve pane-to-session binding in multi-agent folders, enable Claude Code lifecycle and synchronous approval hooks, and add a Claude `statusLine` quota helper (a custom command `statusLine` keeps running behind it with the same input and output, and is restored on removal). Mux never installs or modifies hooks automatically. Open **Hooks** on the **Mux** screen or **Settings → Plugins → Mux → Session hooks**, click **Install hooks**, review the full list of files to create or modify, and click **Confirm install**. Supported hook targets are Claude Code (`>= 1.0.62`), Codex, Antigravity (`agy >= 1.5.22`), and Pi. All hook scripts are bundled or generated locally; nothing is downloaded from the internet.
+Optional session hooks improve pane-to-session binding in multi-agent folders, enable Claude Code lifecycle and synchronous approval hooks, and add a Claude `statusLine` quota helper (a custom command `statusLine` keeps running behind it with the same input and output, and is restored on removal). Mux never installs or modifies hooks automatically. Open **Hooks** on the **Mux** screen or **Settings → Plugins → Mux → Session hooks**, click **Install hooks**, review the full list of files to create or modify, and click **Confirm install**. Each agent's row also has its own **Install**, **Update** and **Remove** buttons, which list and change only that agent's files. Supported hook targets are Claude Code (`>= 1.0.62`), Codex, Antigravity (`agy >= 1.5.22`), and Pi. All hook scripts are bundled or generated locally; nothing is downloaded from the internet.
 
 ### Optional Pi input companion
 
