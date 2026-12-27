@@ -12,6 +12,7 @@ import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../se
 import { clearCodexRolloutPathCache, readCodexPidSessionId } from "../server/harness/codex/paths.js";
 import type { HarnessAdapter, PromptDelivery } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
+import { DEFAULT_SESSION_SWITCH_TIMEOUT_MS } from "../server/slash-commands.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { realBackendCapabilities } from "./support/backend-caps.js";
 
@@ -209,6 +210,9 @@ async function setupCodexRig(opts: CodexRigOptions) {
   /** Outcome of each normal message. */
   const deliveries: PromptDelivery["type"][] = [];
   const events: ProviderEvent[] = [];
+  let clockOffsetMs = 0;
+  const now = () => Date.now() + clockOffsetMs;
+  let newLockFd = 12;
 
   const resolveCurrentSession = async (): Promise<AgentSessionInfo | null> =>
     resolveLayeredSessionRef({
@@ -256,12 +260,13 @@ async function setupCodexRig(opts: CodexRigOptions) {
   const applyCodexClear = async () => {
     if (opts.noopClear) return;
     clearedPendingTurn = true;
-    uuid2 = sessionIdAt(Date.now(), "ade484d467df");
+    uuid2 = sessionIdAt(now(), "ade484d467df");
     // Real codex 0.180.0 keeps rollout1 + lock1 open, opens lock2 immediately with newer mtime,
     // clears OSC 7577 (`record: null`), and does NOT fire SessionStart hook until Turn 2.
     await writeFile(lock2(), "", "utf8");
-    await utimes(lock2(), new Date("2026-12-24T10:00:10Z"), new Date("2026-12-24T10:00:10Z"));
-    await symlink(lock2(), join(fdDir, "12")).catch(() => {});
+    await utimes(lock2(), new Date(now()), new Date(now()));
+    await symlink(lock2(), join(fdDir, String(newLockFd)));
+    newLockFd += 10;
     oscResume = { kind: "cleared" };
   };
 
@@ -338,6 +343,7 @@ async function setupCodexRig(opts: CodexRigOptions) {
     adapter,
     capabilities: () => backendCfg.caps,
     sessionSwitchTimeoutMs: 50,
+    now,
     readProcessInstanceId: async (targetPid) => `${targetPid}@${instanceToken}`,
     listAgents: async () => [await buildAgent()],
     request: mockBackendRequest(async (method) => {
@@ -406,6 +412,14 @@ async function setupCodexRig(opts: CodexRigOptions) {
     setOscResume: (next: LiveResumeOutcome) => {
       oscResume = next;
     },
+    advanceClock: (ms: number) => {
+      clockOffsetMs += ms;
+    },
+    /** Codex closes a `/clear`ed thread that had a turn about a minute later; one without a turn stays open. */
+    releaseFirstThread: async () => {
+      await rm(join(fdDir, "10"));
+      await rm(join(fdDir, "11"));
+    },
     setClearOutcome: (next: PromptDelivery) => {
       opts.clearOutcome = next;
     },
@@ -463,6 +477,34 @@ describe("Codex /clear rebind across backends (#582)", () => {
       expect(rig.session.state.tracker.activeTurn).toBeNull();
       expect(userRowsOf(rig.events)).toContainEqual({ text: "second after clear", clientMessageId: "m-2" });
       expect(assistantRowsOf(rig.events)).toContain("reply: second after clear");
+    },
+  );
+
+  it.each<BackendKind>(["herdr-core", "rex", "tmux"])(
+    "on %s, releasing the old thread after /clear moves the chat to the new one, which gets the next message",
+    async (backend) => {
+      // One `/clear`, and two with no turn between them (the first one's thread stays open)
+      for (const clears of [1, 2]) {
+        const rig = await setupCodexRig({ backend, withHooks: false });
+        for (let i = 0; i < clears; i++) {
+          // A chat-box `/clear` returns only after the switch wait, so two threads are at least that far apart
+          if (i > 0) rig.advanceClock(DEFAULT_SESSION_SWITCH_TIMEOUT_MS);
+          await rig.session.prompt(textPrompt(`r-clear-${i}`, "/clear"));
+        }
+        expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid1 });
+
+        await rig.releaseFirstThread();
+        await rig.session.live.reconcile();
+        expect(rig.session.state.outcome).toBe("active");
+        expect(rig.session.state.binding.sessionRef).toEqual({ kind: "id", value: rig.uuid2 });
+
+        await rig.session.prompt(textPrompt("r-m1", "first after release"));
+        await rig.session.live.reconcile();
+        expect(rig.session.state.outcome).toBe("active");
+        expect(rig.submittedTexts.at(-1)).toBe("first after release");
+        expect(promptResultsOf(rig.events, "r-m1")).toEqual([expect.objectContaining({ type: "turn" })]);
+        expect(assistantRowsOf(rig.events)).toContain("reply: first after release");
+      }
     },
   );
 

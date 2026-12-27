@@ -26,6 +26,7 @@ import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../se
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { realBackendCapabilities } from "./support/backend-caps.js";
 
 const dirs: string[] = [];
 const activeSessions: MuxHarnessSession[] = [];
@@ -34,6 +35,12 @@ async function makeTempDir(): Promise<string> {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "paseo-mux-codex-paths-")));
   dirs.push(dir);
   return dir;
+}
+
+/** A Codex session id (UUIDv7) created at `ms`. */
+function sessionIdAt(ms: number, tail: string): string {
+  const hex = ms.toString(16).padStart(12, "0");
+  return `${hex.slice(0, 8)}-${hex.slice(8)}-7bf0-b36a-${tail}`;
 }
 
 afterEach(async () => {
@@ -253,16 +260,13 @@ describe("codex paths", () => {
     const ctx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
     expect(await readCodexPidSessionId(515001, ctx)).toBe(rolloutId);
 
-    // Bare lock-only FD (no rollout on disk yet) returns null; once its rollout exists on disk, it resolves.
+    // Lock-only FD resolves from thread-writer-locks/<id>.lock
     const lockId = "66666666-7777-4888-8999-aaaaaaaaaaaa";
     const lockPath = join(locksDir, `${lockId}.lock`);
     await writeFile(lockPath, "", "utf8");
     const lockFdDir = join(procRoot, "515002", "fd");
     await mkdir(lockFdDir, { recursive: true });
     await symlink(lockPath, join(lockFdDir, "31"));
-    expect(await readCodexPidSessionId(515002, ctx)).toBeNull();
-    const lockRollout = join(dayDir, `rollout-2026-12-11T07-30-00-${lockId}.jsonl`);
-    await writeFile(lockRollout, "{}\n", "utf8");
     expect(await readCodexPidSessionId(515002, ctx)).toBe(lockId);
 
     // Flat sessions/<id>.jsonl and archived_sessions/rollout-...-<id>.jsonl also resolve
@@ -315,15 +319,12 @@ describe("codex paths", () => {
     // Symlinked CODEX_HOME (like macOS /var -> /private/var) where FD target uses the realpath
     const realCodex = join(root, "real-codex");
     const linkCodex = join(root, "link-codex");
-    const realDayDir = join(realCodex, "sessions", "2026", "12", "11");
     await mkdir(join(realCodex, "thread-writer-locks"), { recursive: true });
-    await mkdir(realDayDir, { recursive: true });
     await symlink(realCodex, linkCodex);
 
     const realLockId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const realLockPath = join(realCodex, "thread-writer-locks", `${realLockId}.lock`);
     await writeFile(realLockPath, "", "utf8");
-    await writeFile(join(realDayDir, `rollout-2026-12-11T08-00-00-${realLockId}.jsonl`), "{}\n", "utf8");
 
     expect(
       await readCodexPidSessionId(610002, {
@@ -373,7 +374,7 @@ describe("codex paths", () => {
     await symlink(olderRollout, join(fdDir2, "41"));
     expect(await readCodexPidSessionId(710002, ctx)).toBe(olderId);
 
-    // 3. Two bare lock-only candidates (no rollouts on disk, e.g. Codex 0.180.0 cold-start main + aux locks) -> null
+    // 3. Two lock-only candidates (no rollouts on disk) -> falls back to newest lock mtime
     const lockOnlyOldId = "44440000-4444-4444-8444-444444444444";
     const lockOnlyOld = join(locksDir, `${lockOnlyOldId}.lock`);
     await writeFile(lockOnlyOld, "", "utf8");
@@ -383,7 +384,7 @@ describe("codex paths", () => {
     await mkdir(fdDir3, { recursive: true });
     await symlink(lockOnlyOld, join(fdDir3, "40"));
     await symlink(newerLockOnly, join(fdDir3, "41"));
-    expect(await readCodexPidSessionId(710003, ctx)).toBeNull();
+    expect(await readCodexPidSessionId(710003, ctx)).toBe(lockOnlyId);
 
     // 4. Two lock FDs whose rollouts exist on disk -> resolves via on-disk rollout mtime
     const olderLockForRollout = join(locksDir, `${olderId}.lock`);
@@ -433,9 +434,9 @@ describe("codex paths", () => {
     ).toBe(liveId);
   });
 
-  it("ignores bare thread-writer-locks until a rollout exists, while preserving readCodexPidSessionIds and /clear transitions", async () => {
+  it("picks the current thread among bare thread-writer-locks by creation time", async () => {
     const root = await makeTempDir();
-    const procRoot = join(root, "proc-dual-lock");
+    const procRoot = join(root, "proc-bare");
     const codexDir = join(root, "codex-home");
     const dayDir = join(codexDir, "sessions", "2026", "12", "26");
     const locksDir = join(codexDir, "thread-writer-locks");
@@ -444,50 +445,53 @@ describe("codex paths", () => {
     await mkdir(locksDir, { recursive: true });
     await mkdir(fdDir, { recursive: true });
     const ctx = { home: root, env: { CODEX_HOME: codexDir }, procRoot };
+    const resolved = () => readCodexPidSessionId(810001, ctx);
+    const startMs = Date.parse("2026-12-26T10:00:00Z");
+    /** Open a bare lock for a thread created `afterMs` after start; its lock mtime is the creation time. */
+    const openThread = async (fd: string, afterMs: number, tail: string) => {
+      const id = sessionIdAt(startMs + afterMs, tail);
+      const lock = join(locksDir, `${id}.lock`);
+      await writeFile(lock, "", "utf8");
+      await utimes(lock, new Date(startMs + afterMs), new Date(startMs + afterMs));
+      await symlink(lock, join(fdDir, fd));
+      return id;
+    };
 
-    const mainId = "01a2c000-1111-7000-8000-aaaaaaaaaaaa";
-    const auxId = "01a2c000-2222-7000-8000-bbbbbbbbbbbb";
-    const clearedId = "01a2c000-3333-7000-8000-cccccccccccc";
-    const clearedAuxId = "01a2c000-4444-7000-8000-dddddddddddd";
+    // Startup: the CLI's own lock, then a companion lock with a newer mtime
+    const main = await openThread("10", 0, "aaaaaaaaaaaa");
+    expect(await resolved()).toBe(main);
+    await openThread("11", 1_300, "bbbbbbbbbbbb");
+    expect(await resolved()).toBe(main);
 
-    // Cold start t=0: only main bare lock open -> null (no rollout on disk yet)
-    const mainLock = join(locksDir, `${mainId}.lock`);
-    await writeFile(mainLock, "", "utf8");
-    await utimes(mainLock, new Date("2026-12-26T10:00:00Z"), new Date("2026-12-26T10:00:00Z"));
-    await symlink(mainLock, join(fdDir, "10"));
-    expect(await readCodexPidSessionId(810001, ctx)).toBeNull();
-    expect(await readCodexPidSessionIds(810001, ctx)).toEqual([mainId]);
-
-    // Cold start t+0.5s: auxiliary bare lock opens with newer mtime -> still null
-    const auxLock = join(locksDir, `${auxId}.lock`);
-    await writeFile(auxLock, "", "utf8");
-    await utimes(auxLock, new Date("2026-12-26T10:00:01Z"), new Date("2026-12-26T10:00:01Z"));
-    await symlink(auxLock, join(fdDir, "11"));
-    expect(await readCodexPidSessionId(810001, ctx)).toBeNull();
-    expect(await readCodexPidSessionIds(810001, ctx)).toEqual([mainId, auxId]);
-
-    // Turn 1 writes rollout for mainId on disk (even with only lock FDs open) -> resolves mainId, ignoring auxId
-    const mainRollout = join(dayDir, `rollout-2026-12-26T10-00-05-${mainId}.jsonl`);
+    const mainRollout = join(dayDir, `rollout-2026-12-26T10-00-05-${main}.jsonl`);
     await writeFile(mainRollout, "{}\n", "utf8");
-    await utimes(mainRollout, new Date("2026-12-26T10:00:05Z"), new Date("2026-12-26T10:00:05Z"));
-    expect(await readCodexPidSessionId(810001, ctx)).toBe(mainId);
+    await symlink(mainRollout, join(fdDir, "12"));
 
-    // /clear opens clearedId + clearedAuxId bare locks (newer mtimes, no rollouts) -> stays on mainId
-    const clearedLock = join(locksDir, `${clearedId}.lock`);
-    const clearedAuxLock = join(locksDir, `${clearedAuxId}.lock`);
-    await writeFile(clearedLock, "", "utf8");
-    await writeFile(clearedAuxLock, "", "utf8");
-    await utimes(clearedLock, new Date("2026-12-26T10:01:00Z"), new Date("2026-12-26T10:01:00Z"));
-    await utimes(clearedAuxLock, new Date("2026-12-26T10:01:01Z"), new Date("2026-12-26T10:01:01Z"));
-    await symlink(clearedLock, join(fdDir, "12"));
-    await symlink(clearedAuxLock, join(fdDir, "13"));
-    expect(await readCodexPidSessionId(810001, ctx)).toBe(mainId);
+    // Two `/clear`s with no turn between them, the second with its own companion: the rollout still wins
+    await openThread("13", 60_000, "cccccccccccc");
+    const current = await openThread("14", 62_500, "dddddddddddd");
+    await openThread("15", 63_000, "eeeeeeeeeeee");
+    expect(await resolved()).toBe(main);
 
-    // Turn 2 writes newer rollout for clearedId -> switches to clearedId
-    const clearedRollout = join(dayDir, `rollout-2026-12-26T10-01-05-${clearedId}.jsonl`);
-    await writeFile(clearedRollout, "{}\n", "utf8");
-    await utimes(clearedRollout, new Date("2026-12-26T10:01:05Z"), new Date("2026-12-26T10:01:05Z"));
-    expect(await readCodexPidSessionId(810001, ctx)).toBe(clearedId);
+    // The thread with a turn is released; the abandoned `/clear` thread stays open
+    await rm(join(fdDir, "10"));
+    await rm(join(fdDir, "12"));
+    await rm(mainRollout);
+    expect(await resolved()).toBe(current);
+  });
+
+  it("breaks a creation-time tie between bare locks independently of fd order", async () => {
+    const root = await makeTempDir();
+    const codexDir = join(root, "codex-home");
+    const locksDir = join(codexDir, "thread-writer-locks");
+    await mkdir(locksDir, { recursive: true });
+    const ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map((tail) => sessionIdAt(Date.parse("2026-12-26T10:00:00Z"), tail));
+    const locks = ids.map((id) => join(locksDir, `${id}.lock`));
+    for (const lock of locks) await writeFile(lock, "", "utf8");
+    for (const open of [locks, [...locks].reverse()]) {
+      const ctx = { home: root, env: { CODEX_HOME: codexDir }, listOpenFiles: async () => open };
+      expect(await readCodexPidSessionId(810002, ctx)).toBe(ids[0]);
+    }
   });
 });
 
@@ -501,50 +505,23 @@ const COLD_START_BACKENDS: Record<
     terminalId: "hc:t1",
     paneId: "hc:t1",
     prefix: "hc",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-      terminalAttach: true,
-      ansiScreenRead: false,
-      nativeInterrupt: true,
-      liveSessionRef: true,
-      requireRecognisedInputBox: true,
-    },
+    caps: realBackendCapabilities("herdr-core", "hc:t1"),
   },
   rex: {
     terminalId: "rex:b1",
     paneId: "rex:b1",
     prefix: "rex",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "best-effort",
-      terminalAttach: false,
-      ansiScreenRead: true,
-      nativeInterrupt: false,
-      liveSessionRef: false,
-      requireRecognisedInputBox: false,
-    },
+    caps: realBackendCapabilities("rex", "rex:b1"),
   },
   tmux: {
     terminalId: "tmux:%1",
     paneId: "tmux:%1",
     prefix: "tmux",
-    caps: {
-      closePane: true,
-      processIdentity: { local: true, remote: false },
-      guardedWrite: "atomic",
-      terminalAttach: true,
-      ansiScreenRead: true,
-      nativeInterrupt: false,
-      liveSessionRef: false,
-      requireRecognisedInputBox: false,
-    },
+    caps: realBackendCapabilities("tmux", "tmux:%1"),
   },
 };
 
-describe("Codex 0.180.0 cold-start dual thread-writer-locks session stability", () => {
+describe("Codex cold-start dual thread-writer-locks session stability", () => {
   async function runColdStartScenario(backend: ColdStartBackend, trap: "trap1-late-aux" | "trap2-both-at-open") {
     const root = await makeTempDir();
     const codexDir = join(root, "codex-home");
@@ -557,8 +534,9 @@ describe("Codex 0.180.0 cold-start dual thread-writer-locks session stability", 
     await mkdir(locksDir, { recursive: true });
     await mkdir(fdDir, { recursive: true });
 
-    const idA = "01a2c100-aaaa-7000-8000-111111111111";
-    const idB = "01a2c100-bbbb-7000-8000-222222222222";
+    const startMs = Date.parse("2026-12-26T10:00:00Z");
+    const idA = sessionIdAt(startMs, "111111111111");
+    const idB = sessionIdAt(startMs + 500, "222222222222");
     const lockA = join(locksDir, `${idA}.lock`);
     const lockB = join(locksDir, `${idB}.lock`);
     await writeFile(lockA, "", "utf8");

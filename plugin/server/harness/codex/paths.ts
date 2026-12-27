@@ -138,15 +138,8 @@ export async function findCodexRolloutFile(
   effectiveSignal?.throwIfAborted();
   if (!isSafeCodexSessionId(sessionId)) return null;
 
-  return findCodexRolloutInBase(codexHome(ctx), sessionId, effectiveSignal);
-}
-
-async function findCodexRolloutInBase(
-  base: string,
-  sessionId: string,
-  effectiveSignal?: AbortSignal,
-): Promise<string | null> {
-  const cacheKey = `${resolve(base)}\0${sessionId}`;
+  const base = codexHome(ctx);
+  const cacheKey = `${base}\0${sessionId}`;
   const cached = rolloutPathCache.get(cacheKey);
   if (cached) {
     if (await isRegularFile(cached)) return cached;
@@ -392,6 +385,7 @@ function codexHomeBases(ctx?: CodexPathContext): string[] {
 interface CodexPidCandidate {
   readonly baseDir: string;
   readonly rolloutPaths: string[];
+  lockPath: string | null;
 }
 
 /** When a Codex session was created: its id is a UUIDv7, whose first 48 bits are Unix milliseconds. `null` for any other ref. */
@@ -454,7 +448,7 @@ async function openCodexSessions(pid: number, ctx: CodexPidContext): Promise<Map
       if (existing) {
         if (!existing.rolloutPaths.includes(normTarget)) existing.rolloutPaths.push(normTarget);
       } else {
-        candidates.set(id, { baseDir: rolloutMatch.baseDir, rolloutPaths: [normTarget] });
+        candidates.set(id, { baseDir: rolloutMatch.baseDir, rolloutPaths: [normTarget], lockPath: null });
       }
       continue;
     }
@@ -465,8 +459,11 @@ async function openCodexSessions(pid: number, ctx: CodexPidContext): Promise<Map
       if (!rel || rel.includes("/") || rel.includes("\\") || !rel.endsWith(".lock")) continue;
       const id = rel.slice(0, -".lock".length);
       if (!isSafeCodexSessionId(id)) continue;
-      if (!candidates.has(id)) {
-        candidates.set(id, { baseDir: lockMatch.baseDir, rolloutPaths: [] });
+      const existing = candidates.get(id);
+      if (existing) {
+        if (!existing.lockPath) existing.lockPath = normTarget;
+      } else {
+        candidates.set(id, { baseDir: lockMatch.baseDir, rolloutPaths: [], lockPath: normTarget });
       }
     }
   }
@@ -479,17 +476,30 @@ export async function readCodexPidSessionIds(pid: number, ctx: CodexPidContext =
   return [...(await openCodexSessions(pid, ctx)).keys()];
 }
 
+/** Startup locks open within about a second of each other; two chat-box `/clear`s are at least the switch wait apart. */
+const SAME_START_MS = 2_000;
+
+/**
+ * The current thread among bare locks (no rollout yet). Codex keeps the lock of a `/clear`ed thread that never had a
+ * turn, so the newest thread is the current one. A startup can open a companion lock right after the CLI's own, so
+ * among threads created together the first wins. `null` when an id carries no creation time.
+ */
+function currentBareThread(ids: readonly string[]): string | null {
+  const threads: { id: string; at: number }[] = [];
+  for (const id of ids) {
+    const at = codexSessionCreatedAtMs({ kind: "id", value: id });
+    if (at === null) return null;
+    threads.push({ id, at });
+  }
+  const newest = Math.max(...threads.map((thread) => thread.at));
+  threads.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+  return threads.find((thread) => newest - thread.at <= SAME_START_MS)?.id ?? null;
+}
+
 /**
  * Resolve an active Codex CLI session ID directly from a live process's open file descriptors:
  * - Rollout JSONL files under `<codexHome>/{sessions,archived_sessions}/...`
- * - Thread writer lock files under `<codexHome>/thread-writer-locks/<id>.lock` whose rollout file
- *   already exists on disk
- *
- * Bare lock files with no rollout on disk are ignored: Codex (`0.180.0+`) opens an auxiliary lock-only
- * thread alongside the main CLI thread at cold start (and on `/new`/`/clear`), so returning a bare lock
- * flips between threads before or on Turn 1 and falsely freezes the bound chat. Because `codexAdapter`
- * uses lazy session-ref adoption (`sessionRefTiming: "lazy"`), returning `null` until Turn 1 creates a
- * rollout is safe and avoids lock-mtime races.
+ * - Thread writer lock files under `<codexHome>/thread-writer-locks/<id>.lock`
  *
  * Inspects both `$CODEX_HOME` (when set) and default `~/.codex` to stay resilient to daemon/pane env
  * mismatches. Uses `/proc/<pid>/fd/*` on Linux (or explicit `procRoot`) and `/usr/sbin/lsof -nP -Fn -p <pid>`
@@ -502,35 +512,41 @@ export async function readCodexPidSessionId(
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const candidates = await openCodexSessions(pid, ctx);
   if (candidates.size === 0) return null;
-  if (candidates.size === 1) {
-    const first = candidates.entries().next().value;
-    if (!first) return null;
-    const [onlyId, onlyCandidate] = first;
-    if (onlyCandidate.rolloutPaths.length > 0) return onlyId;
-    const rolloutPath = await findCodexRolloutInBase(onlyCandidate.baseDir, onlyId, ctx.signal).catch(() => null);
-    return rolloutPath ? onlyId : null;
-  }
+  if (candidates.size === 1) return candidates.keys().next().value ?? null;
 
   let bestId: string | null = null;
+  let bestHasRollout = false;
   let bestMtime = -1;
   for (const [id, candidate] of candidates) {
+    let hasRollout = candidate.rolloutPaths.length > 0;
     let mtime = 0;
 
-    if (candidate.rolloutPaths.length > 0) {
+    if (hasRollout) {
       for (const rolloutPath of candidate.rolloutPaths) {
         const statMtime = await lstat(rolloutPath).then((s) => s.mtimeMs).catch(() => 0);
         if (statMtime > mtime) mtime = statMtime;
       }
     } else {
-      const rolloutPath = await findCodexRolloutInBase(candidate.baseDir, id, ctx.signal).catch(() => null);
-      if (!rolloutPath) continue;
-      mtime = await lstat(rolloutPath).then((s) => s.mtimeMs).catch(() => 0);
+      const rolloutPath = await scanCodexRolloutFile(candidate.baseDir, id, ctx.signal).catch(() => null);
+      if (rolloutPath) {
+        hasRollout = true;
+        mtime = await lstat(rolloutPath).then((s) => s.mtimeMs).catch(() => 0);
+      }
     }
 
-    if (bestId === null || mtime > bestMtime) {
+    if (mtime <= 0 && candidate.lockPath) {
+      mtime = await lstat(candidate.lockPath).then((s) => s.mtimeMs).catch(() => 0);
+    }
+
+    if (
+      bestId === null ||
+      (hasRollout && !bestHasRollout) ||
+      (hasRollout === bestHasRollout && mtime > bestMtime)
+    ) {
       bestId = id;
+      bestHasRollout = hasRollout;
       bestMtime = mtime;
     }
   }
-  return bestId;
+  return bestHasRollout ? bestId : (currentBareThread([...candidates.keys()]) ?? bestId);
 }
