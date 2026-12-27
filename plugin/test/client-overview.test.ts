@@ -1485,15 +1485,15 @@ describe("MuxOverviewScreen virtualized list", () => {
       (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"),
     );
     expect(backendsBtns).toHaveLength(1);
-    expect(backendsBtns[0]!.props?.accessibilityLabel).toBe("Backends: herdr-core · tmux; unavailable: Rex (Experimental)");
+    expect(backendsBtns[0]!.props?.accessibilityLabel).toBe("Backends: herdr-core · tmux; Rex (Experimental) down");
 
     const badges = collectElements(backendsBtns[0]!, (el) => el.type === Badge);
     expect(badges.map((b) => ({ label: b.props?.label, tone: b.props?.tone, dot: b.props?.dot, chevron: b.props?.chevron }))).toEqual([
       { label: "herdr-core · tmux", tone: "success", dot: true, chevron: undefined },
-      { label: "Rex (Experimental)", tone: "warning", dot: true, chevron: true },
+      { label: "Rex (Experimental) down", tone: "warning", dot: true, chevron: true },
     ]);
 
-    // Unconfigured optional backend previously connected stays muted -> single green pill with chevron.
+    // Unconfigured Rex previously connected stays muted -> single green pill with chevron.
     const healthyTree = await renderOverview({
       ...partialData,
       backends: {
@@ -1511,6 +1511,22 @@ describe("MuxOverviewScreen virtualized list", () => {
     expect(healthyBadges.map((b) => ({ label: b.props?.label, tone: b.props?.tone, dot: b.props?.dot, chevron: b.props?.chevron }))).toEqual([
       { label: "herdr-core · tmux", tone: "success", dot: true, chevron: true },
     ]);
+
+    // No backend up while the connection still reads as connected -> the accessible label says "down".
+    const noneUpTree = await renderOverview({
+      ...partialData,
+      backends: {
+        mode: "auto" as const,
+        herdrCore: { ...partialData.backends.herdrCore, available: false, reason: "not_running" as const },
+        tmux: { ...partialData.backends.tmux, available: false, reason: "not_running" as const },
+      },
+    });
+    const noneUpHeader = overviewList(noneUpTree).props?.ListHeaderComponent as ElementNode;
+    const noneUpBtn = collectElements(
+      noneUpHeader,
+      (el) => el.type === "Pressable" && typeof el.props?.accessibilityLabel === "string" && (el.props.accessibilityLabel as string).startsWith("Backends:"),
+    )[0]!;
+    expect(noneUpBtn.props?.accessibilityLabel).toBe("Backends: herdr-core down");
   });
 
   it("renders SearchIcon inside searchBox, toggles searchBoxFocused on input focus/blur, and wires hover/focus on header Pressables", async () => {

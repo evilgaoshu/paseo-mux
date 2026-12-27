@@ -176,7 +176,7 @@ describe("classifyBackendHealth", () => {
       isLegacyUnavailable: false,
     });
 
-    // Unconfigured optional backend that wasAvailable earlier -> stays muted, does not count as down
+    // herdr-core that answered earlier in the run -> warning, counts as down
     expect(
       classifyBackendHealth("herdr-core", {
         enabled: true,
@@ -187,12 +187,45 @@ describe("classifyBackendHealth", () => {
       }),
     ).toEqual({
       statusLabel: "Not running",
-      tone: "muted",
-      countsAsDown: false,
+      tone: "warning",
+      countsAsDown: true,
       isError: false,
-      isWarning: false,
+      isWarning: true,
       isLegacyUnavailable: false,
     });
+
+    // Optional Rex and tmux that answered earlier -> stay muted, do not count as down
+    for (const backend of ["rex", "tmux"] as const) {
+      expect(
+        classifyBackendHealth(backend, {
+          enabled: true,
+          available: false,
+          reason: "not_running",
+          configured: false,
+          wasAvailable: true,
+        }),
+      ).toEqual({
+        statusLabel: "Not running",
+        tone: "muted",
+        countsAsDown: false,
+        isError: false,
+        isWarning: false,
+        isLegacyUnavailable: false,
+      });
+    }
+
+    // Any explicitly configured backend that is down -> warning
+    for (const backend of ["herdr-core", "rex", "tmux"] as const) {
+      expect(
+        classifyBackendHealth(backend, {
+          enabled: true,
+          available: false,
+          reason: "not_running",
+          configured: true,
+          wasAvailable: false,
+        }),
+      ).toMatchObject({ tone: "warning", countsAsDown: true, isWarning: true });
+    }
 
     expect(
       classifyBackendHealth("rex", {

@@ -18,11 +18,11 @@ export interface BackendSummaryOptions {
 export interface BackendSummary {
   tone: "success" | "warning" | "danger" | "muted";
   text: string;
-  /** Unavailable expected/failing backends shown as a separate warning pill alongside healthy ones. */
+  /** Unavailable expected/failing backends, shown as a separate warning pill alongside the healthy ones in `text`. */
   downText?: string;
 }
 
-/** The header's backend status: healthy backends in green, and any configured/failing unavailable backends in a separate warning pill. */
+/** The header's backend status: healthy backends in green, and the unavailable ones that count as down in a warning pill. */
 export function backendSummary(
   connection: { status: "connected" } | { status: "unavailable" } | null | undefined,
   backends: BackendsHealth | undefined,
@@ -67,8 +67,10 @@ export function backendSummary(
   if (down.length === 0) {
     return { tone: "success", text: up.join(" · ") || "Connected" };
   }
+  // Say "down" in words: the tint alone does not tell an unavailable backend from a healthy one.
+  const downText = `${down.join(" · ")} down`;
   if (up.length === 0) {
-    return { tone: "warning", text: down.join(" · ") };
+    return { tone: "warning", text: downText };
   }
-  return { tone: "success", text: up.join(" · "), downText: down.join(" · ") };
+  return { tone: "success", text: up.join(" · "), downText };
 }

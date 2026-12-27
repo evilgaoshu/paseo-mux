@@ -506,7 +506,7 @@ describe("backendSummary", () => {
     expect(backendSummary({ status: "connected" }, autoTmuxOnly)).toEqual({ tone: "success", text: "tmux" });
   });
 
-  it("keeps healthy backends green and splits configured, failed, or legacy unavailable backends into downText without sticky wasAvailable warnings", () => {
+  it("keeps healthy backends green and splits the unavailable backends that count as down into downText", () => {
     // Configured backend not running -> green up pill + named warning pill
     expect(
       backendSummary(
@@ -545,9 +545,9 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core down" });
 
-    // Unconfigured optional backend that was previously available stays silent; failed backend still splits into downText
+    // herdr-core that was available earlier warns alongside a failed backend
     expect(
       backendSummary(
         { status: "connected" },
@@ -585,9 +585,9 @@ describe("backendSummary", () => {
           },
         },
       ),
-    ).toEqual({ tone: "success", text: "tmux", downText: "Rex (Experimental)" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental) down" });
 
-    // Unconfigured optional backend previously connected with no failures stays completely green
+    // Unconfigured Rex previously connected with no failures stays completely green
     expect(
       backendSummary(
         { status: "connected" },
@@ -638,7 +638,33 @@ describe("backendSummary", () => {
           tmux: { enabled: true, available: true, version: "3.4", sessions: 1, error: null },
         },
       ),
-    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental)" });
+    ).toEqual({ tone: "success", text: "tmux", downText: "herdr-core · Rex (Experimental) down" });
+
+    // herdr-core never seen, Rex and tmux previously available -> no warning at all
+    const stopped = { enabled: true, available: false, reason: "not_running" as const, configured: false, version: null, error: null };
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: { ...stopped, wasAvailable: false, terminals: 0 },
+          rex: { ...stopped, wasAvailable: true, sessions: 0 },
+          tmux: { ...stopped, available: true, reason: "ready", wasAvailable: true, sessions: 1 },
+        },
+      ),
+    ).toEqual({ tone: "success", text: "tmux" });
+
+    // Nothing up while the connection still reads as connected -> the text itself says "down"
+    expect(
+      backendSummary(
+        { status: "connected" },
+        {
+          mode: "auto",
+          herdrCore: { ...stopped, wasAvailable: true, terminals: 0 },
+          tmux: { ...stopped, wasAvailable: true, sessions: 0 },
+        },
+      ),
+    ).toEqual({ tone: "warning", text: "herdr-core down" });
 
     // All backends unreachable -> danger
     expect(

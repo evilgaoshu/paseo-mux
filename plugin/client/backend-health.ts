@@ -50,10 +50,11 @@ export function backendModeLabel(mode: BackendsHealth["mode"]): string {
  * - Disabled backends are always muted and never count as down.
  * - Available backends are success (`Available` for tmux, `Connected` for daemon-backed backends).
  * - Older daemons omitting `reason` keep exact legacy `Unavailable` / `danger` / `countsAsDown: true` semantics.
- * - Newer daemons supplying `reason` read `configured` directly from the server:
- *   unconfigured optional backends that are simply `not_installed` or `not_running` stay muted and do not count as down
- *   (even if they were available earlier in the run; that context stays in `formatUnavailableBackendDetail`),
- *   while explicitly configured backends (`configured`) or `failed` probes warn and count as down.
+ * - Newer daemons supplying `reason` read `configured` and `wasAvailable` directly from the server:
+ *   explicitly configured backends (`configured`), herdr-core once it has answered during this plugin run
+ *   (`wasAvailable`), and `failed` probes warn and count as down. Other `not_installed` / `not_running`
+ *   backends stay muted and do not count as down, including Rex and tmux that were available earlier
+ *   (that context stays in `formatUnavailableBackendDetail`).
  */
 export function classifyBackendHealth(
   backend: BackendKind,
@@ -89,7 +90,9 @@ export function classifyBackendHealth(
       isLegacyUnavailable: true,
     };
   }
-  const expected = Boolean(entry.configured);
+  // `auto` configures nothing, so without `wasAvailable` a herdr-core that stops would take its panes with it silently.
+  // By backend kind, like the labels above: `capabilities()` describes pane operations, not whether an outage matters.
+  const expected = Boolean(entry.configured) || (backend === "herdr-core" && Boolean(entry.wasAvailable));
   switch (entry.reason) {
     case "not_installed":
       return {

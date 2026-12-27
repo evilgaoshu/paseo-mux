@@ -423,7 +423,7 @@ describe("BackendsSheet", () => {
         experimental: false,
         version: null,
         statusLabel: "Not running",
-        tone: "muted",
+        tone: "warning",
         detail: "Was connected earlier · socket closed",
         isError: false,
       },
@@ -462,7 +462,7 @@ describe("BackendsSheet", () => {
 
     const icons = collectElements(tree, (el) => el.type === "BackendIcon");
     expect(icons.map((el) => ({ backend: el.props?.backend, color: el.props?.color }))).toEqual([
-      { backend: "herdr-core", color: DARK_COLORS.foregroundMuted },
+      { backend: "herdr-core", color: palette.statusWarning },
       { backend: "rex", color: DARK_COLORS.foregroundMuted },
       { backend: "tmux", color: palette.statusWarning },
     ]);
@@ -470,21 +470,16 @@ describe("BackendsSheet", () => {
     const badges = collectElements(tree, (el) => el.type === "Badge");
     expect(badges.map((el) => ({ label: el.props?.label, tone: el.props?.tone }))).toEqual([
       { label: "Online", tone: "success" },
-      { label: "Not running", tone: "muted" },
+      { label: "Not running", tone: "warning" },
       { label: "Experimental", tone: undefined },
       { label: "Not installed", tone: "muted" },
       { label: "Failed", tone: "warning" },
     ]);
 
-    const mutedWasAvailableDetail = collectElements(
+    const warningDetail = collectElements(
       tree,
       (el) => el.type === "Text" && textContent(el) === "Was connected earlier · socket closed",
     )[0];
-    expect(mutedWasAvailableDetail?.props?.style).toEqual([styles.muted, { paddingLeft: 32 }]);
-    const failedDetail = collectElements(
-      tree,
-      (el) => el.type === "Text" && textContent(el) === "tmux exited 1",
-    )[0];
-    expect(failedDetail?.props?.style).toEqual([{ color: "#c09664" }, { paddingLeft: 32 }]);
+    expect(warningDetail?.props?.style).toEqual([{ color: "#c09664" }, { paddingLeft: 32 }]);
   });
 });

@@ -102,9 +102,7 @@ export const OverviewStatusBadge = memo(function OverviewStatusBadge({
     lastUpdatedAt,
     nowMs,
   });
-  const accessibilityLabel = status.downText
-    ? `Backends: ${status.text}; unavailable: ${status.downText}`
-    : `Backends: ${status.text}`;
+  const accessibilityLabel = `Backends: ${status.downText ? `${status.text}; ${status.downText}` : status.text}`;
   return (
     <Pressable
       accessibilityRole="button"
