@@ -417,6 +417,7 @@ describe("MuxHarnessSession + agyAdapter early-stop & interrupt lifecycle (#395)
     fake.handle("agent.prompt", (req, sock) => {
       sock.end(`${JSON.stringify({ id: req.id, result: { type: "agent_prompted", agent: currentAgent } })}\n`);
     });
+    fake.reply("pane.read", { type: "pane_read", read: { pane_id: "pane-agy-stop", text: "" } });
     fake.reply("pane.send_keys", { type: "keys_sent" });
 
     const client = new SocketBackendClient(fake.socketPath);

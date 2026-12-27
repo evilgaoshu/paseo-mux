@@ -180,9 +180,9 @@ async function checkFallbackScreenState(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
-): Promise<"panel" | "draft" | "empty" | "unknown"> {
+): Promise<"panel" | "draft" | "empty" | "unknown" | "read_failed"> {
   const text = await readPiVisibleScreenText(request, paneId, signal);
-  if (text === null) return "unknown";
+  if (text === null) return "read_failed";
   if (hasPiPanelMarker(text)) return "panel";
   return detectPiScreenDraft(text);
 }
@@ -241,6 +241,9 @@ export async function reloadPiCompanion(
     }
     if (screenCheck === "draft") {
       return { status: "skipped", reason: "Pi has an unsent draft in its terminal." };
+    }
+    if (screenCheck === "read_failed") {
+      return { status: "skipped", reason: "Could not read Pi's terminal screen." };
     }
   }
 
@@ -379,7 +382,7 @@ export async function checkPiResetInput(
       message: "Pi appears to have an unsent draft in its terminal editor. Send or clear the draft in the terminal first.",
     };
   }
-  if (screenCheck === "unknown") {
+  if (screenCheck === "unknown" || screenCheck === "read_failed") {
     return {
       type: "rejected",
       message: "Could not verify that Pi's terminal editor is empty; check the terminal before sending this command.",
@@ -798,6 +801,12 @@ export async function submitPiPrompt(
         message:
           "Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). " +
           "Send or clear the draft in the terminal, or reload Pi with the input companion so Paseo can protect drafts automatically.",
+      };
+    }
+    if (screenCheck === "read_failed") {
+      return {
+        type: "rejected",
+        message: "Could not read Pi's terminal screen; input was not sent.",
       };
     }
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
