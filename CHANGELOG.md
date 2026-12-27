@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## 0.6.4 (unreleased)
+
+### Fixes
+
+- Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
+
 ## 0.6.3 (2026-12-27)
 
 ### Features
