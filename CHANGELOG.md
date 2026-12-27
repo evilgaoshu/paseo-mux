@@ -2,21 +2,47 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.3 (unreleased)
+## 0.6.3 (2026-12-27)
 
 ### Features
 
 - **Session hooks** can now be installed, updated or removed for one agent, with its own buttons on that agent's row. The confirmation lists only that agent's files. **Install hooks** and **Remove hooks** still act on every agent.
+- The Mux header now shows unavailable backends in a separate warning pill that names them. A stopped or missing Rex or tmux no longer leaves a warning unless you configured it; herdr-core still warns if it stops after being available (#650).
 
 ### Changes
 
 - Claude Code and Antigravity (`agy`): a sub-agent that had already ended when its history is loaded now shows only its task prompt and outcome (final reply, a failed turn's error, last entry and nested sub-agent calls), with a notice counting the omitted entries. Paseo sends every sub-agent row to every connected device, so reopening or attaching a chat could send thousands of rows nobody was viewing. Running sub-agents are unchanged.
+- tmux and Rex: Mux checks the pane once more between typing a message and pressing `Enter`. If a dialog opened, the agent exited, or copy mode or a password prompt started, the text stays unsent in the terminal and Mux says so (#670).
+- tmux and Rex: Mux types nothing when it cannot read the screen or, on Rex, the pane's input mode. The message is reported as not sent, so you can send it again. **Stop** on such a Rex pane also sends nothing; press it again (#668, #674, #676).
+- tmux: a new message, including Pi's `/new`, `/reload` and other slash commands, is no longer typed into a running turn. Other backends already refused it (#674).
+- Claude Code: if you set `PASEO_MUX_HOOK_SOCKET`, its folder must be private (mode `0700`). Mux no longer changes the mode of a custom folder (#654).
 
 ### Fixes
 
 - Claude Code: a `PermissionRequest` hook registered asynchronously (on Claude Code 2.1.75–2.1.331, or when the Claude version cannot be detected) now runs as display-only and no longer connects to the decision socket, so approvals and Stop go directly to the terminal prompt instead of waiting on an ignored hook reply. If you previously installed hooks on an older Claude Code version, reinstall hooks from **Mux → Hooks** (or **Settings → Plugins → Mux → Session hooks**) to update the script.
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
 - Antigravity (`agy`): a shell command whose result states an exit code other than 0 is now marked as failed even when it was not run in the background. Its output is still shown (#646).
+- Codex and Pi: a shell command's exit status is now read from the result itself. Codex output that only mentions an exit code no longer marks the call as failed (#651).
+- Claude Code: a message sent while the `/resume` picker is open in a narrow terminal pane is now refused. It used to go into the picker's search field and was reported as sent (#657).
+- Codex: a chat no longer goes read-only when Codex opens a second, unused thread at startup (#655).
+- Antigravity (`agy`): a multi-line message that `agy` collapses to `[Pasted text #1 +N lines]` is now submitted instead of being left in the input box (#660).
+- A message that failed before anything was typed is now reported as not sent, so you can send it again, instead of as uncertain (#675).
+- A follow-up message that Paseo delivered twice right after a turn ended is no longer reported as uncertain (#652).
+- Text above an empty input box, such as a numbered list or a quoted approval question, no longer makes an idle agent look like it is waiting for an answer (#663).
+- **Stop** no longer presses `Esc` while an approval decision is still on its way through the Claude Code hook, and a waiting hook returns to the terminal dialog when nobody has the chat open any more (#654).
+- **Stop**: if the terminal backend's reply is lost after the key was sent, the interrupt is now shown as unconfirmed instead of as not delivered (#669).
+- Approval cards: text inside a command or diff preview is no longer mistaken for part of the dialog. Some cut-off or ambiguous dialogs now only offer **Deny** (#649).
+- Approval cards: a permanent rule whose path or command contains `session` or `conversation` is no longer labelled as valid for this session only (#661).
+- `+ New` no longer fails because it picked a workspace that was closed outside Mux a moment earlier (#662).
+- herdr-core: an agent waiting on a startup dialog, such as Codex's folder trust question, now shows as waiting for you (#665).
+- Rex: open panels and unsent drafts are now recognised when the screen contains skipped blank cells (#664).
+- Rex: an agent no longer disappears from the Mux screen after a few failed status checks (#676).
+
+### Known issues
+
+- Claude Code: if you stop a message before Claude starts to reply and the plugin or the Paseo daemon then restarts, for example for this update, the chat refuses new messages with `The active conversation has an unfinished or unknown turn; finish it in the terminal`. Nothing is typed. In the terminal, clear the restored message, send a short one and let Claude finish its reply. **Sync status** does not help (#658).
+- Antigravity (`agy`): on herdr-core, a message that starts with `/` can stay unsent in the input box. Mux says so; press `Enter` in the terminal (#660).
+- Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there.
 
 ## 0.6.2 (2026-12-26)
 
