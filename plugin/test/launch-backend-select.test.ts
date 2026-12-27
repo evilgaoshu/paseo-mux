@@ -481,6 +481,7 @@ describe("Issue #163 launchAgent workspaceId passthrough, explicit backend & def
     expect(launched.workspaceId).toMatch(/^tmux:ws:/);
     expect(launched.createdWorkspace).toBe(true);
     expect(hc.calls.some((c) => c.method === "pane.list" || c.method === "tab.create" || c.method === "workspace.create")).toBe(false);
+    expect(tmux.calls.find((c) => c.method === "pane.list")?.params).toEqual({ fresh: true });
     expect(tmux.calls.some((c) => c.method === "workspace.create")).toBe(true);
   });
 

@@ -834,3 +834,28 @@ describe("sign-in blocked status the backend could not confirm", () => {
     expect(elapsed()).toBeLessThan(1_000);
   });
 });
+
+describe("fresh pane list on launch", () => {
+  it("requests a fresh pane list so an externally vanished workspace is not reused from cache", async () => {
+    const sim = new Sim()
+      .on("pane.list", (params) => ({
+        type: "pane_list",
+        panes: params.fresh === true ? [] : [pane({ workspace_id: "w-stale" })],
+      }))
+      .on("tab.create", (params) => {
+        if (params.workspace_id === "w-stale") {
+          throw new Error("can't find session: w-stale");
+        }
+        return {
+          type: "tab_created",
+          tab: { tab_id: "t2", workspace_id: params.workspace_id },
+          root_pane: { pane_id: "p2", terminal_id: "term-2", workspace_id: params.workspace_id, tab_id: "t2", cwd: params.cwd, foreground_cwd: params.cwd },
+        };
+      });
+
+    const result = await run(sim);
+    expect(result.createdWorkspace).toBe(true);
+    expect(sim.calls.find((c) => c.method === "pane.list")?.params).toEqual({ fresh: true });
+    expect(sim.methods.slice(0, 3)).toEqual(["pane.list", "workspace.create", "agent.start"]);
+  });
+});
