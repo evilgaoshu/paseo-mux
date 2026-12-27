@@ -19,7 +19,6 @@ import {
   normalizeCodexPath,
   parseLsofNameLines,
   readCodexPidSessionId,
-  readCodexPidSessionIds,
   resolveCodexSessionFile,
 } from "../server/harness/codex/paths.js";
 import { codexAdapter, openCodexTranscript, resolveCodexTranscript } from "../server/harness/codex/adapter.js";
