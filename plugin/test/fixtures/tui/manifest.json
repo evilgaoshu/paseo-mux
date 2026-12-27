@@ -1726,6 +1726,42 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-resume-v2.1.332-78x24",
+      "screenFile": "claude/slash-resume-v2.1.332-78x24.screen.txt",
+      "metaFile": "claude/slash-resume-v2.1.332-78x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.332 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-resume-60x20",
+      "screenFile": "claude/slash-resume-60x20.screen.txt",
+      "metaFile": "claude/slash-resume-60x20.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-resume-120x40",
+      "screenFile": "claude/slash-resume-120x40.screen.txt",
+      "metaFile": "claude/slash-resume-120x40.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "slash-resume-preview-80x24",
+      "screenFile": "claude/slash-resume-preview-80x24.screen.txt",
+      "metaFile": "claude/slash-resume-preview-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.353 (Claude Code)"
     }
   ],
   "sequences": [

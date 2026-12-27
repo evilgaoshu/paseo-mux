@@ -12,21 +12,22 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | --- | --- | --- | --- | --- | --- |
 | `claude` | `2.1.353` | `trust-prompt` | `blocked` | Workspace trust (`Trust this folder?`, `❯ No, exit`, `Yes, I trust this folder`) | Isolated `CLAUDE_CONFIG_DIR` + dummy key |
 | `claude` | `2.1.332` | `trust-prompt-v2.1.332` | `blocked` | Legacy workspace trust (`Is this a project you created or one you trust?`) | Same |
-| `claude` | `2.1.332 (Claude Code)` | `idle` | `idle` | — | Isolated `CLAUDE_CONFIG_DIR` + pre-trusted temp cwd |
+| `claude` | `2.1.332` | `idle` | `idle` | — | Isolated `CLAUDE_CONFIG_DIR` + pre-trusted temp cwd |
 | `claude` | `2.1.332` | `approval-bash-cutoff` | `blocked` | Cut-off 81-line Bash approval (`↑ 55 more lines`, top scrolled off `120x40`); Allow refused (`truncated_dialog`), Deny allowed | Loopback fake API (zero tokens); `Esc` |
 | `claude` | `2.1.345` | `approval-bash-hook-wait` | `blocked` | Main-thread Bash approval while sync `PermissionRequest` hook waits (clean screen for TUI fallback) | Sync waiting hook + loopback fake API (zero tokens); `Esc` |
-| `claude` | `2.1.345 (Claude Code)` | `question-single-select` | `blocked` | `AskUserQuestion` single-select (`Ask · Database`, 3 options w/ descriptions + `4. Type something else`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens); `Esc` |
-| `claude` | `2.1.345 (Claude Code)` | `question-wrapped` | `blocked` | `AskUserQuestion` w/ multi-line wrapped question (`│ `), wrapped option labels & descriptions | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-overflow` | `blocked` | `AskUserQuestion` overflowing `120x14` pane (`↓ 3. DuckDB` + `+2 more options`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-multi-question` | `blocked` | Multi-question `AskUserQuestion` (`Ask  Database   Testing   Submit`, `←/→ to switch`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-multi-select` | `blocked` | Multi-select `AskUserQuestion` (`[ ]` checkboxes, `Submit`, `space to toggle`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-other-cursor` | `blocked` | `AskUserQuestion` cursor on `❯ 4. Type something else` (`enter to submit · ctrl+g to edit in Vim`) | Same |
+| `claude` | `2.1.345` | `question-single-select` | `blocked` | `AskUserQuestion` single-select (`Ask · Database`, 3 options w/ descriptions + `4. Type something else`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens); `Esc` |
+| `claude` | `2.1.345` | `question-wrapped` | `blocked` | `AskUserQuestion` w/ multi-line wrapped question (`│ `), wrapped option labels & descriptions | Same |
+| `claude` | `2.1.345` | `question-overflow` | `blocked` | `AskUserQuestion` overflowing `120x14` pane (`↓ 3. DuckDB` + `+2 more options`) | Same |
+| `claude` | `2.1.345` | `question-multi-question` | `blocked` | Multi-question `AskUserQuestion` (`Ask  Database   Testing   Submit`, `←/→ to switch`) | Same |
+| `claude` | `2.1.345` | `question-multi-select` | `blocked` | Multi-select `AskUserQuestion` (`[ ]` checkboxes, `Submit`, `space to toggle`) | Same |
+| `claude` | `2.1.345` | `question-other-cursor` | `blocked` | `AskUserQuestion` cursor on `❯ 4. Type something else` (`enter to submit · ctrl+g to edit in Vim`) | Same |
 | `claude` | `2.1.352` | `question-other-cursor-{nano,vscode}` | `blocked` | `AskUserQuestion` `EDITOR=nano`/`code --wait` (`edit in nano`/`VS Code`) | Same |
 | `claude` | `2.1.352` | `question-wrapped-cjk` | `blocked` | `AskUserQuestion` wrapped CJK question & options | Same |
 | `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
 | `claude` | `2.1.353` | `model-picker-*`, `model-switched-session`, `model-switch-confirm` | `idle` (`blocked` for the confirmation) | `/model` picker, `s to use this session only`, `Switch model?` confirmation, `60x15` scrolled list | Loopback fake API |
 | `claude` | `2.1.353` | `background-shell-*`, `statusline-tall*`, `mode-dont-ask` | `idle` (`working`: `statusline-tall-working`) | Footer `· N shell(s)` (`run_in_background`), + `statusLine`; six-row one, `don't ask` (#546) | Loopback fake API |
 | `claude` | `2.1.358` | `composer-scrolled-*` (`-e`, `80x24`, `30x24`) | `idle` (`working`: `*-working*`) | Input box scrolled under `↑ N more`, not submitted (#583) | Same |
+| `claude` | `2.1.353`, `2.1.332` | `slash-resume-*` | `idle` | `/resume` picker and preview; `v2.1.332-*` is captured only when named | Loopback fake API |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |
 | `codex` | `codex-cli 0.174.0` | `idle` | `idle` | — | Isolated `CODEX_HOME` + fresh non-git temp cwd |
 | `codex` | `codex-cli 0.179.0` | `slash-resume-80x24` | `idle` | `/resume` (`enter resume   esc exit`) | Isolated `CODEX_HOME` + placeholder key |
@@ -43,12 +44,12 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | --- | --- | --- | --- | --- |
 | `claude` | `2.1.353 (Claude Code)` | `trust-prompt-allow` | `initial` (`❯ No, exit`) → `["down"]` (`❯ Yes, I trust this folder`) → `["enter"]` (idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key |
 | `claude` | `2.1.353 (Claude Code)` | `trust-prompt-deny` | `initial` (`❯ No, exit`) → `["esc"]` (exits untrusted folder, `paneDead: true`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
-| `claude` | `2.1.345 (Claude Code)` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
-| `claude` | `2.1.345 (Claude Code)` | `question-single-nav-answer` | `initial` (`❯ 1. SQLite`) → `down` → `up` → `down` → `enter` (immediate submit, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens) |
-| `claude` | `2.1.345 (Claude Code)` | `question-single-esc` | `initial` (`❯ 1. SQLite`) → `esc` (declined & turn cancelled, idle `❯`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-single-other-esc` | `initial` (`❯ 1. SQLite`) → `down`×3 (`❯ 4. Type something else`) → `esc` (declined, idle `❯`) | Same |
-| `claude` | `2.1.345 (Claude Code)` | `question-multi-question-flow` | `initial` (`Database`) → `enter` (`Testing`) → `enter` (`Submit` tab) → `esc` (declined, idle `❯`) | Same |
+| `claude` | `2.1.345` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
+| `claude` | `2.1.345` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
+| `claude` | `2.1.345` | `question-single-nav-answer` | `initial` (`❯ 1. SQLite`) → `down` → `up` → `down` → `enter` (immediate submit, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens) |
+| `claude` | `2.1.345` | `question-single-esc` | `initial` (`❯ 1. SQLite`) → `esc` (declined & turn cancelled, idle `❯`) | Same |
+| `claude` | `2.1.345` | `question-single-other-esc` | `initial` (`❯ 1. SQLite`) → `down`×3 (`❯ 4. Type something else`) → `esc` (declined, idle `❯`) | Same |
+| `claude` | `2.1.345` | `question-multi-question-flow` | `initial` (`Database`) → `enter` (`Testing`) → `enter` (`Submit` tab) → `esc` (declined, idle `❯`) | Same |
 | `claude` | `2.1.353 (Claude Code)` | `mode-cycle` | `initial` (`⏸ manual mode on`) → `["shift+tab"]` (`accept edits`) → `["shift+tab"]` (`plan mode`) → `["shift+tab"]` (`auto mode`) → `["shift+tab"]` (`manual mode`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key + `--permission-mode default` (ANSI, no prompt sent; `linux`, tmux 3.6) |
 | `claude` | `2.1.353 (Claude Code)` | `mode-cycle-no-auto` | `initial` (`manual mode`) → `accept edits` → `plan mode` → `manual mode` | Same + `permissions.disableAutoMode` |
 | `claude` | `2.1.353 (Claude Code)` | `mode-cycle-bypass` | `initial` (`⏵⏵ bypass permissions on`) → `auto mode` → `manual mode` → `accept edits` → `plan mode` → `bypass permissions` | Same + `--permission-mode bypassPermissions` (captured as a non-root user) |
@@ -156,7 +157,7 @@ Captured on `darwin` at `120x40` across both isolated `tmux` (`capture-pane -e -
 
 | Agent | CLI Version | Working-State Scenarios (`tmux` ANSI & `herdr-core` plain) | Slash-Command Evidence Scenarios (`tmux` ANSI) |
 | --- | --- | --- | --- |
-| `claude` | `2.1.345 (Claude Code)` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-cost-5.0s`, `slash-doctor-5.0s`, `slash-export-5.0s`, `slash-fast-5.0s`, `slash-plan-5.0s`, `slash-output-style-5.0s`, `slash-agents-5.0s`, `slash-mcp-5.0s`, `slash-diff-5.0s`, `slash-keybindings-5.0s` |
+| `claude` | `2.1.345` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-cost-5.0s`, `slash-doctor-5.0s`, `slash-export-5.0s`, `slash-fast-5.0s`, `slash-plan-5.0s`, `slash-output-style-5.0s`, `slash-agents-5.0s`, `slash-mcp-5.0s`, `slash-diff-5.0s`, `slash-keybindings-5.0s` |
 | `codex` | `codex-cli 0.177.4` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-diff-1.5s`, `slash-status-1.5s`, `slash-mcp-1.5s`, `slash-ps-1.5s`, `slash-plan-1.5s`, `slash-new-1.5s`, `slash-help-1.5s`, `slash-btw-1.5s`, `slash-model-gpt-6-luna-1.5s` |
 | `agy` | `1.5.31` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-effort-1.5s`, `slash-swarm-board-1.5s`, `slash-usage-1.5s`, `slash-status-1.5s`, `slash-model-1.5s`, `slash-model-gemini-4-neon-high-1.5s`, `slash-keybindings-1.5s` |
 | `pi` | `1.10.0` | `working`, `working-draft`, `working-hc`, `working-draft-hc` | `slash-session-1.5s`, `slash-clear-1.5s`, `slash-help-1.5s`, `slash-resume-arg-1.5s`, `slash-model-1.5s`, `slash-model-arg-1.5s`, `slash-thinking-1.5s` |
