@@ -627,7 +627,7 @@ describe("Claude sub-agent historical replay", () => {
 
     await writeFile(
       join(env.subagentsDir, "agent-aplan1.meta.json"),
-      j({ agentType: "Plan", description: "Draft plan", toolUseId: "toolu-plan-sub", spawnDepth: 1, finished: true }),
+      j({ agentType: "Plan", description: "Draft plan", toolUseId: "toolu-plan-sub", spawnDepth: 1 }),
     );
     await writeFile(
       join(env.subagentsDir, "agent-aplan1.jsonl"),
@@ -655,10 +655,7 @@ describe("Claude sub-agent historical replay", () => {
           type: "user", uuid: "sp-r2", parentUuid: "sp-a2", isSidechain: true, sessionId: sid, agentId: "aplan1",
           message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-sub-plan-file", is_error: true, content: "Rejected" }] },
         }),
-        j({
-          type: "assistant", uuid: "sp-a3", parentUuid: "sp-r2", isSidechain: true, sessionId: sid, agentId: "aplan1",
-          message: { id: "spm3", role: "assistant", content: [{ type: "text", text: "Subagent finished." }], stop_reason: "end_turn" },
-        }),
+        // Still running: an ended sub-agent replays only its start and outcome, not the plan rows asserted below.
       ].join("\n")}\n`,
     );
 
