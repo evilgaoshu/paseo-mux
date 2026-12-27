@@ -6,7 +6,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Changes
 
-- Claude Code and Antigravity (`agy`): a sub-agent that had already ended when its history is loaded now shows only its task prompt and outcome (final reply, a failed turn's error, last entry and nested sub-agent calls), with a notice counting the omitted entries. Paseo sends every sub-agent row to every connected device, so reopening or attaching a chat sent thousands of rows nobody was viewing. Running sub-agents are unchanged.
+- Claude Code and Antigravity (`agy`): a sub-agent that had already ended when its history is loaded now shows only its task prompt and outcome (final reply, a failed turn's error, last entry and nested sub-agent calls), with a notice counting the omitted entries. Paseo sends every sub-agent row to every connected device, so reopening or attaching a chat could send thousands of rows nobody was viewing. Running sub-agents are unchanged.
 
 ### Fixes
 
