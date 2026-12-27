@@ -23,6 +23,7 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
+import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
   expandCursorForward,
@@ -47,6 +48,7 @@ import {
   parseJsonSafe,
   rexPaneWriteBlockReason,
   sliceTailLines,
+  type RawRexBlock,
 } from "./parse.js";
 import type { RexBlockRegistry, RexCoreConfig, RexTransport } from "./core.js";
 import type { RexHostSnapshots } from "./snapshot.js";
@@ -753,6 +755,9 @@ export class RexAgents {
       await this.transport.callBlockEvent(block, eventJson, options.signal);
     }
     await sleep(this.config.promptEnterDelayMs, options.signal);
+    // Text has already been written: re-verify live occupant, password mode, OSC status, and non-blocked screen
+    // before sending Enter, and never report a definite pre-write error code on failure.
+    await this.verifyBeforeEnter(block, nsPaneId, params, agent.agent, allowWorking, options);
     await this.transport.run(["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
@@ -768,5 +773,70 @@ export class RexAgents {
         revision: this.blocks.nextRevision(agent.pane_id),
       },
     };
+  }
+
+  private async captureVisiblePlain(block: RawRexBlock, options: RequestOptions): Promise<string> {
+    const [formatted, size] = await Promise.all([
+      captureRexViaFormat(this.transport, block, { format: "text", unwrap: false }, options),
+      this.inspector.inspectBlockSize(block, options),
+    ]);
+    let rawText = formatted;
+    if (rawText === null) {
+      const { stdout } = await this.transport.run(
+        ["capture", "-s", block.sessionId, "-b", block.id, "--format=text", "--trim"],
+        { signal: options.signal, maxBuffer: CAPTURE_MAX_BUFFER_BYTES },
+      );
+      rawText = stdout;
+    }
+    const maxLines = Math.min(size?.rows ?? DEFAULT_VISIBLE_MAX_LINES, DEFAULT_CAPTURE_MAX_LINES);
+    return sliceTailLines(stripAnsi(rawText), maxLines);
+  }
+
+  private async verifyBeforeEnter(
+    block: RawRexBlock,
+    nsPaneId: string,
+    { target, text, expectedPid }: AgentPromptParams,
+    expectedKind: string,
+    allowWorking: boolean,
+    options: RequestOptions,
+  ): Promise<void> {
+    try {
+      const [postLive, postInputMode, postScreen] = await Promise.all([
+        this.inspector.inspectLiveForeground(block, options),
+        this.inspector.inspectInputMode(block, options),
+        this.captureVisiblePlain(block, options),
+      ]);
+      if (postLive.proc.foreground_unknown) {
+        throw new Error(`could not verify the foreground process for agent ${target}`);
+      }
+      if (isPlainShellForeground(postLive.proc) || !postLive.agentKind || postLive.agentKind !== expectedKind) {
+        throw new Error(`agent ${target} is no longer the pane foreground process`);
+      }
+      if (expectedPid !== undefined && postLive.proc.foreground_process_group_id !== expectedPid) {
+        throw new Error("the foreground process in the terminal changed");
+      }
+      if (postLive.status === "blocked") {
+        throw new Error(`Rex agent ${target} is blocked and requires interactive approval`);
+      }
+      if (postLive.status === "working" && !allowWorking) {
+        throw new Error(`Rex agent ${target} is currently working`);
+      }
+      const blockReason = rexPaneWriteBlockReason(nsPaneId, postInputMode);
+      if (blockReason) {
+        throw new Error(blockReason);
+      }
+      if (detectBlockedPromptBeforeEnter(expectedKind, postScreen, text) !== null) {
+        throw new Error(`Rex agent ${target} is now showing a blocking dialog`);
+      }
+    } catch (error) {
+      this.snapshots.invalidate();
+      if (isAbortError(error)) throw error;
+      const detail = (error instanceof Error ? error.message : String(error)).replace(/\.+$/, "");
+      throw new BackendError(
+        "written_not_submitted",
+        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}. Submit or clear it in the terminal.`,
+        { cause: error },
+      );
+    }
   }
 }

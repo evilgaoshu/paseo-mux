@@ -364,8 +364,9 @@ describe("RexClient (mocked execRex runner)", () => {
       await client.request("agent.prompt", { target: "rex:block:b-claude", text: "Check tests" }),
     );
     expect(prompted.agent.agent_status).toBe("working");
-    const enterCall = recordedCalls.at(-1);
-    const pastePromptCall = recordedCalls.at(-2);
+    const writeCalls = recordedCalls.filter((c) => c.args.includes("block.event") || c.args.includes("send-key"));
+    const enterCall = writeCalls.at(-1);
+    const pastePromptCall = writeCalls.at(-2);
     expect(pastePromptCall?.args).toEqual([
       "--autostart=false",
       "api",
@@ -396,7 +397,8 @@ describe("RexClient (mocked execRex runner)", () => {
       await client.request("agent.prompt", { target: "rex:block:b-agy", text: "Steer now", allowWorking: true }),
     );
     expect(steered.agent.agent_status).toBe("working");
-    expect(recordedCalls.at(-2)?.args[6]).toBe(
+    const steerWriteCalls = recordedCalls.filter((c) => c.args.includes("block.event") || c.args.includes("send-key"));
+    expect(steerWriteCalls.at(-2)?.args[6]).toBe(
       JSON.stringify({ block_id: "block:b-agy", event: { type: "paste", payload: { text: "Steer now" } } }),
     );
 
