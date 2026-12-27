@@ -323,12 +323,13 @@ export class RexAgents {
     ) {
       throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
     }
-    const block = await this.inspector.resolveBlockTarget(paneId, options, true);
+    const notReset = rethrowAsPreWrite("Could not verify Rex block before resetting the terminal");
+    const block = await this.inspector.resolveBlockTarget(paneId, options, true).catch(notReset);
     const nsPaneId = toRexPaneId(block.id);
     const [proc, inputMode] = await Promise.all([
       this.inspector.inspectLiveForegroundProcess(block, options, { enrichArgv: true }),
       this.inspector.inspectInputMode(block, options),
-    ]);
+    ]).catch(notReset);
     if (proc.foreground_unknown) {
       throw new BackendError("unavailable", `Could not verify the foreground process for Rex pane ${nsPaneId}`);
     }
@@ -364,7 +365,11 @@ export class RexAgents {
     // the emulator reports the primary screen again so `agent.start`'s alternate-screen guard sees the clean state.
     const deadline = Date.now() + REX_RESET_SETTLE_TIMEOUT_MS;
     for (;;) {
-      const modes = await this.inspector.inspectGuardModes(block, options);
+      // The command is sent: a block that is gone by now is no "nothing written" outcome either.
+      const modes = await this.inspector.inspectGuardModes(block, options).catch((error: unknown) => {
+        if (isAbortedOrRetiredError(error)) throw error;
+        return "unknown" as const;
+      });
       if (modes !== "unknown" && modes?.screen !== "alternate") return { type: "ok" };
       if (Date.now() >= deadline) {
         throw new BackendError(

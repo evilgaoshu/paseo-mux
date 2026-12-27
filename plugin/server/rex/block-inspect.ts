@@ -181,6 +181,11 @@ export function buildInspectedBlock(
 
 /** Consecutive probe failures for which a block's previous state is still reused (marked stale). */
 export const MAX_STALE_PROBE_FAILURES = 3;
+/**
+ * Consecutive probe failures at which the overview drops the agent too. Below it an agent stays listed, stale and
+ * without a status or process, so that a few failed probes are not taken for its exit.
+ */
+export const MAX_STALE_AGENT_FAILURES = 10;
 
 /** Screen check for a sign-in `blocked` report; a failed or partial read proves nothing (`"unconfirmed"`). */
 async function probeRexAuthScreen(
@@ -223,6 +228,7 @@ export async function inspectRexBlock(
   const prevState = inspectOptions.live ? undefined : inspectOptions.prevState;
   const nextFailures = (prevState?.consecutiveFailures ?? 0) + 1;
   const canPreserve = prevState !== undefined && nextFailures < MAX_STALE_PROBE_FAILURES;
+  const keptAgent = prevState?.agentKind && nextFailures < MAX_STALE_AGENT_FAILURES ? prevState : undefined;
   const pwd = pwdRes.status === "ok" ? pwdRes.value : pwdRes.status === "failed" && canPreserve ? prevState.pwd : null;
   const titleRaw =
     titleRes.status === "ok" ? titleRes.value : titleRes.status === "failed" && canPreserve ? prevState.titleRaw : null;
@@ -236,8 +242,19 @@ export async function inspectRexBlock(
       );
     }
     const proc = parseProcessPayload(paneId, null, pwd);
-    const state = { block, pwd, titleRaw, progStatus: null, proc, agentKind: null, agentSession: null };
-    return buildInspectedBlock(deps, { ...state, stale: false, consecutiveFailures: nextFailures }, startWriteEpoch);
+    const state = {
+      block,
+      pwd,
+      titleRaw,
+      progStatus: null,
+      proc,
+      agentKind: keptAgent?.agentKind ?? null,
+      agentSession: keptAgent?.agentSession ?? null,
+      sessionUnreadable: Boolean(keptAgent),
+      stale: Boolean(keptAgent),
+      consecutiveFailures: nextFailures,
+    };
+    return buildInspectedBlock(deps, state, startWriteEpoch);
   }
 
   const procRaw = procRes.status === "ok" ? procRes.value : null;
@@ -248,6 +265,7 @@ export async function inspectRexBlock(
   let progStatus: RexBlockInspectState["progStatus"] = null;
   let stale = false;
   let failures = 0;
+  let keptKind: string | null = null;
   if (progStatusRes.status === "failed") {
     const confirmedChildExited =
       procRes.status === "ok" && proc.foreground_processes.length === 0 && asRecord(procRaw)?.last_exit != null;
@@ -258,6 +276,11 @@ export async function inspectRexBlock(
         progStatus = prevState.progStatus;
         stale = true;
       }
+      // An agent known by its status report only is not gone because that report cannot be read.
+      const lastPid = keptAgent?.proc.foreground_process_group_id;
+      if (!kindConflict && !isTerminalProgramForeground(proc) && (lastPid == null || lastPid === proc.foreground_process_group_id)) {
+        keptKind = keptAgent?.agentKind ?? null;
+      }
       failures = kindConflict ? 0 : nextFailures;
     }
   } else {
@@ -265,7 +288,9 @@ export async function inspectRexBlock(
     progStatus = parseProgramStatusPayload([...extractProgramStatusRecordsMap(progStatusRaw).values()]);
   }
 
-  const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
+  const detectedKind = detectRexAgentKind(proc, progStatus?.app, probes);
+  if (!detectedKind && keptKind) stale = true;
+  const agentKind = detectedKind ?? keptKind;
   const authScreen = stale
     ? prevState?.authScreen
     : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isAuthBlockedReport(progStatus)

@@ -400,7 +400,7 @@ Overview pane list is wrong
    │  │  └─ `available: true` yet panes from one backend vanish while another backend works:
    │  │     `requestCompositeListWithSources` (`plugin/server/backend/composite-merge.ts`) uses `Promise.allSettled` and logs `[paseo-mux:backend] level=warn event=backend_partial_list_failed` + increments `observability.dedup.partialListFailures` when a backend fails while >=1 other backend succeeds, while health is cached for `DEFAULT_HEALTH_CACHE_TTL_MS = 10_000` ms (`mux.diagnostics` passes `recheckUnavailable: true`, `mux.overview` does not).
    │  ├─ **Rex (Experimental)** agent rows flip to `stale` or vanish?
-   │  │  └─ A failed block probe reuses the block's previous state, marked `stale`, for up to `MAX_STALE_PROBE_FAILURES = 3` consecutive failures (`plugin/server/rex/block-inspect.ts`); then the agent row is dropped until a probe succeeds. Rex lists local blocks only.
+   │  │  └─ A failed block probe reuses the block's previous state, marked `stale`, until the `MAX_STALE_PROBE_FAILURES = 3`rd consecutive failure; from then on the agent stays listed (`stale`, status `unknown`) and is dropped at `MAX_STALE_AGENT_FAILURES = 10` (`plugin/server/rex/block-inspect.ts`). A failed `input_mode` / `modes` read refuses the write (`unavailable`). Rex lists local blocks only.
    │  ├─ Pane appears in Overview with no chat action / `harness: null`?
    │  │  └─ Harness is disabled in `diagnostics.enabledHarnesses` (`plugin/server/rpc-overview.ts`), or pane is a plain shell (`plain: true`, `plugin/server/backend/targets.ts`).
    │  └─ Whole Overview stuck stale or stopped updating?

@@ -14,7 +14,7 @@ import { FinishedUnseenStore } from "../server/finished-unseen.js";
 import { harnesses } from "../server/harness/registry.js";
 import { createMuxNotifier } from "../server/notifications.js";
 import { createRexClient } from "../server/rex/client.js";
-import { MAX_STALE_PROBE_FAILURES } from "../server/rex/block-inspect.js";
+import { MAX_STALE_AGENT_FAILURES, MAX_STALE_PROBE_FAILURES } from "../server/rex/block-inspect.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import { muxOverviewRpc } from "../shared/rpc.js";
 
@@ -216,7 +216,7 @@ describe("Rex stale facts, probe failure resilience, and stale-status safety (#2
     expect(recovered.agents[0]?.stale).toBeUndefined();
   });
 
-  it("degrades after MAX_STALE_PROBE_FAILURES consecutive block-probe failures", async () => {
+  it("keeps an agent listed without status from MAX_STALE_PROBE_FAILURES failures and drops it at MAX_STALE_AGENT_FAILURES", async () => {
     let clock = 100_000;
     const { state, execRex } = makeFixture();
     const client = createRexClient({
@@ -227,25 +227,71 @@ describe("Rex stale facts, probe failure resilience, and stale-status safety (#2
       localCacheTtlMs: 0,
       execRex,
     });
+    const list = async () => {
+      clock += 5_000;
+      return AgentListResultSchema.parse(await client.request("agent.list", {})).agents;
+    };
 
-    // Warm up cleanly.
-    expect(AgentListResultSchema.parse(await client.request("agent.list", {})).agents).toHaveLength(1);
-
-    // Consecutive block-level failures: failures 1..MAX-1 preserve, failure #MAX degrades.
+    expect(await list()).toHaveLength(1);
     const probeErr = Object.assign(new Error("rex: broken pipe"), { code: 1 });
     state.blockErrors["block:b-claude"] = { process: probeErr, program_status: probeErr };
 
-    for (let attempt = 1; attempt < MAX_STALE_PROBE_FAILURES; attempt++) {
-      clock += 5_000;
-      const res = AgentListResultSchema.parse(await client.request("agent.list", {}));
-      expect(res.agents).toHaveLength(1);
-      expect(res.agents[0]).toMatchObject({ pane_id: AGENT_PANE, agent: "claude", stale: true });
+    for (let failure = 1; failure < MAX_STALE_AGENT_FAILURES; failure++) {
+      const agents = await list();
+      expect(agents).toHaveLength(1);
+      expect(agents[0]).toMatchObject({
+        pane_id: AGENT_PANE,
+        agent: "claude",
+        agent_status: failure < MAX_STALE_PROBE_FAILURES ? "working" : "unknown",
+        stale: true,
+        ...(failure < MAX_STALE_PROBE_FAILURES ? {} : { agent_session_unreadable: true, interactive_ready: false }),
+      });
     }
 
-    // Failure #3 (= MAX_STALE_PROBE_FAILURES): degrades cleanly (no stale claude left).
-    clock += 5_000;
-    const degraded = AgentListResultSchema.parse(await client.request("agent.list", {}));
-    expect(degraded.agents).toEqual([]);
+    // Stale facts never answer a live read or pass a pre-write check.
+    await expect(client.request("agent.list", { terminal_id: AGENT_PANE })).rejects.toThrow("broken pipe");
+    await expect(client.agentPrompt({ target: AGENT_PANE, text: "hi" })).rejects.toThrow("broken pipe");
+    expect(state.calls.filter((call) => call.rest[0] === "send" || call.rest[0] === "send-key")).toEqual([]);
+
+    expect(await list()).toEqual([]);
+    expect(await list()).toEqual([]);
+  });
+
+  describe("an agent recognised only by its status report", () => {
+    const wrapper = { pid: 5100, name: "sh", argv0: "sh", argv: ["sh", "-c", "run-agent"], cwd: "/srv/app" };
+
+    async function wrapperClient() {
+      let clock = 100_000;
+      const { state, execRex } = makeFixture();
+      state.blocks[1]!.processPayload = { child: { pid: 5000, name: "zsh" }, foreground: wrapper, tty: "/dev/pts/4" };
+      const client = createRexClient({ home: dir, env: {}, ...LOCAL_PROBES, now: () => clock, localCacheTtlMs: 0, execRex });
+      const list = async () => {
+        clock += 5_000;
+        return AgentListResultSchema.parse(await client.request("agent.list", {})).agents;
+      };
+      expect(await list()).toMatchObject([{ agent: "claude" }]);
+      state.blockErrors["block:b-claude"] = { program_status: Object.assign(new Error("rex: broken pipe"), { code: 1 }) };
+      return { state, list };
+    }
+
+    it("is not taken for gone while the report cannot be read, up to the bound", async () => {
+      const { list } = await wrapperClient();
+      for (let failure = 1; failure < MAX_STALE_AGENT_FAILURES; failure++) {
+        expect(await list()).toMatchObject([{ agent: "claude", stale: true }]);
+      }
+      expect(await list()).toEqual([]);
+    });
+
+    it.each([
+      ["a plain shell", { pid: 5100, name: "zsh", argv0: "-zsh" }],
+      ["a program without a chat adapter", { pid: 5100, name: "opencode", argv0: "opencode", argv: ["opencode"] }],
+      ["another process", { ...wrapper, pid: 5200 }],
+    ])("is dropped once the foreground is %s", async (_label, foreground) => {
+      const { state, list } = await wrapperClient();
+      for (let failure = 1; failure <= MAX_STALE_PROBE_FAILURES; failure++) await list();
+      state.blocks[1]!.processPayload = { child: { pid: 5000, name: "zsh" }, foreground, tty: "/dev/pts/4" };
+      expect(await list()).toEqual([]);
+    });
   });
 
   it("updates/clears state immediately on genuine process exit or block disappearance (never confuses empty/exit with failure)", async () => {
