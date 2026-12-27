@@ -91,12 +91,11 @@ export interface PromptExpectation {
 export function classifyPromptDelivery(result: unknown, error: unknown, expect: PromptExpectation): PromptDelivery {
   if (error !== undefined) {
     const backendErrorCode = extractErrorCode(error);
-    const definite = error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code);
-    log.warn("classify_delivery_error", {
-      terminalId: expect.terminalId,
-      backendErrorCode,
-      outcome: definite ? "rejected" : "uncertain",
-    });
+    const writtenNotSubmitted = error instanceof BackendError && error.code === "written_not_submitted";
+    const definite = !writtenNotSubmitted && error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code);
+    const outcome = writtenNotSubmitted ? "written_not_submitted" : definite ? "rejected" : "uncertain";
+    log.warn("classify_delivery_error", { terminalId: expect.terminalId, backendErrorCode, outcome });
+    if (writtenNotSubmitted) return { type: "written_not_submitted", message: error.message };
     return definite
       ? { type: "rejected", message: error.message }
       : { type: "uncertain", message: error instanceof Error ? error.message : String(error) };

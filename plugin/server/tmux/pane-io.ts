@@ -8,6 +8,7 @@ import {
 } from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
+import { detectScreenBlockedPrompt } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
   mapAgentExecutable,
@@ -585,18 +586,27 @@ export class TmuxPaneIo {
     // A literal newline acts as Enter (submitting the first line early) and a literal Tab can trigger
     // completion or mode toggles: send prompts containing CR/LF/Tab as one bracketed paste, then press Enter once.
     // Harnesses that mistake fast typing for a paste ask for a real one through `bracketed`.
-    const sendTextOptions: SendTextOptions =
-      params.expectedPid !== undefined ? { ...options, expectedPid: params.expectedPid } : options;
+    // Always route through `sendText` (including short single-line prompts) so `assertPaneWritable` re-checks the
+    // live foreground process and pane mode right before the first byte is written.
+    const expectedPid =
+      params.expectedPid ??
+      (typeof proc.foreground_process_group_id === "number" &&
+      Number.isSafeInteger(proc.foreground_process_group_id) &&
+      proc.foreground_process_group_id > 0
+        ? proc.foreground_process_group_id
+        : undefined);
+    const sendTextOptions: SendTextOptions = expectedPid !== undefined ? { ...options, expectedPid } : options;
     if (params.bracketed === true || /[\r\n\t]/.test(params.text)) {
       await this.sendText(agent.pane_id, params.text, sendTextOptions, true);
-    } else if (Buffer.byteLength(params.text, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES) {
-      await this.sendText(agent.pane_id, params.text, sendTextOptions, false);
     } else {
-      await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", params.text], { signal: options.signal });
+      await this.sendText(agent.pane_id, params.text, sendTextOptions, false);
     }
     if (this.promptEnterDelayMs > 0) {
       await this.sleep(this.promptEnterDelayMs, options.signal);
     }
+    // Text has already been written: re-verify live occupant, pane mode, and non-blocked screen before sending Enter,
+    // and never report a definite pre-write error code on failure.
+    await this.verifyBeforeEnter(agent.pane_id, params.target, liveKind, expectedPid, probes, options);
     await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
 
     this.tracker.markPromptSubmitted(agent.pane_id);
@@ -611,5 +621,48 @@ export class TmuxPaneIo {
         revision: updated?.revision ?? agent.revision + 1,
       },
     };
+  }
+
+  private async verifyBeforeEnter(
+    paneId: string,
+    target: string,
+    expectedKind: string,
+    expectedPid: number | undefined,
+    probes: AgentProbeTable,
+    options: RequestOptions,
+  ): Promise<void> {
+    try {
+      const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes.getLiveProcess(paneId, options);
+      const blockReason = tmuxPaneWriteBlockReason(paneId, { paneInMode, paneDead });
+      if (blockReason) {
+        throw new Error(blockReason);
+      }
+      if (isShellProcess({ name: paneCurrentCommand })) {
+        throw new Error(`agent ${target} is no longer the pane foreground process`);
+      }
+      if (proc.foreground_unknown) {
+        throw new Error(`could not verify the foreground process for agent ${target}`);
+      }
+      const currentKind = detectTmuxAgentKind(proc, probes);
+      if (!currentKind || currentKind !== expectedKind) {
+        throw new Error(`agent ${target} is no longer the pane foreground process`);
+      }
+      if (expectedPid !== undefined && proc.foreground_process_group_id !== expectedPid) {
+        throw new Error("the foreground process in the terminal changed");
+      }
+      const postWriteScreen = await this.readPane(paneId, { source: "visible", stripAnsi: true }, options);
+      if (detectScreenBlockedPrompt(expectedKind, stripAnsi(postWriteScreen.read.text)) !== null) {
+        throw new Error(`agent ${target} is now showing a blocking dialog`);
+      }
+    } catch (error) {
+      this.snapshots.invalidate();
+      if (isAbortError(error)) throw error;
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new BackendError(
+        "written_not_submitted",
+        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}`,
+        { cause: error },
+      );
+    }
   }
 }
