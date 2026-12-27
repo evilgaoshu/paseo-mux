@@ -23,7 +23,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).
 - Antigravity (`agy`): a shell command whose result states an exit code other than 0 is now marked as failed even when it was not run in the background. Its output is still shown (#646).
 - Codex and Pi: a shell command's exit status is now read from the result itself. Codex output that only mentions an exit code no longer marks the call as failed (#651).
-- Claude Code: a message sent while the `/resume` picker is open in a narrow terminal pane is now refused. It used to go into the picker's search field and was reported as sent (#657).
+- Claude Code: a message sent while the `/resume` picker is open in a narrow terminal pane, or while its session preview is open, is now refused. It used to be typed into the picker and reported as sent (#657).
 - Codex: a chat no longer goes read-only when Codex opens a second, unused thread at startup (#655).
 - Antigravity (`agy`): a multi-line message that `agy` collapses to `[Pasted text #1 +N lines]` is now submitted instead of being left in the input box (#660).
 - A message that failed before anything was typed is now reported as not sent, so you can send it again, instead of as uncertain (#675).
