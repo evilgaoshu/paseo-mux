@@ -1,7 +1,8 @@
 import { sleep } from "../../backend/async.js";
 import { PaneReadResultSchema } from "../../backend/protocol.js";
+import { stripAnsi } from "../../backend/shell-quote.js";
 import { createLogger, extractErrorCode } from "../../log.js";
-import { createModeKeyGuard, DEFAULT_MODE_POLL_MS, DEFAULT_MODE_TIMEOUT_MS, MODE_SCREEN, plainModeScreen } from "../tui-mode-cycle.js";
+import { createModeKeyGuard, DEFAULT_MODE_POLL_MS, DEFAULT_MODE_TIMEOUT_MS, MODE_SCREEN } from "../tui-mode-cycle.js";
 import type {
   ConfigureContext, HarnessAdapter, ModeSwitchResult, PromptRejectionReason, TranscriptSnapshot,
 } from "../types.js";
@@ -92,7 +93,7 @@ export function createCodexModeSwitchSupport(
     try {
       const raw = await ctx.request("pane.read", { pane_id: ctx.paneId, ...MODE_SCREEN }, { signal });
       const screen = PaneReadResultSchema.parse(raw).read.text;
-      return { screen, menu: parseCodexPermissionMenu(plainModeScreen(screen)) };
+      return { screen, menu: parseCodexPermissionMenu(stripAnsi(screen)) };
     } catch (error) {
       log.warn("codex_mode_read_failed", { paneId: ctx.paneId, backendErrorCode: extractErrorCode(error) });
       return null;
@@ -132,7 +133,7 @@ export function createCodexModeSwitchSupport(
         log.warn("codex_mode_uncertain", { paneId: ctx.paneId, terminalId: ctx.terminalId, reason });
         const last: TranscriptSnapshot | null = signal.aborted ? null : await readTranscript();
         const open = signal.aborted ? null : await readMenu(ctx, signal);
-        const panel = overlayReason ?? (open && hasCodexPanelMarker(plainModeScreen(open.screen)) ? ("terminal_panel_open" as const) : undefined);
+        const panel = overlayReason ?? (open && hasCodexPanelMarker(stripAnsi(open.screen)) ? ("terminal_panel_open" as const) : undefined);
         return { type: "uncertain", message: `Stopped while changing the permission mode: ${message}.`, mode: last?.mode ?? null, ...(panel ? { overlayReason: panel } : {}) };
       };
 

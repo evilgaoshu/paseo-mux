@@ -29,6 +29,7 @@ import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import { prepareIsolatedRexShellEnv } from "./support/e2e-sandbox.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 import { REX_LEAVE_DIRTY_MODES_COMMAND } from "../server/rex/agents.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
 import { parseRexModesPayload, parseRexVersionJson } from "../server/rex/parse.js";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
 import { parseRexPaneId, parseRexWorkspaceId, toRexPaneId } from "../server/rex/ids.js";
@@ -343,11 +344,13 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
     await runInPane(rootPaneId, "printf '%s%s\\n' PASEO_REX_ LITERAL_OK");
     expect(await waitForText(rootPaneId, "PASEO_REX_LITERAL_OK")).toContain("PASEO_REX_LITERAL_OK");
 
-    // 5. VT capture (`--format=vt`) keeps SGR attributes when stripAnsi is false; the text read drops them.
+    // 5. VT capture (`--format=vt`) keeps SGR attributes and expands cursor-forward gaps when stripAnsi is false;
+    // the text read drops ANSI escapes.
     // Rex re-encodes the colour it stored, so SGR 31 comes back as 256-colour index 1 (`38;5;1`).
-    await runInPane(rootPaneId, "printf '\\033[31m%s\\033[0m\\n' PASEO_REX_RED");
-    const vt = await waitForText(rootPaneId, "PASEO_REX_RED", 10_000, false);
+    await runInPane(rootPaneId, "printf '\\033[31m%s\\033[0m\\033[3C%s\\n' PASEO_REX_RED GAP_OK");
+    const vt = await waitForText(rootPaneId, "GAP_OK", 10_000, false);
     expect(vt).toMatch(/\u001b\[(?:[0-9;]*;)?(?:31|38;5;1)m(?:\u001b\[[0-9;]*m)*PASEO_REX_RED/);
+    expect(stripAnsi(vt)).toContain("PASEO_REX_RED   GAP_OK");
     expect(await readText(rootPaneId)).not.toContain("\u001b[");
 
     // 6. Bracketed paste via `rex api call block.event <json>` (argv path)

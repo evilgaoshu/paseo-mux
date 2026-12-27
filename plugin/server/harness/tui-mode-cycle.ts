@@ -52,11 +52,6 @@ export type ScreenLook =
   | { readonly ok: true; readonly screen: string; readonly mode: string }
   | { readonly ok: false; readonly settling: boolean; readonly code: string; readonly message: string; readonly overlayReason?: PromptRejectionReason };
 
-/** Screen text without styling. Rex writes gaps as cursor moves (`ESC[nC`), which would otherwise glue words together. */
-export function plainModeScreen(screen: string): string {
-  return stripAnsi(screen.replace(/\u001b\[(\d*)C/g, (_, count: string) => " ".repeat(Number(count) || 1)));
-}
-
 function modeLabel(modes: PermissionModesSpec, id: string): string {
   return modes.modes.find((mode) => mode.id === id)?.label ?? id;
 }
@@ -73,7 +68,7 @@ export function createModeKeyGuard(options: ModeKeyGuardOptions) {
       log.warn("mode_cycle_read_failed", { paneId: ctx.paneId, adapter: options.harness, backendErrorCode: extractErrorCode(error) });
       return { ok: false, settling: false, code: "not_written", message: "The terminal screen could not be read" };
     }
-    const plain = plainModeScreen(screen);
+    const plain = stripAnsi(screen);
     if (hasApprovalDialogOnScreen(plain)) {
       return { ok: false, settling: false, code: "busy", message: `${options.label} is waiting for an answer in the terminal` };
     }
