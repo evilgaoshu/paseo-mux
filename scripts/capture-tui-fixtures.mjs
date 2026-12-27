@@ -107,6 +107,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   secrets?: () => string[];
  *   teardown?: (ctx: { cwd: string; configDir: string }) => Promise<void>;
  *   sessionGroup?: string;
+ *   onlyWhenNamed?: boolean;
  *   prepareSession?: (ctx: InteractContext) => Promise<boolean>;
  *   finishSession?: (ctx: InteractContext) => Promise<void>;
  *   interact?: (ctx: InteractContext) => Promise<string | null>;
@@ -494,6 +495,9 @@ export function redactScreenText(text, ctx = {}) {
     }
   }
   apply(/\/private\/tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace", "temp_path");
+  // Claude Code's `/resume` picker names the project by the folder alone.
+  const cwdName = ctx.cwd ? path.basename(ctx.cwd) : "";
+  if (cwdName.startsWith("pmx-cwd-")) apply(new RegExp(escapeRegExp(cwdName), "g"), "pmx-workspace", "temp_cwd");
   apply(/\/tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace", "temp_path");
   apply(/\/private\/tmp\b/g, "/tmp", "private_tmp");
 
@@ -553,6 +557,9 @@ export function normalizeScreenForDiff(text) {
       .replace(/^[·✢✳✶✻✽]\s+[A-Z][A-Za-z]+ for \d+(?:\.\d+)?s(?:\s*·\s*done\s+\d{1,2}:\d{2}\s*[AP]M)?$/gm, "✻ <TURN_DONE>")
       .replace(/^(\s*Worked for )\d+(?:\.\d+)?s(\s*•\s*)\d{1,2}:\d{2}$/gm, "$1<DURATION>$2<TIME>")
       .replace(/^(\s*• Working \()\d+(?:\.\d+)?s(\s*•\s*esc to interrupt\))$/gm, "$1<DURATION>$2")
+      // Session age and size in Claude Code's `/resume` picker.
+      .replace(/\b\d+(?: seconds?| minutes?|s|m) ago\b/g, "<AGE>")
+      .replace(/· \d+(?:\.\d+)?KB\b/g, "· <SIZE>")
       // Codex picks its tips at random.
       .replace(/^(\s*└ Tip: ).*(?:\n {4,}\S.*)*$/gm, "$1<TIP>")
       .replace(/\/(?:private\/)?tmp\/pmx-[A-Za-z0-9._-]+/g, "/tmp/pmx-workspace")
@@ -1250,10 +1257,49 @@ function panelTurnScenarios(agent) {
       return screen !== null && panelText.test(stripAnsiEscapes(screen)) ? screen : null;
     };
 
+  /**
+   * Save two one-turn sessions, then open the `/resume` picker on them.
+   * @param {InteractContext & { slash: (c: string) => Promise<void> }} ctx
+   * @returns {Promise<string | null>}
+   */
+  const resumePicker = async (ctx) => {
+    for (const title of ["first saved session", "second saved session"]) {
+      await ctx.slash(title);
+      if ((await ctx.waitFor(/[●⏺] ok/, 30_000)) === null) return null;
+      await ctx.slash("/clear");
+      await ctx.sleep(1500);
+    }
+    await ctx.slash("/resume");
+    return ctx.waitFor(/Resume session[\s\S]*second saved session[\s\S]*first saved session/, 15_000);
+  };
+
   if (agent === "claude") {
     const configPanel = /Search settings/;
     const slashPopup = /\/add-dir\b/;
     return [
+      scene("slash-resume-60x20", "Claude /resume picker in a narrow pane: the footer wraps inside `esc to close`", resumePicker, {
+        cols: 60,
+        rows: 20,
+      }),
+      scene("slash-resume-120x40", "Claude /resume picker in a wide pane", resumePicker, { cols: 120, rows: 40 }),
+      scene("slash-resume-preview-80x24", "Claude /resume picker after `Space`: session preview, `Enter` resumes", async (ctx) => {
+        if ((await resumePicker(ctx)) === null) return null;
+        await ctx.sendKeys(["Space"]);
+        return ctx.waitFor(/enter to resume · esc to go back/i, 15_000);
+      }),
+      {
+        ...scene(
+          "slash-resume-v2.1.332-78x24",
+          "Claude Code 2.1.332 /resume picker with a boxed search field, footer wrapped inside `Esc to close`",
+          async (ctx) => {
+            const screen = await resumePicker(ctx);
+            return screen !== null && /│ ⌕ /.test(stripAnsiEscapes(screen)) ? screen : null;
+          },
+          { cols: 78, rows: 24 },
+        ),
+        // Only that CLI version draws this layout: captured when named in --scenarios, with it first on PATH.
+        onlyWhenNamed: true,
+      },
       scene("panel-composer-80x24", "Claude idle composer at 80x24, the screen before /config", (ctx) => ctx.capture()),
       scene("slash-config-idle-80x24", "Claude /config opened from the idle composer", async (ctx) => {
         await ctx.slash("/config");
@@ -6310,9 +6356,9 @@ export async function runCaptureToDir(opts, targetDir) {
       );
     }
   }
-  const specs = (wanted ? allStaticSpecs.filter((spec) => wanted.includes(spec.scenario)) : allStaticSpecs).filter(
-    (spec) => !isolatedOnly || spec.isolatedConfig !== false,
-  );
+  const specs = (
+    wanted ? allStaticSpecs.filter((spec) => wanted.includes(spec.scenario)) : allStaticSpecs.filter((spec) => !spec.onlyWhenNamed)
+  ).filter((spec) => !isolatedOnly || spec.isolatedConfig !== false);
   const sequenceSpecs = (
     wanted ? allSequenceSpecs.filter((spec) => wanted.includes(spec.scenario)) : allSequenceSpecs
   ).filter((spec) => !isolatedOnly || spec.isolatedConfig !== false);
