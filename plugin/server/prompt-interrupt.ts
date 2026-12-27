@@ -2,7 +2,12 @@ import {
   PaneInterruptResultSchema,
   PaneProcessInfoResultSchema,
 } from "./backend/protocol.js";
-import { BackendError, InputValidationFreezeError } from "./backend/types.js";
+import {
+  BackendError,
+  DEFINITE_PRE_WRITE_ERRORS,
+  InputValidationFreezeError,
+  isPreWriteBackendError,
+} from "./backend/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import { isPlainShellForeground } from "./shell.js";
 import { closeTerminalOverlayOnStop } from "./close-panel.js";
@@ -252,6 +257,7 @@ export class PromptInterruptController {
     if (state.outcome !== "active" || !state.connected || (!stoppable() && !overlayOpen())) { clearAwaiting(); done(); return; }
     const generation = state.generation;
     let phase: "validate_agent" | "adapter_interrupt" | "native_interrupt" | "process_info" | "send_keys" = "validate_agent";
+    let closingOverlay = false;
     let paneId = state.paneId ?? undefined;
     let armedTurnId: string | null = null;
     const armStopping = () => {
@@ -339,6 +345,7 @@ export class PromptInterruptController {
         agent.agent_status !== "blocked" &&
         session.approvals.currentPendingDecision() === null;
       if (canCloseOverlay) {
+        closingOverlay = true;
         await closeTerminalOverlayOnStop(session, agent, generation, (nextPhase) => { phase = nextPhase; });
         return;
       }
@@ -537,10 +544,20 @@ export class PromptInterruptController {
       if (error instanceof InputValidationFreezeError && session.current(generation) && state.outcome === "active") {
         session.freeze(error.title, error.message);
       }
+      const mayHaveWritten =
+        (phase === "send_keys" || phase === "native_interrupt") &&
+        !(
+          error instanceof BackendError &&
+          (isPreWriteBackendError(error) || DEFINITE_PRE_WRITE_ERRORS.has(error.code))
+        );
       session.emit({ type: "session.notice", sessionId: session.sessionId, notice: {
-        id: "interrupt-failed", severity: "error", title: "Interrupt could not be delivered",
+        id: "interrupt-failed", severity: "error",
+        title: mayHaveWritten ? "Interrupt could not be confirmed" : "Interrupt could not be delivered",
         description: error instanceof Error ? error.message : String(error),
       } });
+      if (mayHaveWritten && !closingOverlay && session.current(generation)) {
+        state.tracker.interruptRequested();
+      }
     } finally {
       clearAwaiting();
       clearStopping();
