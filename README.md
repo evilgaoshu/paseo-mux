@@ -189,7 +189,7 @@ You can use both side by side.
 | Approvals sent straight to Claude, with no keystrokes | Claude Code `>= 2.1.332`, for `Bash`, `Edit`, `Write`, `NotebookEdit` | A guarded keystroke in the terminal dialog |
 | Proof that a hook decision took effect (**Confirmed** / **Unconfirmed** / **Not applied**) | Claude Code `>= 2.1.332` | Not shown |
 
-**Install:** **Mux → Hooks → Install hooks → Confirm install**, then restart running agents. Mux lists every file first, keeps your own hooks and `statusLine`, and never changes hooks by itself. **Remove hooks** undoes it. Details: [Session hooks](docs/USAGE.md#session-hooks-optional).
+**Install:** **Mux → Hooks → Install hooks → Confirm install**, then restart running agents. Mux lists every file first, keeps your own hooks and `statusLine`, and never changes hooks by itself. **Remove hooks** undoes it. Each agent's row can also install, update or remove just that agent's hooks. Details: [Session hooks](docs/USAGE.md#session-hooks-optional).
 
 ### Pi input companion
 

@@ -4,6 +4,10 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## 0.6.3 (unreleased)
 
+### Features
+
+- **Session hooks** can now be installed, updated or removed for one agent, with its own buttons on that agent's row. The confirmation lists only that agent's files. **Install hooks** and **Remove hooks** still act on every agent.
+
 ### Fixes
 
 - Claude Code: a failed shell command in the timeline now carries the exit code that Claude Code states in its result, so compact activity shows `exit N`. A failure that states no code, such as a rejected or timed-out command, shows none (#646).

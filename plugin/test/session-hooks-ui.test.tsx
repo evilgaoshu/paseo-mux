@@ -511,6 +511,157 @@ describe("SessionHooksPanel", () => {
   });
 });
 
+/** Claude (outdated), Codex (not installed), agy (installed, `targetId` differing from `id`), Pi (nothing to do). */
+function makePerAgentHooksStatus(): MuxHooksOutput {
+  const base = makeFourStateHooksStatus();
+  const [claude, codex, agy, pi] = base.agents;
+  const codexFile = { path: "/home/u/.codex/hooks.json", displayPath: "~/.codex/hooks.json", action: "create" as const, target: "codex" };
+  const agyFile = { path: "/home/u/.gemini/config/hooks.json", displayPath: "~/.gemini/config/hooks.json", action: "remove" as const, target: "agy" };
+  const agents = [
+    claude!,
+    { ...codex!, state: "not_installed" as const, installFiles: [codexFile], removeFiles: [] },
+    { ...agy!, targetId: "antigravity-cli", state: "installed" as const, unsupportedReason: null, detail: null, removeFiles: [agyFile] },
+    pi!,
+  ];
+  return {
+    ...base,
+    agents,
+    installFiles: agents.flatMap((agent) => agent.installFiles),
+    removeFiles: agents.flatMap((agent) => agent.removeFiles),
+  };
+}
+
+function press(tree: MountedTree, label: string) {
+  const buttons = findButtonByLabel(tree, label);
+  expect(buttons, label).toHaveLength(1);
+  act(() => {
+    (buttons[0]!.props.onPress as () => void)();
+  });
+}
+
+async function confirmAndSettle(tree: MountedTree, label: string) {
+  await act(async () => {
+    (findButtonByLabel(tree, label)[0]!.props.onPress as () => void)();
+    await Promise.resolve();
+  });
+}
+
+function bannerTexts(tree: MountedTree) {
+  return tree.root
+    .findAll((node) => (node.type as unknown) === "View" && node.props?.accessibilityRole === "alert")
+    .map((node) => collectText(node).join("\n"));
+}
+
+function rowButtonLabels(tree: MountedTree) {
+  return tree.root
+    .findAll((node) => (node.type as unknown) === "Pressable" && String(node.props?.accessibilityLabel).includes(" hooks for "))
+    .map((node) => `${collectText(node).join("")}: ${node.props.accessibilityLabel as string}`);
+}
+
+describe("SessionHooksPanel per-agent actions", () => {
+  it("offers each agent only the actions its file lists allow", () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+    expect(rowButtonLabels(mounted)).toEqual([
+      "Update: Update hooks for Claude Code",
+      "Remove: Remove hooks for Claude Code",
+      "Install: Install hooks for Codex",
+      "Remove: Remove hooks for Antigravity (agy)",
+    ]);
+
+    // An installed agent with pending writes (a custom statusLine still to be chained) can still be updated.
+    const [claude, ...rest] = mockHooksStatusResponse.agents;
+    mockHooksStatusResponse = { ...mockHooksStatusResponse, agents: [{ ...claude!, state: "installed" }, ...rest] };
+    mounted.rerender(<SessionHooksPanelHarness />);
+    expect(rowButtonLabels(mounted)).toContain("Update: Update hooks for Claude Code");
+  });
+
+  it("installs one agent after listing only its files, and sends nothing on cancel", async () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+
+    press(mounted, "Install hooks for Codex");
+    expect(bannerTexts(mounted)).toHaveLength(1);
+    expect(bannerTexts(mounted)[0]).toContain("Confirm hook installation for Codex");
+    expect(bannerTexts(mounted)[0]).toContain("create: ~/.codex/hooks.json");
+    expect(bannerTexts(mounted)[0]).not.toContain(".claude");
+
+    press(mounted, "Cancel");
+    expect(bannerTexts(mounted)).toEqual([]);
+    expect(mockMutateSpy).not.toHaveBeenCalled();
+    expect(mockRpcCalls).toEqual([]);
+
+    press(mounted, "Install hooks for Codex");
+    await confirmAndSettle(mounted, "Confirm install");
+    expect(mockRpcCalls).toEqual([{ name: "mux.hooks", input: { action: "install", targets: ["codex"] } }]);
+    expect(bannerTexts(mounted)).toEqual([]);
+  });
+
+  it("removes one agent by its targetId after listing only its files", async () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+
+    press(mounted, "Remove hooks for Antigravity (agy)");
+    expect(bannerTexts(mounted)[0]).toContain("Confirm hook removal for Antigravity (agy)");
+    expect(bannerTexts(mounted)[0]).toContain("remove: ~/.gemini/config/hooks.json");
+    expect(bannerTexts(mounted)[0]).not.toContain(".claude");
+    expect(mockRpcCalls).toEqual([]);
+
+    await confirmAndSettle(mounted, "Confirm remove");
+    expect(mockRpcCalls).toEqual([{ name: "mux.hooks", input: { action: "remove", targets: ["antigravity-cli"] } }]);
+  });
+
+  it("keeps one confirmation open, and the panel-wide one still sends no targets", async () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+
+    press(mounted, "Install hooks for Codex");
+    press(mounted, "Remove hooks for Claude Code");
+    expect(bannerTexts(mounted)).toHaveLength(1);
+    expect(bannerTexts(mounted)[0]).toContain("Confirm hook removal for Claude Code");
+
+    press(mounted, "Install hooks");
+    expect(bannerTexts(mounted)).toHaveLength(1);
+    expect(bannerTexts(mounted)[0]).not.toContain(" for ");
+    expect(bannerTexts(mounted)[0]).toContain("modify: ~/.claude/settings.json");
+    expect(bannerTexts(mounted)[0]).toContain("create: ~/.codex/hooks.json");
+
+    await confirmAndSettle(mounted, "Confirm install");
+    expect(mockRpcCalls).toEqual([{ name: "mux.hooks", input: { action: "install" } }]);
+  });
+
+  it("disables every button while a mutation is pending", () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+    press(mounted, "Install hooks for Codex");
+
+    mockHooksMutationPending = true;
+    mounted.rerender(<SessionHooksPanelHarness />);
+    const buttons = mounted.root.findAll((node) => (node.type as unknown) === "Pressable");
+    expect(buttons).toHaveLength(8);
+    expect(buttons.filter((node) => node.props.disabled !== true)).toEqual([]);
+  });
+
+  it("closes a single-agent confirmation once that agent has nothing left to change", () => {
+    mockHooksStatusResponse = makePerAgentHooksStatus();
+    mounted = renderTree(<SessionHooksPanelHarness />);
+    press(mounted, "Install hooks for Codex");
+
+    // Claude still has files to install: only the confirmed agent's list decides.
+    const before = mockHooksStatusResponse;
+    mockHooksStatusResponse = {
+      ...before,
+      agents: before.agents.map((agent) => (agent.targetId === "codex" ? { ...agent, installFiles: [] } : agent)),
+    };
+    mounted.rerender(<SessionHooksPanelHarness />);
+    expect(bannerTexts(mounted)).toEqual([]);
+
+    mockHooksStatusResponse = before;
+    mounted.rerender(<SessionHooksPanelHarness />);
+    expect(bannerTexts(mounted)).toEqual([]);
+  });
+});
+
 describe("Settings & MuxOverviewScreen integration", () => {
   it("includes SessionHooksSection inside MuxSettings", async () => {
     mounted = renderTree(<MuxSettings host={{ id: "local", label: "Local" } as never} theme={THEME as never} layout={{ compact: false } as never} navigation={{} as never} params={{}} />);
