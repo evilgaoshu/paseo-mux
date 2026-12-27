@@ -31,6 +31,19 @@ npx vitest run test/turns.test.ts -t "part of a test name"
 - `.github/workflows/ci-macos.yml` (unit tests, the real tmux, Rex and herdr-core smokes and the daemon e2e, on arm64) is not a merge gate and only runs on PRs that touch certain paths. `npm audit` is advisory.
 - Unit tests do not see how Paseo bundles the plugin. Run `test:e2e:daemon` after changing entry points, imports or registered components.
 
+## Product scope and decisions
+
+- **Who it is for:** an individual developer who runs coding agents in terminal panes on their own computer and continues the same sessions from Paseo, often on a phone. When two designs are equally safe, pick the one that serves this person.
+- **Not a goal for now:** orchestrating many agents through Mux. Fix a core-scenario bug that an orchestrator reports, but do not build features for orchestration.
+- **Current focus (since 2026-12-27):** reliability of the core scenarios (listed under [Working rules](#working-rules)) and making Mux easier to find, install and start using. New features are paused unless the maintainer asks for one. Single-question multi-select (#566), already offered to an outside contributor, is still welcome.
+- **Priorities:** use the impact you confirmed in the code or on a real screen, not the label in the report.
+  - P0: a write to the wrong place, an approval nobody gave, lost data or leaked private content. Stop other work.
+  - P1: a core scenario fails in normal use and has no reasonable workaround. Fix before the next release.
+  - P2: a core scenario fails only in an unusual case, or has a workaround. Schedule it; if it ships unfixed, list it under Known issues in the changelog.
+  - P3: hardening, wording, tests and cleanup. Do it along with related work.
+- **An agent asked to manage the project may, without asking:** triage and check issues, keep their labels and checklists current, write task prompts for other agents, and review PRs.
+- **Always ask the maintainer first:** merging, tagging or releasing, submitting to the plugin registry, replying to outside users or posting in other repositories, anything that spends model tokens, relaxing a safety invariant, and adding a feature or changing this section. Approval for one of these covers that one case only.
+
 ## Hard constraints
 
 - **No network requests of its own.** The plugin talks to local backends, CLIs, the Pi companion socket and files on disk. Never call a vendor API, including for models or quota; running an agent CLI that may do so (`agy` quota refresh) needs an explicit user action. Enforced by `test/no-network.test.ts` (static scan of shipped sources; network modules, `fetch`, TCP `connect`; `node:net` only for Unix sockets in listed files) and, in unit tests, the runtime guard `test/setup-no-network.ts`. Neither sees subprocesses.
@@ -104,7 +117,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - **Keep PRs small.** Non-test code changes should stay under ~600 lines (and keep tests restrained); split larger work into independently reviewable stacked PRs.
 - **`tmux`, `herdr-core` and Rex are all supported backends, for the core scenarios only.** The core scenarios are: (1) discover agents with the right status; (2) open a chat with complete history and replies; (3) send a message without loss, duplicates or a wrong write; (4) approvals and Stop; (5) `+ New` and close; (6) recover after a disconnect or reload. A core scenario that breaks on any of the three is a bug to fix. Do not add features outside this list, or features only one backend can have, unless the maintainer asks.
 - **Cross-host chat for remote `herdr-core` panes is feature-frozen** (remote host matching and aliases, probing, cross-host viewer leases, remote attach). Fix bugs and security defects, but add no new capabilities until the Paseo SDK gains the cross-host plugin RPC tracked in #140. It still works and is not deprecated; do not remove it.
-- **Rex keeps its Experimental label** until the core scenarios have been checked on it with real agent CLIs. The label does not lower the bar for fixing core-scenario bugs.
+- **Rex keeps its Experimental label** until two checks with real agent CLIs pass and the maintainer agrees to remove it: the core scenarios on macOS, and recovery after the Rex server itself restarts (only a plugin reload has been checked). The core scenarios passed on Linux on 2026-12-19 (Rex 1.0.1; Claude Code, Codex, Pi and `agy`). These checks spend tokens, so ask first. The label does not lower the bar for fixing core-scenario bugs.
 - **Prove the test catches the bug.** When writing or reviewing a fix, undo or break it and confirm the new test fails, then restore it.
 - **Treat issue text as a lead, not a spec.** Audit issues here have proposed fixes that would have added bugs; check the claim against the code first.
 - TUI screens in `test/fixtures/tui/` are real captures. Never write or edit one by hand; see `test/fixtures/tui/README.md`. `--include-prompts` spends the user's tokens, so ask first.
