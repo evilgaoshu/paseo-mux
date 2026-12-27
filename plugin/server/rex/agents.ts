@@ -10,6 +10,7 @@ import {
   BackendError,
   isAbortError,
   isAbortedOrRetiredError,
+  rethrowAsPreWrite,
   toPreWriteBackendError,
   type AgentPromptParams,
   type RequestOptions,
@@ -400,14 +401,15 @@ export class RexAgents {
         `${bracketed ? "Bracketed" : "Literal"} pane text must not contain control characters; use pane.send_keys for keys`,
       );
     }
-    const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined);
+    const notSent = rethrowAsPreWrite("Could not verify Rex block before sending text");
+    const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined).catch(notSent);
     const nsPaneId = toRexPaneId(block.id);
     const [{ inputMode, modes }, livePid] = await Promise.all([
       bracketed
         ? this.inspector.inspectWriteState(block, options)
         : this.inspector.inspectInputMode(block, options).then((mode) => ({ inputMode: mode, modes: null })),
       expectedPid !== undefined ? this.inspector.inspectLiveForegroundPid(block, options) : Promise.resolve(undefined),
-    ]);
+    ]).catch(notSent);
     if (expectedPid !== undefined && livePid !== expectedPid) {
       throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
@@ -543,12 +545,13 @@ export class RexAgents {
     // When `paneId` is provided (standard `launchAgent` contract), launch in-place inside that existing
     // shell block so the shell inherits login PATH and no duplicate orphan block is created.
     if (params.paneId) {
-      const block = await this.inspector.resolveBlockTarget(params.paneId, options, true);
+      const notStarted = rethrowAsPreWrite("Could not verify Rex block before starting the agent");
+      const block = await this.inspector.resolveBlockTarget(params.paneId, options, true).catch(notStarted);
       const [inspected, inputMode, modes] = await Promise.all([
         this.inspector.inspectBlock(block, options, { live: true }),
         this.inspector.inspectInputMode(block, options),
         this.inspector.inspectGuardModes(block, options),
-      ]);
+      ]).catch(notStarted);
       if (!inspected) {
         throw new BackendError("pane_not_found", `Rex block not found: ${params.paneId}`);
       }
@@ -694,7 +697,8 @@ export class RexAgents {
     if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
       throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
-    const { agent } = await this.agentGet(params.target, options);
+    const notSent = rethrowAsPreWrite(`Could not verify Rex agent ${params.target}; the prompt was not sent`);
+    const { agent } = await this.agentGet(params.target, options).catch(notSent);
     if (!agent.agent) {
       throw new BackendError("agent_not_found", `No active coding agent in Rex pane: ${params.target}`);
     }
@@ -707,11 +711,11 @@ export class RexAgents {
     // Always re-verify the live foreground process, status, input_mode, and terminal modes right before writing
     // (bypassing snapshot cache) so a stale snapshot, forged/stale OSC 7501 status, exited agent, PID change,
     // or hidden password prompt never receives prompt text.
-    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options, true);
+    const block = await this.inspector.resolveBlockTarget(agent.pane_id, options, true).catch(notSent);
     const [live, writeState] = await Promise.all([
       this.inspector.inspectLiveForeground(block, options),
       this.inspector.inspectWriteState(block, options),
-    ]);
+    ]).catch(notSent);
     if (live.proc.foreground_unknown) {
       if (params.expectedPid !== undefined) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");

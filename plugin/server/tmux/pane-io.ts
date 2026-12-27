@@ -2,6 +2,7 @@ import type { SendKeysOptions, SendTextOptions, StartAgentParams } from "../back
 import {
   BackendError,
   isAbortError,
+  rethrowAsPreWrite,
   toPreWriteBackendError,
   type AgentPromptParams,
   type RequestOptions,
@@ -291,6 +292,7 @@ export class TmuxPaneIo {
       verifyBeforePaste?: () => Promise<void>;
     },
   ): Promise<void> {
+    const notStaged = rethrowAsPreWrite("Could not stage the text in a tmux buffer");
     const bufName = `p4h-${process.pid}-${++this.bufferSeq}`;
     // Literal mode uses `-r` (raw: no LF->CR rewrite) and omits `-p` (no bracketed paste wrappers), matching
     // `send-keys -l` byte-for-byte even when the pane has enabled DECSET 2004.
@@ -302,9 +304,9 @@ export class TmuxPaneIo {
         await this.execTmux(["load-buffer", "-b", bufName, "-"], {
           stdin: payload,
           signal: options.signal,
-        });
+        }).catch(notStaged);
       } else {
-        await this.execTmux(["set-buffer", "-b", bufName, "--", payload], { signal: options.signal });
+        await this.execTmux(["set-buffer", "-b", bufName, "--", payload], { signal: options.signal }).catch(notStaged);
       }
       if (options.verifyBeforePaste) {
         await options.verifyBeforePaste();
@@ -331,6 +333,8 @@ export class TmuxPaneIo {
       throw new BackendError("invalid_params", `Invalid expected_pid: ${String(options.expectedPid)}`);
     }
     if (!text) return { type: "ok" };
+    const assertWritable = () =>
+      this.assertPaneWritable(paneId, rawPane, options).catch(rethrowAsPreWrite("Could not verify tmux pane before sending text"));
     if (bracketed) {
       const safeText = sanitizeBracketedText(text);
       if (!safeText) return { type: "ok" };
@@ -342,13 +346,13 @@ export class TmuxPaneIo {
           "Bracketed pane text must not contain control characters; use pane.send_keys for keys",
         );
       }
-      await this.assertPaneWritable(paneId, rawPane, options);
+      await assertWritable();
       const useStdin = Buffer.byteLength(safeText, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES;
       await this.pasteViaNamedBuffer(rawPane, safeText, {
         bracketed: true,
         useStdin,
         signal: options.signal,
-        verifyBeforePaste: useStdin ? () => this.assertPaneWritable(paneId, rawPane, options) : undefined,
+        verifyBeforePaste: useStdin ? assertWritable : undefined,
       });
       this.snapshots.invalidate();
       return { type: "ok" };
@@ -359,13 +363,13 @@ export class TmuxPaneIo {
         "Literal pane text must not contain control characters; use pane.send_keys for keys",
       );
     }
-    await this.assertPaneWritable(paneId, rawPane, options);
+    await assertWritable();
     if (Buffer.byteLength(text, "utf8") > TMUX_ARGV_TEXT_MAX_BYTES) {
       await this.pasteViaNamedBuffer(rawPane, text, {
         bracketed: false,
         useStdin: true,
         signal: options.signal,
-        verifyBeforePaste: () => this.assertPaneWritable(paneId, rawPane, options),
+        verifyBeforePaste: assertWritable,
       });
     } else {
       await this.execTmux(["send-keys", "-l", "-t", rawPane, "--", text], { signal: options.signal });
@@ -409,9 +413,10 @@ export class TmuxPaneIo {
     // within a short bounded window, still refusing to write unless a genuine plain interactive shell is verified.
     // Existing-pane callers (`launchAgent`, `restartAgent`, `resetAgentInPane`) already retry `agent_pane_busy`.
     const startedProbeAt = Date.now();
+    const notStarted = rethrowAsPreWrite("Could not verify tmux pane before starting the agent");
     let pane: Awaited<ReturnType<typeof safeRawListPanes>>[number] | undefined;
     for (let attempt = 0; ; attempt += 1) {
-      const rawPanes = await safeRawListPanes(this.execTmux, options);
+      const rawPanes = await safeRawListPanes(this.execTmux, options).catch(notStarted);
       pane = rawPanes.find((p) => p.id === rawPane);
       if (!pane) throw new BackendError("pane_not_found", `tmux pane not found: ${paneId}`);
 
@@ -430,7 +435,7 @@ export class TmuxPaneIo {
           paneDead: pane.paneDead,
         },
         { fresh: true },
-      );
+      ).catch(notStarted);
       if (params.expectedPid !== undefined) {
         if (proc.foreground_unknown || proc.foreground_process_group_id !== params.expectedPid) {
           throw new BackendError("process_changed", "The foreground process in the terminal changed");
@@ -452,7 +457,7 @@ export class TmuxPaneIo {
         }
         throw new BackendError("agent_pane_busy", `tmux pane ${paneId} is not at an idle shell prompt`);
       }
-      await this.sleep(NEW_PANE_SHELL_POLL_MS, options.signal);
+      await this.sleep(NEW_PANE_SHELL_POLL_MS, options.signal).catch(notStarted);
     }
 
     // Use `env` with a whole-token single-quoted assignment so non-POSIX shells (csh, tcsh, fish, nu, pwsh)
@@ -530,7 +535,8 @@ export class TmuxPaneIo {
     if (DISALLOWED_CONTROL_CHAR_RE.test(params.text)) {
       throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
-    const agent = await this.snapshots.getAgent(params.target, options);
+    const notSent = rethrowAsPreWrite(`Could not verify agent ${params.target}; the prompt was not sent`);
+    const agent = await this.snapshots.getAgent(params.target, options).catch(notSent);
     if (!agent) {
       throw new BackendError("agent_not_found", `tmux agent not found: ${params.target}`);
     }
@@ -548,10 +554,9 @@ export class TmuxPaneIo {
     // Re-verify foreground occupant and pane mode right before writing so we never type a prompt into a shell,
     // copy-mode, or dead pane.
     const probes = this.getProbes();
-    const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes.getLiveProcess(
-      agent.pane_id,
-      options,
-    );
+    const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes
+      .getLiveProcess(agent.pane_id, options)
+      .catch(notSent);
     const blockReason = tmuxPaneWriteBlockReason(agent.pane_id, { paneInMode, paneDead });
     if (blockReason) {
       throw new BackendError("agent_not_ready", blockReason);

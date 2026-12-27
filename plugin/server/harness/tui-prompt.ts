@@ -2,7 +2,7 @@ import { sleep } from "../backend/async.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
 import { GuardedSendKeysResultSchema } from "../backend/protocol.js";
 import { findDisallowedControlChar } from "../backend/shell-quote.js";
-import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../backend/types.js";
+import { BackendError, DEFINITE_PRE_WRITE_ERRORS, isPreWriteBackendError } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
 import { parsePreSendInput } from "./prompt-guard-observe.js";
@@ -536,7 +536,7 @@ export function createTuiPromptSupport(
               ),
             };
           }
-          if (error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code)) {
+          if (isPreWriteBackendError(error) || (error instanceof BackendError && DEFINITE_PRE_WRITE_ERRORS.has(error.code))) {
             return { type: "rejected", message: error.message };
           }
           return {

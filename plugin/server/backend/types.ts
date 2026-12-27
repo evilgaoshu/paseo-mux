@@ -91,7 +91,8 @@ export function isPreWriteBackendError(error: unknown): error is BackendError & 
 
 /**
  * Mark an error caught strictly in a pre-write verification phase (before any write command is invoked)
- * with `preWrite: true`. Never call this for abort/retirement errors or any write-command failure.
+ * with `preWrite: true`. Never call this for a write-command failure; a caller whose Stop path needs an
+ * untagged abort rethrows it first.
  */
 export function toPreWriteBackendError(error: unknown, fallbackMessage: string): BackendError {
   if (isPreWriteBackendError(error)) return error;
@@ -107,6 +108,20 @@ export function toPreWriteBackendError(error: unknown, fallbackMessage: string):
     cause: error,
     preWrite: true,
   });
+}
+
+/**
+ * `.catch()` handler for a read-only step that runs before an operation's first terminal write: the failure is
+ * rethrown tagged `preWrite`, an abort included (it keeps reading as an abort). Never attach it to a write
+ * command, or to a step that can follow a write of the same operation.
+ */
+export function rethrowAsPreWrite(fallbackMessage: string): (error: unknown) => never {
+  return (error) => {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new BackendError("aborted", error.message, { cause: error, preWrite: true });
+    }
+    throw toPreWriteBackendError(error, fallbackMessage);
+  };
 }
 
 /**
