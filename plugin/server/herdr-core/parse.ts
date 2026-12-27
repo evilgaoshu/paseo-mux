@@ -99,6 +99,19 @@ export interface HcTerminal {
   keep?: boolean;
   foreground?: HcForeground | null;
   status?: HcStatus | null;
+  records?: Record<string, HcStatus> | null;
+}
+
+/** Return a `blocked` named OSC 7501 record when present (outranking the root report), else `term.status`. */
+export function effectiveHcStatus(term: HcTerminal | null | undefined): HcStatus | null | undefined {
+  if (term?.status?.state === "blocked") return term.status;
+  const records = term?.records;
+  if (records && typeof records === "object" && !Array.isArray(records)) {
+    for (const rec of Object.values(records)) {
+      if (rec?.state === "blocked") return rec;
+    }
+  }
+  return term?.status;
 }
 
 export interface HcSpaceDoc {
@@ -179,7 +192,8 @@ export function buildProcessInfo(term: HcTerminal, tty: string | null): PaneProc
 
 export function detectHcAgentKind(term: HcTerminal, proc: PaneProcessInfo, probes: AgentProbeTable): string | null {
   if (isPlainShellForeground(proc)) return null;
-  return probes.detectFromProcess(proc) ?? (isTerminalProgramForeground(proc) ? null : probes.mapAppHint(term.status?.app));
+  const appHint = effectiveHcStatus(term)?.app ?? term.status?.app;
+  return probes.detectFromProcess(proc) ?? (isTerminalProgramForeground(proc) ? null : probes.mapAppHint(appHint));
 }
 
 export function mapKeyNameForHc(key: string): string {

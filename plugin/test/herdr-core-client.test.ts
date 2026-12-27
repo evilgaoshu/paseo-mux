@@ -2928,3 +2928,282 @@ describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
     dispose.mockRestore();
   });
 });
+
+describe("named OSC 7501 status records", () => {
+  function codexTerm(address: string, over: Record<string, unknown> = {}) {
+    return {
+      address,
+      pid: 800,
+      cwd: "/repo",
+      state: "live",
+      turn: 0,
+      reported: true,
+      labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+      status: null,
+      records: {},
+      foreground: { pid: 801, name: "codex", argv: ["codex"], cwd: "/repo" },
+      ...over,
+    };
+  }
+
+  it("promotes blocked named records in snapshots without overriding other states or probing reported null status", async () => {
+    let reads = 0;
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          codexTerm("t50", {
+            reported: true,
+            status: null,
+            records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+          }),
+          codexTerm("t51", {
+            reported: true,
+            status: { app: "codex", state: "idle" },
+            records: { "bg/job": { app: "codex", state: "working", msg: "compiling" } },
+          }),
+          codexTerm("t52", {
+            reported: true,
+            status: null,
+            records: {},
+          }),
+          codexTerm("t53", {
+            reported: true,
+            status: null,
+            records: { "startup/auth": { app: "antigravity", kind: "auth", state: "blocked" } },
+            foreground: { pid: 804, name: "agy", argv: ["agy"], cwd: "/repo" },
+          }),
+        ],
+      }))
+      .on("terminal.read", () => {
+        reads++;
+        return { text: "Welcome to the CLI", complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    try {
+      const { agents } = AgentListResultSchema.parse(await client.request("agent.list"));
+      const byId = new Map(agents.map((a) => [a.terminal_id, a]));
+      expect(byId.get("hc:t50")).toMatchObject({ agent_status: "blocked", blocked_on: "approval" });
+      expect(byId.get("hc:t51")).toMatchObject({ agent_status: "idle" });
+      expect(byId.get("hc:t51")?.blocked_on).toBeUndefined();
+      expect(byId.get("hc:t52")).toMatchObject({ agent_status: "unknown" });
+      expect(byId.get("hc:t53")).toMatchObject({ agent_status: "blocked", blocked_unconfirmed: true });
+      // Only the auth-blocked terminal (t53) is probed; t50 (permission blocked) and t52 (reported null) are never probed.
+      expect(reads).toBe(1);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("refuses agent.prompt with agent_blocked when a live named record is blocked", async () => {
+    let getCalls = 0;
+    fake
+      .on("terminal.list", () => ({
+        terminals: [
+          codexTerm("t54", {
+            name: "codex-named",
+            status: { app: "codex", state: "idle" },
+            records: {},
+          }),
+        ],
+      }))
+      .on("terminal.get", () => {
+        getCalls++;
+        return codexTerm("t54", {
+          name: "codex-named",
+          status: null,
+          records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+        });
+      })
+      .on("terminal.send", () => ({ turn: 1, started: true }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    try {
+      // Name lookup sees idle snapshot first, then live terminal.get re-check catches the blocked record before writing.
+      await expect(client.request("agent.prompt", { target: "codex-named", text: "hello" })).rejects.toMatchObject({
+        code: "agent_blocked",
+      });
+      // Direct pane id lookup also catches the blocked record before writing.
+      await expect(client.request("agent.prompt", { target: "hc:t54", text: "hello" })).rejects.toMatchObject({
+        code: "agent_blocked",
+      });
+      expect(getCalls).toBeGreaterThanOrEqual(2);
+      expect(fake.calls.filter((c) => c.method === "terminal.send")).toHaveLength(0);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("propagates blocked named records and clears them on empty records in observer status events", async () => {
+    let reads = 0;
+    fake
+      .on("events.subscribe", () => ({ seq: 0, terminals: [] }))
+      .on("terminal.read", () => {
+        reads++;
+        return { text: "Starting...", complete: true, how: "screen" };
+      });
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const sub = client.subscribe([{ type: "pane.agent_status_changed" }, { type: "pane.updated" }]);
+    const iter = sub[Symbol.asyncIterator]();
+    try {
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+      fake.pushNotification("event", {
+        seq: 1,
+        terminal: "t55",
+        type: "created",
+        data: codexTerm("t55", { reported: false, status: null, records: {} }),
+      });
+      fake.pushNotification("event", {
+        seq: 2,
+        terminal: "t55",
+        type: "status",
+        data: {
+          records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+          reported: true,
+          status: null,
+        },
+      });
+      fake.pushNotification("event", {
+        seq: 3,
+        terminal: "t55",
+        type: "title",
+        data: { title: "still-blocked" },
+      });
+      fake.pushNotification("event", {
+        seq: 4,
+        terminal: "t55",
+        type: "status",
+        data: {
+          records: {},
+          reported: true,
+          status: { app: "codex", state: "idle" },
+        },
+      });
+      fake.pushNotification("event", {
+        seq: 5,
+        terminal: "t55",
+        type: "status",
+        data: {
+          records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+          reported: true,
+          status: null,
+        },
+      });
+      fake.pushNotification("event", {
+        seq: 6,
+        terminal: "t55",
+        type: "status",
+        data: {
+          records: {},
+          reported: true,
+          status: null,
+        },
+      });
+
+      const events: SubscriptionEventEnvelope[] = [];
+      for (let i = 0; i < 9; i++) {
+        const next = await iter.next();
+        if (next.value) events.push(next.value);
+      }
+
+      // seq 1 (created): unreported terminal stays unknown (no status_changed/updated event)
+      // seq 2 (status blocked record): transitions unknown -> blocked
+      expect(events[0]).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t55", agent_status: "blocked" },
+      });
+      expect(events[1]).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t55", agent_status: "blocked" } },
+      });
+      // seq 3 (title without records): preserves blocked record, emits only pane.updated (no status change)
+      expect(events[2]).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t55", agent_status: "blocked", title: "still-blocked" } },
+      });
+      // seq 4 (status with empty records {} and idle status): clears blocked record -> idle
+      expect(events[3]).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t55", agent_status: "idle" },
+      });
+      expect(events[4]).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t55", agent_status: "idle" } },
+      });
+      // seq 5 (status blocked record again): transitions idle -> blocked
+      expect(events[5]).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t55", agent_status: "blocked" },
+      });
+      expect(events[6]).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t55", agent_status: "blocked" } },
+      });
+      // seq 6 (status with empty records {} and null status): clears blocked record -> unknown without probing screen
+      expect(events[7]).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t55", agent_status: "unknown" },
+      });
+      expect(events[8]).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t55", agent_status: "unknown" } },
+      });
+      // Only seq 1 (reported: false) probed the screen; seq 6 (reported: true, status: null, records: {}) did not.
+      expect(reads).toBe(1);
+    } finally {
+      sub.close();
+      client.dispose();
+    }
+  });
+
+  it("clears a blocked named record listed in the initial subscribe snapshot once cleared by a status event", async () => {
+    fake.on("events.subscribe", () => ({
+      seq: 1,
+      terminals: [
+        codexTerm("t56", {
+          reported: true,
+          status: null,
+          records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+        }),
+      ],
+    }));
+
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+    const sub = client.subscribe([{ type: "pane.agent_status_changed" }, { type: "pane.updated" }]);
+    const iter = sub[Symbol.asyncIterator]();
+    try {
+      expect((await iter.next()).value).toEqual({ event: "observer.connected", data: undefined });
+
+      // Title event while still blocked should not emit a spurious pane.agent_status_changed.
+      fake.pushNotification("event", { seq: 2, terminal: "t56", type: "title", data: { title: "waiting" } });
+      fake.pushNotification("event", {
+        seq: 3,
+        terminal: "t56",
+        type: "status",
+        data: { records: {}, reported: true, status: { app: "codex", state: "idle" } },
+      });
+
+      const ev1 = (await iter.next()).value;
+      const ev2 = (await iter.next()).value;
+      const ev3 = (await iter.next()).value;
+
+      expect(ev1).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t56", agent_status: "blocked", title: "waiting" } },
+      });
+      expect(ev2).toMatchObject({
+        event: "pane.agent_status_changed",
+        data: { pane_id: "hc:t56", agent_status: "idle" },
+      });
+      expect(ev3).toMatchObject({
+        event: "pane.updated",
+        data: { type: "pane_updated", pane: { pane_id: "hc:t56", agent_status: "idle" } },
+      });
+    } finally {
+      sub.close();
+      client.dispose();
+    }
+  });
+});

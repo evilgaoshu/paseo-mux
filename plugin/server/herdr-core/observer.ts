@@ -18,6 +18,7 @@ import {
   classifyHcStatusState,
   DEFAULT_SPACE_ID,
   detectHcAgentKind,
+  effectiveHcStatus,
   type HcStatus,
   type HcTerminal,
   mapHcStatusState,
@@ -383,7 +384,7 @@ export class HerdrCoreObserver {
     const rechecks = new HcAuthRechecks((addr) => deliverRecheck?.(addr));
     /** A terminal already reporting a sign-in block when listed: probe it once to learn whether it is downgraded. */
     const checkListed = (t: HcTerminal) => {
-      if (isAuthBlockedReport(t.status) && t.state !== "finished") rechecks.arm(t.address, t.foreground?.pid ?? null, 0);
+      if (isAuthBlockedReport(effectiveHcStatus(t)) && t.state !== "finished") rechecks.arm(t.address, t.foreground?.pid ?? null, 0);
     };
 
     const destroySocket = () => {
@@ -717,6 +718,14 @@ export class HerdrCoreObserver {
       nextTerm = rawTerm;
     } else {
       const statusField = dataObj && "status" in dataObj ? dataObj.status : params.status;
+      const recordsField =
+        dataObj && "records" in dataObj
+          ? dataObj.records
+          : "records" in params
+            ? params.records
+            : kind === "status"
+              ? null
+              : undefined;
       const statusMsField =
         typeof dataObj?.status_ms === "number" || dataObj?.status_ms === null
           ? dataObj.status_ms
@@ -748,6 +757,7 @@ export class HerdrCoreObserver {
       nextTerm = {
         ...(prev ?? { address: addr }),
         ...(statusField !== undefined ? { status: statusField as HcStatus | null } : {}),
+        ...(recordsField !== undefined ? { records: recordsField as HcTerminal["records"] } : {}),
         ...(statusMsField !== undefined ? { status_ms: statusMsField } : {}),
         ...(typeof reportedField === "boolean" ? { reported: reportedField } : {}),
         ...(typeof turnField === "number" ? { turn: turnField } : {}),
@@ -769,7 +779,7 @@ export class HerdrCoreObserver {
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
     // The emitted status can differ from the raw report (screen-read dialogs), so compare with the last emitted one.
     const prevStatus: AgentStatus =
-      lastStatusByAddr.get(addr) ?? (prevKind !== null ? mapHcStatusState(prev?.status) : "unknown");
+      lastStatusByAddr.get(addr) ?? (prevKind !== null ? mapHcStatusState(effectiveHcStatus(prev)) : "unknown");
     const nextKind = mapped.pane.agent ?? null;
     const nextStatus = mapped.pane.agent_status;
     lastStatusByAddr.set(addr, nextStatus);
@@ -792,7 +802,7 @@ export class HerdrCoreObserver {
     }
 
     if (prevStatus !== nextStatus) {
-      const classified = nextKind !== null ? classifyHcStatusState(nextTerm.status) : null;
+      const classified = nextKind !== null ? classifyHcStatusState(effectiveHcStatus(nextTerm)) : null;
       const rule = !classified
         ? "no_agent"
         : nextStatus !== classified.status
