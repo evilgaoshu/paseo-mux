@@ -3,6 +3,7 @@ import type { RestoredPromptOutcome } from "./harness/types.js";
 import { retainUncorrelatedPending } from "./live-session-correlation.js";
 import type { PromptResult } from "./prompt-idempotency.js";
 import type { MuxHarnessSession } from "./session.js";
+import { setSettledWorkingHead } from "./settled-head.js";
 import { classifyInterruptedSettle, hashItem, type InterruptedSettleAction } from "./timeline.js";
 import type { TurnEffect } from "./turns.js";
 
@@ -105,7 +106,7 @@ export function settleTranscriptIdleTurn(
   state.pending = null;
   state.turnBaselineEndId = state.snapshot?.lastTurnEndId ?? state.turnBaselineEndId;
   if (state.snapshot?.turnState === "working" && state.snapshot.chainHead !== null) {
-    state.settledWorkingHead = state.snapshot.chainHead;
+    setSettledWorkingHead(session, state.snapshot.chainHead);
   }
   if (action) {
     applyInterruptedSettleEffects(session, action, pending?.text, generation);

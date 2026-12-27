@@ -683,6 +683,11 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   ): Promise<UnresolvableSessionRefPrediction> | UnresolvableSessionRefPrediction;
   /** How a session learns that a native turn ended. */
   readonly turnEvidence: TurnEvidence;
+  /**
+   * Set only when a fresh read of the same transcript yields the same `chainHead`, and no later message can get that
+   * head again. A head settled after an early Stop may then outlive a plugin reload.
+   */
+  readonly durableChainHead?: boolean;
   /** Directories this adapter's session files may live under (used to confine overview transcript reads). */
   sessionRoots?(ctx: HarnessHostContext): string[];
   /** Resolve an `AgentSessionRef` (including `kind: "id"`) to an on-disk transcript path for overview facts. */

@@ -21,6 +21,7 @@ import {
 } from "./timeline.js";
 import type { MuxHarnessSession } from "./session.js";
 import { settleTranscriptIdleTurn } from "./session-effects.js";
+import { restoreSettledWorkingHead, setSettledWorkingHead } from "./settled-head.js";
 import { ForkWatcher } from "./forks.js";
 import {
   attachDeferredTranscriptReader,
@@ -458,7 +459,7 @@ export class LiveSession {
       this.clearTranscriptSettle();
       if (!state.tracker.isActive) this.activeCompletionBaseline = null;
     }
-    if (working || blocked) state.settledWorkingHead = null;
+    if (working || blocked) setSettledWorkingHead(this.session, null);
     return false;
   }
 
@@ -787,6 +788,7 @@ export class LiveSession {
         this.lastTelemetryAt = Date.now();
         session.publishSnapshotTelemetry(snapshot);
       }
+      restoreSettledWorkingHead(session, snapshot);
       this.observeNativeTurnEnd(snapshot);
       this.reconcileQueuedPromptExpiry();
       return;
@@ -842,8 +844,9 @@ export class LiveSession {
     if (rows.length > 0) state.tracker.noteConversationActivity();
     state.snapshot = snapshot;
     if (state.settledWorkingHead !== null && (snapshot.chainHead !== state.settledWorkingHead || snapshot.turnState !== "working")) {
-      state.settledWorkingHead = null;
+      setSettledWorkingHead(session, null);
     }
+    restoreSettledWorkingHead(session, snapshot);
     if (!this.statusEvidence && state.staleWorking && snapshot.lastTurnEndId !== state.staleWorking.endId) state.staleWorking = null;
     this.lastTelemetrySnapshot = snapshot;
     this.lastTelemetryAt = Date.now();

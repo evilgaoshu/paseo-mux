@@ -7,6 +7,7 @@ All notable changes to `paseo-mux` are documented in this file.
 ### Fixes
 
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
+- Claude Code, Codex and Pi: after you stopped a message before the first reply, restarting the Paseo daemon or reloading the plugin no longer leaves the chat refusing every new message (#658). This needs a chat that was open when you stopped; if the stopped text is back in the terminal input box, clear it first, as before. Antigravity (`agy`) is unchanged.
 
 ## 0.6.3 (2026-12-27)
 

@@ -12,6 +12,7 @@ import { createRetiredProvider } from "./server/retired-provider.js";
 import { registerManagementRpcs, DEFAULT_FIND_ON_PATH_TTL_MS } from "./server/rpc.js";
 import { BoundSessions, OpenSessions } from "./server/bound-sessions.js";
 import { FinishedUnseenStore } from "./server/finished-unseen.js";
+import { SettledHeadStore } from "./server/settled-head-store.js";
 import { PendingSteerStore } from "./server/pending-steers.js";
 import { pluginStateBase } from "./server/quota.js";
 import { createBackendRegistry } from "./server/backend-registry.js";
@@ -54,6 +55,7 @@ export default function contribute(server: PluginServerContext) {
     finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
   );
   if (finishedUnseenFilePath) void finishedUnseen.load();
+  const settledHeads = env.VITEST ? undefined : new SettledHeadStore(pluginStateBase({ home, env }));
   const hookRuntimes = new Map<string, HookApprovalRuntime>();
   const runtimeHost = { home, env };
   const runtimeHarnesses: HarnessAdapter[] = harnesses.map((adapter) => {
@@ -171,6 +173,7 @@ export default function contribute(server: PluginServerContext) {
       boundSessions,
       openSessions,
       finishedUnseen,
+      ...(settledHeads ? { settledHeads } : {}),
       pendingSteers,
       getPaseo: () => host.get(),
       isAgentArchived: (agentId) => host.isArchived(agentId),

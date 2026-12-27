@@ -31,6 +31,7 @@ import {
 import { SessionTelemetry } from "./session-telemetry.js";
 import { SessionValidator } from "./session-validation.js";
 import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effects.js";
+import { setSettledWorkingHead } from "./settled-head.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
@@ -713,6 +714,7 @@ export class MuxHarnessSession {
     this.state.locator = null;
     prevReader?.close();
     this.live.onReaderReplaced();
+    setSettledWorkingHead(this, null);
     if (newInstanceId && this.state.binding.occupant) {
       this.state.binding.occupant = { ...this.state.binding.occupant, instanceId: newInstanceId };
     }
@@ -721,7 +723,6 @@ export class MuxHarnessSession {
     this.state.binding.submittedMessages = {};
     this.state.snapshot = null;
     this.state.timeline = emptyTimelineState();
-    this.state.settledWorkingHead = null;
     this.state.staleWorking = null;
     this.state.turnBaselineEndId = null;
     this.state.workingSeen = false;

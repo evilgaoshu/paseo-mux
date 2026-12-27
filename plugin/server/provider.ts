@@ -20,6 +20,7 @@ import { SubsessionRegistry } from "./subsession-registry.js";
 import { ModelCache } from "./config.js";
 import type { BoundSessions, OpenSessions } from "./bound-sessions.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { SettledHeadStore } from "./settled-head-store.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import type { PaseoSessionApi } from "./host.js";
@@ -65,6 +66,8 @@ export interface ProviderHooks {
   openSessions?: OpenSessions;
   /** Shared finished-unseen state store (cleared on bind/create/prompt; updated on live turn events). */
   finishedUnseen?: FinishedUnseenStore;
+  /** Shared store of settled transcript heads (see `SessionDeps.settledHeads`). */
+  settledHeads?: SettledHeadStore;
   /** Shared live pending-steer state store keyed by Paseo `agentId`. */
   pendingSteers?: PendingSteerStore;
   /** The Paseo API handle captured from a lifecycle hook (null until one has fired). */
@@ -183,6 +186,7 @@ export function createMuxProvider(
             isMainSession: (id) => sessions.has(id),
             ...(hooks.getPaseo ? { getPaseo: hooks.getPaseo } : {}),
             ...(hooks.finishedUnseen ? { finishedUnseen: hooks.finishedUnseen } : {}),
+            ...(hooks.settledHeads ? { settledHeads: hooks.settledHeads } : {}),
             ...(hooks.pendingSteers ? { pendingSteers: hooks.pendingSteers } : {}),
             ...(hooks.approvalSleep ? { approvalSleep: hooks.approvalSleep } : {}),
             ...(hooks.onApprovalChange ? { onApprovalChange: hooks.onApprovalChange } : {}),

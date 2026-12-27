@@ -167,6 +167,8 @@ export const codexAdapter: CodexAdapter = {
   },
   predictUnresolvableSessionRef: predictCodexUnresolvableSessionRef,
   turnEvidence: "transcript",
+  // The rollout is append-only and every head carries its ordinal or line number.
+  durableChainHead: true,
   launch: {
     kind: "codex",
     args: codexLaunchArgs,

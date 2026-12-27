@@ -24,6 +24,7 @@ import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
+import type { SettledHeadStore } from "./settled-head-store.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import type { SubmittedPrompt } from "./submitted-prompt.js";
 import type { StaleWorkingGuard } from "./busy-verdict.js";
@@ -50,6 +51,8 @@ export interface SessionDeps {
   getPaseo?: () => PaseoSessionApi | null;
   /** Shared finished-unseen state store (cleared on create/bind/prompt/turn-start; updated on turn completion). */
   finishedUnseen?: FinishedUnseenStore;
+  /** Heads of turns that ended with no native end record, kept across a plugin reload. Absent: in memory only. */
+  settledHeads?: SettledHeadStore;
   /** Shared live pending-steer state store keyed by Paseo `agentId`. */
   pendingSteers?: PendingSteerStore;
   /** Tests: override idle grace window before expiring unmatched pending steers (default `PENDING_STEER_IDLE_EXPIRE_MS`). */
