@@ -66,6 +66,10 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
     "slash-keybindings-5.0s",
     "slash-model",
     "slash-model-narrow80",
+    "slash-resume-60x20",
+    "slash-resume-120x40",
+    "slash-resume-preview-80x24",
+    "slash-resume-v2.1.332-78x24",
     "slash-status-80x24",
   ]),
   codex: new Set([
@@ -221,7 +225,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 42 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 46 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -233,7 +237,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(42);
+    expect(checkedSlashPanels).toBe(46);
 
     for (const stepFile of OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);

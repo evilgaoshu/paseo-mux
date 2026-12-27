@@ -1,0 +1,20 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Resume session
+
+  ⌕ type to search
+    pmx-workspace
+
+  ❯ second saved session
+    2 seconds ago · HEAD · 156.2KB
+
+    first saved session
+    6 seconds ago · HEAD · 154.1KB
+
+  space to preview · ctrl+a to show all projects · ctrl+b
+  to only show current branch · ctrl+r to rename · esc to
+  close
