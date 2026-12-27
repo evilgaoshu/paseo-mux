@@ -4,7 +4,7 @@
  * one, so every reload here starts from the binding as it was before the turn. Every doubt keeps the send refused.
  */
 import { readFileSync, readdirSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderPersistence, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
@@ -32,7 +32,8 @@ let dir: string;
 const sessions: MuxHarnessSession[] = [];
 
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), "settled-head-reload-"));
+  // Resolved because the Pi reader refuses a path that goes through a symlink, as macOS temp directories do.
+  dir = await realpath(await mkdtemp(join(tmpdir(), "settled-head-reload-")));
 });
 
 afterEach(async () => {
