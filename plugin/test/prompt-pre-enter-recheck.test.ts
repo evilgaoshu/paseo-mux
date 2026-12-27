@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { detectScreenBlockedPrompt } from "../server/backend/screen-blocked.js";
+import { stripAnsi } from "../server/backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS } from "../server/backend/types.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -26,7 +28,7 @@ function replaceComposerDraft(screen: string, promptGlyph: "❯" | "›", draftL
 }
 
 function makeTmuxHarness(options: {
-  kind?: "claude" | "codex";
+  kind?: "claude" | "codex" | "agy" | "pi";
   initialScreen: string;
   onCapture?: (captureCount: number) => string;
   onSend?: (args: readonly string[]) => void;
@@ -131,12 +133,13 @@ function makeTmuxHarness(options: {
 }
 
 function makeRexHarness(options: {
+  kind?: "claude" | "codex" | "agy" | "pi";
   initialScreen: string;
   onPaste?: () => void;
 }) {
   let fgPid = 5150;
-  let fgName = "claude";
-  let fgArgv = ["claude"];
+  let fgName: string = options.kind ?? "claude";
+  let fgArgv: string[] = [fgName];
   let oscState = "working";
   let inputMode: { echo: boolean; canonical: boolean; signals: boolean } = {
     echo: true,
@@ -469,5 +472,120 @@ describe("pre-write and pre-Enter rechecks on tmux and Rex", () => {
         `${label} should send enter`,
       ).toBe(true);
     }
+  });
+});
+
+type Kind = "claude" | "codex" | "agy" | "pi";
+
+/** `fixture` with the row holding `needle` (its input box) rewritten to `draft`, after the agent's prompt glyph. */
+function withBoxText(fixture: string, needle: string, glyph: string, draft: string): string {
+  const rows = readFixture(fixture).split("\n");
+  const idx = rows.findLastIndex((row) => stripAnsi(row).includes(needle));
+  if (idx < 0) throw new Error(`Expected ${fixture} to contain ${needle}`);
+  const [first = "", ...rest] = draft.split("\n");
+  rows.splice(idx, 1, glyph ? `${glyph} ${first}` : first, ...rest.map((line) => `  ${line}`));
+  return rows.join("\n");
+}
+
+const NUMBERED = "1. check logs\n2. run tests";
+const SCROLLED_END = "_END700 do you want to proceed?";
+const scrolled = readFixture("claude/composer-scrolled-working");
+const scrolledRows = stripAnsi(scrolled)
+  .split("\n")
+  .filter((row) => row.includes("seg"))
+  .map((row) => row.trim());
+
+/** Steers whose own text, once in the input box, reads as a dialog or a menu. */
+const OWN_TEXT_CASES: ReadonlyArray<{ name: string; kind: Kind; before: string; text: string; typed: string }> = [
+  {
+    name: "agy while working, numbered list",
+    kind: "agy",
+    before: withBoxText("agy/working-draft", "follow-up note", ">", ""),
+    text: NUMBERED,
+    typed: withBoxText("agy/working-draft", "follow-up note", ">", NUMBERED),
+  },
+  {
+    name: "agy while working, quoted approval phrase",
+    kind: "agy",
+    before: withBoxText("agy/working-draft", "follow-up note", ">", ""),
+    text: "why did it print Requesting permission for: rm?",
+    typed: withBoxText("agy/working-draft", "follow-up note", ">", "why did it print Requesting permission for: rm?"),
+  },
+  {
+    name: "claude with a tall statusline, numbered list",
+    kind: "claude",
+    before: readFixture("claude/statusline-tall-working"),
+    text: NUMBERED,
+    typed: withBoxText("claude/statusline-tall-working", "❯\u00a0", "❯", NUMBERED),
+  },
+  {
+    name: "claude scrolled input box, quoted approval phrase",
+    kind: "claude",
+    before: CLAUDE_WORKING_SCREEN,
+    text: `earlier lines that scrolled away\n${scrolledRows.join("\n")} do you want to proceed?`,
+    typed: scrolled.replace("_END700", SCROLLED_END),
+  },
+  {
+    name: "codex input box without rules, numbered list",
+    kind: "codex",
+    before: withBoxText("codex/input-draft", "fix the failing", "›", ""),
+    text: NUMBERED,
+    typed: withBoxText("codex/input-draft", "fix the failing", "›", NUMBERED),
+  },
+  {
+    name: "pi, quoted approval phrase",
+    kind: "pi",
+    before: withBoxText("pi/working-draft", "follow-up note", "", ""),
+    text: "Why did it ask Do you want to allow this?",
+    typed: withBoxText("pi/working-draft", "follow-up note", "", "Why did it ask Do you want to allow this?"),
+  },
+];
+
+const promptTmux = async (kind: Kind, before: string, typed: string, text: string) => {
+  let harness!: ReturnType<typeof makeTmuxHarness>;
+  harness = makeTmuxHarness({
+    kind,
+    initialScreen: before,
+    onSend: (args) => {
+      if (args[0] !== "send-keys" || !args.includes("Enter")) harness.setScreen(typed);
+    },
+  });
+  const result = harness.client.request("agent.prompt", { target: "tmux:%5", text, allowWorking: true });
+  return { result, sentEnter: () => harness.writes.some((w) => w[0] === "send-keys" && w.includes("Enter")) };
+};
+
+const promptRex = async (kind: Kind, before: string, typed: string, text: string) => {
+  let harness!: ReturnType<typeof makeRexHarness>;
+  harness = makeRexHarness({ kind, initialScreen: before, onPaste: () => harness.setScreen(typed) });
+  const result = harness.client.request("agent.prompt", { target: "rex:block:b-1", text, allowWorking: true });
+  return { result, sentEnter: () => harness.writes.some((w) => w[0] === "send-key" && w.includes("enter")) };
+};
+
+describe.each([
+  ["tmux", promptTmux],
+  ["rex", promptRex],
+] as const)("%s pre-Enter check and the user's own text", (_backend, prompt) => {
+  it.each(OWN_TEXT_CASES)("presses Enter: $name", async ({ kind, before, text, typed }) => {
+    // Without the user's text set aside, this screen reads as a dialog.
+    expect(detectScreenBlockedPrompt(kind, stripAnsi(typed))).not.toBeNull();
+    const run = await prompt(kind, before, typed, text);
+    await expect(run.result).resolves.toMatchObject({ type: "agent_prompted" });
+    expect(run.sentEnter()).toBe(true);
+  });
+
+  it.each([
+    { name: "claude approval", kind: "claude", fixture: "claude/approval-bash", quoted: "touch PASEO_TUI_FIXTURE.txt" },
+    { name: "agy approval", kind: "agy", fixture: "agy/approval-command", quoted: "touch PASEO_TUI_FIXTURE.txt" },
+    { name: "codex approval", kind: "codex", fixture: "codex/approval-command", quoted: "$ touch PASEO_TUI_FIXTURE.txt" },
+    { name: "agy question", kind: "agy", fixture: "agy/question-single-select", quoted: "1. SQLite (Lightweight embedded single-file database)" },
+    { name: "pi trust", kind: "pi", fixture: "pi/trust-prompt", quoted: "Trust project folder?" },
+  ] as const)("withholds Enter when a dialog quoting the typed text opens: $name", async ({ kind, fixture, quoted }) => {
+    const working = OWN_TEXT_CASES.find((c) => c.kind === kind)!.before;
+    const run = await prompt(kind, working, readFixture(fixture), quoted);
+    await expect(run.result).rejects.toMatchObject({
+      code: "written_not_submitted",
+      message: expect.stringContaining("Submit or clear it in the terminal."),
+    });
+    expect(run.sentEnter()).toBe(false);
   });
 });

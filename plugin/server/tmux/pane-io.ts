@@ -8,7 +8,7 @@ import {
 } from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { detectScreenBlockedPrompt } from "../backend/screen-blocked.js";
+import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
   mapAgentExecutable,
@@ -606,7 +606,7 @@ export class TmuxPaneIo {
     }
     // Text has already been written: re-verify live occupant, pane mode, and non-blocked screen before sending Enter,
     // and never report a definite pre-write error code on failure.
-    await this.verifyBeforeEnter(agent.pane_id, params.target, liveKind, expectedPid, probes, options);
+    await this.verifyBeforeEnter(agent.pane_id, params, liveKind, expectedPid, probes, options);
     await this.execTmux(["send-keys", "-t", rawPane, "Enter"], { signal: options.signal });
 
     this.tracker.markPromptSubmitted(agent.pane_id);
@@ -625,7 +625,7 @@ export class TmuxPaneIo {
 
   private async verifyBeforeEnter(
     paneId: string,
-    target: string,
+    { target, text }: AgentPromptParams,
     expectedKind: string,
     expectedPid: number | undefined,
     probes: AgentProbeTable,
@@ -651,16 +651,16 @@ export class TmuxPaneIo {
         throw new Error("the foreground process in the terminal changed");
       }
       const postWriteScreen = await this.readPane(paneId, { source: "visible", stripAnsi: true }, options);
-      if (detectScreenBlockedPrompt(expectedKind, stripAnsi(postWriteScreen.read.text)) !== null) {
+      if (detectBlockedPromptBeforeEnter(expectedKind, stripAnsi(postWriteScreen.read.text), text) !== null) {
         throw new Error(`agent ${target} is now showing a blocking dialog`);
       }
     } catch (error) {
       this.snapshots.invalidate();
       if (isAbortError(error)) throw error;
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = (error instanceof Error ? error.message : String(error)).replace(/\.+$/, "");
       throw new BackendError(
         "written_not_submitted",
-        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}`,
+        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}. Submit or clear it in the terminal.`,
         { cause: error },
       );
     }

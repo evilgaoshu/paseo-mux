@@ -23,7 +23,7 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
-import { detectScreenBlockedPrompt } from "../backend/screen-blocked.js";
+import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
   expandCursorForward,
@@ -757,7 +757,7 @@ export class RexAgents {
     await sleep(this.config.promptEnterDelayMs, options.signal);
     // Text has already been written: re-verify live occupant, password mode, OSC status, and non-blocked screen
     // before sending Enter, and never report a definite pre-write error code on failure.
-    await this.verifyBeforeEnter(block, nsPaneId, params.target, agent.agent, params.expectedPid, allowWorking, options);
+    await this.verifyBeforeEnter(block, nsPaneId, params, agent.agent, allowWorking, options);
     await this.transport.run(["send-key", "-s", block.sessionId, "-b", block.id, "enter"], {
       signal: options.signal,
     });
@@ -795,9 +795,8 @@ export class RexAgents {
   private async verifyBeforeEnter(
     block: RawRexBlock,
     nsPaneId: string,
-    target: string,
+    { target, text, expectedPid }: AgentPromptParams,
     expectedKind: string,
-    expectedPid: number | undefined,
     allowWorking: boolean,
     options: RequestOptions,
   ): Promise<void> {
@@ -826,16 +825,16 @@ export class RexAgents {
       if (blockReason) {
         throw new Error(blockReason);
       }
-      if (detectScreenBlockedPrompt(expectedKind, postScreen) !== null) {
+      if (detectBlockedPromptBeforeEnter(expectedKind, postScreen, text) !== null) {
         throw new Error(`Rex agent ${target} is now showing a blocking dialog`);
       }
     } catch (error) {
       this.snapshots.invalidate();
       if (isAbortError(error)) throw error;
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = (error instanceof Error ? error.message : String(error)).replace(/\.+$/, "");
       throw new BackendError(
         "written_not_submitted",
-        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}`,
+        `Prompt text was typed in the terminal, but Enter was not sent: ${detail}. Submit or clear it in the terminal.`,
         { cause: error },
       );
     }

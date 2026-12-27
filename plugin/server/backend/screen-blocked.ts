@@ -1,4 +1,5 @@
 import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
+import { withoutTypedDraft } from "./typed-draft.js";
 
 const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
@@ -293,6 +294,22 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   }
 
   return null;
+}
+
+/**
+ * {@link detectScreenBlockedPrompt} for the screen read between typing `typedText` and pressing Enter. The user's own
+ * text in the input box is not a dialog: when the screen only trips detection with that text in the box, detection
+ * runs again without it. Nothing outside the box is set aside.
+ */
+export function detectBlockedPromptBeforeEnter(
+  kind: string,
+  plainScreen: string,
+  typedText: string,
+): ScreenBlockedRule | null {
+  const rule = detectScreenBlockedPrompt(kind, plainScreen);
+  if (rule === null) return null;
+  const rest = withoutTypedDraft(plainScreen, typedText, COMPOSER_PROMPT_RE[kind]);
+  return rest === null ? rule : detectScreenBlockedPrompt(kind, rest);
 }
 
 const AUTH_IN_PROGRESS_SPINNER_RE =
