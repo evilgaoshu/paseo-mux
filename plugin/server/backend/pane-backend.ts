@@ -100,9 +100,11 @@ export interface BackendParams {
     mark_prompt_submitted?: boolean;
   };
   /**
-   * Type text; no Enter is appended. `bracketed: true` wraps it in a bracketed paste. Non-bracketed text is literal:
-   * backends may turn "\n" into Enter (herdr-core sends CR) and drop other control characters; use `pane.send_keys`
-   * for keys.
+   * Type text; no Enter is appended. `bracketed: true` strips embedded paste markers and NUL, rejects remaining
+   * disallowed control characters (`invalid_params`), and wraps the text in a bracketed paste. Non-bracketed text
+   * is literal and rejects disallowed control characters (`invalid_params`); `herdr-core` also rejects `\r`/`\n`
+   * in literal mode (`invalid_params`), while `tmux` and `Rex` deliver literal bytes verbatim (so callers sending
+   * newlines must pass `bracketed: true` or use `pane.send_keys`).
    *
    * `expected_pid`: refuse (`process_changed`) unless the target pane's live foreground process group is this PID.
    * Enforced before writing by herdr-core, Rex, and tmux; backends without it must reject (`invalid_params`) rather than ignore it.

@@ -356,7 +356,7 @@ export class RexClient implements PaneBackend {
     if (!blockId) return rejected(`Invalid Rex pane_id: ${paneId}`);
     const reqOptions: RequestOptions = options.signal ? { signal: options.signal } : {};
     try {
-      const block = await this.inspector.resolveBlockTarget(paneId, reqOptions);
+      const block = await this.inspector.resolveBlockTarget(paneId, reqOptions, true);
       const inputMode = await this.inspector.inspectInputMode(block, reqOptions);
       const blockReason = rexPaneWriteBlockReason(toRexPaneId(block.id), inputMode);
       if (blockReason) return rejected(blockReason);

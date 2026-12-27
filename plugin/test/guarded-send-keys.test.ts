@@ -1795,5 +1795,58 @@ describe("guardedSendKeys & BackendCapabilities (C4 #20/#23)", () => {
       expect(res.type).toBe("uncertain");
       expect(sendKeysCmds).toEqual([["send-keys", "-t", "%1", "--", "Down"]]);
     });
+
+    it("rejects with zero keys when a tmux pane enters copy-mode or changes screen while keys are about to be sent (with and without expectedPid)", async () => {
+      const dialog = ["Bash command", "  git status", "Do you want to proceed?", "❯ 1. Yes", "  2. No"].join("\n");
+      const hash = hashGuardedScreen(dialog, "approval_dialog");
+
+      for (const change of ["copy-mode", "screen"] as const) {
+        for (const expectedPid of [1234, undefined] as const) {
+          let listCount = 0;
+          let screen = dialog;
+          let inCopyMode = false;
+          const sentCmds: string[][] = [];
+          const client = createTmuxClient({
+            snapshotCacheTtlMs: 0,
+            execTmux: async (args) => {
+              if (args[0] === "list-panes") {
+                listCount += 1;
+                // The second listing is the one made by `paneSendKeys`, after the first screen comparison.
+                if (change === "screen" && listCount === 2) screen = dialog.replace("git status", "git push");
+                const row = [
+                  "%1", "$0", "main", "@0", "work", "0", "1", "/work", "100", "/dev/pts/1", "claude",
+                  inCopyMode ? "1" : "0", "0", "0", "120", "40", "claude",
+                ];
+                return { stdout: `${row.join(TMUX_FIELD_SEP)}\n`, stderr: "" };
+              }
+              if (args[0] === "capture-pane") {
+                // The copy-mode header sits outside the dialog, so the `approval_dialog` hash still matches.
+                if (change === "copy-mode") inCopyMode = true;
+                return { stdout: `[0/0]\n${screen}`, stderr: "" };
+              }
+              if (args[0] === "send-keys") sentCmds.push([...args]);
+              return { stdout: "", stderr: "" };
+            },
+            inspectProcess: async () => ({
+              pane_id: "tmux:%1",
+              shell_pid: 100,
+              foreground_process_group_id: 1234,
+              tty: "/dev/pts/1",
+              foreground_processes: [{ pid: 1234, name: "claude", argv: ["claude"], cwd: "/work" }],
+            }),
+          });
+          cleanups.push(() => client.dispose());
+
+          const res = await client.guardedSendKeys("tmux:%1", hash, ["enter"], {
+            ...(expectedPid !== undefined ? { expectedPid } : {}),
+            screenHashMode: "approval_dialog",
+          });
+
+          expect(res).toMatchObject({ type: "rejected", code: change === "screen" ? "screen_changed" : "unavailable" });
+          if (change === "copy-mode") expect(res).toMatchObject({ message: expect.stringMatching(/copy-mode/i) });
+          expect(sentCmds).toEqual([]);
+        }
+      }
+    });
   });
 });
