@@ -27,6 +27,8 @@ Adapters:
 
 - [ ] `Terminal writes`
 - [ ] `Approvals`
+- [ ] `Answering questions via screen`
+- [ ] `Switching the permission mode of a running session`
 - [ ] `Identity and dedup`
 - [ ] None
 
