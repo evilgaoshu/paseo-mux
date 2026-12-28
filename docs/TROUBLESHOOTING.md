@@ -122,6 +122,14 @@ Once Paseo persists a steered bubble in its append-only timeline, later transcri
 
 For harnesses that queue steered input until the turn finishes — especially Antigravity — set **Settings → Send behavior** to **Queue** (shown in the **`Queued (…)`** popover tip above) so Paseo holds follow-up messages until the active turn ends and each bubble lands right before the turn that answers it, or press `Cmd/Ctrl+Enter` to queue a single message in Paseo without changing the default.
 
+For Claude Code in a pane on this computer, the same popover has **Send now**: it sends every queued message at once, including any you typed in the terminal, and interrupts the current reply (a running shell command moves to the background). It presses the keys only when the terminal shows the default queue hint above an empty input box.
+
+| Message | Cause and fix |
+|---|---|
+| Nothing was sent. The terminal does not show an empty input box. | There is a draft in the terminal. Send or clear it there first; Mux never does. |
+| Nothing was sent. The terminal does not offer to send the queued messages. | The queue has already drained, the pane is too narrow to show the hint on one line, or the send-now keys were rebound. Use the terminal. |
+| Claude Code did not confirm that it sent the queued messages. Check the terminal. | The keys may have been sent (`uncertain`). Mux does not press them again. |
+
 ## A message sent right after a fast reply fails with "Active turn changed"
 
 When you send a message in the second or so after a short reply finished, Paseo can still show that turn as running and asks Mux to steer the message into it. If Mux finds that turn has just completed, the agent is idle and nothing else is pending, it sends your message as a normal new turn (with the same terminal checks as any other message) and tells Paseo the steer was delivered. You see no error and the message is sent once. Because Paseo shows your message as soon as the steer is accepted, it can appear for a moment above the previous reply, which then appears right after it.

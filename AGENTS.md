@@ -103,6 +103,12 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - Once a key has been sent, any read or identity failure, mismatch, timeout or guarded-write rejection sends zero further keys and returns `uncertain`: no retry and no switching back. A cycle that returns to a mode already seen stops, and there is a fixed cap on keys.
 - Success is only what the screen (or a newer transcript record) shows afterwards. If the switch stops elsewhere, Paseo shows the mode the terminal really is in, or none when it cannot be read.
 
+**Sending Claude Code's queued messages now ("Send now")**
+- The only keys Mux sends into a running turn that are not a prompt, Stop or card answer: only on that button, Claude Code only, local panes with guarded writes.
+- Zero keys unless all hold: an active bound chat mid-turn (`working`); no delivery, Stop, mode/model switch, open or resolving card (hook handoff included) or other Send now in flight (it holds `state.admitting`; Stop waits until the keys are written); uncached foreground PID + `processInstanceId`; the transcript records a queued message; the input box is positively empty (on an idle box the chord **submits a draft**); and a default hint (`ctrl+x ctrl+s` or `ctrl+enter`) sits above the spinner and the box. A rebound or unrecognised hint refuses.
+- One `pane.guarded_send_keys` with `ctrl+x`, `ctrl+s` (never Enter or Up), `expected_pid` and the `composer` hash. That hash covers only the input box and the `⎿` rows attached to it, because the spinner and streamed text redraw all the time; do not use it where anything else on screen changes what a key does.
+- No retry and no more keys. Success only from the transcript (`dequeue` records, or a queue the turn absorbed); otherwise `uncertain`. Never resend message text.
+
 **Identity and dedup**
 - A process is PID plus start time (`processInstanceId`), not PID alone. Never look up a remote pane's PID in the local process table.
 - Cross-backend dedup needs the same host, PID and non-null TTY. If unsure, show a duplicate row rather than hide a pane.

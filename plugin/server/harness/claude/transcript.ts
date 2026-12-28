@@ -1,4 +1,5 @@
 import { parseJsonlRecords } from "../jsonl-tail.js";
+import type { QueuedInputCounters } from "../queue-types.js";
 import { normalizeClaudePermissionMode } from "./modes.js";
 import {
   collectBypassedAwaySummaryUuids,
@@ -6,6 +7,7 @@ import {
   resolveAutoCompactFallbackParent,
   resolveManualCompactFallbackParent,
 } from "./transcript-continuity.js";
+import { foldQueueOperation } from "./queued-input.js";
 import { foldSkillListing, type ListedSkill } from "./skill-listing.js";
 
 export type Row = Record<string, unknown>;
@@ -412,6 +414,7 @@ export interface ClaudeTranscriptState {
   mode?: string | null;
   modeRecords?: number;
   modelContextWindows: Map<string, number>;
+  queuedInput?: QueuedInputCounters;
   /** Skills the file's `skill_listing` records report, whatever branch they are on. */
   skills?: readonly ListedSkill[];
   allNodes: ClaudeEntry[];
@@ -502,6 +505,10 @@ export function foldClaudeTranscriptLinesIncremental(
     if (type === "permission-mode") {
       state.mode = normalizeClaudePermissionMode(value.permissionMode);
       state.modeRecords = (state.modeRecords ?? 0) + 1;
+      continue;
+    }
+    if (type === "queue-operation") {
+      state.queuedInput = foldQueueOperation(state.queuedInput, value);
       continue;
     }
     if (NOISE_TYPES.has(type) || !CONVERSATIONAL_TYPES.has(type)) continue;

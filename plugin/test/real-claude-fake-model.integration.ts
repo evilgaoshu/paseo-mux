@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
 import { MUX_RESUME_OPTION } from "../shared/model.js";
+import { muxPendingSteersRpc, muxSteersSendNowRpc } from "../shared/pending-steers.js";
 import { muxPastSessionsRpc } from "../shared/past-sessions.js";
 import { muxChatReadyRpc, muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
@@ -91,6 +92,10 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           id: "model_switch_needs_confirmation",
           pattern: /session: set_agent_model_request error.*Claude Code asks you to confirm in the terminal/,
           reason: "The cached-conversation test expects this refusal.",
+        }, {
+          id: "send_now_waits_for_confirmation",
+          pattern: /ws_slow_request .*method=mux\.steers\.send-now/,
+          reason: "Send now answers only after Claude's transcript confirms it, and Rex runs one command per step.",
         }],
         env: (home) => ({
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
@@ -256,6 +261,38 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       for (const text of ["hold: long-answer", "after stop"]) {
         expect(api.userTexts().filter((t) => t === text)).toHaveLength(1);
       }
+    }, 90_000);
+
+    // The queue hint differs by terminal (`ctrl+x ctrl+s` on tmux, `ctrl+enter` on herdr-core and Rex).
+    it("Send now makes a working Claude take its queued messages at once, each shown once", async () => {
+      const steers = async () =>
+        muxPendingSteersRpc.output.parse(await sandbox.client.invokePluginRpc("paseo-mux", muxPendingSteersRpc.name, { agentId }));
+      const terminalId = (await overviewRow())!.terminalId!;
+      await send("hold: queued-behind");
+      await waitFor("the held answer", () => (api.startedHolds.has("queued-behind") ? true : undefined));
+      await waitFor("running chat", async () => ((await snapshot())?.status === "running" ? true : undefined));
+      const queued = ["queued one", "queued two"];
+      for (const text of queued) {
+        await sandbox.client.sendMessage(agentId, text, { messageId: `msg-${text}`, activeTurnBehavior: "steer" });
+      }
+      await waitFor("the queue card with Send now", async () => {
+        const card = await steers();
+        return card.items.length === queued.length && card.canSendNow ? true : undefined;
+      });
+      await waitFor("the terminal's hint", async () => ((await sandbox.readScreen(terminalId)).includes("to send now") ? true : undefined));
+
+      expect(await sandbox.client.invokePluginRpc("paseo-mux", muxSteersSendNowRpc.name, { agentId })).toEqual({ result: "sent" });
+      await waitFor("Claude to abort the reply", () => (api.abortedHolds.has("queued-behind") ? true : undefined));
+      await waitForReply("reply: queued two");
+      await waitFor("an empty queue card", async () => ((await steers()).items.length === 0 ? true : undefined));
+      for (const text of queued) {
+        expect(api.userTexts().filter((t) => t === text)).toHaveLength(1);
+        expect(await rows("user_message", text)).toHaveLength(1);
+      }
+
+      await send("after send now");
+      await waitForReply("reply: after send now");
+      expect(api.userTexts().filter((t) => t === "after send now")).toHaveLength(1);
     }, 90_000);
 
     // Claude Code's grey suggestion reads like a typed draft: in herdr-core's plain text (#140), and on tmux and Rex
