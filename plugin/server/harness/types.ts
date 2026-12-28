@@ -565,6 +565,9 @@ export interface PromptDeliveryContext {
   promptSettleMs?: number;
   /** The text can open a completion menu (see `rewritePrompt`): check the screen before Enter as for a `/command`. */
   mayOpenCompletion?: boolean;
+  /** The chat's folder, and what Paseo's `/` menu lists for it. */
+  cwd?: string;
+  listedCommands?: readonly HarnessCommand[];
   /** Whether submitting Enter should mark a prompt turn submitted on the backend (default `true`; `false` for non-turn local commands). */
   markPromptSubmitted?: boolean;
   /** When `true`, refuse with zero bytes written unless the input box is recognised and guarded split-verify runs. */

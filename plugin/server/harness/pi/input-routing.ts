@@ -36,6 +36,7 @@ import {
 } from "./input.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
+import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
 
 export { detectPiScreenDraft };
 
@@ -760,8 +761,8 @@ export async function inspectPiPaneInput(
 export async function submitPiPrompt(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   text: string,
-  { signal, request, delivery, capabilities, promptSettleMs }: PromptDeliveryContext,
-  opts?: { inputDeps?: PiInputDeps },
+  { signal, request, delivery, capabilities, promptSettleMs, cwd, listedCommands }: PromptDeliveryContext,
+  opts?: { inputDeps?: PiInputDeps; skillDeps?: PiSkillDeps },
 ): Promise<PromptDelivery> {
   const inputDeps = opts?.inputDeps;
   const slashEffect = classifyPiSlashInput(text);
@@ -811,6 +812,10 @@ export async function submitPiPrompt(
     }
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
   }
+  // Only here: Pi expands a typed `/skill:` itself, and a remote pane's files are not on this machine. Before the panel
+  // check, which stays next to the write.
+  const sent = isRemotePane(target) ? text : await expandPiSkill(text, { pid: target.pid, ref: target.ref, cwd, listedCommands }, opts?.skillDeps);
+  if (typeof sent !== "string") return sent;
   if (await hasVisiblePiPanelMarker(request, target.paneId, signal)) {
     return piPanelOpenRejection();
   }
@@ -818,9 +823,9 @@ export async function submitPiPrompt(
     return { type: "rejected", message: "Prompt delivery was aborted before input was sent." };
   }
   if (delivery === "steer") {
-    return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal, inputDeps);
+    return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, sent, signal, inputDeps);
   }
-  return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, text, signal, inputDeps);
+  return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, sent, signal, inputDeps);
 }
 
 export async function interruptPi(

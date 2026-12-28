@@ -28,6 +28,7 @@ import {
   submitPiPrompt,
 } from "./input-routing.js";
 import { createPiPastSessions } from "./past-sessions.js";
+import { rewritePiSkillPrompt } from "./skill-expansion.js";
 import {
   isOfficialPiRef,
   normalizePiSessionPath,
@@ -251,6 +252,7 @@ export const piAdapter: PiAdapter = {
   configure: configurePiPane,
   listCommands: listPiCommands,
   classifySlashInput: classifyPiSlashInput,
+  rewritePrompt: rewritePiSkillPrompt,
   detectTerminalPanelMarker: hasPiPanelMarker,
   classifyBlockedScreen: createBlockedScreenClassifier(),
   inspectTerminalOverlay: inspectPiTerminalOverlay,
