@@ -59,6 +59,8 @@ interface RigOptions {
   /** Runs right before the guard compares the screen, i.e. after the last look of the plugin. */
   readonly beforeGuard?: (attempt: number, rig: Rig) => void;
   readonly transcript?: readonly object[];
+  /** Paseo config of a chat whose agent Mux launched itself (`+ New`). */
+  readonly launched?: { readonly model?: string; readonly thinkingOption?: string; readonly mode?: string };
 }
 
 /** The terminal side: one screen, one foreground process, and a guard that behaves like the real backends'. */
@@ -170,7 +172,7 @@ async function openRig(options: RigOptions = {}): Promise<Rig> {
     }),
   });
   sessions.push(rig.session);
-  await rig.session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true }, "skip");
+  await rig.session.open({ cwd: "/work", env: {}, mcpServers: {}, settings: {}, persist: true, ...options.launched }, "skip");
   await rig.session.live.reconcile();
   expect(rig.session.state.outcome).toBe("active");
   return rig;
@@ -451,6 +453,38 @@ describe("switching an idle Claude Code session", () => {
       expect(await rig.switch("auto")).toMatchObject({ code: "uncertain" });
       expect(rig.attempts).toBe(1);
     });
+  });
+});
+
+describe("mode of a chat without messages", () => {
+  const NEW_CLAUDE = { argv: ["claude"] };
+
+  it("shows the mode on the screen before the first message, without sending a key", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3 });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "auto" });
+    expect([rig.sent, rig.otherWrites]).toEqual([[], []]);
+  });
+
+  it("keeps the model and thinking level chosen at launch", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3, launched: { model: "opus", thinkingOption: "high" } });
+    expect(rig.configs().at(-1)).toMatchObject({ model: "opus", thinkingOption: "high", mode: "auto" });
+  });
+
+  it("follows a mode change made in the terminal", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3 });
+    rig.screen = CYCLE[2]!;
+    await rig.session.config.refreshScreenConfigIfIdle(agentInfo("tmux:%1", "idle"), rig.session.state.generation, { force: true });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
+  });
+
+  it("says nothing when the screen cannot be read or shows no known mode, and keeps the last mode seen", async () => {
+    const blind = await openRig({ ...NEW_CLAUDE, at: 3, beforeRead: (_reads, rig) => { rig.readFails = true; } });
+    expect(blind.configs().filter((config) => config.mode !== undefined)).toEqual([]);
+
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3 });
+    rig.screen = await fixture("working");
+    await rig.session.config.refreshScreenConfigIfIdle(agentInfo("tmux:%1", "idle"), rig.session.state.generation, { force: true });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "auto" });
   });
 });
 

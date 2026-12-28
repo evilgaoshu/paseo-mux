@@ -385,5 +385,16 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(again.find((session) => session.id === saved!.id)).toMatchObject({ use: "running", pane: { agentId } });
       await expect(resume(saved!.id)).rejects.toThrow(/already open/);
     }, 120_000);
+
+    it("+ New without a mode shows the mode Claude Code started in, before the first message", async () => {
+      agentId = (await sandbox.client.createAgent({ provider: "mux-claude", cwd: workDir, model: "opus", thinkingOptionId: "high" })).id;
+      const sent = api.userTexts().length;
+      const mode = await waitFor("a permission mode in Paseo", async () => (await snapshot())?.currentModeId ?? undefined);
+      const line = { default: "manual mode on", acceptEdits: "accept edits on", plan: "plan mode on", auto: "auto mode on" }[mode];
+      expect(line, mode).toBeDefined();
+      expect(await sandbox.readScreen((await overviewRow())!.terminalId!)).toContain(line);
+      expect((await snapshot())?.thinkingOptionId).toBe("high");
+      expect(api.userTexts()).toHaveLength(sent);
+    }, 60_000);
   });
 });

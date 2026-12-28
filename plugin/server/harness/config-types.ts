@@ -52,6 +52,12 @@ export interface ConfigureContext {
   readonly now: () => number;
 }
 
+/** What an idle screen says about the permission mode. Anything not recognised exactly is `unknown`. */
+export type ScreenMode =
+  | { readonly kind: "mode"; readonly mode: string }
+  | { readonly kind: "working" }
+  | { readonly kind: "unknown" };
+
 /**
  * Outcome of `HarnessAdapter.switchMode`:
  * - `switched`: the terminal shows the requested mode.
@@ -66,6 +72,8 @@ export type ModeSwitchResult =
   | { type: "uncertain"; mode: string | null; message: string; overlayReason?: PromptRejectionReason };
 
 export interface ModeSwitchSupport {
+  /** Optional: read-only parser of the permission mode shown on a visible idle screen (text without styling). */
+  parseScreenMode?(plainScreen: string): ScreenMode;
   /**
    * Optional: change the permission mode of a running idle session through its TUI. Local panes only, one guarded key at
    * a time; never enters or passes a mode that skips approvals; success is only what the terminal shows afterwards.
