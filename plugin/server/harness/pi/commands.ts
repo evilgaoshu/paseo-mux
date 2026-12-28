@@ -2,7 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { discoverMarkdownCommands, type MarkdownCommandRoot } from "../kit/markdown-commands.js";
 import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
-import type { HarnessCommand, HarnessHostContext, SlashCommandEffect } from "../types.js";
+import type { HarnessCommand, HarnessHostContext, PromptRejection, SlashCommandEffect } from "../types.js";
 import { piAgentDir } from "./session-path.js";
 
 const MAX_SCAN_DEPTH = 3;
@@ -66,6 +66,31 @@ export function classifyPiSlashInput(
     allowSlashInName: true,
     discoveredCommands: ctx?.discoveredCommands,
   });
+}
+
+/** One `/word`: no arguments and no second `/`, so the slash menu Pi opens for it lists command names. */
+const PI_BARE_COMMAND_RE = /^\/[^\s/]*$/;
+
+/**
+ * For input typed into Pi's editor (no input companion): Pi's autocomplete takes the Enter and runs the highlighted
+ * row, so a `/word` that is neither a built-in above nor in `listedCommands` can run another command (`/ne` runs
+ * `/new`, `/` runs `/settings`). Returns the refusal for such text, `null` for anything else.
+ */
+export function refuseUnknownPiCommand(
+  text: string,
+  listedCommands: readonly HarnessCommand[] | undefined,
+): PromptRejection | null {
+  const typed = text.trim();
+  if (!PI_BARE_COMMAND_RE.test(typed)) return null;
+  const effect = classifyPiSlashInput(typed, { discoveredCommands: listedCommands });
+  if (effect !== null && effect !== "unknown") return null;
+  const label = typed.length > 48 ? `${typed.slice(0, 47)}…` : typed;
+  return {
+    type: "rejected",
+    message:
+      `Mux does not know ${label} as a Pi command, so nothing was sent: without the Pi input companion, ` +
+      "Pi's autocomplete could run a different command. Run it in the terminal instead.",
+  };
 }
 
 function piPromptRoot(dir: string): MarkdownCommandRoot {

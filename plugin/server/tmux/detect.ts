@@ -69,6 +69,11 @@ function bottomNonEmptyLines(text: string, count: number): string[] {
 }
 
 const BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s+[^\s\u2800-\u28FF]/;
+/**
+ * Claude Code's welcome page scatters braille dots and stars (`⡀        ✻`), which the broad form above read as a
+ * spinner (#546). For Claude a spinner is a glyph, a short gap and a word, as in `⠋ Thinking…`.
+ */
+const CLAUDE_BRAILLE_SPINNER_RE = /^[\u2801-\u28FF]\s{1,3}[\p{L}\p{N}]/u;
 const PI_PLAIN_RULE_RE = /^[─━═]{8,}$/;
 const PI_BORDER_RULE_RE = /^[─━═]{8,}$|^[─━═]{3,}\s*[↑↓]\s*\d+\s*more\s*[─━═]{3,}$/;
 const PI_BORDER_BRAILLE_SPINNER_RE =
@@ -316,7 +321,8 @@ export function classifyTmuxScreenStatus(
   // An open popup pushes the spinner up. Look further only then: scrollback quoting a spinner must not hold an idle pane.
   const hasPopup = hasOpenCompletionPopup(kind, clean);
   const spinnerLines = hasPopup || isAgyComposerEscHint ? bottom20Lines : bottom12Lines;
-  if (spinnerLines.some((line) => BRAILLE_SPINNER_RE.test(line))) {
+  const brailleSpinnerRe = kind === "claude" ? CLAUDE_BRAILLE_SPINNER_RE : BRAILLE_SPINNER_RE;
+  if (spinnerLines.some((line) => brailleSpinnerRe.test(line))) {
     return { status: "working", rule: "braille_spinner" };
   }
   if (kind === "pi" && hasPiWorkingBorder(bottom20Lines)) {
