@@ -20,7 +20,7 @@ import {
   type PromptDeliveryContext,
   type PromptRejection,
 } from "../types.js";
-import { classifyPiSlashInput } from "./commands.js";
+import { classifyPiSlashInput, refuseUnknownPiCommand } from "./commands.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import {
   abortPi,
@@ -792,6 +792,8 @@ export async function submitPiPrompt(
     isBackendInstance(target.instanceId) ||
     (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid, inputDeps))))
   ) {
+    const unknown = refuseUnknownPiCommand(text, listedCommands);
+    if (unknown) return unknown;
     const screenCheck = await checkFallbackScreenState(request, target.paneId, signal);
     if (screenCheck === "panel") {
       return piPanelOpenRejection();
