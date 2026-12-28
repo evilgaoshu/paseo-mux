@@ -14,6 +14,7 @@ import {
 } from "../kit/past-session-scan.js";
 import { piCompanionInstallStatus } from "./companion-install.js";
 import { piSessionDir } from "./session-path.js";
+import { piUserText } from "./to-provider-items.js";
 import { parsePiEntryLine, parsePiHeader, piTitle, record, type PiEntry } from "./transcript.js";
 
 const HEAD_BYTES = 256 * 1024;
@@ -22,9 +23,9 @@ const TAIL_BYTES = 64 * 1024;
 function promptText(entry: PiEntry): string | null {
   const message = entry.type === "message" ? record(entry.message) : undefined;
   if (message?.role !== "user") return null;
-  if (!Array.isArray(message.content)) return pickerTitle(message.content);
+  if (!Array.isArray(message.content)) return pickerTitle(piUserText(message.content));
   for (const block of message.content) {
-    const text = record(block)?.type === "text" ? pickerTitle(record(block)?.text) : null;
+    const text = record(block)?.type === "text" ? pickerTitle(piUserText(record(block)?.text)) : null;
     if (text) return text;
   }
   return null;

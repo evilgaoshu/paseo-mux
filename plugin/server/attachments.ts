@@ -1,4 +1,5 @@
 import { STATE_DIR_NAME } from "../shared/persisted-names.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import fs from "node:fs/promises";
@@ -205,4 +206,9 @@ export function formatPromptWithAttachments(
   const trimmed = userText.trim();
   if (trimmed) lines.push(userText);
   return lines.join("\n");
+}
+
+/** Whether any of the pane or terminal ids is on another machine, where local attachment paths do not exist. */
+export function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
+  return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
 }

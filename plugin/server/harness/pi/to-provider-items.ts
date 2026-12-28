@@ -80,6 +80,18 @@ function parsePiFindFilePaths(content: unknown, truncated: boolean): string[] | 
   return paths;
 }
 
+/** What Pi records for a typed `/skill:<name> args`: the skill's file, then the arguments (its `parseSkillBlock`). */
+const SKILL_BLOCK_RE = /^<skill name="([^"\n]+)" location="[^"\n]+">\nReferences are relative to [\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/;
+
+/** A user message as it was typed: an expanded skill is shown, and matched to what was sent, as `/skill:<name> args`. */
+export function piUserText(content: unknown, limit = 32_768): string | undefined {
+  const raw = rawContentText(content);
+  const block = raw === undefined ? null : SKILL_BLOCK_RE.exec(raw);
+  if (!block) return contentText(content, limit);
+  const args = block[2]?.trim();
+  return bounded(args ? `/skill:${block[1]} ${args}` : `/skill:${block[1]}`, limit);
+}
+
 function contentText(content: unknown, limit = 8192): string | undefined {
   if (!Array.isArray(content)) return bounded(content, limit);
   let text = "";
@@ -269,7 +281,7 @@ export function foldPiTimeline(state: PiTimelineState, branch: readonly PiEntry[
     if (!message) continue;
     switch (message.role) {
       case "user": {
-        const text = contentText(message.content, 32_768) ??
+        const text = piUserText(message.content) ??
           (Array.isArray(message.content) && message.content.some((block) => record(block)?.type === "image")
             ? "[Image attached]" : undefined);
         if (text) emit({ type: "user_message", id: id("user"), messageId: entry.id, text });

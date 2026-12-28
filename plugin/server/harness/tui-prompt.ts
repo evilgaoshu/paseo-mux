@@ -67,6 +67,11 @@ function isSlashInput(text: string): boolean {
   return text.trimStart().startsWith("/");
 }
 
+/** Input whose completion menu can take the Enter: it is screen-checked on plain-text backends too. */
+function opensCompletion(text: string, ctx: { readonly mayOpenCompletion?: boolean }): boolean {
+  return isSlashInput(text) || ctx.mayOpenCompletion === true;
+}
+
 /**
  * Shared guarded prompt delivery for TUI harnesses (Claude Code, Codex, Antigravity):
  *
@@ -95,7 +100,8 @@ function isSlashInput(text: string): boolean {
  *     (foreground process group still `target.pid`), refusing without writing (`rejected`, or
  *     `written_not_submitted` when images were already pasted).
  * (d) Split paste -> verify -> guarded Enter (backends with `ansiScreenRead` + `guardedWrite`, AND
- *     any `guardedWrite !== "none"` backend such as `herdr-core` for slash inputs starting with `/`,
+ *     any `guardedWrite !== "none"` backend such as `herdr-core` for slash inputs starting with `/` and for
+ *     text marked `mayOpenCompletion`,
  *     for non-steer prompts when the input box was recognised): writes text without Enter, settles,
  *     re-reads (`strip_ansi: true`) and verifies the input box holds the exact text (allowing only
  *     image attachment chips/paths as prefixes after image paste, and allowing a bare `/command` slash
@@ -190,7 +196,7 @@ export function createTuiPromptSupport(
         capabilities: caps,
         request: ctx.request,
         signal: ctx.signal,
-        refuseUnstyledText: caps?.ansiScreenRead === false && isSlashInput(text),
+        refuseUnstyledText: caps?.ansiScreenRead === false && opensCompletion(text, ctx),
         steer: ctx.delivery === "steer",
       });
       if (ctx.signal.aborted) {
@@ -248,9 +254,9 @@ export function createTuiPromptSupport(
 
     async submitPrompt(target, text, ctx): Promise<PromptDelivery> {
       const caps = ctx.capabilities?.(target.paneId);
-      const slashInput = isSlashInput(text);
+      const completionInput = opensCompletion(text, ctx);
       const supportsSplitVerify = Boolean(caps?.ansiScreenRead && caps.guardedWrite !== "none");
-      const supportsSlashSplitVerify = Boolean(caps && caps.guardedWrite !== "none" && slashInput);
+      const supportsSlashSplitVerify = Boolean(caps && caps.guardedWrite !== "none" && completionInput);
       const isSteer = ctx.delivery === "steer";
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
@@ -402,7 +408,7 @@ export function createTuiPromptSupport(
           capabilities: caps,
           request: ctx.request,
           signal: ctx.signal,
-          refuseUnstyledText: slashInput && (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true),
+          refuseUnstyledText: completionInput && (caps?.ansiScreenRead === false || ctx.requireRecognisedInputBox === true),
           steer: isSteer,
         });
         if (ctx.signal.aborted) {

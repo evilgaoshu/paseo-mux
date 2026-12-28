@@ -563,6 +563,8 @@ export interface PromptDeliveryContext {
   expectedAttachmentPaths?: readonly string[];
   /** Tests: override settle delay between pasting prompt text and verifying the terminal screen before Enter. */
   promptSettleMs?: number;
+  /** The text can open a completion menu (see `rewritePrompt`): check the screen before Enter as for a `/command`. */
+  mayOpenCompletion?: boolean;
   /** Whether submitting Enter should mark a prompt turn submitted on the backend (default `true`; `false` for non-turn local commands). */
   markPromptSubmitted?: boolean;
   /** When `true`, refuse with zero bytes written unless the input box is recognised and guarded split-verify runs. */
@@ -806,6 +808,8 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   ): { model?: string; thinkingOption?: string };
   /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
   listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
+  /** The text to type instead of a Paseo message that names a listed command in another syntax; `null` keeps it. */
+  rewritePrompt?(text: string, discoveredCommands: readonly HarnessCommand[]): string | null;
   /** Optional: classify a user-typed slash command into its behavioral effect, or `null` for non-slash input. */
   classifySlashInput?(
     text: string,

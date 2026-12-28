@@ -283,19 +283,19 @@ describe("codexAdapter", () => {
     });
     expect(commands).toContainEqual({
       name: "triage",
-      description: "Triage failing CI runs",
+      description: "Sent as $triage · Triage failing CI runs",
       kind: "skill",
       effect: "turn",
     });
     expect(commands).toContainEqual({
       name: "shared",
-      description: "Project-level shared skill",
+      description: "Sent as $shared · Project-level shared skill",
       kind: "skill",
       effect: "turn",
     });
     expect(commands).toContainEqual({
       name: "repo-check",
-      description: "Run repository sanity checks",
+      description: "Sent as $repo-check · Run repository sanity checks",
       kind: "skill",
       effect: "turn",
     });

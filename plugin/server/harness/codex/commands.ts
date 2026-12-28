@@ -79,6 +79,31 @@ const CODEX_SLASH_RULES: SlashClassifyTable = {
   review: "turn",
 };
 
+/** Codex CLI commands that neither the list nor the table above names (0.172 to 0.177). They win over a skill too. */
+const OTHER_CODEX_COMMANDS: ReadonlySet<string> = new Set([
+  "agent", "app", "apps", "approvals", "daemon", "daybreak", "exit", "feedback", "goal", "help", "ide", "import",
+  "logout", "personality", "quit", "rc", "voice",
+]);
+
+/** A skill that is sent as `$<name>`: not one that shares its name with a Codex command. */
+function isMentionableSkill(cmd: HarnessCommand): boolean {
+  const name = cmd.name.toLowerCase();
+  return cmd.kind === "skill" && !Object.hasOwn(CODEX_SLASH_RULES, name) && !OTHER_CODEX_COMMANDS.has(name);
+}
+
+/**
+ * Codex runs a skill named as `$<name>`; `/<name>` is an unknown command to it. Returns the text to type for a message
+ * that starts with a listed skill's `/<name>`, or `null` to send the message as it is (built-ins and custom prompts win).
+ * The trailing space closes Codex's `$` completion popup, in which Enter would insert the name instead of submitting.
+ */
+export function rewriteCodexSkillPrompt(text: string, discovered: readonly HarnessCommand[]): string | null {
+  const match = /^\/(\S+)([\s\S]*)$/.exec(text);
+  if (!match) return null;
+  const [, name, rest] = match;
+  if (!discovered.some((cmd) => cmd.name === name && isMentionableSkill(cmd))) return null;
+  return `$${name}${rest!.trimEnd()} `;
+}
+
 /** Classify a Codex CLI slash command into its behavioral effect, or `null` for non-slash input. */
 export function classifyCodexSlashInput(
   text: string,
@@ -126,19 +151,19 @@ export async function listCodexCommands(ctx: {
   ];
 
   if (ctx.cwd) {
-    // Project-local skills take precedence over user-global entries of the same name (never built-ins).
+    // Project-local skills take precedence over user-global skills of the same name (never built-ins or prompts).
     roots.push({
       dir: join(ctx.cwd, ".agents", "skills"),
       layout: "skills",
       kind: "skill",
       maxEntries: MAX_FILES_PER_ROOT,
       limitAccounting: "skill-dir",
-      merge: "overwrite-non-builtin",
+      merge: "overwrite-skills",
       fallbackDescription: ({ name }) => `Use skill ${name}`,
     });
   }
 
-  return discoverMarkdownCommands({
+  const listed = await discoverMarkdownCommands({
     builtins: CODEX_BUILTIN_COMMANDS,
     roots,
     parallel: true,
@@ -166,4 +191,8 @@ export async function listCodexCommands(ctx: {
     argumentHintFormat: { maxChars: 80, ellipsis: "…" },
     read: { maxReadBytes: MAX_READ_BYTES, maxFileBytes: MAX_READ_BYTES * 8 },
   });
+  // Says what the pick turns into (see `rewriteCodexSkillPrompt`); first, so a narrow composer does not cut it off.
+  return listed.map((cmd) =>
+    isMentionableSkill(cmd) ? { ...cmd, description: `Sent as $${cmd.name} · ${cmd.description}` } : cmd,
+  );
 }

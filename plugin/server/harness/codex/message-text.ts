@@ -7,6 +7,8 @@ const ENV_CONTEXT_SINGLE_LINE_RE = /^[ \t]*<environment_context>.*<\/environment
 const TURN_ABORTED_OPEN_RE = /^[ \t]*<turn_aborted>[ \t]*$/;
 const TURN_ABORTED_CLOSE_RE = /^[ \t]*<\/turn_aborted>[ \t]*$/;
 const TURN_ABORTED_SINGLE_LINE_RE = /^[ \t]*<turn_aborted>.*<\/turn_aborted>[ \t]*$/;
+/** The message Codex adds after `$<name>` to hand the model that skill's file: the whole of one text, in this shape. */
+const INJECTED_SKILL_RE = /^<skill>\n<name>[^\n]*<\/name>\n<path>[^\n]*<\/path>\n[\s\S]*<\/skill>$/;
 const AGENTS_MD_HEADER_RE = /^[ \t]*# AGENTS\.md instructions for .+\S/;
 const INSTRUCTIONS_OPEN_RE = /^[ \t]*<INSTRUCTIONS>[ \t]*$/;
 const INSTRUCTIONS_CLOSE_RE = /^[ \t]*<\/INSTRUCTIONS>[ \t]*$/;
@@ -57,13 +59,16 @@ function findClosingTagLine(
  * - `<environment_context>...</environment_context>`
  * - `# AGENTS.md instructions for <path>\n\n<INSTRUCTIONS>...</INSTRUCTIONS>`
  * - `<turn_aborted>...</turn_aborted>`
+ * - an invoked skill's file (`<skill><name>…<path>…</skill>`), only when it is the whole text
  *
  * Blocks inside markdown code fences, inline mentions/quotes, unclosed tags, and all other XML
  * tags are left untouched. Returns `""` when the entire text consists solely of injected blocks
  * and whitespace.
  */
 export function stripCodexInjectedContext(text: string): string {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const normalized = text.replace(/\r\n?/g, "\n");
+  if (INJECTED_SKILL_RE.test(normalized.trim())) return "";
+  const lines = normalized.split("\n");
   const kept: string[] = [];
   let fenceChar: string | null = null;
   let fenceLen = 0;

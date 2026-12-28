@@ -486,6 +486,7 @@ const HARNESS_CONTRACT_SPECS: Readonly<Record<string, HarnessContractSpec>> = {
       expectedBuiltins: ["compact", "tree", "reload"],
       commandRootDir: ({ cwd }) => join(cwd, ".pi", "prompts"),
       skillRootDir: ({ cwd }) => join(cwd, ".pi", "skills"),
+      skillNamePrefix: "skill:",
       maxCommandDepth: 3,
       maxCommandFiles: 128,
     },

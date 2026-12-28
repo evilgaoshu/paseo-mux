@@ -16,7 +16,7 @@ import { CODEX_PERMISSION_MODES } from "./modes.js";
 import { confirmCodexNewConversation } from "./reset-picker.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldCodexTranscriptLines } from "./activity.js";
-import { classifyCodexSlashInput, listCodexCommands } from "./commands.js";
+import { classifyCodexSlashInput, listCodexCommands, rewriteCodexSkillPrompt } from "./commands.js";
 import { createCodexConfigureSupport } from "./configure.js";
 import { createCodexModeSwitchSupport } from "./mode-switch.js";
 import { hasCodexPanelMarker } from "./panel-markers.js";
@@ -184,6 +184,7 @@ export const codexAdapter: CodexAdapter = {
   pastSessions: codexPastSessions,
   listCommands: listCodexCommands,
   classifySlashInput: classifyCodexSlashInput,
+  rewritePrompt: rewriteCodexSkillPrompt,
   readQuota: ({ snapshot, host }) => snapshot?.quota ?? readCodexLatestQuota(host),
   quotaEmptyHint: "Run a turn (ChatGPT plan)",
   sessionRoots: (ctx) => codexSessionRoots(ctx),

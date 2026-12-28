@@ -402,8 +402,8 @@ describe("Pi adapter usage & commands", () => {
     const byName = new Map(commands.map((c) => [c.name, c]));
     expect(byName.get("compact")).toMatchObject({ kind: "command" });
     expect(byName.get("ops:deploy")).toEqual({ name: "ops:deploy", description: "Deploy service", argumentHint: "<env>", kind: "command", effect: "turn" });
-    expect(byName.get("global-skill")).toEqual({ name: "global-skill", description: "Global helper", kind: "skill", effect: "turn" });
-    expect(byName.get("local-skill")).toEqual({ name: "local-skill", description: "Project helper", kind: "skill", effect: "turn" });
+    expect(byName.get("skill:global-skill")).toEqual({ name: "skill:global-skill", description: "Global helper", kind: "skill", effect: "turn" });
+    expect(byName.get("skill:local-skill")).toEqual({ name: "skill:local-skill", description: "Project helper", kind: "skill", effect: "turn" });
     expect(byName.has("leak")).toBe(false);
   });
 });
