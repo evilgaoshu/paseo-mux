@@ -743,6 +743,20 @@ describe("Codex runtime model switching", () => {
     expect(screenRig.configs().at(-1)).toMatchObject({ model: "gpt-6-sol", thinkingOption: "high" });
   });
 
+  // Paseo misses a config sent just after `session.ready`; metrics sent while opening would be lost instead.
+  it("announces the model on the screen before session.ready and its metrics after", async () => {
+    const rig = await createCodexRig({
+      negotiatedCapabilities: ["session.metrics"],
+      initialScreen: codexIdleScreen({ footer: "GPT-6-Luna medium · /work" }),
+    });
+    const at = (match: (event: (typeof rig.events)[number]) => boolean) => rig.events.findIndex(match);
+    const ready = at((event) => event.type === "session.ready");
+    const model = at((event) => event.type === "session.config" && event.config.model === "gpt-6-luna");
+    expect(model).toBeGreaterThanOrEqual(0);
+    expect(model).toBeLessThan(ready);
+    expect(at((event) => event.type === "session.metrics" && JSON.stringify(event.metrics).includes("gpt-6-luna"))).toBeGreaterThan(ready);
+  });
+
   it("handles dynamic ANSI/plain placeholders, fails closed on preScreen read error, confirms A->B->A viewport scroll-off, and switches away from ultra", async () => {
     // 1. Pre-write pane.read failure -> fails closed pre-write with zero bytes written
     const failReadRig = await createCodexRig();
