@@ -6,6 +6,7 @@ import {
   resolveAutoCompactFallbackParent,
   resolveManualCompactFallbackParent,
 } from "./transcript-continuity.js";
+import { foldSkillListing, type ListedSkill } from "./skill-listing.js";
 
 export type Row = Record<string, unknown>;
 
@@ -411,6 +412,8 @@ export interface ClaudeTranscriptState {
   mode?: string | null;
   modeRecords?: number;
   modelContextWindows: Map<string, number>;
+  /** Skills the file's `skill_listing` records report, whatever branch they are on. */
+  skills?: readonly ListedSkill[];
   allNodes: ClaudeEntry[];
   byUuid: Map<string, ClaudeEntry>;
   hasTreeLinks: boolean;
@@ -506,6 +509,7 @@ export function foldClaudeTranscriptLinesIncremental(
       state.mode = normalizeClaudePermissionMode(value.permissionMode);
       state.modeRecords = (state.modeRecords ?? 0) + 1;
     }
+    if (type === "attachment") state.skills = foldSkillListing(state.skills, value);
 
     const uuid = string(value.uuid);
     const parentUuid = value.parentUuid === null ? null : string(value.parentUuid);

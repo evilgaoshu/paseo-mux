@@ -85,7 +85,11 @@ export class MuxHarnessSession {
   private pendingHistory: TimelineRow[] | null = null;
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
   paseoAgentId: string | null = null;
-  private commandsEmitted = false;
+  /** The command list last sent to Paseo, and what it was read for: the chat's folder and its transcript's listing. */
+  private commandsSent = "";
+  private commandsCwd: string | null = null;
+  private commandsListing: TranscriptSnapshot["commands"];
+  private commandsRead = 0;
   /** `agent.metadata.mux` mirror; armed once `session.opened` has been sent, so Paseo has the agent by then. */
   private readonly metadata: MetadataMirror;
   private metadataArmed = false;
@@ -169,6 +173,9 @@ export class MuxHarnessSession {
     this.config.onSnapshot(previous, snapshot);
     this.publishSnapshotTelemetry(snapshot);
     this.subsessions.onParentSnapshot(this.state.locator, snapshot);
+    if (this.commandsCwd !== null && snapshot.commands && snapshot.commands !== this.commandsListing) {
+      void this.publishCommands(this.commandsCwd);
+    }
   }
 
   /** Re-diff the current parent snapshot so newly linked live `childSessionId` values upsert parent `sub_agent` cards. */
@@ -235,14 +242,26 @@ export class MuxHarnessSession {
     else store.clear(agentId, this);
   }
 
-  /** Advertise harness slash commands & local skills to Paseo's composer `/` autocomplete. */
+  /**
+   * Advertise harness slash commands & skills to Paseo's composer `/` autocomplete: on open, and again when the
+   * transcript lists other ones. Paseo keeps the latest list; an unchanged one is not re-sent.
+   */
   private async publishCommands(cwd: string): Promise<void> {
-    if (this.commandsEmitted || this.isAborted) return;
-    const found = await discoverProviderCommands(this.adapter, cwd, this.deps.host);
-    if (!found || this.isAborted) return;
+    if (this.isAborted) return;
+    this.commandsCwd = cwd;
+    this.commandsListing = this.state.snapshot?.commands;
+    const read = ++this.commandsRead;
+    const remote = remoteHostOf(this.state.paneId ?? "") !== null || remoteHostOf(this.state.binding.terminalId) !== null;
+    const found = await discoverProviderCommands(this.adapter, cwd, this.deps.host, {
+      ...(this.commandsListing ? { session: this.commandsListing } : {}),
+      ...(remote ? { remote } : {}),
+    });
+    // A read started later knows more.
+    if (!found || this.isAborted || read !== this.commandsRead) return;
     this.state.discoveredCommands = found.listed;
-    if (found.commands.length === 0) return;
-    this.commandsEmitted = true;
+    const sent = JSON.stringify(found.commands);
+    if (found.commands.length === 0 || sent === this.commandsSent) return;
+    this.commandsSent = sent;
     this.emit({ type: "session.commands", sessionId: this.sessionId, commands: found.commands });
   }
   persist(): void {

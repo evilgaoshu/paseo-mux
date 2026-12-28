@@ -28,17 +28,18 @@ function toProviderCommands(listed: readonly HarnessCommand[]): ProviderCommand[
 }
 
 /**
- * Slash commands and local skills for Paseo's composer `/` autocomplete, read from disk without a running agent.
+ * Slash commands and skills for Paseo's composer `/` autocomplete, read from disk without a running agent.
  * Best-effort UX: never rejects, and `null` means the adapter lists none or the read failed.
  */
 export async function discoverProviderCommands(
   adapter: Pick<HarnessAdapter, "listCommands">,
   cwd: string,
   host?: HarnessHostContext,
+  conversation?: { session?: readonly HarnessCommand[]; remote?: boolean },
 ): Promise<DiscoveredCommands | null> {
   if (typeof adapter.listCommands !== "function") return null;
   try {
-    const listed = await adapter.listCommands({ cwd, host: host ?? { home: homedir(), env: process.env } });
+    const listed = await adapter.listCommands({ cwd, host: host ?? { home: homedir(), env: process.env }, ...conversation });
     return { listed: [...listed], commands: toProviderCommands(listed) };
   } catch {
     return null;

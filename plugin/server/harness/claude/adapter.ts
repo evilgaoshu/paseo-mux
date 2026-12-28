@@ -23,7 +23,6 @@ import { createClaudeModeSwitchSupport } from "./mode-switch.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
   HarnessAdapter,
-  HarnessHostContext,
   TranscriptLocator,
   TranscriptReader,
 } from "../types.js";
@@ -269,6 +268,7 @@ export function createClaudeIncrementalParser(
         ...(state.transcript.mode !== undefined ? { mode: state.transcript.mode } : {}),
         ...(state.transcript.modeRecords !== undefined ? { modeRecords: state.transcript.modeRecords } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
+        ...(state.transcript.skills ? { commands: state.transcript.skills } : {}),
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
           const earlier = revisions.get(previous.chainIds);
@@ -425,7 +425,7 @@ type ClaudeAdapter = HarnessAdapter & {
     ctx: ClaudePathContext & { cwd: string; remote?: boolean },
   ): Promise<ClaudeTranscriptLocator | null>;
   openTranscript(locator: ClaudeTranscriptLocator): TranscriptReader;
-  listCommands(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly ClaudeCommand[]>;
+  listCommands(ctx: Parameters<NonNullable<HarnessAdapter["listCommands"]>>[0]): Promise<readonly ClaudeCommand[]>;
 };
 
 const claudePromptSupport = createTuiPromptSupport({
@@ -548,7 +548,8 @@ export const claudeAdapter: ClaudeAdapter = {
   promptWhileWorking: "reject",
   supportsSteer: true,
   imagePasteMode: "bracketed-each",
-  listCommands: ({ cwd, host }) => listClaudeCommands({ cwd, home: host?.home, env: host?.env }),
+  listCommands: ({ cwd, host, session, remote }) =>
+    listClaudeCommands({ cwd, home: host?.home, env: host?.env, session, remote }),
   classifySlashInput: classifyClaudeSlashInput,
   quotaCache: {
     path: claudeQuotaCachePath,
