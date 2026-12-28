@@ -11,6 +11,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- Pi without the input companion: a mistyped command no longer runs a different one (`/ne` used to run `/new`, `/compac` the compaction). A `/word` with nothing after it is now sent only when it is a Pi built-in Mux knows or a skill or prompt template listed under `/`; otherwise nothing is sent. Run extension commands, `/quit`, `/bug` and unlisted skills in the terminal (#693).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
