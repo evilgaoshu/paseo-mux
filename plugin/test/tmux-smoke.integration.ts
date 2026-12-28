@@ -1170,6 +1170,77 @@ describe("TmuxClient real tmux integration smoke", () => {
     }
   }, 15_000);
 
+  // Linux only: how a shebang script is named to `ps` and tmux on macOS has not been checked.
+  it.runIf(process.platform === "linux").each(["/bin/sh", "/bin/bash"])(
+    "delivers agent.prompt to an agent a %s script runs without exec, and refuses once only the script is left (#657)",
+    async (interpreter) => {
+      const root = await mkdtemp(join(smokeRoot, "wrapper-"));
+      const packageDir = join(root, "@anthropic-ai", "claude-code");
+      await mkdir(packageDir, { recursive: true });
+      const agentPath = join(packageDir, "cli.mjs");
+      const logPath = join(root, "submitted.log");
+      await writeFile(logPath, "", "utf8");
+      await writeFile(
+        agentPath,
+        [
+          'import { appendFileSync } from "node:fs";',
+          'let buf = "";',
+          "process.stdin.setRawMode(true);",
+          'process.stdin.setEncoding("utf8");',
+          'process.stdout.write("FAKE AGENT READY\\n");',
+          'process.stdin.on("data", (chunk) => {',
+          "  for (const ch of chunk) {",
+          '    if (ch !== "\\r") { buf += ch; continue; }',
+          `    appendFileSync(${JSON.stringify(logPath)}, buf + "\\n");`,
+          '    if (buf === "quit") process.exit(0);',
+          '    buf = "";',
+          "  }",
+          "});",
+        ].join("\n"),
+        "utf8",
+      );
+      // Named like the agent, so the kernel names the script's process `claude` while tmux reports its interpreter.
+      const wrapper = join(root, "claude");
+      await writeFile(
+        wrapper,
+        `#!${interpreter}\n'${process.execPath}' '${agentPath}'\necho SCRIPT STILL RUNNING\nread -r line\necho "$line" >> '${logPath}'\n`,
+        "utf8",
+      );
+      await chmod(wrapper, 0o755);
+
+      const client = createTmuxClient({
+        hookStore: { stateDir: join(root, "hooks"), home: root, env: {} },
+        promptEnterDelayMs: 50,
+        snapshotCacheTtlMs: 0,
+      });
+      const created = WorkspaceCreatedResultSchema.parse(await client.createWorkspace({ cwd: root, label: "wrapper" }));
+      const paneId = created.root_pane.pane_id;
+      const readVisible = async () =>
+        PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
+      const submitted = () => readFile(logPath, "utf8");
+      const prompt = (text: string) => client.request("agent.prompt", { target: paneId, text, allowWorking: true });
+      try {
+        await client.sendText(paneId, `'${wrapper}'`, {}, false);
+        await client.paneSendKeys(paneId, ["Enter"]);
+        expect(await waitForOutput(readVisible, "FAKE AGENT READY")).toContain("FAKE AGENT READY");
+
+        await prompt("hello through the script");
+        expect(await waitForOutput(submitted, "hello through the script\n")).toBe("hello through the script\n");
+
+        await prompt("quit");
+        expect(await waitForOutput(readVisible, "SCRIPT STILL RUNNING")).toContain("SCRIPT STILL RUNNING");
+        await expect(prompt("rm -rf build")).rejects.toMatchObject({ code: "agent_not_ready" });
+        // The script's `read` would have taken anything typed, with its Enter.
+        await client.paneSendKeys(paneId, ["Enter"]);
+        expect(await waitForOutput(submitted, "quit\n\n")).toBe("hello through the script\nquit\n\n");
+      } finally {
+        await client.closeWorkspace(created.workspace.workspace_id).catch(() => undefined);
+        client.dispose();
+      }
+    },
+    20_000,
+  );
+
   it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh under extended-keys on + csi-u with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
     const fakeCodex = await createDirtyModeFakeCodex(workDir);
     const sessionUuid = "55555555-6666-4777-8888-999999999999";

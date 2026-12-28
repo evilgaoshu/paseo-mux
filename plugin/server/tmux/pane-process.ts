@@ -1,6 +1,9 @@
+import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { buildLocalProcessIdentity, type LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { BackendError, type RequestOptions } from "../backend/types.js";
 import type { PaneProcessIdentityResult, PaneProcessInfo, PaneProcessInfoResult } from "../backend/protocol.js";
+import { isPlainShellProcess, isShellProcess, looksLikeShell, programName } from "../shell.js";
+import { detectTmuxAgentKind } from "./detect.js";
 import { parseTmuxPaneId, toTmuxPaneId } from "./ids.js";
 import type { TmuxProcessInspector } from "./process.js";
 import { safeRawListPanes, type TmuxExecFn } from "./exec.js";
@@ -21,6 +24,36 @@ export interface TmuxLiveProcess {
   paneDead: boolean;
   width: number;
   height: number;
+}
+
+/**
+ * True when a shell in `pane_current_command` comes from a script that started the agent without `exec`
+ * (`#!/bin/sh`): the script leads the foreground group and the agent runs inside it. `live.proc` is scanned after
+ * tmux's read, so it is never older than the shell it explains. Without positive evidence this is `false`.
+ */
+export function isAgentUnderShellWrapper(
+  { proc, paneCurrentCommand }: Pick<TmuxLiveProcess, "proc" | "paneCurrentCommand">,
+  kind: string,
+  probes: AgentProbeTable,
+  expectedPid: number | undefined,
+): boolean {
+  const pgid = proc.foreground_process_group_id;
+  if (proc.foreground_unknown || !pgid || (expectedPid !== undefined && pgid !== expectedPid)) return false;
+  const leader = proc.foreground_processes.find((p) => p.pid === pgid);
+  if (!leader?.argv) return false;
+  // tmux names the leader after its `argv[0]`; its kernel name is the script's, which is why it passes for the agent.
+  const shell = programName(leader.argv[0]);
+  if (shell !== programName(paneCurrentCommand) || !isShellProcess({ name: shell })) return false;
+  if (isPlainShellProcess({ name: shell, argv: leader.argv })) return false;
+  // The script outlives the agent, so the agent itself must still be in the group. A process that has exited but is
+  // not reaped yet has no `argv` on Linux and reads as `<defunct>` or `(name)` in `ps`.
+  return proc.foreground_processes.some(
+    (child) =>
+      child.pid !== pgid &&
+      !looksLikeShell(child) &&
+      /^[^<(]/.test(child.argv?.[0] ?? "") &&
+      detectTmuxAgentKind({ ...proc, foreground_process_group_id: child.pid, foreground_processes: [child] }, probes) === kind,
+  );
 }
 
 /** A pane's foreground process and local process identity: live by default, or from the snapshot cache on request. */
