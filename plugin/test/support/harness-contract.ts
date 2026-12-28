@@ -62,6 +62,8 @@ export interface CommandScanningContractSpec {
   readonly commandRootDir: (sandbox: { home: string; cwd: string }) => string;
   /** Directory under `{ home, cwd }` where `<skill>/SKILL.md` skills are discovered. */
   readonly skillRootDir: (sandbox: { home: string; cwd: string }) => string;
+  /** Prefix a listed skill carries when the CLI invokes skills under it (default none). */
+  readonly skillNamePrefix?: string;
   /** Maximum nested subdirectory depth scanned under `commandRootDir` (`0` for flat-only directories). */
   readonly maxCommandDepth: number;
   /** Maximum files/entries discovered from `commandRootDir`. */
@@ -452,11 +454,12 @@ export function runHarnessContractTests(adapter: HarnessAdapter, spec: HarnessCo
 
             const commands = await listCommands({ cwd, host: { home, env: {} } });
             const names = new Set(commands.map((c) => c.name));
+            const prefix = cmdSpec.skillNamePrefix ?? "";
             expect(names.has("valid-cmd")).toBe(true);
-            expect(names.has("valid-skill")).toBe(true);
+            expect(names.has(`${prefix}valid-skill`)).toBe(true);
             expect(names.has("linked-cmd")).toBe(false);
-            expect(names.has("linked-skill-file")).toBe(false);
-            expect(names.has("linked-skill-dir")).toBe(false);
+            expect(names.has(`${prefix}linked-skill-file`)).toBe(false);
+            expect(names.has(`${prefix}linked-skill-dir`)).toBe(false);
           });
 
           // Symlinked command root directory itself must be refused.

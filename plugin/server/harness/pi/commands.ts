@@ -86,6 +86,8 @@ function piSkillRoot(dir: string): MarkdownCommandRoot {
     dir,
     layout: "skills",
     kind: "skill",
+    // Pi runs a skill only as `/skill:<name>`; a plain `/<name>` is ordinary text to it.
+    namePrefix: "skill:",
     maxEntries: MAX_FILES_PER_ROOT,
     limitAccounting: "matched-file",
     merge: "overwrite-all",

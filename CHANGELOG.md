@@ -10,6 +10,8 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code: a chat without messages now shows the permission mode the terminal is in. Before, a new agent started without an explicit mode showed **Plan mode** until you sent the first message.
 - Claude Code, Codex and Pi: after you stopped a message before the first reply, restarting the Paseo daemon or reloading the plugin no longer leaves the chat refusing every new message (#658). This needs a chat that was open when you stopped; if the stopped text is back in the terminal input box, clear it first, as before. Antigravity (`agy`) is unchanged.
 - Slash commands and skills now show up when you type `/` in a new chat, including the one that `/clear` or `/new` opens. The list used to stay empty ("No commands found") until the first message was sent.
+- Codex: picking a skill in the `/` menu now runs it. Mux sends it as `$name`, the form Codex understands; before, Codex received `/name`. The skill file Codex adds to its session no longer shows as a second message from you, and a custom prompt now wins over a project skill of the same name. As in the terminal, Codex does not load the skill file for a message sent while it is working.
+- Pi: skills are now listed as `/skill:name`, the form Pi uses, and the chat shows that command instead of the whole skill file. With the Pi input companion active, Pi still receives it as ordinary text, so the skill does not run from Paseo yet; it does run when Mux types into the terminal (no companion).
 
 ## 0.6.3 (2026-12-27)
 

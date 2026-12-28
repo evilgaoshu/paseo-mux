@@ -79,7 +79,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(planIdx).toBe(CLAUDE_BUILTIN_COMMANDS.findIndex((c) => c.name === "plan"));
     });
 
-    it("codex: protects built-ins, user prompts beat user skills, project skills overwrite non-built-ins (incl. prompts & earlier project skills)", async () => {
+    it("codex: protects built-ins, user prompts beat all skills, project skills overwrite other skills (incl. earlier project skills)", async () => {
       const root = await makeTempDir();
       const codexDir = join(root, "codex");
       const cwd = join(root, "repo");
@@ -119,21 +119,18 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(commands.filter((c) => c.name.toLowerCase() === "both")).toEqual([
         { name: "both", description: "Prompt wins over user skill", kind: "command", effect: "turn" },
       ]);
-      expect(map.get("PROJ-OVER-PROMPT")).toEqual({
-        name: "PROJ-OVER-PROMPT",
-        description: "Project skill beats user prompt",
-        kind: "skill",
-        effect: "turn",
-      });
+      expect(commands.filter((c) => c.name.toLowerCase() === "proj-over-prompt")).toEqual([
+        { name: "proj-over-prompt", description: "User prompt", kind: "command", effect: "turn" },
+      ]);
       expect(map.get("proj-over-skill")).toEqual({
         name: "proj-over-skill",
-        description: "Project skill beats user skill",
+        description: "Sent as $proj-over-skill · Project skill beats user skill",
         kind: "skill",
         effect: "turn",
       });
-      // Sorted dirs: b-dup runs after a-dup and overwrites because overwrite=!builtin.
+      // Sorted dirs: b-dup runs after a-dup and overwrites it, both being skills.
       expect(commands.filter((c) => c.name.toLowerCase() === "dup")).toEqual([
-        { name: "DUP", description: "Second project dup", kind: "skill", effect: "turn" },
+        { name: "DUP", description: "Sent as $DUP · Second project dup", kind: "skill", effect: "turn" },
       ]);
     });
 
@@ -204,7 +201,9 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
 
       expect(map.get("compact")).toEqual({ name: "compact", description: "Custom compact", kind: "command", effect: "turn" });
       expect(map.get("Compact")).toEqual({ name: "Compact", description: "Uppercase Compact", kind: "command", effect: "turn" });
-      expect(map.get("shared")).toEqual({ name: "shared", description: "Project skill", kind: "skill", effect: "turn" });
+      // A skill's name carries `skill:`, so it never collides with a template of the same name.
+      expect(map.get("shared")).toEqual({ name: "shared", description: "Project prompt", kind: "command", effect: "turn" });
+      expect(map.get("skill:shared")).toEqual({ name: "skill:shared", description: "Project skill", kind: "skill", effect: "turn" });
       expect(commands.findIndex((c) => c.name === "compact")).toBe(
         PI_BUILTIN_COMMANDS.findIndex((c) => c.name === "compact"),
       );
@@ -320,7 +319,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       await writeFile(join(piCwd, ".pi", "prompts", "proj-ok.md"), "---\ndescription: Independent\n---\n");
       const piCmds = await listPiCommands({ cwd: piCwd, host: { home: root, env: { PI_CODING_AGENT_DIR: piDir } } });
       expect(piCmds.filter((c) => c.name.startsWith("p-"))).toHaveLength(128);
-      expect(byNameMap(piCmds).has("zzz-readable")).toBe(true);
+      expect(byNameMap(piCmds).has("skill:zzz-readable")).toBe(true);
       expect(byNameMap(piCmds).has("proj-ok")).toBe(true);
     });
   });
@@ -376,7 +375,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       const piMap = byNameMap(await listPiCommands({ cwd, host: { home: root, env: { PI_CODING_AGENT_DIR: piDir } } }));
       expect(piMap.has("UPPER")).toBe(false);
       expect(piMap.has("from-dot-file")).toBe(true);
-      expect(piMap.has("from-dot-skill")).toBe(true);
+      expect(piMap.has("skill:from-dot-skill")).toBe(true);
     });
 
     it("enforces name regex limits (<=64 no `/` vs pi <=128 allowing `/`), leading `/` stripping, and invalid frontmatter name fallback", async () => {
@@ -743,6 +742,8 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
         expect(map.has("sym-subdir:nested")).toBe(false);
         expect(map.has("sym-skill-dir")).toBe(false);
         expect(map.has("sym-skill-file")).toBe(false);
+        expect(map.has("skill:sym-skill-dir")).toBe(false);
+        expect(map.has("skill:sym-skill-file")).toBe(false);
       }
     });
 
@@ -791,11 +792,11 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(claude.get("empty-cmd")?.description).toBe("Custom Claude Code command (empty-cmd)");
       expect(claude.get("renamed-skill")?.description).toBe("Claude Code skill (renamed-skill)");
       expect(codex.get("empty-cmd")?.description).toBe("Run prompt empty-cmd");
-      expect(codex.get("renamed-skill")?.description).toBe("Use skill renamed-skill");
+      expect(codex.get("renamed-skill")?.description).toBe("Sent as $renamed-skill · Use skill renamed-skill");
       expect(agy.get("empty-cmd")?.description).toBe("Antigravity workflow: empty-cmd");
       expect(agy.get("renamed-skill")?.description).toBe("Antigravity skill: renamed-skill");
       expect(pi.get("empty-cmd")?.description).toBe("Pi prompt template (empty-cmd.md)");
-      expect(pi.get("renamed-skill")?.description).toBe("Pi skill (empty-skill-dir)");
+      expect(pi.get("skill:renamed-skill")?.description).toBe("Pi skill (empty-skill-dir)");
     });
   });
 });

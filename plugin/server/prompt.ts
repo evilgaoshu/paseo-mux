@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderPrompt } from "@getpaseo/plugin/server/provider";
-import { remoteHostOf } from "../shared/remote.js";
 import type { PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 import { findDisallowedControlChar } from "./backend/shell-quote.js";
 import { formatLexicalRejection } from "./harness/prompt-guards.js";
@@ -15,6 +14,7 @@ import { sameRef, sessionRefOf } from "./binding.js";
 import {
   assertSafeAttachmentPath,
   formatPromptWithAttachments,
+  isRemoteTarget,
   savePromptImages,
   type ImageAttachmentInput,
 } from "./attachments.js";
@@ -71,14 +71,11 @@ interface ParsedPrompt {
   uploadedPaths: string[];
   rawText: string;
   hasAttachments: boolean;
+  rewritten: boolean;
   slash: ClassifiedSlashInput | null;
 }
 
 type FailFn = (message: string, code?: PromptErrorCode, reason?: string, backendErrorCode?: string) => void;
-
-function isRemoteTarget(ids: ReadonlyArray<string | null | undefined>): boolean {
-  return ids.some((id) => typeof id === "string" && remoteHostOf(id) !== null);
-}
 
 export interface PromptExpectation {
   terminalId: string;
@@ -456,6 +453,8 @@ export class PromptController {
     if (hasAttachments && isRemoteTarget([state.binding.terminalId, state.paneId])) {
       return fail("Local image and file attachments cannot be sent to a remote terminal pane", "not_written", "remote_attachments_unsupported");
     }
+    const rewritten = session.adapter.rewritePrompt?.(rawText, session.state.discoveredCommands) ?? null;
+    rawText = rewritten ?? rawText;
     const slash = classifySessionSlashInput(session, rawText);
     if (slash?.effect === "panel") {
       return fail(
@@ -490,7 +489,7 @@ export class PromptController {
     if (endedTurnId !== null) this.endedSteer = { clientMessageId: prompt.clientMessageId, turnId: endedTurnId };
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
     // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
-    const run = this.admitAndDeliver(endedTurnId !== null ? { ...prompt, delivery: "auto" } : prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, slash }, fail, progress);
+    const run = this.admitAndDeliver(endedTurnId !== null ? { ...prompt, delivery: "auto" } : prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, rewritten: rewritten !== null, slash }, fail, progress);
     this.inFlight = run;
     try {
       await run;
@@ -663,6 +662,7 @@ export class PromptController {
         delivery: prompt.delivery,
         ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
         ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
+        ...(parsed.rewritten ? { mayOpenCompletion: true } : {}),
         signal: session.signal,
         request: session.deps.request,
       };

@@ -92,10 +92,12 @@ export interface MarkdownCommandRoot {
    * Precedence policy when merging this root into the result map:
    * - `"keep-existing"`: first-wins.
    * - `"overwrite-all"`: last-wins (including built-ins).
-   * - `"overwrite-non-builtin"`: overwrites earlier discovered entries, never built-ins.
+   * - `"overwrite-skills"`: overwrites earlier entries of kind `"skill"` only, never built-ins or commands.
    * Default: `"keep-existing"`.
    */
-  merge?: "keep-existing" | "overwrite-all" | "overwrite-non-builtin";
+  merge?: "keep-existing" | "overwrite-all" | "overwrite-skills";
+  /** Put before every name from this root, as part of it: dedup and `namePattern` see the whole name. */
+  namePrefix?: string;
 }
 
 export interface DiscoverMarkdownCommandsOptions {
@@ -390,7 +392,8 @@ function buildCommandEntry(
     invalidPolicy === "fallback"
       ? (normalizeCommandName(fm.name, pattern) ?? normalizeCommandName(fallbackName, pattern))
       : normalizeCommandName(fm.name ?? fallbackName, pattern);
-  if (!name) return null;
+  const listedName = name && root.namePrefix ? normalizeCommandName(root.namePrefix + name, pattern) : name;
+  if (!name || !listedName) return null;
 
   const rawFmDesc = fm.description;
   const rawBodyDesc =
@@ -424,7 +427,7 @@ function buildCommandEntry(
     : undefined;
 
   return {
-    name,
+    name: listedName,
     description,
     ...(argumentHint ? { argumentHint } : {}),
     kind: root.kind,
@@ -607,13 +610,9 @@ export async function discoverMarkdownCommands(
   const keyOf = (name: string) => (dedupCase === "sensitive" ? name : name.toLowerCase());
 
   const byKey = new Map<string, HarnessCommand>();
-  const builtinKeys = new Set<string>();
   for (const cmd of options.builtins) {
     const key = keyOf(cmd.name);
-    if (!byKey.has(key)) {
-      byKey.set(key, cmd);
-      builtinKeys.add(key);
-    }
+    if (!byKey.has(key)) byKey.set(key, cmd);
   }
 
   for (let i = 0; i < options.roots.length; i++) {
@@ -621,7 +620,7 @@ export async function discoverMarkdownCommands(
     for (const cmd of rootResults[i]!) {
       const key = keyOf(cmd.name);
       if (merge === "keep-existing" && byKey.has(key)) continue;
-      if (merge === "overwrite-non-builtin" && builtinKeys.has(key)) continue;
+      if (merge === "overwrite-skills" && byKey.has(key) && byKey.get(key)!.kind !== "skill") continue;
       byKey.set(key, cmd);
     }
   }

@@ -221,15 +221,15 @@ describe("kit/markdown-commands", () => {
           {
             dir: rootA,
             layout: "flat-md",
-            kind: "command",
+            kind: "skill",
             merge: "keep-existing",
             fallbackDescription: ({ name }) => `Fallback ${name}`,
           },
           {
             dir: rootB,
             layout: "flat-md",
-            kind: "command",
-            merge: "overwrite-non-builtin",
+            kind: "skill",
+            merge: "overwrite-skills",
             fallbackDescription: ({ name }) => `Fallback ${name}`,
           },
         ],
@@ -239,7 +239,7 @@ describe("kit/markdown-commands", () => {
 
       expect(commands).toEqual([
         { name: "builtin", description: "Core", kind: "command" },
-        { name: "build", description: "Root B build", kind: "command", effect: "turn" },
+        { name: "build", description: "Root B build", kind: "skill", effect: "turn" },
       ]);
     });
   });
