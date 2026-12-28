@@ -107,7 +107,11 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         }),
       });
       workDir = join(sandbox.root, "w");
-      await mkdir(workDir);
+      // A custom command, and a skill that Claude Code's `/` menu lists under its frontmatter name, not its folder's.
+      await mkdir(join(workDir, ".claude", "commands"), { recursive: true });
+      await mkdir(join(workDir, ".claude", "skills", "dir-name"), { recursive: true });
+      await writeFile(join(workDir, ".claude", "commands", "greet.md"), "Greet $ARGUMENTS.\n");
+      await writeFile(join(workDir, ".claude", "skills", "dir-name", "SKILL.md"), "---\nname: front-name\ndescription: Test skill.\n---\nDo it.\n");
     }, 120_000);
 
     afterEach(async ({ task }) => {
@@ -199,6 +203,23 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
         expect(await rows("assistant_message", `reply: ${text}`)).toHaveLength(1);
       }
     }, 120_000);
+
+    it("shows a command, and a skill sent by the name its menu uses, as one message each (#692)", async () => {
+      const entries = async () => (await sandbox.client.fetchAgentTimeline(agentId)).entries.map(({ item }) => item);
+      const commandRows = async () =>
+        (await entries()).flatMap((item) => (item.type === "user_message" && /greet|-name|<command/.test(item.text) ? [item.text] : []));
+      const replies = async () => (await entries()).filter((item) => item.type === "assistant_message").length;
+      const run = async (text: string) => {
+        const before = await replies();
+        await send(text);
+        await waitFor(`a reply to ${text}`, async () => ((await replies()) > before ? true : undefined));
+        await waitForIdle();
+      };
+      await run("/greet big  world");
+      expect(await commandRows()).toHaveLength(1);
+      await run("/front-name y");
+      expect(await commandRows()).toHaveLength(2);
+    }, 90_000);
 
     it("Allow on a tool approval runs the command, Deny does not", async () => {
       await send("bash: touch allowed.txt");

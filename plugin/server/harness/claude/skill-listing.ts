@@ -83,6 +83,24 @@ export function foldSkillListing(
   return [...new Map([...known, ...listing.skills].map((skill) => [skill.listedAs ?? skill.name, skill])).values()];
 }
 
+/**
+ * For each command row, every name that runs its command, the recorded one first. Claude Code records a skill under its
+ * listing key, whichever name it was typed as (`dir-name (front-name)`). A menu name that is also a listed skill's key
+ * runs that skill instead, so it is not an alias.
+ */
+export function commandRowNames(
+  rows: Readonly<Record<string, string>>,
+  skills: readonly ListedSkill[] | undefined,
+): Record<string, string[]> {
+  const keys = new Set(skills?.map((skill) => skill.listedAs ?? skill.name));
+  return Object.fromEntries(
+    Object.entries(rows).map(([id, key]) => {
+      const aliases = skills?.filter((skill) => skill.listedAs === key && !keys.has(skill.name)) ?? [];
+      return [id, [key, ...aliases.map((skill) => skill.name)]];
+    }),
+  );
+}
+
 /** Bounds for reading other sessions of a folder while a chat is opening. */
 export const FALLBACK_LIMITS: ScanLimits = { files: 8, bytes: 8 * 1024 * 1024, ms: 500, entries: 5000 };
 const HEAD_BYTES = 512 * 1024;

@@ -50,6 +50,7 @@ import {
   type UnresolvedClaudePlanFile,
 } from "./plan-tools.js";
 import { unwrapClaudePrompt } from "./recorded-prompt.js";
+import { commandRowNames } from "./skill-listing.js";
 import {
   createClaudeTimelineState,
   foldClaudeTimeline,
@@ -128,9 +129,11 @@ export function parseClaudeSnapshot(
   options?: ClaudeTranscriptParseOptions,
 ): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
   const parsed = parseClaudeTranscript(lines, options);
-  const { items, timestamps, uncutUserText, subagentSpawns } = mapClaudeBranchToProviderItems(parsed.branch, namespace, {
-    isSubagent: options?.includeSidechain === true,
-  });
+  const { items, timestamps, uncutUserText, userCommands, subagentSpawns } = mapClaudeBranchToProviderItems(
+    parsed.branch,
+    namespace,
+    { isSubagent: options?.includeSidechain === true },
+  );
   const observation = observeClaudeBranch(parsed.branch, {
     fallbackModel: parsed.fallbackModel,
     totalCostUsd: parsed.totalCostUsd,
@@ -142,6 +145,7 @@ export function parseClaudeSnapshot(
     items,
     timestamps,
     ...(uncutUserText ? { uncutUserText } : {}),
+    ...(userCommands ? { userCommandNames: commandRowNames(userCommands, parsed.skills) } : {}),
     ...(subagentSpawns ? { subagentSpawns } : {}),
     ...(parsed.title ? { title: parsed.title } : {}),
     ...(updatedAt ? { updatedAt } : {}),
@@ -255,6 +259,10 @@ export function createClaudeIncrementalParser(
         items: [...state.timeline.items],
         timestamps: { ...state.timeline.timestamps },
         ...(state.timeline.uncutUserText ? { uncutUserText: { ...state.timeline.uncutUserText } } : {}),
+        // Resolved here, not while folding: the listing can be written after the command it names.
+        ...(state.timeline.userCommands
+          ? { userCommandNames: commandRowNames(state.timeline.userCommands, state.transcript.skills) }
+          : {}),
         ...(subagentSpawns ? { subagentSpawns } : {}),
         ...(state.transcript.title ? { title: state.transcript.title } : {}),
         ...(updatedAt ? { updatedAt } : {}),

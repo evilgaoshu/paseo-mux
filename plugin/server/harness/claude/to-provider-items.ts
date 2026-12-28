@@ -32,6 +32,7 @@ import { bounded, contentText, extractToolDetail } from "./tool-detail.js";
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
+  claudeRecordedCommand,
   extractUserPromptText,
   isClaudeSystemTurnEntry,
   isRejectedOrInterruptedToolResult,
@@ -144,6 +145,8 @@ export interface ClaudeTimelineState {
   timestamps: Record<string, string>;
   /** Full text of user rows longer than the display limit, by item id; absent = none was cut. */
   uncutUserText?: Record<string, string>;
+  /** The recorded command name of each user row that records a command or skill, by item id. */
+  userCommands?: Record<string, string>;
   /**
    * `ExitPlanMode` calls that carried no inline `input.plan` / `toolUseResult.plan` but named a
    * session-owned `planFilePath`, eligible for strictly confined local fallback reading.
@@ -477,6 +480,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
       const text = extractUserPromptText(entry);
       if (text) {
+        const command = claudeRecordedCommand(entry);
+        if (command) (state.userCommands ??= {})[id("user")] = command.name;
         emitUser(id("user"), entry.id, text);
         state.turnActive = true;
         state.lastEntryWasRejectedToolResult = false;
@@ -647,6 +652,7 @@ export function mapClaudeBranchToProviderItems(
     items: state.items,
     timestamps: state.timestamps,
     ...(state.uncutUserText ? { uncutUserText: state.uncutUserText } : {}),
+    ...(state.userCommands ? { userCommands: state.userCommands } : {}),
     ...(state.subagentSpawns.size > 0 ? { subagentSpawns: serializeSubagentSpawns(state.subagentSpawns) } : {}),
   };
 }

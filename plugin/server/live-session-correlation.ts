@@ -181,7 +181,7 @@ export function reconcilePendingPrompt(
     const foreignUserEntry = rows.some(
       (row) =>
         state.binding.submittedMessages[row.id] === undefined &&
-        matchSubmittedText(pending, row.text, session.adapter) === null,
+        matchSubmittedText(pending, row.text, session.adapter, row.commandNames) === null,
     );
     const nativeIdle = (state.status === "idle" || state.status === "done") && snapshot.turnState === "idle";
     if (state.tracker.settleUncertain({ nativeIdle, foreignUserEntry })) {

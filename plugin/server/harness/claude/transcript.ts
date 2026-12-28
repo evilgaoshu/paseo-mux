@@ -82,6 +82,7 @@ export interface ParsedClaudeTranscript {
   readonly title?: string;
   readonly fallbackModel?: string;
   readonly totalCostUsd?: number;
+  readonly skills?: readonly ListedSkill[];
   readonly mode?: string | null;
   readonly modeRecords?: number;
   readonly modelContextWindows?: ReadonlyMap<string, number>;
@@ -340,6 +341,7 @@ export function parseClaudeTranscript(
   let totalCostUsd: number | undefined;
   let mode: string | null | undefined;
   let modeRecords = 0;
+  let skills: readonly ListedSkill[] | undefined;
   const modelContextWindows = new Map<string, number>();
 
   const allNodes: ClaudeEntry[] = [];
@@ -377,6 +379,7 @@ export function parseClaudeTranscript(
       mode = normalizeClaudePermissionMode(value.permissionMode);
       modeRecords += 1;
     }
+    if (type === "attachment") skills = foldSkillListing(skills, value);
 
     const uuid = string(value.uuid);
     const parentUuid = value.parentUuid === null ? null : string(value.parentUuid);
@@ -401,6 +404,7 @@ export function parseClaudeTranscript(
     title,
     fallbackModel,
     totalCostUsd,
+    ...(skills ? { skills } : {}),
     ...(modeRecords > 0 ? { modeRecords } : {}),
     ...(mode !== undefined ? { mode } : {}),
     ...(modelContextWindows.size > 0 ? { modelContextWindows } : {}),
