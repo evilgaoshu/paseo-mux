@@ -589,9 +589,13 @@ export class ConfigController {
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
     this.lastScreenConfigAt = session.now();
-    const mode = await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal });
+    // Only a stand-in until the transcript has a mode record; from then on the transcript decides.
+    const recorded = () => state.snapshot?.mode !== undefined;
+    const mode = recorded()
+      ? null
+      : await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal });
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring || state.tracker.activeTurn !== null) return;
-    if (mode !== null) this.adoptIdleScreenMode(mode);
+    if (mode !== null && !recorded()) this.adoptIdleScreenMode(mode);
     if (!this.adapter.parseScreenConfig) return;
     await this.ensureCatalogLoaded();
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
