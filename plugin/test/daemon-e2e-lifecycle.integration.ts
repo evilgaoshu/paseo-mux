@@ -1101,6 +1101,14 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(draftControls.error ?? null).toBeNull();
       expect(draftControls.options?.[MUX_ORIGIN_OPTION]).toEqual(publishedOrigin2);
 
+      // The composer of that draft asks for its `/` commands through a second probe, before any agent exists for it.
+      const draftCommands = await ctx.client.listCommands({
+        agentId: "mux-e2e-draft-commands",
+        draftConfig: { provider: "mux-claude", cwd: ctx.workDir, model: "claude-sonnet-4-5" },
+      });
+      expect(draftCommands.error ?? null).toBeNull();
+      expect(draftCommands.commands.map((command) => command.name)).toContain("compact");
+
       // Archive and create replacement with carried-over `native-default` (simulating Paseo's `buildDraftAgentSetup`
       // after `bindMuxChat`), verifying Stage 1 stays in-process (zero SIGTERM) and Turn-0 publishes `runtimeInfo.model`
       // + `muxOrigin.model` BEFORE any prompt is sent (#438).
