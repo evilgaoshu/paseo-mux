@@ -15,3 +15,19 @@ export function unwrapClaudePrompt(recorded: string, { pastedImages }: { pastedI
   const body = stripLeadingImageChips(recorded.trim(), pastedImages);
   return PASTE_WRAPPER_RE.exec(body)?.[2] ?? body;
 }
+
+/**
+ * What Claude Code records, as the whole message, when `/name args` runs a custom command or a skill. The arguments are
+ * matched greedily to the closing tag that ends the message, so tags inside them stay part of them.
+ */
+const COMMAND_RECORD_RE =
+  /^<command-message>([^<>\s]+)<\/command-message>\n<command-name>\/\1<\/command-name>(?:\n<command-args>([\s\S]*)<\/command-args>)?$/;
+
+/** The command in such a record, as `/name args`, or null when `recorded` is anything else. */
+export function parseClaudeCommandRecord(recorded: string): { name: string; text: string } | null {
+  const match = COMMAND_RECORD_RE.exec(recorded.trim());
+  if (!match) return null;
+  const name = match[1]!;
+  const args = match[2]?.trim();
+  return { name, text: args ? `/${name} ${args}` : `/${name}` };
+}

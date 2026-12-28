@@ -1,5 +1,6 @@
 import { stripAnsi } from "../../backend/shell-quote.js";
 import { parseClaudeModelNotice } from "./model-picker.js";
+import { parseClaudeCommandRecord } from "./recorded-prompt.js";
 import { record, string, type ClaudeEntry, type Row } from "./transcript.js";
 
 const TASK_NOTIFICATION_PREFIX_RE = /^<task-notification(?:\s*\/?>|\s)/;
@@ -156,6 +157,16 @@ export function isUserQueuedPrompt(attachment: Row | undefined): attachment is R
   );
 }
 
+/**
+ * The custom command or skill a `user` entry records, or null. Claude Code writes such a record without `promptSource`;
+ * the same tags typed or pasted by a person are an ordinary prompt and carry one.
+ */
+export function claudeRecordedCommand(entry: ClaudeEntry): { name: string; text: string } | null {
+  if (entry.type !== "user" || entry.raw.promptSource !== undefined) return null;
+  const content = record(entry.raw.message)?.content;
+  return typeof content === "string" ? parseClaudeCommandRecord(content) : null;
+}
+
 export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (entry.type === "attachment") {
     const attachment = record(entry.raw.attachment);
@@ -174,7 +185,7 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (!message) return undefined;
   const content = message.content;
   if (typeof content === "string") {
-    return isSyntheticUserEntryText(entry.raw, content) ? undefined : content;
+    return isSyntheticUserEntryText(entry.raw, content) ? undefined : (claudeRecordedCommand(entry)?.text ?? content);
   }
   if (Array.isArray(content)) {
     const parts: string[] = [];

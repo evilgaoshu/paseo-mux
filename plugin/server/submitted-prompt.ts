@@ -20,6 +20,8 @@ export function imageOnlyLabel(images: number): string {
 export interface RecordedUserRow {
   readonly id: string;
   readonly text: string;
+  /** For a slash command row, see `TranscriptSnapshot.userCommandNames`. */
+  readonly commandNames?: readonly string[];
 }
 
 /**
@@ -37,6 +39,18 @@ function comparable(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(INVISIBLE_RE, "").trim();
 }
 
+const SLASH_COMMAND_RE = /^\/(\S+)(?:\s+([\s\S]*))?$/;
+
+/**
+ * Whether `sent` runs the command shown by the row `/<names[0]> args`: typed under any of its names, with the same
+ * arguments. The CLI drops the space around the arguments, so it is not compared. Both texts are in comparison form.
+ */
+function runsCommand(sent: string, row: string, names: readonly string[]): boolean {
+  const typed = SLASH_COMMAND_RE.exec(sent);
+  if (!typed || !names.includes(typed[1]!)) return false;
+  return (typed[2] ?? "").trim() === row.slice(`/${names[0]}`.length).trim();
+}
+
 /**
  * Whether `recorded` is the native record of `submitted`: `"exact"`, `"equivalent"` (equal once the CLI's own additions,
  * see `HarnessAdapter.unwrapRecordedPrompt`, and insignificant characters are set aside), or null.
@@ -46,11 +60,13 @@ export function matchSubmittedText(
   submitted: Pick<SubmittedPrompt, "text" | "pastedImages">,
   recorded: string,
   adapter: Pick<HarnessAdapter, "unwrapRecordedPrompt">,
+  commandNames?: readonly string[],
 ): "exact" | "equivalent" | null {
   if (recorded === submitted.text) return "exact";
   const wanted = comparable(submitted.text);
   if (!wanted) return null;
   if (comparable(recorded) === wanted) return "equivalent";
+  if (commandNames && runsCommand(wanted, comparable(recorded), commandNames)) return "equivalent";
   const pastedImages = submitted.pastedImages ?? 0;
   const unwrapped = adapter.unwrapRecordedPrompt?.(recorded, { pastedImages });
   if (unwrapped === undefined) return null;
@@ -65,7 +81,8 @@ export function userRowsSince(snapshot: TranscriptSnapshot, prompt: SubmittedPro
   const rows: RecordedUserRow[] = [];
   for (const item of snapshot.items) {
     if (item.type !== "user_message" || prompt.previousUserIds.has(item.id)) continue;
-    rows.push({ id: item.id, text: snapshot.uncutUserText?.[item.id] ?? item.text });
+    const commandNames = snapshot.userCommandNames?.[item.id];
+    rows.push({ id: item.id, text: snapshot.uncutUserText?.[item.id] ?? item.text, ...(commandNames ? { commandNames } : {}) });
   }
   return rows;
 }
@@ -102,7 +119,7 @@ export function findSubmittedRow(
       (row) =>
         linked[row.id] === undefined &&
         !outstanding.some((other) => other.text === row.text) &&
-        matchSubmittedText(prompt, row.text, adapter) !== null,
+        matchSubmittedText(prompt, row.text, adapter, row.commandNames) !== null,
     )
   );
 }

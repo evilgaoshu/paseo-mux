@@ -201,11 +201,9 @@ export interface HarnessCommand {
  */
 export type TranscriptUnreadableReason = "oversized" | "unsafe";
 
-export interface TranscriptSnapshot extends QueuedInputSnapshot {
+export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot {
   items: ProviderTimelineItem[];
   timestamps: Readonly<Record<string, string>>;
-  /** Full recorded text, by item id, of the user rows whose displayed `text` was cut; used only to match submitted prompts. */
-  uncutUserText?: Readonly<Record<string, string>>;
   title?: string;
   updatedAt?: string;
   chainHead: string | null;
@@ -282,6 +280,7 @@ export type {
 } from "./config-types.js";
 import type { ConfigureCapabilities, ConfigureContext, ConfigureResult, ConfigureTarget, ModeSwitchSupport } from "./config-types.js";
 import type { QueuedInputSnapshot, QueueSendSupport } from "./queue-types.js";
+import type { UserRowSnapshot } from "./user-row-types.js";
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
 export type ApprovalAllowScope = "once" | "trust" | "none";

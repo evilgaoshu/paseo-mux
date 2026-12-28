@@ -11,6 +11,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- Claude Code: running a custom command or skill, such as `/simplify`, from Paseo no longer adds a second message of raw `<command-message>` tags. The chat shows one message, `/name args`, also for a skill the `/` menu lists under another name and for a command typed in the terminal (#692).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.

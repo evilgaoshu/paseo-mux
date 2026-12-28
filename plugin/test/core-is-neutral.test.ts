@@ -22,6 +22,7 @@ const HARNESS_CORE_FILES = [
   "types.ts",
   "subagent-types.ts",
   "past-session-types.ts",
+  "user-row-types.ts",
   "config-types.ts",
   "resolve.ts",
   "jsonl-tail.ts",
