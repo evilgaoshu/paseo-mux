@@ -204,6 +204,13 @@ function occupantReply(
   return undefined;
 }
 
+/** The pre-write calls, then nothing but reads: a box that does not match is read again for a while (#660). */
+function expectOnlyReadsAfterPaste(methods: readonly string[]): void {
+  expect(methods.slice(0, 4)).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text"]);
+  expect(methods.length).toBeGreaterThan(4);
+  expect(methods.slice(4).every((method) => method === "pane.read")).toBe(true);
+}
+
 const tempDirs: string[] = [];
 const savedXdgState = process.env.XDG_STATE_HOME;
 
@@ -993,7 +1000,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       message:
         "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
     });
-    expect(popupCalls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+    expectOnlyReadsAfterPaste(popupCalls);
 
     let bashReadCount = 0;
     const bashCalls: string[] = [];
@@ -1275,7 +1282,7 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       message:
         "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
     });
-    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+    expectOnlyReadsAfterPaste(calls);
   });
 
   it.each([
@@ -2324,7 +2331,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
     });
 
     expect(result).toEqual({ type: "written_not_submitted", message: UNRECOGNISED_AFTER_PASTE });
-    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+    expectOnlyReadsAfterPaste(calls);
   });
 
   it("returns written_not_submitted without re-reading or Enter when delivery is aborted during the settle delay", async () => {
@@ -2643,7 +2650,7 @@ describe("tmux split path: post-paste and Enter edge cases (#86 test gaps)", () 
       message:
         "Prompt text is sitting in the terminal input, unsent — the input box did not match the pasted text. Submit or clear it in the terminal.",
     });
-    expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+    expectOnlyReadsAfterPaste(calls);
   });
 
   it("uses bracketed paste for prompts containing Tab (\\t) on tmux and verifies expanded spaces cleanly", async () => {
@@ -2981,7 +2988,7 @@ describe("capabilities-driven post-paste verification across tmux, Rex, and herd
         message:
           "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
       });
-      expect(calls).toEqual(["pane.read", "agent.get", "pane.process_info", "pane.send_text", "pane.read"]);
+      expectOnlyReadsAfterPaste(calls);
     }
 
     // herdr-core declares ansiScreenRead: false -> skips split verify and uses agent.prompt with expected_pid.
@@ -3282,13 +3289,7 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
         message:
           "Prompt text is sitting in the terminal input, unsent — a completion menu opened after pasting. Submit or clear it in the terminal.",
       });
-      expect(calls.map((c) => c.method)).toEqual([
-        "pane.read",
-        "agent.get",
-        "pane.process_info",
-        "pane.send_text",
-        "pane.read",
-      ]);
+      expectOnlyReadsAfterPaste(calls.map((c) => c.method));
       expect(calls.some((c) => c.method === "pane.guarded_send_keys" || c.method === "agent.prompt")).toBe(false);
     },
   );
