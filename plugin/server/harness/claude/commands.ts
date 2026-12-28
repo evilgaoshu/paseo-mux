@@ -11,6 +11,7 @@ import {
 import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
 import type { HarnessCommand, SlashCommandEffect } from "../types.js";
 import { claudeConfigDir, type ClaudePathContext } from "./paths.js";
+import { latestFolderSkills, userInvocableSkills, type ListedSkill } from "./skill-listing.js";
 
 export interface ClaudeCommand {
   name: string;
@@ -31,6 +32,7 @@ const CLAUDE_FRONTMATTER: FrontmatterOptions = {
   blockScalars: "none",
   strictQuotes: true,
   emptyOverwrites: false,
+  readUserInvocable: true,
 };
 
 const CLAUDE_BODY_FALLBACK: BodyDescriptionOptions = {
@@ -172,13 +174,40 @@ function claudeSkillRoot(dir: string): MarkdownCommandRoot {
   };
 }
 
+export interface ListClaudeCommandsContext extends ClaudePathContext {
+  cwd?: string;
+  /** The skills this conversation's own transcript lists, when it has a listing. */
+  session?: readonly HarnessCommand[];
+  /** The pane is on another host: no local transcript says anything about it. */
+  remote?: boolean;
+}
+
+/**
+ * The listed skills that are not in `found` yet. `found` wins a name clash, and a name the rule table knows is a
+ * built-in of the CLI, which would be classified by the table whatever a skill of the same name does.
+ */
+async function listedSkillCommands(
+  skills: readonly ListedSkill[],
+  found: readonly HarnessCommand[],
+  ctx: ClaudePathContext,
+): Promise<ClaudeCommand[]> {
+  const taken = new Set(found.map((command) => command.name.toLowerCase()));
+  const added: ClaudeCommand[] = [];
+  for (const { listedAs, ...skill } of await userInvocableSkills(skills, ctx)) {
+    const names = [skill.name, listedAs ?? skill.name].map((name) => name.toLowerCase());
+    if (names.some((name) => taken.has(name) || Object.hasOwn(CLAUDE_SLASH_RULES, name))) continue;
+    taken.add(names[0]!);
+    added.push(skill);
+  }
+  return added;
+}
+
 /**
  * Discover Claude Code slash commands and skills:
- * built-ins + `${CLAUDE_CONFIG_DIR:-~/.claude}/{commands,skills}` + `<cwd>/.claude/{commands,skills}`.
+ * built-ins + `${CLAUDE_CONFIG_DIR:-~/.claude}/{commands,skills}` + `<cwd>/.claude/{commands,skills}`, then the skills
+ * Claude Code lists for this conversation, or else for the latest session of the same folder.
  */
-export async function listClaudeCommands(
-  ctx: ClaudePathContext & { cwd?: string } = {},
-): Promise<ClaudeCommand[]> {
+export async function listClaudeCommands(ctx: ListClaudeCommandsContext = {}): Promise<ClaudeCommand[]> {
   const configDir = claudeConfigDir(ctx);
   const roots: MarkdownCommandRoot[] = [
     claudeCommandRoot(join(configDir, "commands")),
@@ -195,7 +224,7 @@ export async function listClaudeCommands(
     }
   }
 
-  return discoverMarkdownCommands({
+  const found = await discoverMarkdownCommands({
     builtins: CLAUDE_BUILTIN_COMMANDS,
     roots,
     parallel: false,
@@ -212,4 +241,13 @@ export async function listClaudeCommands(
     argumentHintFormat: { maxChars: 120 },
     read: { maxReadBytes: MAX_READ_BYTES },
   });
+  const commands = found.flatMap(({ userInvocable, ...command }) => (userInvocable === false ? [] : [command]));
+  if (ctx.remote) return commands;
+  try {
+    const skills = ctx.session ?? (ctx.cwd ? await latestFolderSkills(ctx.cwd, ctx) : undefined);
+    // `found`, not `commands`: a skill its own file hides must not come back through the listing.
+    return skills ? [...commands, ...(await listedSkillCommands(skills, found, ctx))] : commands;
+  } catch {
+    return commands;
+  }
 }

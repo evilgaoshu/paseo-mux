@@ -30,6 +30,8 @@ export interface FrontmatterOptions {
   argumentHintPrecedence?: "last-line" | "key-priority";
   /** Parse `disable-slash-command` (`"true"` | `"yes"`, case-insensitive). Default: `false`. */
   readDisableSlashCommand?: boolean;
+  /** Report `user-invocable: false` (or `no`); such an entry is still returned, marked. Default: `false`. */
+  readUserInvocable?: boolean;
 }
 
 export interface ParsedMarkdownFrontmatter {
@@ -38,6 +40,8 @@ export interface ParsedMarkdownFrontmatter {
   argumentHint?: string;
   /** Boolean when `readDisableSlashCommand` is true and frontmatter matched; `undefined` otherwise. */
   disableSlashCommand?: boolean;
+  /** `false` when `readUserInvocable` is true and the frontmatter forbids the user to run it; absent otherwise. */
+  userInvocable?: false;
   /** Markdown body text after the closing fence, or the full input if no frontmatter matched. */
   body: string;
   /** 0-based line index of the first body line (`0` when no frontmatter matched). */
@@ -72,6 +76,9 @@ export interface MarkdownReadOptions {
    */
   maxFileBytes?: number;
 }
+
+/** A discovered entry; `userInvocable: false` only with `FrontmatterOptions.readUserInvocable`. */
+export type DiscoveredCommand = HarnessCommand & { userInvocable?: false };
 
 export interface MarkdownCommandRoot {
   dir: string;
@@ -258,11 +265,15 @@ export function parseMarkdownFrontmatter(
     disableSlashCommand = disableRaw === "true" || disableRaw === "yes";
   }
 
+  const userInvocable = options.readUserInvocable
+    && ["false", "no"].includes(fields.get("user-invocable")?.toLowerCase() ?? "") ? false : undefined;
+
   return {
     ...(name ? { name } : {}),
     ...(description ? { description } : {}),
     ...(argumentHint ? { argumentHint } : {}),
     ...(readDisableSlashCommand ? { disableSlashCommand } : {}),
+    ...(userInvocable === false ? { userInvocable } : {}),
     body,
     bodyStartLine,
   };
@@ -380,7 +391,7 @@ function buildCommandEntry(
   entryName: string,
   root: MarkdownCommandRoot,
   options: DiscoverMarkdownCommandsOptions,
-): HarnessCommand | null {
+): DiscoveredCommand | null {
   const fm = parseMarkdownFrontmatter(content, options.frontmatter);
   if (options.frontmatter?.readDisableSlashCommand && fm.disableSlashCommand) {
     return null;
@@ -432,6 +443,7 @@ function buildCommandEntry(
     ...(argumentHint ? { argumentHint } : {}),
     kind: root.kind,
     effect: "turn",
+    ...(fm.userInvocable === false ? { userInvocable: false } : {}),
   };
 }
 
@@ -472,8 +484,8 @@ async function scanRoot(
   root: MarkdownCommandRoot,
   budget: { remaining: number },
   options: DiscoverMarkdownCommandsOptions,
-): Promise<HarnessCommand[]> {
-  const out: HarnessCommand[] = [];
+): Promise<DiscoveredCommand[]> {
+  const out: DiscoveredCommand[] = [];
   const sortEntries = options.sortEntries ?? false;
   const skipDotEntries = options.skipDotEntries ?? false;
   const caseInsensitiveExt = options.caseInsensitiveExtension ?? true;
@@ -586,9 +598,9 @@ async function scanRoot(
 /** Discover built-in and local markdown slash commands/skills across configured roots. */
 export async function discoverMarkdownCommands(
   options: DiscoverMarkdownCommandsOptions,
-): Promise<HarnessCommand[]> {
+): Promise<DiscoveredCommand[]> {
   const useParallel = options.parallel === true && options.sharedMaxFiles === undefined;
-  let rootResults: HarnessCommand[][];
+  let rootResults: DiscoveredCommand[][];
 
   if (useParallel) {
     rootResults = await Promise.all(
@@ -609,7 +621,7 @@ export async function discoverMarkdownCommands(
   const dedupCase = options.dedupCase ?? "insensitive";
   const keyOf = (name: string) => (dedupCase === "sensitive" ? name : name.toLowerCase());
 
-  const byKey = new Map<string, HarnessCommand>();
+  const byKey = new Map<string, DiscoveredCommand>();
   for (const cmd of options.builtins) {
     const key = keyOf(cmd.name);
     if (!byKey.has(key)) byKey.set(key, cmd);

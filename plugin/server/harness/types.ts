@@ -231,6 +231,8 @@ export interface TranscriptSnapshot {
   readonly modeRecords?: number;
   /** Token usage and active context-window fill derived from the transcript. */
   usage?: TranscriptUsage;
+  /** Commands the conversation's own record says it has; absent until it records them. */
+  commands?: readonly HarnessCommand[];
   /** Passive subscription quota windows (5h / weekly) when reported natively in the transcript. */
   quota?: QuotaSnapshot;
   /**
@@ -809,8 +811,8 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
     selection: { model?: string | null; thinkingOption?: string | null },
     catalogModels?: readonly HarnessModel[] | null,
   ): { model?: string; thinkingOption?: string };
-  /** Optional: slash commands and local skills/workflows supported by this harness in `cwd`. */
-  listCommands?(ctx: { cwd: string; host?: HarnessHostContext }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
+  /** Optional: slash commands and skills in `cwd`. `session` is `TranscriptSnapshot.commands`; `remote` = another host. */
+  listCommands?(ctx: { cwd: string; host?: HarnessHostContext; session?: readonly HarnessCommand[]; remote?: boolean }): Promise<readonly HarnessCommand[]> | readonly HarnessCommand[];
   /** The text to type instead of a Paseo message that names a listed command in another syntax; `null` keeps it. */
   rewritePrompt?(text: string, discoveredCommands: readonly HarnessCommand[]): string | null;
   /** Optional: classify a user-typed slash command into its behavioral effect, or `null` for non-slash input. */
