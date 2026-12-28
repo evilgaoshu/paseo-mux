@@ -578,7 +578,7 @@ export class ConfigController {
   }
 
   /** Lightweight 0-turn idle screen refresh via `adapter.parseScreenConfig` / `parseScreenMode` (never clobbers on unknown screens). */
-  async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean }): Promise<void> {
+  async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean; opening?: boolean }): Promise<void> {
     const { session } = this;
     const { state } = session;
     if (
@@ -588,7 +588,7 @@ export class ConfigController {
       (state.snapshot?.chainIds.length ?? 0) > 0 || !state.paneId ||
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
-    this.lastScreenConfigAt = session.now();
+    if (!options?.opening) this.lastScreenConfigAt = session.now();
     // Only a stand-in until the transcript has a mode record; from then on the transcript decides.
     const recorded = () => state.snapshot?.mode !== undefined;
     const mode = recorded()
@@ -623,7 +623,9 @@ export class ConfigController {
       mode: current.mode,
     };
     this.cache.observeRuntime(this.selection.model, this.selection.thinkingLevel);
-    if (this.publish(false, undefined, { authoritative: true })) session.publishSnapshotTelemetry(state.snapshot);
+    this.publish(false, undefined, { authoritative: true });
+    // Metrics wait for the first reconcile: Paseo does not hear events sent while opening, and they are not sent twice.
+    if (!options?.opening) session.publishSnapshotTelemetry(state.snapshot);
   }
 
   private async ensureCatalogLoaded(): Promise<void> {

@@ -478,6 +478,11 @@ export class MuxHarnessSession {
     if (active && openValidation.validated) {
       this.state.connected = true;
       this.initialValidated = true;
+      // The mode and model on the screen of a chat without messages go out before `session.ready` too: Paseo reads the
+      // mode once and listens a few awaits later, and an unchanged config is not sent again.
+      const agent = this.validator.committedAgent;
+      if (agent) await this.config.refreshScreenConfigIfIdle(agent, generation, { opening: true });
+      if (this.isAborted) return;
       // Before `session.ready`: Paseo replays what a session emits while opening, but then copies the pending permissions
       // and subscribes a few awaits later, so a card sent right after ready can fall in between and never show.
       // Also before the live loop: it must know whether approvals are on when it first sees a blocked agent.

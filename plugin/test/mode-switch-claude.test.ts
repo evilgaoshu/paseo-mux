@@ -465,6 +465,19 @@ describe("mode of a chat without messages", () => {
     expect([rig.sent, rig.otherWrites]).toEqual([[], []]);
   });
 
+  // Paseo reads the mode once after `session.ready` and listens later, so an event in between is lost for good.
+  it("announces the mode before session.ready", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3 });
+    const announced = rig.events.findIndex((event) => event.type === "session.config" && event.config.mode === "auto");
+    expect(announced).toBeGreaterThanOrEqual(0);
+    expect(announced).toBeLessThan(rig.events.findIndex((event) => event.type === "session.ready"));
+  });
+
+  it("reads again right after opening when the screen could not be read yet", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3, beforeRead: (reads, rig) => { rig.readFails = reads === 1; } });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "auto" });
+  });
+
   it("keeps the model and thinking level chosen at launch", async () => {
     const rig = await openRig({ ...NEW_CLAUDE, at: 3, launched: { model: "opus", thinkingOption: "high" } });
     expect(rig.configs().at(-1)).toMatchObject({ model: "opus", thinkingOption: "high", mode: "auto" });
