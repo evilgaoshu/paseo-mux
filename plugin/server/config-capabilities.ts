@@ -106,14 +106,31 @@ export async function readIdleScreenConfig(params: {
   signal: AbortSignal;
   models: readonly HarnessModel[] | null;
 }): Promise<{ model?: string; thinkingLevel?: string | null } | null> {
-  const parse = params.adapter.parseScreenConfig;
-  if (typeof parse !== "function" || params.signal.aborted) return null;
+  return readIdleScreen(params, (text) => params.adapter.parseScreenConfig?.(text, params.models) ?? null, params.adapter.parseScreenConfig);
+}
+
+/** Permission mode shown on the visible idle screen, or `null` when the adapter cannot tell or the read fails. Sends nothing. */
+export async function readIdleScreenMode(params: IdleScreenParams & { adapter: HarnessAdapter }): Promise<string | null> {
+  return readIdleScreen(params, (text) => {
+    const seen = params.adapter.parseScreenMode?.(text);
+    return seen?.kind === "mode" ? seen.mode : null;
+  }, params.adapter.parseScreenMode);
+}
+
+interface IdleScreenParams {
+  paneId: string;
+  request: BackendRequestFn;
+  signal: AbortSignal;
+}
+
+async function readIdleScreen<T>(params: IdleScreenParams, parse: (text: string) => T | null, supported: unknown): Promise<T | null> {
+  if (!supported || params.signal.aborted) return null;
   try {
     const readSignal = AbortSignal.any([params.signal, AbortSignal.timeout(1_000)]);
     const raw = await params.request("pane.read", { pane_id: params.paneId, source: "visible", strip_ansi: true }, { signal: readSignal });
     if (params.signal.aborted) return null;
     const parsed = PaneReadResultSchema.safeParse(raw);
-    return parsed.success ? (parse.call(params.adapter, parsed.data.read.text, params.models) ?? null) : null;
+    return parsed.success ? parse(parsed.data.read.text) : null;
   } catch {
     return null;
   }
@@ -121,4 +138,18 @@ export async function readIdleScreenConfig(params: {
 
 export function isIdleAgentStatus(status: AgentInfo["agent_status"]): boolean {
   return status === "idle" || status === "done";
+}
+
+export function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, parent: AbortSignal, ms: number): Promise<T> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  parent.addEventListener("abort", abort, { once: true });
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new Error("Timed out reading the agent configuration")); }, ms);
+  });
+  return Promise.race([work(controller.signal), timeout]).finally(() => {
+    clearTimeout(timer);
+    parent.removeEventListener("abort", abort);
+  });
 }

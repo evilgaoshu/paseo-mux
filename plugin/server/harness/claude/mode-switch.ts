@@ -1,7 +1,8 @@
 import type { PaneProcessInfo } from "../../backend/protocol.js";
 import { extractProgramName, findForegroundLeader } from "../kit/process-match.js";
 import { HORIZONTAL_RULE_RE } from "../prompt-guard-box.js";
-import { createTuiModeCycleSupport, type ScreenMode } from "../tui-mode-cycle.js";
+import type { ScreenMode } from "../config-types.js";
+import { createTuiModeCycleSupport } from "../tui-mode-cycle.js";
 import type { HarnessAdapter } from "../types.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 
@@ -67,8 +68,8 @@ function hasSafeLaunchMode(argv: readonly string[]): boolean {
 export function createClaudeModeSwitchSupport(deps: {
   readonly isOccupant: (info: PaneProcessInfo) => boolean;
   readonly detectPanelMarker: (screenText: string) => boolean;
-}): Required<Pick<HarnessAdapter, "switchMode">> {
-  return createTuiModeCycleSupport({
+}): Required<Pick<HarnessAdapter, "switchMode" | "parseScreenMode">> {
+  const cycle = createTuiModeCycleSupport({
     harness: "claude",
     label: "Claude Code",
     modes: CLAUDE_PERMISSION_MODES,
@@ -78,4 +79,5 @@ export function createClaudeModeSwitchSupport(deps: {
     drawnCursor: true,
     refuseCycle: (info) => refuseClaudeModeCycle(info, deps.isOccupant),
   });
+  return { ...cycle, parseScreenMode: parseClaudeScreenMode };
 }

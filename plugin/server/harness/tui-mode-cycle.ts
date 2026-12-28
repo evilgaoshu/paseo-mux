@@ -9,6 +9,7 @@ import { parsePreSendInput } from "./prompt-guard-observe.js";
 import type { GuardedPromptHarnessId } from "./prompt-guards.js";
 import { hasApprovalDialogOnScreen } from "./tui-approval-dialog.js";
 import { verifyLiveApprovalProcessIdentity } from "./tui-menu-nav.js";
+import type { ScreenMode } from "./config-types.js";
 import type {
   ConfigureContext, ConfigureTarget, HarnessAdapter, ModeSwitchResult, PermissionModesSpec, PromptRejectionReason,
 } from "./types.js";
@@ -21,12 +22,6 @@ export const DEFAULT_MODE_TIMEOUT_MS = 3_000;
 export const DEFAULT_MODE_POLL_MS = 100;
 /** Hard cap on key presses per switch, whatever the screen shows. */
 export const MAX_MODE_CYCLE_KEYS = 6;
-
-/** What an idle screen says about the permission mode. Anything not recognised exactly is `unknown`. */
-export type ScreenMode =
-  | { readonly kind: "mode"; readonly mode: string }
-  | { readonly kind: "working" }
-  | { readonly kind: "unknown" };
 
 /** What the checks around every single key press need to know about an agent. */
 export interface ModeKeyGuardOptions {

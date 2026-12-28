@@ -19,11 +19,13 @@ import {
   configureCapabilitiesOf,
   isIdleAgentStatus,
   readIdleScreenConfig,
+  readIdleScreenMode,
   supportsConfigure,
   supportsConfigureModel,
   supportsConfigureThinking,
   supportsLiveReadConfig,
   validateConfigureChanges,
+  withTimeout,
 } from "./config-capabilities.js";
 import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
@@ -225,20 +227,6 @@ export class ModelCache {
 
 interface Selection { model: string | null; thinkingLevel: string | null; mode: string | null; }
 interface PendingRequest { answered: boolean; }
-
-function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, parent: AbortSignal, ms: number): Promise<T> {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  parent.addEventListener("abort", abort, { once: true });
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { controller.abort(); reject(new Error("Timed out reading the agent configuration")); }, ms);
-  });
-  return Promise.race([work(controller.signal), timeout]).finally(() => {
-    clearTimeout(timer);
-    parent.removeEventListener("abort", abort);
-  });
-}
 
 /** Model and thinking selection state of one session; the session owns it, the adapter performs the I/O. */
 export class ConfigController {
@@ -589,18 +577,22 @@ export class ConfigController {
     return (await this.read(REFRESH_TIMEOUT_MS, signal)) !== null;
   }
 
-  /** Lightweight 0-turn idle screen refresh via `adapter.parseScreenConfig` (never clobbers on unknown screens). */
+  /** Lightweight 0-turn idle screen refresh via `adapter.parseScreenConfig` / `parseScreenMode` (never clobbers on unknown screens). */
   async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean }): Promise<void> {
     const { session } = this;
     const { state } = session;
     if (
-      typeof this.adapter.parseScreenConfig !== "function" || supportsLiveReadConfig(this.adapter) ||
+      (!this.adapter.parseScreenConfig && !this.adapter.parseScreenMode) || supportsLiveReadConfig(this.adapter) ||
       state.outcome !== "active" || state.terminalOverlay !== "closed" || state.admitting || state.configuring ||
       state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) ||
       (state.snapshot?.chainIds.length ?? 0) > 0 || !state.paneId ||
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
     this.lastScreenConfigAt = session.now();
+    const mode = await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal });
+    if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring || state.tracker.activeTurn !== null) return;
+    if (mode !== null) this.adoptIdleScreenMode(mode);
+    if (!this.adapter.parseScreenConfig) return;
     await this.ensureCatalogLoaded();
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
     const observed = await readIdleScreenConfig({
@@ -698,6 +690,13 @@ export class ConfigController {
     if (mode === null) this.initialMode = undefined;
     this.selection = { ...(this.selection ?? { model: null, thinkingLevel: null }), mode };
     this.publish(true);
+  }
+
+  /** Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
+  private adoptIdleScreenMode(mode: string): void {
+    this.screenMode.record(mode, this.session.state.snapshot);
+    this.selection = { ...(this.selection ?? { model: this.initialModel ?? null, thinkingLevel: this.initialThinkingOption ?? null }), mode };
+    this.publish(false, undefined, { authoritative: this.publishedAuthoritative });
   }
 
   /** `session.configure`: answers the request exactly once, success only after the fresh config was announced. */
