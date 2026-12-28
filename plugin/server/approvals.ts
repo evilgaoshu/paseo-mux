@@ -294,7 +294,7 @@ export class ApprovalController {
 
   // ---- polling -------------------------------------------------------------------------------------------------
 
-  private hasOpenCards(): boolean {
+  hasOpenCards(): boolean {
     for (const card of this.cards.values()) if (card.state === "open" || card.state === "resolving") return true;
     return false;
   }

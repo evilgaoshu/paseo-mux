@@ -33,6 +33,8 @@ import { applyTurnEffect, discardRestoredPromptForSession } from "./session-effe
 import { setSettledWorkingHead } from "./settled-head.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
+import { SendNowController } from "./send-now.js";
+import type { SendNowResult } from "../shared/pending-steers.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
 import { discoverProviderCommands } from "./provider-commands.js";
@@ -74,6 +76,7 @@ export class MuxHarnessSession {
   readonly live: LiveSession;
   readonly config: ConfigController;
   readonly approvals: ApprovalController;
+  private readonly sendNow = new SendNowController(this);
   readonly subsessions: SubsessionManager;
   private readonly telemetry: SessionTelemetry;
   private readonly validator: SessionValidator;
@@ -227,6 +230,7 @@ export class MuxHarnessSession {
           queuedAt: steer.queuedAt,
         })),
         terminalEditHint: this.adapter.steerEditHint ?? null,
+        ...(this.sendNow.available ? { canSendNow: true } : {}),
       },
       this,
     );
@@ -605,7 +609,8 @@ export class MuxHarnessSession {
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
-  interrupt(requestId: string): Promise<void> { return this.prompts.interrupt(requestId); }
+  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.prompts.interrupt(requestId)); }
+  sendQueuedNow(): Promise<SendNowResult> { return this.sendNow.run(); }
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
   close(): void {

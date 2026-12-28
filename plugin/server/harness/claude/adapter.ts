@@ -20,6 +20,7 @@ import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } fro
 import { createClaudeConfigureSupport } from "./configure.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
 import { createClaudeModeSwitchSupport } from "./mode-switch.js";
+import { createClaudeSendNowSupport } from "./send-queued-now.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
 import type {
   HarnessAdapter,
@@ -269,6 +270,7 @@ export function createClaudeIncrementalParser(
         ...(state.transcript.modeRecords !== undefined ? { modeRecords: state.transcript.modeRecords } : {}),
         ...(observation.usage ? { usage: observation.usage } : {}),
         ...(state.transcript.skills ? { commands: state.transcript.skills } : {}),
+        ...(state.transcript.queuedInput ? { queuedInput: state.transcript.queuedInput } : {}),
         extendsPrevious(previous) {
           if (previous.chainIds.length === 0) return true;
           const earlier = revisions.get(previous.chainIds);
@@ -465,6 +467,7 @@ export const claudeAdapter: ClaudeAdapter = {
   },
   permissionModes: CLAUDE_PERMISSION_MODES,
   ...createClaudeModeSwitchSupport({ isOccupant: isClaudeProcess, detectPanelMarker: hasClaudePanelMarker }),
+  ...createClaudeSendNowSupport({ isOccupant: isClaudeProcess, detectPanelMarker: hasClaudePanelMarker }),
   readCatalog: (ctx) => readClaudeCatalog({ cwd: ctx?.cwd, host: ctx?.host }),
   getCatalogCacheKey: (options) => claudeCatalogCacheKey(options),
   inProcessResetCommand: "/clear",

@@ -22,6 +22,7 @@ import { registerHooksRpc } from "./rpc-hooks.js";
 import { registerCurrentChatRpcs } from "./rpc-current-chat.js";
 import { createReconnector, registerChatClosePanelRpc, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
+import { registerSteersSendNowRpc } from "./send-now.js";
 import { checkDirectory } from "./rpc-support.js";
 
 // The management RPCs live in `rpc-*.ts` by domain; this entry point keeps the public surface and wires them up.
@@ -161,6 +162,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerQuotaRefreshRpcs(server, ctx);
   registerHooksRpc(server, ctx);
 
+  registerSteersSendNowRpc(server, ctx.deps.openSessions, isStopped);
   server.handle(muxPendingSteersRpc, async ({ agentId }) => ctx.pendingSteers.get(agentId));
   server.handle(muxPendingSteersSub, ({ agentId }, context) => {
     if (stopped || context.signal.aborted) return;

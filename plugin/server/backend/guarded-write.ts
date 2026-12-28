@@ -14,6 +14,7 @@ import {
   isSelfContainedBelowBodyDialog,
   locateApprovalDialog,
 } from "./approval-anchor.js";
+import { normalizeComposerScreen } from "./composer-region.js";
 import type { GuardedSendKeysResult, PaneReadResult } from "./protocol.js";
 import type { GuardedSendKeysOptions, PaneReadOptions, SendKeysOptions } from "./pane-backend.js";
 import {
@@ -29,12 +30,14 @@ import {
  * - `"approval_dialog"`: SHA-256 of the extracted approval dialog region, ignoring animated spinner
  *   glyphs and unrelated scrollback/status lines outside the dialog while preserving all dialog text,
  *   options, option order, and selection cursor markers (`❯`, `›`, `>`, `▶`, `➤`, `→`).
+ * - `"composer"`: SHA-256 of the input box and the `⎿` rows attached to it, so a working agent's spinner and streamed
+ *   text do not change it (see `composer-region.ts`).
  */
-export type GuardedScreenHashMode = "raw" | "approval_dialog";
+export type GuardedScreenHashMode = "raw" | "approval_dialog" | "composer";
 
 /** Type guard for {@link GuardedScreenHashMode}. */
 export function isGuardedScreenHashMode(value: unknown): value is GuardedScreenHashMode {
-  return value === "raw" || value === "approval_dialog";
+  return value === "raw" || value === "approval_dialog" || value === "composer";
 }
 
 const SPINNER_GLYPH_WITH_OPT_SPACE_RE = /[\u2800-\u28FF◐◓◑◒✢✳✶✻✽]\s?/g;
@@ -164,11 +167,16 @@ export function normalizeGuardedApprovalScreen(screen: string): string {
  * Compute a deterministic SHA-256 hex digest of terminal screen text for pre-write TOCTOU verification.
  * In default `"raw"` mode, line endings are normalized to `\n` so callers and backends always agree
  * across PTY/CLI encodings. In `"approval_dialog"` mode, only the normalized approval dialog region
- * (preserving question, context, options, and selection cursor markers) is hashed.
+ * (preserving question, context, options, and selection cursor markers) is hashed; in `"composer"` mode, only the input
+ * box and its attached rows.
  */
 export function hashGuardedScreen(screen: string, mode: GuardedScreenHashMode = "raw"): string {
   const normalized =
-    mode === "approval_dialog" ? normalizeGuardedApprovalScreen(screen) : screen.replace(/\r\n?/g, "\n");
+    mode === "approval_dialog"
+      ? normalizeGuardedApprovalScreen(screen)
+      : mode === "composer"
+        ? normalizeComposerScreen(screen)
+        : screen.replace(/\r\n?/g, "\n");
   return createHash("sha256").update(normalized, "utf8").digest("hex");
 }
 

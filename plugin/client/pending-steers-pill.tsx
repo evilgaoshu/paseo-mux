@@ -23,6 +23,7 @@ import {
 } from "./actions.js";
 import { errorMessage, OVERVIEW_SCREEN_ID } from "./helpers.js";
 import { backendLabel, backendOf } from "./helpers-backend.js";
+import { SendNowAction } from "./send-now-action.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
 import { HIT, monoFontFamily, paletteFor, SPACE, type WebPressableState } from "./ui/styles.js";
 
@@ -571,6 +572,9 @@ export function PendingSteersPopover({
               {terminalEditHint}
             </Text>
           </View>
+        ) : null}
+        {snapshot?.canSendNow && items.length > 0 ? (
+          <SendNowAction key={agentId} agentId={agentId} theme={theme} compact={compact} />
         ) : null}
         {showFooterActions ? (
           <View

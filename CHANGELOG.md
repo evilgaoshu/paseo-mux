@@ -6,10 +6,12 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Features
 
+- Claude Code: the **Queued** popover has a **Send now** button that makes Claude take all queued messages at once, interrupting the current reply. Local panes only; Mux presses the keys only when the terminal offers them above an empty input box.
 - Claude Code: typing `/` now also lists the skills Claude Code itself reports, such as the bundled `/code-review` and `/simplify`, skills synced with your account and plugin skills. Mux reads them from Claude Code's local session transcripts, so a new chat shows the list of the last session in the same folder; a folder without one shows the same list as before. Once Claude Code writes the chat's own list, Mux updates it, but Paseo may keep showing the earlier one for up to 10 minutes or until the app is reloaded. Panes on another host are unchanged.
 
 ### Fixes
 
+- Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
 - Claude Code: a chat without messages now shows the permission mode the terminal is in. Before, a new agent started without an explicit mode showed **Plan mode** until you sent the first message.

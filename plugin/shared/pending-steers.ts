@@ -20,6 +20,8 @@ export const pendingSteersSnapshotSchema = z.object({
   items: z.array(pendingSteerItemSchema),
   /** Optional terminal shortcut hint for editing queued messages (e.g. Pi's Option+Up), or null. */
   terminalEditHint: z.string().nullable(),
+  /** The chat can ask its terminal to send the queue now. Absent (older server) means it cannot. */
+  canSendNow: z.boolean().optional(),
 });
 export type PendingSteersSnapshot = z.infer<typeof pendingSteersSnapshotSchema>;
 
@@ -49,4 +51,18 @@ export const muxPendingSteersSub = defineSubscription({
   name: "mux.steers.subscribe",
   input: z.object({ agentId: z.string() }),
   event: pendingSteersSnapshotSchema,
+});
+
+export const sendNowResultSchema = z.object({
+  /** `refused`: no key was sent. `uncertain`: a key may have been sent, so check the terminal. */
+  result: z.enum(["sent", "refused", "uncertain"]),
+  /** Why, for `refused` and `uncertain`. Never contains message text. */
+  reason: z.string().optional(),
+});
+export type SendNowResult = z.infer<typeof sendNowResultSchema>;
+
+export const muxSteersSendNowRpc = defineRpc({
+  name: "mux.steers.send-now",
+  input: z.object({ agentId: z.string() }),
+  output: sendNowResultSchema,
 });

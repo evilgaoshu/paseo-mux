@@ -39,6 +39,7 @@ function cloneSnapshot(snapshot: PendingSteersSnapshot): PendingSteersSnapshot {
       queuedAt: item.queuedAt,
     })),
     terminalEditHint: snapshot.terminalEditHint,
+    ...(snapshot.canSendNow ? { canSendNow: true } : {}),
   };
 }
 
@@ -48,6 +49,7 @@ function sameSnapshot(a: PendingSteersSnapshot, b: PendingSteersSnapshot): boole
     a.harness !== b.harness ||
     a.harnessLabel !== b.harnessLabel ||
     a.terminalEditHint !== b.terminalEditHint ||
+    a.canSendNow !== b.canSendNow ||
     a.items.length !== b.items.length
   ) {
     return false;
