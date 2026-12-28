@@ -1,5 +1,4 @@
-import { homedir } from "node:os";
-import type { ProviderCommand, ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import type { ProviderConfigChanges, ProviderConfigState, ProviderEvent, ProviderPrompt, ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter, PaneObservation, QuotaSnapshot, TranscriptSnapshot } from "./harness/types.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { chatTitle, terminalTitleOf } from "../shared/labels.js";
@@ -36,6 +35,7 @@ import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
+import { discoverProviderCommands } from "./provider-commands.js";
 import { createLogger } from "./log.js";
 import { observability } from "./observability.js";
 
@@ -237,38 +237,13 @@ export class MuxHarnessSession {
 
   /** Advertise harness slash commands & local skills to Paseo's composer `/` autocomplete. */
   private async publishCommands(cwd: string): Promise<void> {
-    if (
-      this.commandsEmitted ||
-      this.isAborted ||
-      typeof this.adapter.listCommands !== "function"
-    ) {
-      return;
-    }
-    try {
-      const listed = await this.adapter.listCommands({ cwd, host: this.deps.host ?? { home: homedir(), env: process.env } });
-      if (this.isAborted) return;
-      this.state.discoveredCommands = [...listed];
-      const seen = new Set<string>();
-      const commands: ProviderCommand[] = [];
-      for (const cmd of listed) {
-        const name = cmd.name.trim().replace(/^\/+/, "");
-        const description = cmd.description.trim();
-        if (!name || !description || seen.has(name)) continue;
-        seen.add(name);
-        commands.push({
-          name,
-          description,
-          ...(cmd.argumentHint?.trim() ? { argumentHint: cmd.argumentHint.trim() } : {}),
-          ...(cmd.kind ? { kind: cmd.kind } : {}),
-        });
-      }
-      if (commands.length > 0) {
-        this.commandsEmitted = true;
-        this.emit({ type: "session.commands", sessionId: this.sessionId, commands });
-      }
-    } catch {
-      // Command discovery is best-effort UX and must never block session open.
-    }
+    if (this.commandsEmitted || this.isAborted) return;
+    const found = await discoverProviderCommands(this.adapter, cwd, this.deps.host);
+    if (!found || this.isAborted) return;
+    this.state.discoveredCommands = found.listed;
+    if (found.commands.length === 0) return;
+    this.commandsEmitted = true;
+    this.emit({ type: "session.commands", sessionId: this.sessionId, commands: found.commands });
   }
   persist(): void {
     if (Object.keys(this.state.binding.submittedMessages).length > MAX_SUBMITTED_MESSAGES) {

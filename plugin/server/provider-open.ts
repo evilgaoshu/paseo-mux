@@ -26,6 +26,7 @@ import {
 } from "./provider-origin.js";
 import type { PreResetStore } from "./origin-pre-reset.js";
 import { startOriginPreReset } from "./provider-pre-reset.js";
+import { discoverProviderCommands } from "./provider-commands.js";
 import { formatBackendChoiceLabel } from "../shared/experimental.js";
 import {
   MUX_BACKEND_OPTION,
@@ -111,6 +112,8 @@ async function handleDraftControlsProbe(
     capabilities: ctx.capabilities,
     cwd: input.config.cwd,
   });
+  // The same probe answers Paseo's draft command list, so a `/clear`, `/new` or `+ New` draft can complete `/` too.
+  const commandsRead = discoverProviderCommands(ctx.adapter, input.config.cwd);
   const controls: ProviderOptionControl[] = [];
   if (ctx.adapter.launch && ctx.hooks.createClient) {
     try {
@@ -227,7 +230,11 @@ async function handleDraftControlsProbe(
       },
     });
   }
+  const found = await commandsRead;
   if (ctx.isClosed() || reqSignal.aborted) return;
+  if (found && found.commands.length > 0) {
+    ctx.emit({ type: "session.commands", sessionId: input.sessionId, commands: found.commands });
+  }
   ctx.emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
   if (
     origin &&
@@ -488,7 +495,7 @@ export async function handleSessionOpen(
     const hasResumeOption = resumeOption !== undefined && resumeOption !== null;
     // Paseo 0.19+ `listDraftControls()` / `listDraftCommands()` calls `session.open` with no persistence
     // and `launchContext = undefined` (so `config.env.PASEO_AGENT_ID` is absent) just to read session
-    // controls/commands before closing immediately. Answer with an empty ready probe session instead of
+    // controls/commands before closing immediately. Answer with a ready probe session holding only those instead of
     // binding or launching a real terminal — and clear any inherited one-shot options.
     if (ctx.hooks.ignoreDraftControlsProbe && !input.config.env?.PASEO_AGENT_ID) {
       await handleDraftControlsProbe(ctx, input, reqSignal, { hasBindOption, hasWorkspaceOption, hasResumeOption });

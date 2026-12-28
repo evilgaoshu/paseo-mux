@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
+import type { HarnessAdapter } from "../server/harness/types.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { ProviderEventSchema, type ProviderConnection, type ProviderEvent, type ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 
@@ -35,6 +36,7 @@ async function rig(options: {
   delay?: number;
   boundSessions?: BoundSessions;
   ignoreDraftControlsProbe?: boolean;
+  listCommands?: HarnessAdapter["listCommands"];
   config?: FakeConfig;
   transcriptModel?: string;
   transcriptThinking?: string | null;
@@ -70,7 +72,11 @@ async function rig(options: {
   if (options.transcriptModel !== undefined) transcript.model = options.transcriptModel;
   if (options.transcriptThinking !== undefined) transcript.thinkingLevel = options.transcriptThinking;
   const launches: unknown[] = [];
-  const provider = createSocketProvider(makeFakeAdapter(transcript, options.config ? { config: options.config } : undefined), async () => socket, {
+  const adapter: HarnessAdapter = {
+    ...makeFakeAdapter(transcript, options.config ? { config: options.config } : undefined),
+    ...(options.listCommands ? { listCommands: options.listCommands } : {}),
+  };
+  const provider = createSocketProvider(adapter, async () => socket, {
     isEnabled: options.isEnabled, bindHistoryDelayMs: options.delay ?? 30, boundSessions: options.boundSessions,
     ignoreDraftControlsProbe: options.ignoreDraftControlsProbe,
     launch: async (launchConfig) => { launches.push(launchConfig); throw new Error("must not launch"); },
@@ -309,4 +315,44 @@ it("draft probe guard does not bind a pane and clears inherited muxBind before r
     sessionId: "probe",
     config: { providerOptions: { [MUX_BIND_OPTION]: null } },
   });
+});
+
+it("draft probe publishes the slash commands of the draft's folder before ready, without touching a pane", async () => {
+  const cwds: string[] = [];
+  const { events, launches, sent, open } = await rig({
+    ignoreDraftControlsProbe: true,
+    listCommands: async ({ cwd }) => {
+      cwds.push(cwd);
+      return [
+        { name: "/compact", description: "Compact context", kind: "command" },
+        { name: "code-review", description: "Review the diff", argumentHint: "[level]", kind: "skill" },
+        { name: "compact", description: "Duplicate ignored", kind: "command" },
+      ];
+    },
+  });
+  await open("probe", "req-probe", config);
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "req-probe")).toBe(true));
+  expect(cwds).toEqual(["/work"]);
+  // Paseo reads the list as soon as the probe is ready and then closes it, so a later event would be lost.
+  expect(events.map((event) => event.type)).toEqual(["session.opened", "session.commands", "session.ready"]);
+  expect(events[1]).toEqual({
+    type: "session.commands",
+    sessionId: "probe",
+    commands: [
+      { name: "compact", description: "Compact context", kind: "command" },
+      { name: "code-review", description: "Review the diff", argumentHint: "[level]", kind: "skill" },
+    ],
+  });
+  expect(launches).toEqual([]);
+  expect(sent).toEqual([]);
+});
+
+it("draft probe still becomes ready when the slash commands cannot be read", async () => {
+  const { events, open } = await rig({
+    ignoreDraftControlsProbe: true,
+    listCommands: async () => { throw new Error("unreadable"); },
+  });
+  await open("probe", "req-probe", config);
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "req-probe")).toBe(true));
+  expect(events.some((event) => event.type === "session.commands" || event.type === "request.failed")).toBe(false);
 });
