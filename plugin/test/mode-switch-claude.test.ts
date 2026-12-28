@@ -477,6 +477,16 @@ describe("mode of a chat without messages", () => {
     expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
   });
 
+  it("leaves the mode to the transcript once it has a record, even without a message", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3, transcript: [] });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "auto" });
+    await writeFile(rig.transcriptPath, `${JSON.stringify({ type: "permission-mode", permissionMode: "plan" })}\n`);
+    await rig.session.live.reconcile();
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
+    await rig.session.config.refreshScreenConfigIfIdle(agentInfo("tmux:%1", "idle"), rig.session.state.generation, { force: true });
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
+  });
+
   it("says nothing when the screen cannot be read or shows no known mode, and keeps the last mode seen", async () => {
     const blind = await openRig({ ...NEW_CLAUDE, at: 3, beforeRead: (_reads, rig) => { rig.readFails = true; } });
     expect(blind.configs().filter((config) => config.mode !== undefined)).toEqual([]);
