@@ -663,6 +663,7 @@ export class PromptController {
         ...(session.deps.promptSettleMs !== undefined ? { promptSettleMs: session.deps.promptSettleMs } : {}),
         ...(session.deps.capabilities ? { capabilities: session.deps.capabilities } : {}),
         ...(parsed.rewritten ? { mayOpenCompletion: true } : {}),
+        cwd: state.binding.cwd, listedCommands: state.discoveredCommands,
         signal: session.signal,
         request: session.deps.request,
       };

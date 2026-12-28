@@ -24,6 +24,8 @@ const log = createLogger("prompt");
 
 const PROTOCOL = 1;
 const MAX_REPLY_CHARS = 4 * 1024 * 1024;
+// The companion drops a longer request without a reply, which would read as an uncertain delivery.
+const MAX_REQUEST_CHARS = 1024 * 1024;
 // Each is longer than the companion's own wait for that operation.
 const TIMEOUT_MS = { inspect: 3000, submit: 9000, steer: 5000, configure: 10_000, abort: 12_000 } as const;
 type Op = keyof typeof TIMEOUT_MS;
@@ -59,16 +61,22 @@ export function defaultSocketBases(
  * The companion's own candidate bases, read from `/proc/<pid>/environ` (Linux; same-user processes only). Mirrors
  * Node's POSIX `os.tmpdir()` (`TMPDIR`, `TMP`, `TEMP`, else `/tmp`). Any failure yields no extra bases.
  */
-export async function procEnvironSocketBases(pid: number, read: (file: string) => Promise<Buffer> = (file) => fs.readFile(file)): Promise<string[]> {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return [];
+export async function procEnvironSocketBases(pid: number, read?: (file: string) => Promise<Buffer>): Promise<string[]> {
+  const env = await readProcEnviron(pid, read);
+  return env ? defaultSocketBases(env, env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim() || "/tmp") : [];
+}
+
+/** A process's environment from `/proc/<pid>/environ`, or null when it cannot be read. */
+export async function readProcEnviron(pid: number, read: (file: string) => Promise<Buffer> = (file) => fs.readFile(file)): Promise<Record<string, string> | null> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   let raw: Buffer;
-  try { raw = await read(`/proc/${pid}/environ`); } catch { return []; }
+  try { raw = await read(`/proc/${pid}/environ`); } catch { return null; }
   const env: Record<string, string> = {};
   for (const entry of raw.toString("utf8").split("\0")) {
     const eq = entry.indexOf("=");
     if (eq > 0) env[entry.slice(0, eq)] = entry.slice(eq + 1);
   }
-  return defaultSocketBases(env, env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim() || "/tmp");
+  return env;
 }
 
 const defaultDeps = (): PiInputDeps => ({
@@ -254,7 +262,8 @@ type CallFailureKind =
   | "io_error"
   | "aborted"
   | "protocol_mismatch"
-  | "malformed_reply";
+  | "malformed_reply"
+  | "too_large";
 
 /** The companion is there but this call got no usable answer; another try may succeed. */
 function isTransientCallFailure(kind: CallFailureKind): boolean {
@@ -264,7 +273,7 @@ function isTransientCallFailure(kind: CallFailureKind): boolean {
 interface RoundTrip {
   wrote: boolean;
   line?: string;
-  kind?: Exclude<CallFailureKind, "no_socket" | "protocol_mismatch" | "malformed_reply">;
+  kind?: Exclude<CallFailureKind, "no_socket" | "protocol_mismatch" | "malformed_reply" | "too_large">;
   message?: string;
 }
 
@@ -319,6 +328,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 async function call(pid: number, op: Op, fields: Record<string, unknown>, signal: AbortSignal | undefined, deps: PiInputDeps): Promise<Outcome> {
   const nonce = randomUUID();
   const payload = `${JSON.stringify({ ...fields, v: PROTOCOL, op, nonce, pid })}\n`;
+  if (payload.length > MAX_REQUEST_CHARS) {
+    return { type: "failed", wrote: false, kind: "too_large", message: "The message is too large for the Pi input companion, so nothing was sent." };
+  }
   let kind: CallFailureKind = "no_socket";
   let message = "No private Pi input socket was found for this process.";
   for (const base of await socketBasesFor(pid, deps)) {
