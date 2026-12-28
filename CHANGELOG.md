@@ -10,6 +10,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
 - Claude Code: a chat without messages now shows the permission mode the terminal is in. Before, a new agent started without an explicit mode showed **Plan mode** until you sent the first message.

@@ -19,10 +19,11 @@ const log = createLogger("prompt");
 /**
  * A TUI that draws its own cursor shows it as one inverse cell over the first character of a suggestion:
  * `❯ ESC[7mr ESC[0m ESC[2mun the tests`. Matched only when visible dim text follows, so a typed draft with the
- * cursor at its start (`❯ ESC[7ms ESC[0mam`) does not match.
+ * cursor at its start (`❯ ESC[7ms ESC[0mam`) does not match. tmux puts a default-foreground `ESC[39m` before that
+ * letter when the `❯` is greyed, as while Claude Code works with messages queued.
  */
 const DRAWN_CURSOR_RE =
-  /^((?:\x1b\[[0-9;]*m)*[ \t]*(?:[│┃](?:\x1b\[[0-9;]*m)*[ \t]*)?(?:\x1b\[[0-9;]*m)*❯[ \u00a0](?:\x1b\[[0-9;]*m)*)\x1b\[7m([^\x1b\s])\x1b\[(?:0?m\x1b\[2|0;2|27m\x1b\[2|2;27|27;2)m(?=[^\x1b\n]*[^\x1b\s])/gmu;
+  /^((?:\x1b\[[0-9;]*m)*[ \t]*(?:[│┃](?:\x1b\[[0-9;]*m)*[ \t]*)?(?:\x1b\[[0-9;]*m)*❯[ \u00a0](?:\x1b\[[0-9;]*m)*)\x1b\[7m(?:\x1b\[39m)?([^\x1b\s])\x1b\[(?:0?m\x1b\[2|0;2|27m\x1b\[2|2;27|27;2)m(?=[^\x1b\n]*[^\x1b\s])/gmu;
 
 /**
  * Normalize an inverse-video TUI cursor drawn over the first cell of a dim grey suggestion
