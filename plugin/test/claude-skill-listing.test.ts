@@ -1,5 +1,5 @@
 // The `skill_listing` records below are synthetic, in the shape Claude Code 2.1.353 writes them.
-import { appendFile, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
@@ -25,7 +25,7 @@ let configDir: string;
 const sessions: MuxHarnessSession[] = [];
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), "claude-skill-listing-"));
+  root = await realpath(await mkdtemp(join(tmpdir(), "claude-skill-listing-")));
   cwd = join(root, "work", "repo");
   configDir = join(root, "config");
   await mkdir(cwd, { recursive: true });
