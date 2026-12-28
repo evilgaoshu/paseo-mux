@@ -30,8 +30,9 @@ import type { HarnessAdapter, PromptDelivery, TerminalOverlayState } from "./typ
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
 /**
- * How long to keep trying Enter while something else on the screen repaints. Claude Code's startup logo animation lasts
- * about a second.
+ * How long after the paste to keep looking before leaving the text unsent: while the input box does not show it yet (the
+ * TUI may still be drawing it, #660), and while something else on the screen repaints and Enter is refused. Claude Code's
+ * startup logo animation lasts about a second. A real mismatch is reported this much later.
  */
 const ENTER_RETRY_WINDOW_MS = 2_000;
 const ENTER_RETRY_DELAY_MS = 100;
@@ -108,9 +109,10 @@ function opensCompletion(text: string, ctx: { readonly mayOpenCompletion?: boole
  *     menu only when the uniquely highlighted row matches that exact command or its alias, refusing
  *     Enter on prefix autocomplete substitution) with no other completion menu and no bash/shell mode
  *     active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste screen hash and
- *     foreground PID (marking the prompt submitted on `ok`). If that is refused because the screen changed
- *     (no key was written) and the agent is still waiting for input, the re-read, verification and guarded
- *     Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`; the text is never written again.
+ *     foreground PID (marking the prompt submitted on `ok`). If a read fails verification (other than bash/shell
+ *     mode), or Enter is refused because the screen changed (no key was written) and the agent is still waiting for
+ *     input, the re-read, verification and guarded Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`; after a
+ *     failed verification the occupant is checked again before Enter. The text is never written again.
  *     When box chrome is recognised on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
  *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
  *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
@@ -561,17 +563,18 @@ export function createTuiPromptSupport(
         }
 
         const retryUntil = Date.now() + ENTER_RETRY_WINDOW_MS;
+        const abortedAfterPaste = (): PromptDelivery => ({
+          type: "written_not_submitted",
+          message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
+        });
+        // Set when a read failed verification: by the time a later one passes, the pane may belong to someone else.
+        let recheckOccupant = false;
         for (let attempt = 1; ; attempt++) {
           const postScreen = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, true, {
             phase: "post_paste",
             adapter: options.harness,
           });
-          if (ctx.signal.aborted) {
-            return {
-              type: "written_not_submitted",
-              message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
-            };
-          }
+          if (ctx.signal.aborted) return abortedAfterPaste();
           if (postScreen === null) {
             log.warn("post_paste_verify_failed", {
               paneId: target.paneId,
@@ -591,16 +594,45 @@ export function createTuiPromptSupport(
             ...(preBoxText !== undefined ? { preBoxText } : {}),
           });
           if (!check.ok) {
+            // The box may not show the whole text yet, or a menu opened by its first characters is still up: look again.
+            // Shell mode is not something a later frame of our own text undoes.
+            if (check.reason !== "bash_mode" && Date.now() < retryUntil) {
+              if (!recheckOccupant) {
+                log.info("post_paste_verify_retry", {
+                  paneId: target.paneId,
+                  adapter: options.harness,
+                  verifyReason: check.reason,
+                  hasAttachments,
+                });
+                recheckOccupant = true;
+              }
+              await sleep(ENTER_RETRY_DELAY_MS, ctx.signal);
+              if (ctx.signal.aborted) return abortedAfterPaste();
+              continue;
+            }
             log.warn("post_paste_verify_failed", {
               paneId: target.paneId,
               adapter: options.harness,
               verifyReason: check.reason,
               hasAttachments,
+              attempts: attempt,
             });
             return {
               type: "written_not_submitted",
               message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
             };
+          }
+
+          if (recheckOccupant) {
+            const failure = await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal, true, true);
+            if (ctx.signal.aborted) return abortedAfterPaste();
+            if (failure) {
+              return {
+                type: "written_not_submitted",
+                message: formatWrittenNotSubmitted(failure.code, failure.message, pastedSubject),
+              };
+            }
+            recheckOccupant = false;
           }
 
           const expectedScreenHash = hashGuardedScreen(postScreen);
