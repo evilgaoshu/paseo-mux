@@ -1889,7 +1889,14 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
         agents: {
           ref: (id: string) => ({
             respondToPermission: async () => {},
-            refresh: async () => ({ agent: { id, archivedAt: options.paseoArchivedAt?.(id) ?? null } }),
+            // Agrees with `isAgentArchived`, or the draft probe's eager reset waits 5 s for an archive that never shows.
+            // The archive is old, so the probe does not start that reset.
+            refresh: async () => ({
+              agent: {
+                id,
+                archivedAt: options.paseoArchivedAt?.(id) ?? (options.archived?.has(id) ? "2026-01-01T00:00:00Z" : null),
+              },
+            }),
           }),
           list: noChats,
         },
