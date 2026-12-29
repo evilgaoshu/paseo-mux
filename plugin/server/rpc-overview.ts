@@ -9,6 +9,7 @@ import { probeRexBinaryStatus } from "./cli-versions.js";
 import { buildDiagnostics, type DiagnosticsInput } from "./diagnostics.js";
 import { PLUGIN_VERSION } from "./plugin-version.js";
 import { disablePaseoUsagePolling } from "./paseo-usage-guard.js";
+import { mayReloadChats } from "./host.js";
 import { processInstanceId } from "./backend/process-instance.js";
 import { isDefaultBlockingSubprocessReaderDisabled } from "./backend/blocking-subprocess.js";
 import { listPaneTargets, mergePlainPanes } from "./backend/targets.js";
@@ -54,6 +55,8 @@ function isKnownDirectLaunch(proc: PaneProcessInfo | null | undefined): boolean 
 
 export interface BuildOverviewSnapshotOptions {
   paseo: PaseoApi;
+  /** `mayReloadChats(context)`: whether this call may start the automatic reconnect. */
+  mayReload: boolean;
   noAutoStart: boolean;
   renewPollLease: boolean;
   lastRequiresAttention: Map<string, boolean>;
@@ -63,7 +66,7 @@ export interface BuildOverviewSnapshotOptions {
 
 export async function buildOverviewSnapshot(
   ctx: ManagementContext,
-  { paseo, noAutoStart, renewPollLease, lastRequiresAttention, runUnseenSync }: BuildOverviewSnapshotOptions,
+  { paseo, mayReload, noAutoStart, renewPollLease, lastRequiresAttention, runUnseenSync }: BuildOverviewSnapshotOptions,
 ): Promise<MuxOverview> {
   const {
     deps, resolver, now, enabledMap, stamper, finishedUnseen, notifier, agentIdToTerminalId, terminalIdToAgentId, terminalIdToChatTitle,
@@ -219,9 +222,11 @@ export async function buildOverviewSnapshot(
       openSessions: deps.openSessions,
       inputModes: inputReady,
     });
-    if (!noAutoStart && deps.openSessions && reconciled.size > 0) {
+    if (!noAutoStart && mayReload && deps.openSessions && reconciled.size > 0) {
       const ownerIds = [...reconciled.values()].map((entry) => entry.owner.agentId);
-      void reconnects.candidates(paseo, ownerIds).catch(() => undefined);
+      // Runs on after this call returns, when Paseo 0.23.0 has closed the call's `paseo`. The ids are still only the
+      // ones the caller's own handle listed.
+      void reconnects.candidates(deps.longLivedPaseo?.() ?? paseo, ownerIds).catch(() => undefined);
     }
     const cachedProcesses = new Map(
       await Promise.all([...processCache.entries()].map(async ([paneId, pending]): Promise<[string, PaneProcessInfo | null]> => [paneId, await pending])),
@@ -547,9 +552,10 @@ export async function buildOverviewSnapshot(
 }
 
 export function registerOverviewRpc(server: Pick<PluginServerContext, "handle">, ctx: ManagementContext): void {
-  server.handle(muxOverviewRpc, async ({ noAutoStart }, { paseo }) =>
+  server.handle(muxOverviewRpc, async ({ noAutoStart }, context) =>
     buildOverviewSnapshot(ctx, {
-      paseo,
+      paseo: context.paseo,
+      mayReload: mayReloadChats(context),
       noAutoStart: Boolean(noAutoStart),
       renewPollLease: !noAutoStart,
       lastRequiresAttention: ctx.lastRequiresAttention,

@@ -65,6 +65,11 @@ export interface ManagementDeps {
   findTmux?(): Promise<string | null>;
   /** Safe argv builder for attaching to a tmux pane (`tmux <args...>`). */
   tmuxAttachArgs?(terminalId: string, pane?: { workspaceId?: string; tabId?: string }): string[];
+  /**
+   * A handle that outlives the RPC call, for work that keeps running after it (`PaseoHost.get`). Never for the call's
+   * own reads and writes: those use its `context.paseo`, which carries the caller's rights. Absent in tests.
+   */
+  longLivedPaseo?(): { agents: { ref(agentId: string): unknown } } | null;
   harnesses: readonly HarnessAdapter[];
   /** Adapter routing for new work (overview rows without a chat, restart); defaults to a resolver over `harnesses`. */
   resolver?: AdapterResolver;
