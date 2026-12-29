@@ -696,7 +696,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     checkTouchAndRefresh: boolean;
     overviewShot: string;
     approvalShot: string;
-    sheetShots?: { backends: string; newSheet: string; paneSheet: string; queued: string };
+    sheetShots?: { backends: string; newSheet: string; paneSheet: string; queued: string; backend: string };
   }): Promise<void> {
     const { width, height } = profile.viewport;
     const context = await browser!.newContext({
@@ -1037,6 +1037,29 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         await fakeRow.scrollIntoViewIfNeeded();
         await fakeRow.tap();
         await page.locator("[data-testid='plugin-composer-pill-paseo-mux-mux-home']:visible").first().waitFor({ state: "visible", timeout: 15_000 });
+
+        // The compact bar has model + thinking only; the backend is a row in the sheet opened from the model name.
+        expect(await page.locator("[data-testid='mux-backend-label']:visible").count(), `${profile.name} compact bar`).toBe(0);
+        await page.locator("[data-testid='combined-model-selector']:visible").first().tap();
+        const backendRow = page.getByTestId("agent-controls-settings-list").getByTestId("mux-backend-label");
+        await backendRow.waitFor({ state: "visible", timeout: 15_000 });
+        await backendRow.scrollIntoViewIfNeeded();
+        await page.waitForTimeout(350);
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        const backendRowLines = (await backendRow.innerText()).split("\n").map((line) => line.trim()).filter(Boolean);
+        expect(backendRowLines, `${profile.name} sheet Backend row`).toEqual(["Backend", "tmux"]);
+        const backendRowBox = await backendRow.boundingBox();
+        expect(backendRowBox, `${profile.name} sheet Backend row box`).not.toBeNull();
+        expect(backendRowBox!.x).toBeGreaterThanOrEqual(0);
+        expect(backendRowBox!.x + backendRowBox!.width).toBeLessThanOrEqual(width + 1);
+        // A full-width row, not a label floating at the left edge of the sheet.
+        expect(backendRowBox!.width).toBeGreaterThan(width * 0.8);
+        expect(backendRowBox!.y + backendRowBox!.height).toBeLessThanOrEqual(height);
+        if (opts.sheetShots) {
+          await page.screenshot({ path: shot(opts.sheetShots.backend) });
+        }
+        await page.locator("[aria-label='Close']:visible").last().tap();
+        await backendRow.waitFor({ state: "detached", timeout: 10_000 });
 
         holdSent = true;
         await client.sendMessage(fakeClaudeAgentId, primaryPrompt, { messageId: `msg-hold-${profile.id}` });
@@ -1417,6 +1440,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         newSheet: "11-new-sheet-iphone15pro-393.png",
         paneSheet: "12-pane-sheet-iphone15pro-393.png",
         queued: "14-chat-queued-iphone15pro-393.png",
+        backend: "17-backend-row-model-sheet-iphone15pro-393.png",
       },
     });
   }, 120_000);

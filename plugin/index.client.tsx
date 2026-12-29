@@ -9,6 +9,7 @@ import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { MuxHomePill, MuxReconnectPill, MuxTerminalPill } from "./client/home";
 import { MuxClosePanelPill } from "./client/close-panel-pill";
 import { MuxCurrentChatPill } from "./client/current-chat-pill";
+import { MuxBackendLabel } from "./client/backend-label";
 import { handleNotificationOpen } from "./client/notifications";
 import { registerMuxActionsAndKeybindings, runQuotaRefresh } from "./client/shortcuts";
 import { registerWorkspaceLayout } from "./client/terminal-focus";
@@ -75,6 +76,9 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(client.addComposerPillItem({ id: "mux-close-panel", title: "Close panel", Component: MuxClosePanelPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-pending-steers", title: "Queued", Component: MuxPendingSteersPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
+  }
+  if (typeof client.addComposerItem === "function") {
+    cleanups.push(client.addComposerItem({ id: "mux-backend", Component: MuxBackendLabel }));
   }
   if (typeof client.workspaceLayout === "function") {
     cleanups.push(registerWorkspaceLayout((workspaceId) => client.workspaceLayout(workspaceId)));
