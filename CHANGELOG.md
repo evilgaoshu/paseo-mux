@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.4 (unreleased)
+## 0.6.4 (2026-12-29)
 
 ### Features
 
@@ -16,7 +16,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code and Antigravity (`agy`) on tmux: an agent started by a shell script with the agent's name that does not `exec` it (`#!/bin/sh` or bash) no longer refuses some messages, such as one sent while it is working (#657).
 - Claude Code on `tmux` and `herdr-core`: if such a script keeps running after the agent has exited (for example it waits for input, or sleeps before ending), Mux no longer types your message or a key into it. Before, the script's `read` could take the text, or the shell could run it as a command once the script ended. Checked on Linux; panes on a remote `herdr-core` host are unchanged (#657).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
-- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546).
+- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546, thanks @spellyaohui).
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
 - Claude Code: a chat without messages now shows the permission mode the terminal is in. Before, a new agent started without an explicit mode showed **Plan mode** until you sent the first message.
@@ -25,6 +25,12 @@ All notable changes to `paseo-mux` are documented in this file.
 - Codex: picking a skill in the `/` menu now runs it. Mux sends it as `$name`, the form Codex understands; before, Codex received `/name`. The skill file Codex adds to its session no longer shows as a second message from you, and a custom prompt now wins over a project skill of the same name. As in the terminal, Codex does not load the skill file for a message sent while it is working.
 - Pi: skills are now listed as `/skill:name`, the form Pi uses, and the chat shows that command instead of the whole skill file. The skill now runs from Paseo, both with the Pi input companion and without it, and the companion does not need updating. With the companion, Mux expands the skill as Pi does; if it cannot tell which file Pi would load (for example a skill in a project whose trust Pi has not saved, two skills with one name, or a file over 256 KiB), it sends nothing and asks you to run it in the terminal.
 - Claude Code, Codex and Antigravity (`agy`): when the input box does not yet show a typed message, Mux now keeps reading it for up to 2 seconds and presses `Enter` once it does, instead of giving up after the first look. This covers messages starting with `/` on herdr-core, and messages on tmux and Rex. A message that never shows up as typed is still left unsent, as before (#660).
+
+### Known issues
+
+- Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there (#691).
+- Pi with the input companion: `/compact`, with or without instructions, and custom prompt templates sent from Paseo are not run. Their text goes to the model as an ordinary message, although Mux reports it as sent. Commands registered by Pi extensions behave the same. Run these in the terminal (#693).
+- Pi with the input companion: `/reload` reloads Pi but leaves the chat read-only, whether you send it from Paseo or run it in the terminal. **Open current chat** above the chat input starts a new chat (#693).
 
 ## 0.6.3 (2026-12-27)
 
