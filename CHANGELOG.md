@@ -13,6 +13,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Claude Code: running a custom command or skill, such as `/simplify`, from Paseo no longer adds a second message of raw `<command-message>` tags. The chat shows one message, `/name args`, also for a skill the `/` menu lists under another name and for a command typed in the terminal (#692).
 - Pi without the input companion: a mistyped command no longer runs a different one (`/ne` used to run `/new`, `/compac` the compaction). A `/word` with nothing after it is now sent only when it is a Pi built-in Mux knows or a skill or prompt template listed under `/`; otherwise nothing is sent. Run extension commands, `/quit`, `/bug` and unlisted skills in the terminal (#693).
+- Claude Code and Antigravity (`agy`) on tmux: an agent started by a shell script with the agent's name that does not `exec` it (`#!/bin/sh` or bash) no longer refuses some messages, such as one sent while it is working (#657).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546).
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.

@@ -23,7 +23,7 @@ import { parseTmuxPaneId, toTmuxPaneId, toTmuxTabId, toTmuxWorkspaceId } from ".
 import type { TmuxProcessInspector } from "./process.js";
 import { isNoServerError, safeRawListPanes, tmuxPaneWriteBlockReason, type TmuxExecFn } from "./exec.js";
 import type { TmuxLayout } from "./layout.js";
-import type { TmuxPaneProcesses } from "./pane-process.js";
+import { isAgentUnderShellWrapper, type TmuxLiveProcess, type TmuxPaneProcesses } from "./pane-process.js";
 import type { TmuxSnapshotStore } from "./snapshot.js";
 
 function mapKeyToTmux(key: string): string {
@@ -138,6 +138,9 @@ export async function deleteTmuxBuffer(
     if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+/** `verifyLive` re-checks the live foreground on the reads `expectedPid` already makes before the first byte. */
+type TmuxSendTextOptions = SendTextOptions & { verifyLive?: (live: TmuxLiveProcess) => void };
 
 /** Pane reads and writes: screen capture, keys, text, agent launch, prompt delivery and renaming. */
 export class TmuxPaneIo {
@@ -260,10 +263,11 @@ export class TmuxPaneIo {
   private async assertPaneWritable(
     paneId: string,
     rawPane: string,
-    options: SendTextOptions,
+    options: TmuxSendTextOptions,
   ): Promise<void> {
     if (options.expectedPid !== undefined) {
-      const { proc, paneInMode, paneDead } = await this.processes.getLiveProcess(paneId, options);
+      const live = await this.processes.getLiveProcess(paneId, options);
+      const { proc, paneInMode, paneDead } = live;
       const blockReason = tmuxPaneWriteBlockReason(toTmuxPaneId(rawPane), { paneInMode, paneDead });
       if (blockReason) {
         throw new BackendError("agent_not_ready", blockReason);
@@ -271,6 +275,7 @@ export class TmuxPaneIo {
       if (proc.foreground_process_group_id !== options.expectedPid) {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
+      options.verifyLive?.(live);
       return;
     }
     const rawPanes = await safeRawListPanes(this.execTmux, options);
@@ -321,7 +326,7 @@ export class TmuxPaneIo {
   async sendText(
     paneId: string,
     text: string,
-    options: SendTextOptions = {},
+    options: TmuxSendTextOptions = {},
     bracketed = false,
   ): Promise<{ type: "ok" }> {
     const rawPane = parseTmuxPaneId(paneId);
@@ -554,16 +559,17 @@ export class TmuxPaneIo {
     // Re-verify foreground occupant and pane mode right before writing so we never type a prompt into a shell,
     // copy-mode, or dead pane.
     const probes = this.getProbes();
-    const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes
-      .getLiveProcess(agent.pane_id, options)
-      .catch(notSent);
+    const live = await this.processes.getLiveProcess(agent.pane_id, options).catch(notSent);
+    const { proc, paneCurrentCommand, paneInMode, paneDead } = live;
     const blockReason = tmuxPaneWriteBlockReason(agent.pane_id, { paneInMode, paneDead });
     if (blockReason) {
       throw new BackendError("agent_not_ready", blockReason);
     }
     // tmux reads `pane_current_command` from the tty's foreground group at this very moment: a shell there means the
-    // agent has exited, whatever the process scan says.
-    if (isShellProcess({ name: paneCurrentCommand })) {
+    // agent has exited, whatever the process scan says, unless it is the wrapper script the agent is running under.
+    const wrapped =
+      isShellProcess({ name: paneCurrentCommand }) && isAgentUnderShellWrapper(live, agent.agent, probes, params.expectedPid);
+    if (isShellProcess({ name: paneCurrentCommand }) && !wrapped) {
       throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
     }
     if (proc.foreground_unknown) {
@@ -614,7 +620,15 @@ export class TmuxPaneIo {
       proc.foreground_process_group_id > 0
         ? proc.foreground_process_group_id
         : undefined);
-    const sendTextOptions: SendTextOptions = expectedPid !== undefined ? { ...options, expectedPid } : options;
+    const sendTextOptions: TmuxSendTextOptions = expectedPid !== undefined ? { ...options, expectedPid } : options;
+    // A wrapper keeps its PID after the agent exits, so the PID re-check alone would not notice: look for the agent again.
+    if (wrapped) {
+      sendTextOptions.verifyLive = (next) => {
+        if (!isAgentUnderShellWrapper(next, liveKind, probes, expectedPid)) {
+          throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
+        }
+      };
+    }
     if (params.bracketed === true || /[\r\n\t]/.test(params.text)) {
       await this.sendText(agent.pane_id, params.text, sendTextOptions, true);
     } else {
@@ -651,12 +665,13 @@ export class TmuxPaneIo {
     options: RequestOptions,
   ): Promise<void> {
     try {
-      const { proc, paneCurrentCommand, paneInMode, paneDead } = await this.processes.getLiveProcess(paneId, options);
+      const live = await this.processes.getLiveProcess(paneId, options);
+      const { proc, paneCurrentCommand, paneInMode, paneDead } = live;
       const blockReason = tmuxPaneWriteBlockReason(paneId, { paneInMode, paneDead });
       if (blockReason) {
         throw new Error(blockReason);
       }
-      if (isShellProcess({ name: paneCurrentCommand })) {
+      if (isShellProcess({ name: paneCurrentCommand }) && !isAgentUnderShellWrapper(live, expectedKind, probes, expectedPid)) {
         throw new Error(`agent ${target} is no longer the pane foreground process`);
       }
       if (proc.foreground_unknown) {
