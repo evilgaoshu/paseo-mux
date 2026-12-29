@@ -1,6 +1,7 @@
 import { cleanTitle } from "../shared/labels.js";
 import type { OverviewAgent, PaneAgentStatus } from "../shared/rpc.js";
 import type { FlatAgent, PaneFilter } from "./view.js";
+import { rowBackgroundText } from "./background-shells.js";
 import { agoText, cacheSpeech, spoken, stateDurationSpeech, type CacheState } from "./time.js";
 import { paneText, plainState, tabText, workspaceText } from "./helpers-place.js";
 
@@ -88,6 +89,8 @@ export function agentSpeech(item: FlatAgent, label: string, cache: CacheState, n
         stateDurationSpeech(agent.stateChangedAt, agent.stateChangedExact, nowMs),
       ].filter(Boolean).join(" ");
   const parts = [label, state];
+  const background = rowBackgroundText(agent);
+  if (background) parts.push(`${background} running`);
   const badge = harnessBadgeSpec(agent);
   if (badge?.label && badge.label.trim().toLowerCase() !== label.trim().toLowerCase()) parts.push(badge.label);
   const summary = agentRowSummary(agent);

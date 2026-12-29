@@ -845,7 +845,7 @@ describe("Declarative Mux composer pills", () => {
   it("appends the background shell count to the Terminal pill label only when at least one shell runs (#543)", async () => {
     const { MuxTerminalPill } = await loadHomeModule();
     mockPaseoInstance = makeMockPaseo() as never;
-    const labelFor = (id: string, backgroundShellCount?: unknown): string => {
+    const labelFor = (id: string, backgroundShellCount?: unknown, backgroundTaskCount?: unknown): string => {
       mockAgentSnapshots.set(id, {
         id,
         provider: "mux-claude",
@@ -856,6 +856,7 @@ describe("Declarative Mux composer pills", () => {
           mux: {
             backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0",
             ...(backgroundShellCount !== undefined ? { backgroundShellCount } : {}),
+            ...(backgroundTaskCount !== undefined ? { backgroundTaskCount } : {}),
           },
         },
       });
@@ -871,6 +872,10 @@ describe("Declarative Mux composer pills", () => {
     expect(labelFor("bg-5")).toBe("Terminal");
     expect(labelFor("bg-6", "2")).toBe("Terminal");
     expect(labelFor("bg-7", -1)).toBe("Terminal");
+    // Mixed agents and shells: the footer names only the total (#709).
+    expect(labelFor("bg-8", null, 4)).toBe("Terminal · 4 background tasks");
+    expect(labelFor("bg-9", 1, 0)).toBe("Terminal · 1 shell");
+    expect(labelFor("bg-10", null, "4")).toBe("Terminal");
   });
 
   it("shows MuxReconnectPill on error or closed+lastError, auto-reconnects once, and handles manual loading/failure/retry", async () => {

@@ -18,7 +18,7 @@ import {
 } from "../shared/rpc.js";
 import { openMuxTerminal, type AttachSpec, type ResolveHome } from "./actions.js";
 import { backendLabel, errorMessage, OVERVIEW_SCREEN_ID, remoteHostOf } from "./helpers.js";
-import { withBackgroundShells } from "./background-shells.js";
+import { withBackgroundWork } from "./background-shells.js";
 import { formatMuxPaneContext, parseMuxBindingMeta, type MuxBindingMeta } from "./binding-meta.js";
 import { createCatalogFollower } from "./catalog.js";
 import { focusWorkspaceTerminal } from "./terminal-focus.js";
@@ -182,7 +182,8 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.canConfigureModel ?? null) === (b.muxMeta?.canConfigureModel ?? null) &&
     (a.muxMeta?.canConfigureThinking ?? null) === (b.muxMeta?.canConfigureThinking ?? null) &&
     (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null) &&
-    (a.muxMeta?.backgroundShellCount ?? null) === (b.muxMeta?.backgroundShellCount ?? null)
+    (a.muxMeta?.backgroundShellCount ?? null) === (b.muxMeta?.backgroundShellCount ?? null) &&
+    (a.muxMeta?.backgroundTaskCount ?? null) === (b.muxMeta?.backgroundTaskCount ?? null)
   );
 }
 
@@ -516,7 +517,7 @@ function MuxTerminalPillActive({ agentId }: { agentId: string }) {
   return (
     <ComposerPill
       icon="Terminal"
-      label={opening ? "Opening…" : withBackgroundShells("Terminal", muxMeta.backgroundShellCount)}
+      label={opening ? "Opening…" : withBackgroundWork("Terminal", muxMeta)}
       title={opening ? "Terminal (opening…)" : `Terminal (${formatMuxPaneContext(muxMeta)})`}
       disabled={opening}
       onPress={() => void handlePress()}

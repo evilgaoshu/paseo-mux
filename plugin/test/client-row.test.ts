@@ -356,14 +356,35 @@ describe("compact vs expanded row view", () => {
     const labels = (extra: object) => detailLines(item(extra), NOW).filter((line) => line.label === "Background shells");
     expect(labels({ backgroundShellCount: 1 })).toEqual([{ label: "Background shells", value: "1 shell (from the terminal footer)" }]);
     expect(labels({ backgroundShellCount: 3 })).toEqual([{ label: "Background shells", value: "3 shells (from the terminal footer)" }]);
-    // Known none, unknown (omitted) and older servers add no line; the overview rows never mention shells.
+    // Known none, unknown (omitted) and older servers add no line.
     expect(labels({ backgroundShellCount: 0 })).toEqual([]);
     expect(labels({})).toEqual([]);
-    const withShells = item({ backgroundShellCount: 2 });
-    const without = item({});
-    expect(rowTexts(withShells, "x", NOW, { compact: false, grouped: false, expanded: false })).toEqual(
-      rowTexts(without, "x", NOW, { compact: false, grouped: false, expanded: false }),
-    );
+    // A footer that names only a total of mixed tasks (#709).
+    const mixed = detailLines(item({ backgroundTaskCount: 4 }), NOW).filter((line) => line.label.startsWith("Background"));
+    expect(mixed).toEqual([{ label: "Background tasks", value: "4 background tasks (from the terminal footer)" }]);
+  });
+
+  it("says after Idle or Finished what still runs in the background, and only then", () => {
+    const text = (extra: object, compact: boolean, expanded = false) =>
+      rowTexts(item(extra), "x", NOW, { compact, grouped: true, expanded });
+    const shells = { status: "idle", backgroundShellCount: 2 };
+    expect(text(shells, true).place).toBe("Idle · 2 shells · one");
+    expect(text(shells, true, true).place).toBe("Idle · 2 shells · one");
+    // Wide rows put the status word in front of `place` themselves.
+    expect(text(shells, false).place).toMatch(/^2 shells · /);
+    expect(text(shells, false, true).place).toMatch(/^2 shells · /);
+    expect(text(shells, true).speech).toContain("idle, 2 shells running");
+    expect(text({ status: "done", finishedUnseen: true, backgroundTaskCount: 4 }, true).place).toBe("Finished · 4 background tasks · one");
+    for (const quiet of [
+      { status: "working", backgroundShellCount: 2 },
+      { status: "blocked", backgroundTaskCount: 2 },
+      { status: "idle", backgroundShellCount: 0, backgroundTaskCount: 0 },
+      { status: "idle" },
+      { status: "idle", plain: true, backgroundShellCount: 2 },
+    ]) {
+      const row = text(quiet, true);
+      expect(`${row.place} ${row.speech}`, JSON.stringify(quiet)).not.toMatch(/shell|background/);
+    }
   });
 
   it("falls back to inline state duration without repeating status on wide or compact rows, then session start, then cache, then empty", () => {

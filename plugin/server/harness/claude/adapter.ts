@@ -29,7 +29,7 @@ import type {
 } from "../types.js";
 import { foldClaudeTranscriptLines } from "./activity.js";
 import { classifyClaudeSlashInput, listClaudeCommands, type ClaudeCommand } from "./commands.js";
-import { parseClaudeBackgroundShellCount } from "./background-shells.js";
+import { parseClaudeBackgroundShellCount, parseClaudeBackgroundTaskCount } from "./background-shells.js";
 import { hasClaudePanelMarker } from "./panel-markers.js";
 import { lstat } from "node:fs/promises";
 import { ancestorConfinedToRoots, confinedRegularSessionPath } from "../../activity.js";
@@ -556,6 +556,7 @@ export const claudeAdapter: ClaudeAdapter = {
   ...createClaudeConfigureSupport(claudePromptSupport.submitPrompt),
   classifyBlockedScreen: createBlockedScreenClassifier(hasClaudeQuestionDialogOnScreen),
   parseBackgroundShellCount: parseClaudeBackgroundShellCount,
+  parseBackgroundTaskCount: parseClaudeBackgroundTaskCount,
   unwrapRecordedPrompt: unwrapClaudePrompt,
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",

@@ -112,7 +112,7 @@ export class MuxHarnessSession {
       binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
-      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null,
+      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null, backgroundTaskCount: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -795,6 +795,9 @@ export class MuxHarnessSession {
       // Only adapters that can read the count report it; a frozen or readonly chat's count is unknown.
       ...(this.adapter.parseBackgroundShellCount
         ? { backgroundShellCount: this.state.outcome === "active" ? this.state.backgroundShellCount : null }
+        : {}),
+      ...(this.adapter.parseBackgroundTaskCount
+        ? { backgroundTaskCount: this.state.outcome === "active" ? this.state.backgroundTaskCount : null }
         : {}),
     });
     if (payload) this.metadata.update(payload);

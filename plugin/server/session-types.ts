@@ -212,6 +212,8 @@ export interface SessionState {
    * provider protocol can report them; a per-item list can join it later without renaming.
    */
   backgroundShellCount: number | null;
+  /** Total of mixed background tasks (agents, shells, monitors) when the footer names only that; same `null` rule, display-only. */
+  backgroundTaskCount: number | null;
   /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
   switchingSession?: boolean;
   /** Single-shot deferred rebind armed after an accepted lazy-reset slash command whose ref only switches on the next turn. */
@@ -265,6 +267,7 @@ export function buildMuxAgentMetadata(
     canConfigureThinking?: boolean;
     terminalOverlay?: TerminalOverlayState;
     backgroundShellCount?: number | null;
+    backgroundTaskCount?: number | null;
   },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
@@ -284,6 +287,7 @@ export function buildMuxAgentMetadata(
       : {}),
     ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
     ...(options?.backgroundShellCount !== undefined ? { backgroundShellCount: options.backgroundShellCount } : {}),
+    ...(options?.backgroundTaskCount !== undefined ? { backgroundTaskCount: options.backgroundTaskCount } : {}),
   };
 }
 
