@@ -274,6 +274,19 @@ describe("Claude Code JSONL transcript parsing & mapping", () => {
     expect(snapshot.items.some((item) => "text" in item && item.text.includes("Abandoned"))).toBe(false);
   });
 
+  it.each([
+    ["text and an image", [{ type: "text", text: "[Image #1] look at this" }, { type: "image" }], "[Image #1] look at this"],
+    ["several text parts", [{ type: "text", text: "one" }, { type: "image" }, { type: "text", text: "two" }], "one\ntwo"],
+    ["an image only", [{ type: "image" }], "[Image attached]"],
+  ])("shows a queued prompt recorded as content blocks: %s", (_name, prompt, text) => {
+    const snapshot = parseClaudeSnapshot(
+      [line({ type: "attachment", uuid: "att-1", parentUuid: null, attachment: { type: "queued_command", commandMode: "prompt", prompt, source_uuid: "src-1" } })],
+      "claude:queued-blocks",
+    );
+    expect(snapshot.items).toMatchObject([{ type: "user_message", messageId: "src-1", text }]);
+    expect(snapshot.turnState).toBe("working");
+  });
+
   it("handles steered queued_command attachments, api_error retries vs fatal errors, and working turn states", () => {
     const workingLines = [
       line({
