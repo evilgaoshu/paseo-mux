@@ -2,7 +2,7 @@ import { act, createElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderTree, type MountedTree } from "./support/react-test-harness.js";
 
-let composer: { context: string; agent: { provider: string | null; metadata: Record<string, unknown> } };
+let composer: { context: string; agent: { provider: string | null; metadata: Record<string, unknown>; options?: Record<string, unknown> } };
 
 vi.mock("react-native", () => ({ View: "View", Text: "Text", StyleSheet: { create: (styles: unknown) => styles } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useComposer: () => composer }));
@@ -19,12 +19,12 @@ interface Rendered {
 }
 
 async function label(
-  options: { context?: string; provider?: string; mux?: unknown; compact?: boolean; fontSize?: number } = {},
+  options: { context?: string; provider?: string; mux?: unknown; compact?: boolean; fontSize?: number; agentOptions?: Record<string, unknown> } = {},
 ): Promise<Rendered | null> {
   const mux = "mux" in options ? options.mux : { backend: "herdr-core", terminalId: "hc:t1" };
   composer = {
     context: options.context ?? "agent",
-    agent: { provider: options.provider ?? "mux-claude", metadata: mux === undefined ? {} : { mux } },
+    agent: { provider: options.provider ?? "mux-claude", metadata: mux === undefined ? {} : { mux }, options: options.agentOptions },
   };
   const { MuxBackendLabel } = (await import(modulePath)) as { MuxBackendLabel: (props: Record<string, unknown>) => null };
   tree?.unmount();
@@ -86,8 +86,24 @@ describe("MuxBackendLabel", () => {
     expect((await label())?.fontSizes).toEqual([14]);
   });
 
-  it("shows nothing in drafts, in other providers' chats, or before the pane is known", async () => {
-    // A `/clear` draft copies the old chat's metadata, but may open on another backend.
+  it("keeps naming the backend in the draft `/clear` leaves, from the pane that draft goes on in", async () => {
+    const draft = (terminalId: string, extra: Record<string, unknown> = {}) =>
+      label({ context: "draft", agentOptions: { muxOrigin: { terminalId, agentId: "a1" }, ...extra } });
+    const chat = await label();
+    expect(await draft("hc:t1")).toEqual(chat);
+    expect((await draft("rex:block:b2"))?.texts).toEqual(["Rex"]);
+    expect((await draft("tmux:%3", { muxBackend: "auto" }))?.texts).toEqual(["tmux"]);
+    expect((await draft("tmux:%3", { muxBackend: "tmux" }))?.texts).toEqual(["tmux"]);
+    // These open a new pane: Paseo's own select names the backend there.
+    expect(await draft("tmux:%3", { muxBackend: "herdr-core" })).toBeNull();
+    expect(await draft("hc:box/t1")).toBeNull();
+    expect(await draft("screen:1")).toBeNull();
+    expect(await label({ context: "draft", agentOptions: { muxOrigin: null } })).toBeNull();
+    expect(await label({ context: "draft", provider: "claude", agentOptions: { muxOrigin: { terminalId: "hc:t1" } } })).toBeNull();
+  });
+
+  it("shows nothing in other drafts, in other providers' chats, or before the pane is known", async () => {
+    // A draft copies the old chat's metadata, but may open on another backend.
     expect(await label({ context: "draft" })).toBeNull();
     expect(await label({ context: "new-workspace" })).toBeNull();
     expect(await label({ provider: "claude" })).toBeNull();

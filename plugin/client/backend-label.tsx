@@ -5,6 +5,8 @@ import { useComposer, type PluginComposerItemProps } from "@getpaseo/plugin/clie
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { BackendKind } from "../shared/rpc.js";
 import { baseBackendName } from "../shared/experimental.js";
+import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION } from "../shared/model.js";
+import { remoteHostOf } from "../shared/remote.js";
 import { parseMuxBindingMeta } from "./binding-meta.js";
 
 /** Line icons drawn like Paseo's neighbouring composer glyphs. Filter chips and rows keep the solid backend marks. */
@@ -33,8 +35,23 @@ const LINE_ICONS: Record<BackendKind, PluginSvgIcon> = {
 };
 
 /**
- * Names the terminal backend of a running Mux chat next to Paseo's mode selector. Not a control: a chat cannot change
- * its backend, and new chats have Paseo's own **Backend** select.
+ * The backend of the pane a `/clear` or `/new` draft goes on in, or null for a draft that opens a new one. The daemon
+ * drops the origin from the shown options, and offers Paseo's **Backend** select, when that pane cannot be reused.
+ */
+function draftBackend(options: Readonly<Record<string, unknown>> | undefined): BackendKind | null {
+  const origin = options?.[MUX_ORIGIN_OPTION] as { terminalId?: unknown } | null | undefined;
+  const terminalId = typeof origin?.terminalId === "string" ? origin.terminalId : "";
+  if (remoteHostOf(terminalId) !== null) return null;
+  const backend = terminalId.startsWith("hc:")
+    ? "herdr-core"
+    : terminalId.startsWith("rex:") ? "rex" : terminalId.startsWith("tmux:") ? "tmux" : null;
+  const chosen = options?.[MUX_BACKEND_OPTION];
+  return typeof chosen === "string" && chosen !== "auto" && chosen !== backend ? null : backend;
+}
+
+/**
+ * Names the terminal backend of a Mux chat next to Paseo's mode selector, also in the draft `/clear` leaves, which goes
+ * on in the same pane. Not a control: a chat cannot change its backend, and new chats have Paseo's own **Backend** select.
  *
  * Phones and narrow panes move plugin items into a sheet, where this is a settings row. Paseo does not tell an item
  * where it sits, and `layout.compact` stays false in a narrow desktop pane, so the measured width decides there.
@@ -42,8 +59,9 @@ const LINE_ICONS: Record<BackendKind, PluginSvgIcon> = {
 export function MuxBackendLabel({ theme, layout }: PluginComposerItemProps) {
   const { context, agent } = useComposer();
   const [stretched, setStretched] = useState(false);
-  if (context !== "agent" || !agent.provider?.startsWith("mux-")) return null;
-  const backend = parseMuxBindingMeta(agent.metadata)?.backend;
+  if (!agent.provider?.startsWith("mux-")) return null;
+  const backend = context === "agent" ? parseMuxBindingMeta(agent.metadata)?.backend
+    : context === "draft" ? draftBackend(agent.options) : null;
   if (!backend) return null;
   const name = baseBackendName(backend);
   const { foreground, foregroundMuted, surface1, border } = theme.colors;

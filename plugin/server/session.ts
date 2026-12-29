@@ -18,6 +18,7 @@ import { MetadataMirror } from "./metadata-mirror.js";
 import { formatPendingSteerWireText } from "../shared/pending-steers.js";
 import {
   BIND_HISTORY_FALLBACK_MS,
+  CONFIG_ANNOUNCE_DELAY_MS,
   buildMuxAgentMetadata,
   canConfigureModel,
   canConfigureThinking,
@@ -84,6 +85,9 @@ export class MuxHarnessSession {
   private launchedHere = false;
   /** Bind path: live timeline/subsession events held back until the replayed history has been sent. */
   private heldEvents: ProviderEvent[] | null = null;
+  /** Model and thinking Paseo opened this chat with, until {@link announceConfig} compared them with the real ones. */
+  private recordedConfig: Pick<ProviderSessionConfig, "model" | "thinkingOption"> | null = null;
+  private announceTimer: NodeJS.Timeout | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHistory: TimelineRow[] | null = null;
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
@@ -362,6 +366,7 @@ export class MuxHarnessSession {
   async open(config: ProviderSessionConfig, history: "replay" | "skip" | "replay-live", requestId?: string): Promise<void> {
     let live: TimelineRow[] = [];
     this.config.seedInitialConfig(config, { seedMode: this.launchedHere });
+    this.recordedConfig = { model: config.model, thinkingOption: config.thinkingOption };
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);
@@ -498,6 +503,8 @@ export class MuxHarnessSession {
     if (history === "replay") this.subsessions.emitPreparedReplay();
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
+      this.announceTimer = setTimeout(() => this.announceConfig(), CONFIG_ANNOUNCE_DELAY_MS);
+      this.announceTimer.unref();
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
       // once Paseo's AgentManager has attached its live subscriber.
       this.live.start(
@@ -579,6 +586,7 @@ export class MuxHarnessSession {
     const held = this.heldEvents ?? [];
     this.pendingHistory = null;
     this.heldEvents = null;
+    this.announceConfig();
     if (!rows || this.isAborted) return;
     if (source === "fallback_timer") {
       observability.recordTranscriptEvent("bind_fallback_flush");
@@ -595,6 +603,19 @@ export class MuxHarnessSession {
   }
 
   /**
+   * Once per open, when Paseo listens: send the model and thinking level again if they differ from what it opened the
+   * chat with. What a session reports before `session.ready` only reaches Paseo's runtime info; the chat's own model,
+   * which `/clear` and `/new` copy into the new draft, changes only on a live event and would stay `native-default`.
+   */
+  private announceConfig(): void {
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announceTimer = null;
+    const recorded = this.recordedConfig;
+    this.recordedConfig = null;
+    if (recorded && !this.isAborted && this.state.outcome === "active") this.config.reannounce(recorded);
+  }
+
+  /**
    * After an early-abort cancel the harness may have restored the prompt into its input box. Ask it once to drop that
    * text; keep anything else. Never retried; uncertainty is reported to the user rather than resolved by guessing.
    */
@@ -604,6 +625,7 @@ export class MuxHarnessSession {
 
   prompt(prompt: ProviderPrompt): Promise<void> {
     if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    this.announceConfig();
     return this.prompts.prompt(prompt);
   }
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
@@ -620,6 +642,8 @@ export class MuxHarnessSession {
     this.metadata.close();
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announceTimer = null;
     this.heldEvents = null;
     this.pendingHistory = null;
     this.prompts.close();

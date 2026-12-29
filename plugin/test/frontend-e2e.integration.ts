@@ -27,6 +27,7 @@ import { type Browser, type BrowserContext, chromium, type Page } from "playwrig
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { agentLabel } from "../client/helpers.js";
+import { paseoKeepsReportedModel } from "./support/paseo-version.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
@@ -1844,6 +1845,23 @@ esac
       },
       20_000,
     );
+
+    // The draft goes on in the same pane, so its composer still reads model, thinking level and backend as the chat did.
+    const paseoKeepsModel = paseoKeepsReportedModel(PASEO_BIN);
+    const composerTexts = async () => Promise.all(
+      ["combined-model-selector", "agent-thinking-selector", "mux-backend-label"].map(async (testId) => {
+        const item = desktopPage.locator(`[data-testid='${testId}']:visible`).first();
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        return (await item.count()) === 0 ? null : (await item.innerText()).trim();
+      }),
+    );
+    await waitFor("the /clear draft to keep model, thinking and backend", async () => {
+      const texts = await composerTexts();
+      const keepsModel = !paseoKeepsModel || (texts[0]?.includes("claude-sonnet-4-5") && texts[1] === "High");
+      if (keepsModel && texts[2] === "tmux") return true;
+      throw new Error(`composer shows ${JSON.stringify(texts)}`);
+    }, 15_000);
+    await desktopPage.screenshot({ path: shot("438-clear-draft-composer.png") });
 
     const postClearPrompt = "after-webui-clear-438";
     await composer.click();
