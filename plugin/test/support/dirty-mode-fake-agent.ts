@@ -12,6 +12,9 @@ export interface DirtyModeFakeCodex {
   readLaunches(): Promise<FakeAgentLaunchRecord[]>;
 }
 
+/** First line the fake TUI draws, once its terminal modes are set. */
+export const DIRTY_FAKE_CODEX_READY = "Fake Codex Dirty Modes";
+
 /**
  * Create an isolated fake `codex` executable that mimics Codex CLI's dirty terminal mode footprint:
  * - enters raw mode
@@ -50,7 +53,7 @@ export async function createDirtyModeFakeCodex(
     // Do NOT install a SIGTERM handler: exit with 0 cleanup bytes written.
     'process.stdout.write("\\x1b[?1049h\\x1b[?2004h\\x1b[>7u\\x1b[>15u\\x1b[>4;2m\\x1b[?1004h");',
     'process.stdout.write("\\x1b]7501;app=codex:state=idle\\x1b\\\\");',
-    'process.stdout.write("\\x1b[2J\\x1b[HFake Codex Dirty Modes\\n› \\n");',
+    `process.stdout.write("\\x1b[2J\\x1b[H${DIRTY_FAKE_CODEX_READY}\\n› \\n");`,
     `}, ${startupDelayMs});`,
     "setInterval(() => {}, 30_000);",
   ].join("\n");
