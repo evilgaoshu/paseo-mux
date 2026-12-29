@@ -25,7 +25,7 @@ function rig(initial: MockModel[], afterRefresh: MockModel[]) {
     { now: () => clock, minIntervalMs: 60_000 },
   );
   return {
-    follow, watch, listModels, refresh, handlers,
+    follow, watch, listModels, refresh, handlers, subscribe,
     advance: (ms: number) => { clock += ms; },
     /** The daemon restarted: Paseo's list is back to what the CLI offers. */
     restart: () => { models = initial; },
@@ -147,6 +147,84 @@ describe("createCatalogFollower", () => {
     advance(120_000);
     await follow(opusChat());
     expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes right away when a restart drops a model it had just listed", async () => {
+    const { watch, refresh, advance, restart, announce } = rig(listed, withObserved);
+    watch(opusChat());
+    await settle();
+
+    advance(5_000);
+    restart();
+    announce();
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads again after a change that arrived while a check was still reading", async () => {
+    const { watch, listModels, refresh, restart, announce } = rig(listed, withObserved);
+    const answer = listModels.getMockImplementation()!;
+    let release = () => {};
+    listModels.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { models: withObserved };
+    });
+    watch(opusChat());
+    await settle();
+
+    restart();
+    announce();
+    listModels.mockImplementation(answer);
+    release();
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("notices a model that appears without an announcement, without another refresh", async () => {
+    const { follow, refresh, listModels } = rig(listed, listed);
+    await follow(opusChat());
+    listModels.mockClear();
+    listModels.mockImplementation(async () => ({ models: withObserved }));
+    await follow(opusChat());
+    expect(listModels).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not loop when a refresh slower than the cooldown never lists the model", async () => {
+    const { watch, refresh, advance, announce } = rig(listed, listed);
+    refresh.mockImplementation(async () => {
+      // Stop a regression after a few rounds, so it fails instead of hanging.
+      if (refresh.mock.calls.length < 5) announce();
+      advance(90_000);
+      return {};
+    });
+    watch(opusChat());
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("works when subscribing to the change event fails", async () => {
+    const { watch, refresh, subscribe } = rig(listed, withObserved);
+    subscribe.mockImplementationOnce(() => { throw new Error("unsupported"); });
+    watch(opusChat());
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops rechecking a chat after its cleanup, and unsubscribes after the last one", async () => {
+    const { watch, refresh, restart, announce, handlers } = rig(listed, withObserved);
+    const stopOpus = watch(opusChat());
+    const stopOther = watch(chat("opus", "mux-claude"));
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    stopOpus();
+    restart();
+    announce();
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    stopOther();
+    expect(handlers.size).toBe(0);
   });
 
   it("checks every chat when two on one provider open together", async () => {

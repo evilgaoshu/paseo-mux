@@ -34,7 +34,7 @@ function catalogSatisfies(
   return Boolean(matched.thinkingOptions?.some((option) => option.id === thinkingOptionId));
 }
 
-/** How long a model list read from Paseo is trusted; a daemon restart can drop entries without an event we see. */
+/** How long a listed model is trusted without reading again; a daemon restart can drop it without an event we see. */
 const KNOWN_TTL_MS = 30_000;
 
 /**
@@ -61,22 +61,28 @@ export function createCatalogFollower(paseo: Paseo, options: { now?: () => numbe
     ((await paseo.providers.listModels(provider)).models ?? []) as readonly CatalogModelSummary[];
 
   const check = async (provider: string, rawModel: string, thinking: string | null): Promise<void> => {
-    const cached = known.get(provider);
-    const fresh = cached && now() - cached.readAt < KNOWN_TTL_MS ? cached.models : null;
-    if (fresh && catalogSatisfies(fresh, rawModel, thinking)) return;
-
     const targetKey = `${provider}\0${rawModel}\0${thinking ?? ""}`;
+    const cached = known.get(provider);
+    // Only a hit is trusted. A missing model is read again, so it is noticed as soon as it appears.
+    if (cached && now() - cached.readAt < KNOWN_TTL_MS && catalogSatisfies(cached.models, rawModel, thinking)) {
+      lastRefreshByTarget.delete(targetKey);
+      return;
+    }
     try {
-      let models = fresh ?? (await list(provider));
+      let models = await list(provider);
       if (
         !catalogSatisfies(models, rawModel, thinking) &&
         now() - (lastRefreshByTarget.get(targetKey) ?? -Infinity) >= minIntervalMs
       ) {
         lastRefreshByTarget.set(targetKey, now());
         await paseo.providers.refresh({ providers: [provider] });
+        // A refresh slower than the cooldown must not let its own announcement start the next one.
+        lastRefreshByTarget.set(targetKey, now());
         models = await list(provider);
       }
       known.set(provider, { models, readAt: now() });
+      // The cooldown is for a model that never shows up, not for one a daemon restart drops later.
+      if (catalogSatisfies(models, rawModel, thinking)) lastRefreshByTarget.delete(targetKey);
     } catch {
       // Best effort: the built-in picker keeps showing its current value until the next refresh.
     }
@@ -94,12 +100,13 @@ export function createCatalogFollower(paseo: Paseo, options: { now?: () => numbe
   };
 
   const onCatalogChanged = (): void => {
-    known.clear();
-    // One refresh can announce several changes; checks still queued read the list after all of them.
+    // One refresh can announce several changes, so they share one recheck.
     if (recheckQueued) return;
     recheckQueued = true;
     void Promise.all(queues.values()).then(() => {
       recheckQueued = false;
+      // Only now: a check that was running may have stored a list it read before the change.
+      known.clear();
       for (const agent of watched) void observe(agent);
     });
   };
