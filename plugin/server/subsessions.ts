@@ -235,6 +235,8 @@ export class SubsessionManager {
       if (!parentAlive) {
         this.session.emit({ type: "session.closed", sessionId: node.sessionId });
         this.session.deps.subsessionRegistry?.release(node.sessionId);
+        // A chat that later resumes its session must not open the sub-agents of the gone process again.
+        this.live.dismiss(node.parentSessionId, [node.discovered]);
       } else {
         this.live.adoptReplayed(
           {

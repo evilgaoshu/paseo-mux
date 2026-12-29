@@ -5,6 +5,7 @@ import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { pidExists } from "./backend/process-instance.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { listPaneTargets } from "./backend/targets.js";
+import { DEFAULT_SCAN_LIMITS } from "./harness/kit/past-session-scan.js";
 import type { PastSession, PastSessionContext, PastSessionListing, PastSessionSupport, SessionProcess } from "./harness/past-session-types.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -18,6 +19,8 @@ import { remoteHostOf } from "../shared/remote.js";
 export const PAST_SESSION_LIMIT = 30;
 /** The launch looks further back, so a session does not drop out because newer ones appeared after the picker loaded. */
 const RESOLVE_LIMIT = PAST_SESSION_LIMIT * 4;
+/** A chat resuming its own session names it by native ref, and it may be far older than anything the picker shows. */
+const REF_LIMIT = DEFAULT_SCAN_LIMITS.files;
 /** After a start whose outcome is unknown the command may still run, with no process to see yet. */
 const UNCERTAIN_START_HOLD_MS = 60_000;
 
@@ -175,7 +178,13 @@ export interface ResumeTarget {
   release(uncertain?: boolean): void;
 }
 
-/** Look the requested id up in a fresh listing for this agent and folder. Throws {@link ResumeError} before anything is started. */
+const asSessionRef = (value: unknown): AgentSessionRef | null => {
+  if (typeof value !== "object" || value === null) return null;
+  const { kind, value: name } = value as { kind?: unknown; value?: unknown };
+  return (kind === "id" || kind === "path") && typeof name === "string" && name ? { kind, value: name } : null;
+};
+
+/** Look the requested session (an id, or a chat's own native ref) up in a fresh listing for this agent and folder. Throws {@link ResumeError} before anything is started. */
 export async function resolveResumeTarget(
   adapter: HarnessAdapter,
   requested: unknown,
@@ -184,7 +193,8 @@ export async function resolveResumeTarget(
 ): Promise<ResumeTarget> {
   const support = adapter.pastSessions;
   if (!support || !adapter.resumeArgs) throw new ResumeError(`${adapter.label} sessions can't be resumed from Paseo.`);
-  if (typeof requested !== "string" || !support.isSessionId(requested)) throw new ResumeError(`That is not a valid ${adapter.label} session. Nothing was started.`);
+  const ref = asSessionRef(requested);
+  if (!ref && (typeof requested !== "string" || !support.isSessionId(requested))) throw new ResumeError(`That is not a valid ${adapter.label} session. Nothing was started.`);
   const host = options.host ?? { home: homedir(), env: process.env };
   const unavailable = await support.unavailableReason?.(host);
   if (unavailable) throw new ResumeError(unavailable);
@@ -193,8 +203,8 @@ export async function resolveResumeTarget(
     host,
     ...(options.signal ? { signal: options.signal } : {}),
   };
-  const { sessions } = await support.list({ ...ctx, limit: RESOLVE_LIMIT });
-  const session = sessions.find((candidate) => candidate.id === requested);
+  const { sessions } = await support.list({ ...ctx, limit: ref ? REF_LIMIT : RESOLVE_LIMIT });
+  const session = sessions.find((candidate) => (ref ? isSessionRef(adapter, candidate, ref) : candidate.id === requested));
   if (!session) throw new ResumeError(`${adapter.label} has no saved session with that id in this folder any more. Nothing was started.`);
   const args = adapter.resumeArgs(session.ref);
   const release = holdSession(adapter, session.ref);

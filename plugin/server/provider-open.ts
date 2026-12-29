@@ -486,6 +486,7 @@ async function handleReopenSession(
         session.close();
         return;
       }
+      session.resume.allow(input.config);
       await session.open(input.config, input.history, input.requestId);
       if (ctx.isClosed() || reqSignal.aborted) session.close();
     } catch (error) {

@@ -116,8 +116,11 @@ export class SessionValidator {
     const awaitingLazyRef = session.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
     const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
-    // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session.
-    const refUnknown = refDiffers && binding.sessionRef !== null && agent?.agent_session_unreadable === true;
+    if (agent && !refDiffers) session.resume.awaitingRef = false;
+    // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session,
+    // and neither is a just-resumed agent that has not named its session yet.
+    const refUnknown = refDiffers && binding.sessionRef !== null &&
+      (agent?.agent_session_unreadable === true || (session.resume.awaitingRef && reportedRef === null));
     const deferredSwitch =
       agent && refDiffers && !refUnknown ? canConsumeDeferredSessionSwitch(session, reportedRef) : null;
     if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown && !deferredSwitch))) {
@@ -149,6 +152,8 @@ export class SessionValidator {
       // Recovery never trusts a native path alone; require retained process evidence below.
       if (matches.length !== 1 || !binding.occupant) {
         if (stale()) return this.committed;
+        // Gone, not ambiguous: a chat that is being reopened can resume its session on the next prompt instead.
+        if (matches.length === 0 && session.resume.park()) return null;
         session.freeze(
           `${session.adapter.label} agent unavailable`,
           "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.",
