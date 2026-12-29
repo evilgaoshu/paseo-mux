@@ -27,19 +27,44 @@ export interface PaseoSessionApi {
 const MAX_REMEMBERED_ARCHIVED_AGENTS = 512;
 
 /**
- * Holder for the Paseo API handle and recently observed agent archive events. Paseo hands one `PaseoApi` to every
- * lifecycle hook and RPC handler of a plugin (plugin-process.ts: created at initialize, closed at stop), so a handle
- * captured in a hook stays usable after the hook returns, until the plugin stops (`dispose()` clears it so in-flight
- * best-effort callers can distinguish our own shutdown from an unexpected runtime disconnect). Provider code has no
- * other way to reach it.
+ * `server.paseo`, the plugin's own client (Paseo 0.23.0+): connected before the server entry runs and open until the
+ * plugin stops. Detected by shape, as the pinned SDK types predate it; earlier Paseo does not have it.
+ */
+export function ownPaseoOf(server: object): PaseoSessionApi | null {
+  const own = (server as { paseo?: PaseoSessionApi }).paseo;
+  return typeof own?.agents?.ref === "function" ? own : null;
+}
+
+/**
+ * Whether this RPC or subscription call may reload chats itself, so the plugin may do it for the caller with its own
+ * client. Paseo before 0.23.0 reports no account and hands every handler the plugin's own client.
+ */
+export function mayReloadChats(context: object): boolean {
+  const permissions = (context as { account?: { permissions?: readonly string[] } }).account?.permissions;
+  return !permissions || permissions.includes("workspace.write");
+}
+
+/**
+ * Holder for the long-lived Paseo API handle and recently observed agent archive events. Provider code and work that
+ * outlives a handler have no other way to reach Paseo.
+ *
+ * Paseo 0.23.0 gives each RPC and subscription a `context.paseo` with the caller's rights, closed when the handler
+ * returns or the subscription ends; the long-lived handle there is the plugin's own (`ownPaseoOf`), and captured ones
+ * are ignored. Earlier Paseo hands one `PaseoApi` to every hook and handler of a plugin, open until the plugin stops,
+ * so there the captured one is kept. `dispose()` clears it so in-flight best-effort callers can tell our own shutdown
+ * from an unexpected runtime disconnect.
  */
 export class PaseoHost {
-  paseo: PaseoSessionApi | null = null;
+  private paseo: PaseoSessionApi | null;
   private disposed = false;
   private readonly archivedIds = new Set<string>();
 
+  constructor(private readonly own: PaseoSessionApi | null = null) {
+    this.paseo = own;
+  }
+
   capture(paseo: PaseoSessionApi): void {
-    if (this.disposed) return;
+    if (this.disposed || this.own) return;
     this.paseo = paseo;
   }
   get(): PaseoSessionApi | null { return this.paseo; }

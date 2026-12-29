@@ -136,21 +136,24 @@ export function registerPaneSeenRpc(
 ): () => void {
   const { deps, finishedUnseen, agentIdToTerminalId, terminalIdToAgentId, paneSeenCache } = ctx;
   const isStopped = options.isStopped ?? (() => false);
-  let paneSeenMuxChatsInFlight: Promise<MuxChat[]> | null = null;
+  // Shared only by callers with the same handle. Paseo 0.23.0 gives each call its own, with that caller's rights and
+  // closed with that call; earlier Paseo gives every call the same one.
+  const paneSeenMuxChatsInFlight = new WeakMap<PaseoApi, Promise<MuxChat[]>>();
   let nextLeaseSeq = 0;
   const activeViewerSubscriptions = new Set<() => void>();
   const viewerCountsByClient = new Map<string, number>();
 
   const loadPaneSeenMuxChats = async (paseo: PaseoApi): Promise<{ chats: MuxChat[]; joined: boolean }> => {
-    if (paneSeenMuxChatsInFlight) {
-      return { chats: await paneSeenMuxChatsInFlight, joined: true };
+    const inFlight = paneSeenMuxChatsInFlight.get(paseo);
+    if (inFlight) {
+      return { chats: await inFlight, joined: true };
     }
     const request = muxChats(paseo, deps.harnesses).finally(() => {
-      if (paneSeenMuxChatsInFlight === request) {
-        paneSeenMuxChatsInFlight = null;
+      if (paneSeenMuxChatsInFlight.get(paseo) === request) {
+        paneSeenMuxChatsInFlight.delete(paseo);
       }
     });
-    paneSeenMuxChatsInFlight = request;
+    paneSeenMuxChatsInFlight.set(paseo, request);
     return { chats: await request, joined: false };
   };
 

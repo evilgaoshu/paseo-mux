@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxOverviewSub, type MuxOverview } from "../shared/rpc.js";
 import type { SubscriptionDescriptor } from "./backend/types.js";
+import { mayReloadChats } from "./host.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
 import { buildOverviewSnapshot } from "./rpc-overview.js";
 
@@ -58,6 +59,7 @@ export function canonicalOverviewKey(snapshot: MuxOverview): string {
 interface OverviewSubscriber {
   readonly clientKey: string;
   readonly paseo: PaseoApi;
+  readonly mayReload: boolean;
   readonly push: (snapshot: MuxOverview) => Promise<void>;
   readonly signal: AbortSignal;
   closed: boolean;
@@ -222,6 +224,7 @@ export function createOverviewSubscriptionHub(
       try {
         const snapshot = await buildOverviewSnapshot(ctx, {
           paseo: lead.paseo,
+          mayReload: lead.mayReload,
           noAutoStart: false,
           renewPollLease: false,
           lastRequiresAttention: ctx.lastRequiresAttention,
@@ -235,6 +238,12 @@ export function createOverviewSubscriptionHub(
           },
         });
         if (isStopped() || subscribers.size === 0) return;
+        // The build used the lead's handle, which Paseo 0.23.0 closes when its subscription ends: the chats may be
+        // missing from this snapshot, so build again with another subscriber's.
+        if (lead.closed || lead.signal.aborted) {
+          dirty = true;
+          return;
+        }
         consecutiveBuildFailures = 0;
         const key = canonicalOverviewKey(snapshot);
         const at = now();
@@ -443,6 +452,7 @@ export function createOverviewSubscriptionHub(
     const sub: OverviewSubscriber = {
       clientKey,
       paseo: context.paseo,
+      mayReload: mayReloadChats(context),
       push: context.push,
       signal: context.signal,
       closed: false,

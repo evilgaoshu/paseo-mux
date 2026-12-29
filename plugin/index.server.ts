@@ -20,7 +20,7 @@ import { hcAttachArgs } from "./server/herdr-core/client.js";
 import { resolveRexBin } from "./server/rex/transport.js";
 import { rexFocusArgs } from "./server/rex/ids.js";
 import { tmuxAttachArgs } from "./server/tmux/client.js";
-import { PaseoHost, type PaseoSessionApi } from "./server/host.js";
+import { ownPaseoOf, PaseoHost, type PaseoSessionApi } from "./server/host.js";
 import { muxSettings, isHarnessEnabled, type HarnessSettingKey } from "./shared/settings.js";
 import { cleanupHooksIfPluginRemoved } from "./server/uninstall-cleanup.js";
 import { createLogger } from "./server/log.js";
@@ -117,12 +117,12 @@ export default function contribute(server: PluginServerContext) {
   const pendingSteers = new PendingSteerStore({
     isActive: (agentId, owner) => openSessions.hasActive(agentId, owner),
   });
-  // Paseo gives every hook and RPC handler the plugin's one PaseoApi, which stays valid until the plugin stops.
-  // Provider code has no other way to reach it, so capture it from whichever fires first: our own cards fire
-  // permission hooks, any agent's turn or creation fires the others, and the Mux screen calls our RPCs. Only
-  // non-blocking hooks: a waiting hook (`agent.open.before`) would delay every agent open in Paseo. Sessions that
-  // open before a capture keep their `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
-  const host = new PaseoHost();
+  // Paseo 0.23.0 has the plugin's own client from the start. Earlier Paseo gives every hook and RPC handler the
+  // plugin's one PaseoApi, so capture it from whichever fires first: our own cards fire permission hooks, any agent's
+  // turn or creation fires the others, and the Mux screen calls our RPCs. Only non-blocking hooks: a waiting hook
+  // (`agent.open.before`) would delay every agent open in Paseo. Sessions that open before a capture keep their
+  // `agent.metadata.mux` write pending and retry (see metadata-mirror.ts).
+  const host = new PaseoHost(ownPaseoOf(server));
   const overviewDirtyListeners = new Set<() => void>();
   const archiveListeners = new Set<(agentId: string) => void>();
   const notifyOverviewDirty = () => {
@@ -211,6 +211,7 @@ export default function contribute(server: PluginServerContext) {
   };
   const stopRpcs = registerManagementRpcs(rpcServer, {
     statePollMs: STATE_POLL_MS,
+    longLivedPaseo: () => host.get(),
     readSettings: readBackendSettings,
     herdrCoreClient: () => registry.getHerdrCoreClient(),
     hcAttachArgs,

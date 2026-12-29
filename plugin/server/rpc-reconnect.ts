@@ -23,6 +23,9 @@ export interface ReconnectResult {
   skipReasons?: Record<string, ReconnectSkipReason>;
 }
 
+/** What a reload needs: a call's `context.paseo`, or the plugin's long-lived handle. */
+type ReloadHandle = { agents: { ref(agentId: string): unknown } };
+
 /** Reloads bound Paseo chats so they reattach to their live panes, with a per-chat cooldown. */
 export interface Reconnector {
   /** Forgets cooldowns that elapsed, and (when given) those of chats no longer listed. */
@@ -31,7 +34,7 @@ export interface Reconnector {
   skipReason(id: string, options?: { force?: boolean }): ReconnectSkipReason | null;
   shouldSkip(id: string, options?: { force?: boolean }): boolean;
   candidates(
-    paseo: PaseoApi,
+    paseo: ReloadHandle,
     candidateIds: readonly string[],
     initialSkipped?: readonly string[],
     options?: { force?: boolean; initialSkipReasons?: Readonly<Record<string, ReconnectSkipReason>> },
@@ -81,7 +84,7 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
   };
 
   const reloadPaseoAgent = async (
-    paseo: PaseoApi,
+    paseo: ReloadHandle,
     agentId: string,
     options: { force?: boolean } = {},
   ): Promise<"reconnected" | ReconnectSkipReason> => {
@@ -137,7 +140,7 @@ export function createReconnector({ deps, now, isStopped }: { deps: ManagementDe
     skipReasonFor(id, options) !== null;
 
   const reconnectCandidates = async (
-    paseo: PaseoApi,
+    paseo: ReloadHandle,
     candidateIds: readonly string[],
     initialSkipped: readonly string[] = [],
     options: { force?: boolean; initialSkipReasons?: Readonly<Record<string, ReconnectSkipReason>> } = {},
