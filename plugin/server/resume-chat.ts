@@ -129,6 +129,7 @@ export class ChatResume {
     const ref = state.binding.sessionRef!;
     const key = `${adapter.id}\0${adapter.nativeSessionKey(ref)}`;
     const mode = this.modeChoice();
+    const droppedModel = this.unrequestableModel();
     let launched: LaunchResult | null = null;
     const pending = unsettled.get(key);
     if (pending) {
@@ -137,7 +138,7 @@ export class ChatResume {
       launched = adopted;
     }
     if (!launched) {
-      const config = await this.launchConfig(ref, mode.launch);
+      const config = await this.launchConfig(ref, mode.launch, droppedModel !== null);
       if (session.isAborted) return null;
       if (task.stopped) return { message: "Stopped before the session was resumed", reason: "resume_stopped" };
       try {
@@ -150,7 +151,7 @@ export class ChatResume {
     unsettled.delete(key);
     if (session.isAborted) return null;
     this.rebind(launched, ref);
-    await this.connect(launched, mode.replacedBy);
+    await this.connect(launched, mode.replacedBy, droppedModel);
     if (session.isAborted) return null;
     if (state.outcome !== "active") return { message: "The resumed session could not be used; this conversation is read-only", reason: "session_readonly" };
     if (task.stopped) return { message: "Stopped while the session was being resumed in a new pane", reason: "resume_stopped" };
@@ -219,14 +220,26 @@ export class ChatResume {
     return { launch: id, replacedBy: id ?? null };
   }
 
+  /**
+   * Paseo keeps the model the replies name as the chat's model. A gateway can answer under a name it refuses as a
+   * request, and then every reply of the resumed agent would fail. Null when the model can be asked for.
+   */
+  private unrequestableModel(): string | null {
+    const { session } = this;
+    const model = typeof this.config!.model === "string" ? this.config!.model.trim() : "";
+    if (!model || model !== session.state.snapshot?.model) return null;
+    if (session.config.cache.models?.some((candidate) => candidate.id === model)) return null;
+    return session.adapter.canRequestModel?.(model) === false ? model : null;
+  }
+
   /** What `+ New` → Resume session would launch with, on the old pane's backend where it still answers. */
-  private async launchConfig(ref: AgentSessionRef, mode: string | undefined): Promise<ProviderSessionConfig> {
+  private async launchConfig(ref: AgentSessionRef, mode: string | undefined, dropModel: boolean): Promise<ProviderSessionConfig> {
     const { session } = this;
     const { binding } = session.state;
     const config: ProviderSessionConfig = { ...this.config!, cwd: binding.cwd || this.config!.cwd };
     if (mode === undefined) delete config.mode;
     else config.mode = mode;
-    if (typeof config.model === "string" && config.model.trim() === NATIVE_DEFAULT_MODEL) delete config.model;
+    if (dropModel || (typeof config.model === "string" && config.model.trim() === NATIVE_DEFAULT_MODEL)) delete config.model;
     const options = { ...config.providerOptions };
     for (const key of [MUX_BIND_OPTION, MUX_WORKSPACE_OPTION, MUX_ORIGIN_OPTION, MUX_BACKEND_OPTION]) delete options[key];
     options[MUX_RESUME_OPTION] = { kind: ref.kind, value: ref.value };
@@ -263,7 +276,7 @@ export class ChatResume {
   }
 
   /** The rest of a normal open: validate the new occupant, read what is new, and start following it. */
-  private async connect(launched: LaunchResult, replacedMode: string | null): Promise<void> {
+  private async connect(launched: LaunchResult, replacedMode: string | null, droppedModel: string | null): Promise<void> {
     const { session } = this;
     const { adapter, state } = session;
     await this.hooks.awaitLaunchedInput(launched.paneId);
@@ -303,6 +316,7 @@ export class ChatResume {
       `${adapter.label} resumed in a new pane`,
       `This session now runs in a new terminal pane and keeps running if you close this conversation.`
         + (replacedMode ? ` The chat was in a mode that skips approvals, so it was resumed in ${label(replacedMode)} mode instead.` : "")
+        + (droppedModel ? ` The model name in its replies (${droppedModel}) may not be one it can be started with, so it uses its default model.` : "")
         + (attach ? ` Attach from a terminal with: ${attach}` : ""),
     );
   }

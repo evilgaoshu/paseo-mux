@@ -105,6 +105,7 @@ When you reopen a chat (for example from Paseo's archive) and its agent no longe
 
 - Local panes and chats with a known session only, for Claude Code, Codex, Antigravity (`agy`) and Pi (Pi needs the current input companion). Other read-only chats stay read-only.
 - A chat that was in a mode that skips approvals (Bypass, Full access) is resumed in the agent's default mode, and says so.
+- The agent is asked for the chat's model. Behind a gateway, Claude Code's replies can name a model the gateway refuses as a request; then Claude Code starts with its default model, and the chat says so.
 - Nothing starts when the session is open somewhere else, when Mux can't tell whether it is, or when the folder or the saved session is gone. The message is not sent, the reason is shown, and you can try again.
 - If an attempt has no clear result, Mux starts nothing more while the pane it made still exists: check that pane, or close it and send again.
 - Messages sent while the session is still starting are refused; send them again. Stop keeps the message from being sent; an agent that is already starting still starts.

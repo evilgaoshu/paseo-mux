@@ -14,7 +14,7 @@ import { MuxHarnessSession } from "../server/session.js";
 import type { SessionDeps } from "../server/session-types.js";
 import { MUX_BACKEND_OPTION, MUX_RESUME_OPTION } from "../shared/model.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
-import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 
 const CWD = "/work";
@@ -44,8 +44,8 @@ class World {
   open: Record<number, string[]> = {};
   down: Error | null = null;
   disabledBackend = false;
-  /** "ok" starts the agent; "lost" never answers and nothing appears; "silent" starts one that names no session. */
-  start: "ok" | "lost" | "silent" = "ok";
+  /** "ok" starts the agent; "lost" never answers and nothing appears; "silent" starts one that names no session; "asks" one that opens with a question. */
+  start: "ok" | "lost" | "silent" | "asks" = "ok";
   startGate: Promise<void> | null = null;
   enabled = true;
   directoryMissing = false;
@@ -61,7 +61,7 @@ class World {
     this.store.set([{ id: "u1", kind: "user", text: "Earlier question" }, { id: "a1", kind: "assistant", text: "Earlier answer" }]);
     this.adapter = {
       ...makeFakeAdapter(this.store, permissionModes ? { permissionModes: MODES } : {}),
-      launch: { kind: "fake", args: (config) => (config.mode ? ["--mode", config.mode] : []) },
+      launch: { kind: "fake", args: (config) => [...(config.model ? ["--model", config.model] : []), ...(config.mode ? ["--mode", config.mode] : [])] },
       resumeArgs: (ref) => ["--resume", ref.value],
       pastSessions: {
         processNames: ["fake"],
@@ -109,6 +109,7 @@ class World {
         const pane = this.panes.find((candidate) => candidate.pane_id === params.pane_id)!;
         if (this.start === "lost") throw new BackendError("timeout", "no reply");
         this.agents.push(this.agent(pane.terminal_id, pane.pane_id, this.start === "silent" ? null : this.ref, String(params.name)));
+        if (this.start === "asks") this.agents.at(-1)!.agent_status = "blocked";
         return { type: "agent_started", agent: this.agents.at(-1), argv: [] };
       }
       case "agent.get": {
@@ -151,6 +152,7 @@ class World {
       isEnabled: async () => this.enabled,
       ...(this.remoteCapable ? { capabilities: () => ({ processIdentity: { remote: true } }) as BackendCapabilities } : {}),
       bindHistoryDelayMs: 60_000,
+      transcriptIdleSettleMs: 20,
       launch: (config, signal) => launchAgent({
         request: this.request,
         now: () => (t += 10),
@@ -482,6 +484,27 @@ describe("refusals and retries", () => {
     await vi.waitFor(() => expect(session.state.outcome).toBe("readonly"));
   });
 
+  it("does not type into an agent that asks something when it starts, and sends once that is answered", async () => {
+    const world = new World();
+    world.start = "asks";
+    world.adapter = { ...makeFakeAdapter(world.store, { approvals: new FakeApprovals() }), ...world.adapter };
+    const session = await world.reopen();
+    await session.prompt(prompt("m1"));
+    expect(world.count("agent.prompt")).toBe(0);
+    expect(world.refused()).toEqual([expect.objectContaining({ id: "m1", code: "not_written" })]);
+    expect(session.state.outcome).toBe("active");
+    world.agents.at(-1)!.agent_status = "idle";
+    // The question counts as activity until the agent has been idle for a moment.
+    await vi.waitFor(async () => {
+      await session.live.reconcile();
+      expect(session.state.tracker.activeTurn).toBeNull();
+    });
+    await session.prompt(prompt("m2"));
+    expect(world.refused().filter((refusal) => refusal.id === "m2")).toEqual([]);
+    expect(world.count("agent.start")).toBe(1);
+    expect(world.count("agent.prompt")).toBe(1);
+  });
+
   it("Stop during the resume is answered at once and the message is not sent", async () => {
     const world = new World();
     const start = gate();
@@ -559,6 +582,24 @@ describe("what the resumed agent is launched with", () => {
     expect(world.notices().at(-1)!.description).toMatch(/skips approvals, so it was resumed in Default mode/);
     const modes = world.events.flatMap((event) => (event.type === "session.config" && event.config.mode ? [event.config.mode] : []));
     expect(modes.at(-1)).toBe("default");
+  });
+
+  it("asks for the chat's model, but not for a name only a gateway's replies use", async () => {
+    const withModel = async (model: string, requestable: boolean) => {
+      const world = new World();
+      world.adapter = { ...world.adapter, canRequestModel: () => requestable };
+      world.store.model = "gateway-name-1214";
+      const session = await world.reopen({ config: { model } });
+      await session.prompt(prompt("m1"));
+      return { args: world.paramsOf("agent.start")[0]!.args, notice: world.notices().at(-1)!.description };
+    };
+    const dropped = await withModel("gateway-name-1214", false);
+    expect(dropped.args).toEqual(["--resume", expect.any(String)]);
+    expect(dropped.notice).toMatch(/\(gateway-name-1214\) .* uses its default model/);
+    for (const kept of [await withModel("gateway-name-1214", true), await withModel("picked", false)]) {
+      expect(kept.args).toEqual(["--resume", expect.any(String), "--model", expect.stringMatching(/^(gateway-name-1214|picked)$/)]);
+      expect(kept.notice).not.toMatch(/default model/);
+    }
   });
 
   it("drops one-shot options and asks for the old pane's backend only while that answers", async () => {
