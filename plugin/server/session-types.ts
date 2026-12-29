@@ -127,6 +127,8 @@ export interface SessionDeps {
  * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
+/** How long after `session.ready` Paseo surely listens to a chat's events (it subscribes a few awaits later). */
+export const CONFIG_ANNOUNCE_DELAY_MS = 2000;
 
 /** Active-turn prompt awaiting acceptance or transcript user-row correlation. */
 export interface PendingPrompt extends SubmittedPrompt {

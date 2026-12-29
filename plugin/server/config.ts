@@ -474,6 +474,13 @@ export class ConfigController {
     });
   }
 
+  /** Send the known selection again when it is not what Paseo has on record for the chat (see `MuxHarnessSession.announceConfig`). */
+  reannounce(recorded: { model?: string; thinkingOption?: string }): void {
+    const { model, thinkingOption } = this.publishedConfig();
+    if (!model || (model === recorded.model && (!thinkingOption || thinkingOption === recorded.thinkingOption))) return;
+    this.publish(true, undefined, { authoritative: this.publishedAuthoritative });
+  }
+
   /** Read live config through the adapter. Returns null (never throws) when unavailable. */
   private async read(timeoutMs: number, signal?: AbortSignal): Promise<HarnessConfig | null> {
     const target = this.target();
@@ -504,17 +511,8 @@ export class ConfigController {
   }
 
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
-  async initialRead(options?: {
-    clearOptions?: readonly string[];
-    providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>;
-  }): Promise<boolean> {
-    const clearPatch = options?.clearOptions?.length
-      ? Object.fromEntries(options.clearOptions.map((key) => [key, null] as const))
-      : undefined;
-    const mergedPatch =
-      clearPatch || options?.providerOptions
-        ? { ...clearPatch, ...options?.providerOptions }
-        : undefined;
+  async initialRead(options?: { providerOptions?: NonNullable<ProviderConfigState["providerOptions"]> }): Promise<boolean> {
+    const mergedPatch = options?.providerOptions;
     if (supportsLiveReadConfig(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {

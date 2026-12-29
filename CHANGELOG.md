@@ -13,6 +13,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- `/clear` and `/new`: the new draft keeps showing the chat's model, thinking level and backend. For a chat opened from a running terminal the draft showed `native-default` and no thinking level. The draft no longer has a **Backend** select while it goes on in the same terminal; to use another backend, start the agent with **+ New**. The select stays when that terminal is gone.
 - Claude Code: the **Terminal** button and Details now also show background work when agents run beside shells, as the total the terminal gives, such as `Terminal · 4 background tasks`. Before, they showed nothing (#709).
 - Claude Code: running a custom command or skill, such as `/simplify`, from Paseo no longer adds a second message of raw `<command-message>` tags. The chat shows one message, `/name args`, also for a skill the `/` menu lists under another name and for a command typed in the terminal (#692).
 - Pi without the input companion: a mistyped command no longer runs a different one (`/ne` used to run `/new`, `/compac` the compaction). A `/word` with nothing after it is now sent only when it is a Pi built-in Mux knows or a skill or prompt template listed under `/`; otherwise nothing is sent. Run extension commands, `/quit`, `/bug` and unlisted skills in the terminal (#693).
