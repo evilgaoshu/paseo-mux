@@ -167,14 +167,31 @@ export function claudeRecordedCommand(entry: ClaudeEntry): { name: string; text:
   return typeof content === "string" ? parseClaudeCommandRecord(content) : null;
 }
 
+/**
+ * A recorded prompt's text and whether it holds an image. Claude Code writes a string, or content blocks when an image
+ * came with it (also for a queued prompt); text parts are joined with "\n". Undefined for any other shape.
+ */
+export function claudePromptContent(content: unknown): { text: string; hasImage: boolean } | undefined {
+  if (typeof content === "string") return { text: content, hasImage: false };
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  let hasImage = false;
+  for (const block of content) {
+    const part = record(block);
+    if (part?.type === "text" && typeof part.text === "string" && part.text) parts.push(part.text);
+    else if (part?.type === "image") hasImage = true;
+  }
+  return { text: parts.join("\n"), hasImage };
+}
+
+const IMAGE_ONLY_TEXT = "[Image attached]";
+
 export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (entry.type === "attachment") {
     const attachment = record(entry.raw.attachment);
-    if (isUserQueuedPrompt(attachment)) {
-      const text = string(attachment.prompt);
-      return text && !isSyntheticUserText(text) ? text : undefined;
-    }
-    return undefined;
+    const prompt = isUserQueuedPrompt(attachment) ? claudePromptContent(attachment.prompt) : undefined;
+    if (prompt?.text) return isSyntheticUserText(prompt.text) ? undefined : prompt.text;
+    return prompt?.hasImage ? IMAGE_ONLY_TEXT : undefined;
   }
   if (entry.type !== "user") return undefined;
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return undefined;
@@ -187,22 +204,9 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   if (typeof content === "string") {
     return isSyntheticUserEntryText(entry.raw, content) ? undefined : (claudeRecordedCommand(entry)?.text ?? content);
   }
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    let hasImage = false;
-    for (const block of content) {
-      const part = record(block);
-      if (part?.type === "text" && typeof part.text === "string" && part.text) {
-        parts.push(part.text);
-      } else if (part?.type === "image") {
-        hasImage = true;
-      }
-    }
-    const joined = parts.join("\n");
-    if (joined && !isSyntheticUserEntryText(entry.raw, joined)) return joined;
-    if (!joined && hasImage) return "[Image attached]";
-  }
-  return undefined;
+  const blocks = claudePromptContent(content);
+  if (blocks?.text) return isSyntheticUserEntryText(entry.raw, blocks.text) ? undefined : blocks.text;
+  return blocks?.hasImage ? IMAGE_ONLY_TEXT : undefined;
 }
 
 /**
@@ -212,9 +216,11 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
 export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   if (entry.type === "attachment") {
     const attachment = record(entry.raw.attachment);
-    if (attachment?.type !== "queued_command" || typeof attachment.prompt !== "string") return false;
+    if (attachment?.type !== "queued_command") return false;
+    const prompt = claudePromptContent(attachment.prompt);
+    if (!prompt) return false;
     if (attachment.commandMode === "prompt" && isInjectedQueuedPrompt(attachment)) return true;
-    return TASK_NOTIFICATION_PREFIX_RE.test(attachment.prompt.trimStart());
+    return TASK_NOTIFICATION_PREFIX_RE.test(prompt.text.trimStart());
   }
   if (entry.type !== "user") return false;
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return false;
@@ -222,22 +228,8 @@ export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   const turnOrigin = string(entry.raw.turnOrigin);
   if (hasHumanOrigin(entry.raw)) return false;
   if (originKind === "task-notification" || turnOrigin === "task_notification") return true;
-  const content = record(entry.raw.message)?.content;
-  if (typeof content === "string") {
-    return TASK_NOTIFICATION_PREFIX_RE.test(content.trimStart());
-  }
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const block of content) {
-      const part = record(block);
-      if (part?.type === "text" && typeof part.text === "string" && part.text) {
-        parts.push(part.text);
-      }
-    }
-    const joined = parts.join("\n").trimStart();
-    return joined.length > 0 && TASK_NOTIFICATION_PREFIX_RE.test(joined);
-  }
-  return false;
+  const content = claudePromptContent(record(entry.raw.message)?.content);
+  return content !== undefined && TASK_NOTIFICATION_PREFIX_RE.test(content.text.trimStart());
 }
 
 export function hasToolResultBlocks(entry: ClaudeEntry): boolean {
