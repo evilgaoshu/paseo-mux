@@ -1062,6 +1062,35 @@ esac
     expect(terminalBox).not.toBeNull();
     expect(terminalBox!.x).toBeGreaterThan(homeBox!.x);
 
+    // The backend label sits on the model selector's row, to its right (after Paseo's mode selector).
+    const backendLabel = desktopPage.locator("[data-testid='mux-backend-label']:visible").first();
+    await backendLabel.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+    expect((await backendLabel.innerText()).trim()).toBe("tmux");
+    const backendBox = await backendLabel.boundingBox();
+    const modelBox = await desktopPage.locator("[data-testid='combined-model-selector']:visible").first().boundingBox();
+    expect(backendBox!.x).toBeGreaterThan(modelBox!.x + modelBox!.width);
+    expect(Math.abs(backendBox!.y + backendBox!.height / 2 - (modelBox!.y + modelBox!.height / 2))).toBeLessThan(6);
+    await desktopPage.screenshot({ path: shot("02b-backend-label-1280.png") });
+
+    // A narrow desktop pane moves the label into the model sheet while the layout stays non-compact: a row there too.
+    await desktopPage.setViewportSize({ width: 780, height: 800 });
+    await backendLabel.waitFor({ state: "hidden", timeout: 10_000 });
+    await desktopPage.locator("[data-testid='combined-model-selector']:visible").first().click();
+    const sheetLabel = desktopPage.getByTestId("agent-controls-settings-list").getByTestId("mux-backend-label");
+    await sheetLabel.waitFor({ state: "visible", timeout: 10_000 });
+    await waitFor(
+      "the backend label to lay out as a sheet row",
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      async () => ((await sheetLabel.innerText()).split("\n").map((line) => line.trim()).join(" ") === "Backend tmux" ? true : undefined),
+      10_000,
+    );
+    await desktopPage.waitForTimeout(350);
+    await desktopPage.screenshot({ path: shot("02c-backend-row-narrow-desktop-780.png") });
+    await desktopPage.keyboard.press("Escape");
+    await sheetLabel.waitFor({ state: "detached", timeout: 10_000 });
+    await desktopPage.setViewportSize({ width: 1280, height: 800 });
+
     await waitFor(
       "native Paseo composer model selector to display runtime model claude-opus-4-6",
       async () => {

@@ -8,6 +8,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Claude Code: the **Queued** popover has a **Send now** button that makes Claude take all queued messages at once, interrupting the current reply. Local panes only; Mux presses the keys only when the terminal offers them above an empty input box.
 - Claude Code: typing `/` now also lists the skills Claude Code itself reports, such as the bundled `/code-review` and `/simplify`, skills synced with your account and plugin skills. Mux reads them from Claude Code's local session transcripts, so a new chat shows the list of the last session in the same folder; a folder without one shows the same list as before. Once Claude Code writes the chat's own list, Mux updates it, but Paseo may keep showing the earlier one for up to 10 minutes or until the app is reloaded. Panes on another host are unchanged.
+- A running Mux chat now names its terminal backend (herdr-core, tmux or Rex) next to the permission mode under the message box. On a phone or in a narrow window it is a **Backend** row in the settings sheet. It is a label only: a chat cannot change its backend.
 
 ### Fixes
 
