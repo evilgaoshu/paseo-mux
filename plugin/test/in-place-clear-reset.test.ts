@@ -22,6 +22,7 @@ import { LaunchError } from "../server/launch.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
+import { noChats, paseoWithoutChats } from "./support/paseo-handles.js";
 
 const tempDirs: string[] = [];
 const fakeBackends: FakeBackend[] = [];
@@ -1884,18 +1885,15 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
       ignoreDraftControlsProbe: true,
       openSessions,
       isAgentArchived: (id) => options.archived?.has(id) ?? false,
-      ...(options.paseoArchivedAt
-        ? {
-            getPaseo: () => ({
-              agents: {
-                ref: (id: string) => ({
-                  respondToPermission: async () => {},
-                  refresh: async () => ({ agent: { id, archivedAt: options.paseoArchivedAt!(id) } }),
-                }),
-              },
-            }),
-          }
-        : {}),
+      getPaseo: () => ({
+        agents: {
+          ref: (id: string) => ({
+            respondToPermission: async () => {},
+            refresh: async () => ({ agent: { id, archivedAt: options.paseoArchivedAt?.(id) ?? null } }),
+          }),
+          list: noChats,
+        },
+      }),
       resetInPane: async (cfg, origin) => {
         resetConfigs.push(cfg);
         resets.push({
@@ -2670,6 +2668,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
       ignoreDraftControlsProbe: true,
       openSessions,
       isAgentArchived: (id) => id === "paseo-old",
+      getPaseo: paseoWithoutChats,
       resetInPane: async (cfg, origin) => {
         expect(origin.model).toBe("gemini-4-neon");
         expect(origin.thinkingOption).toBe("high");
@@ -2807,6 +2806,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
     };
     const provider = createSocketProvider(adapter, async () => fake.socketPath, {
       isAgentArchived: () => true,
+      getPaseo: paseoWithoutChats,
       resetInPane: async () => null,
       launch: async () => ({
         agentName: "agy-1",
@@ -3015,6 +3015,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
         ignoreDraftControlsProbe: true,
         openSessions,
         isAgentArchived: () => true,
+        getPaseo: paseoWithoutChats,
         resetInPane: async () => ({
           agentName: `${check.id}-1`,
           terminalId: "tmux:%1",

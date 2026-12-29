@@ -18,6 +18,7 @@ import { resetAgentInPane, type ResetOrigin } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
+import { noChats } from "./support/paseo-handles.js";
 
 const fakeBackends: FakeBackend[] = [];
 const openConnections: ProviderConnection[] = [];
@@ -92,6 +93,7 @@ async function setupRig(
                   return { agent: { id, archivedAt: archive.at() } };
                 },
               }),
+              list: noChats,
             },
           }),
         }),
@@ -233,7 +235,7 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
     await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
   });
 
-  it("never resets from a probe when the archive is old, unreadable or not reported; the first message resets as before", async () => {
+  it("never resets from a probe when the archive is old, unreadable or not reported; the first message reuses only a known archive", async () => {
     for (const archive of [
       { kind: "at", at: () => new Date(Date.now() - PRE_RESET_ARCHIVE_WINDOW_MS - 60_000).toISOString() },
       { kind: "throws" },
@@ -245,8 +247,15 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(rig.resets).toEqual([]);
       if (archive.kind === "none") continue;
-      await rig.send();
-      expect(rig.resets).toHaveLength(1);
+      if (archive.kind === "at") {
+        await rig.send();
+        expect(rig.resets).toHaveLength(1);
+        continue;
+      }
+      // Unreadable is unknown for the first message too: it launches in a new pane (which this rig refuses).
+      void rig.send().catch(() => {});
+      await vi.waitFor(() => expect(rig.launches).toHaveLength(1));
+      expect(rig.resets).toEqual([]);
     }
   });
 
@@ -973,6 +982,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
             respondToPermission: async () => {},
             refresh: async () => ({ agent: { id, archivedAt: recently() } }),
           }),
+          list: noChats,
         },
       }),
       resetInPane: async (cfg, origin) => {
