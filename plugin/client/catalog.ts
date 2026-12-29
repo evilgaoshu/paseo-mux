@@ -34,37 +34,40 @@ function catalogSatisfies(
   return Boolean(matched.thinkingOptions?.some((option) => option.id === thinkingOptionId));
 }
 
+/** How long a model list read from Paseo is trusted; a daemon restart can drop entries without an event we see. */
+const KNOWN_TTL_MS = 30_000;
+
 /**
  * Paseo caches each provider's model catalog and only re-reads it on a refresh. A live Mux session
  * may report a model or thinking level that is not yet in Paseo's cached catalog (for example after
- * a plugin reload, on a custom/proxy model, or when the user switches models in the terminal).
- * When a live `mux-*` chat reports an active model or thinking level the cached catalog lacks,
- * refresh that provider so Paseo's built-in composer model and thinking selectors display it.
+ * a plugin reload, a daemon restart, on a custom/proxy model, or when the user switches models in the
+ * terminal). Paseo then hides the thinking selector. When a live `mux-*` chat reports an active model
+ * or thinking level the catalog lacks, refresh that provider so the built-in selectors display it.
+ *
+ * The app keeps this follower across daemon restarts, while the models Mux observed live only in the
+ * daemon's memory. So `watch` checks its chat again whenever Paseo announces a changed model list.
  */
 export function createCatalogFollower(paseo: Paseo, options: { now?: () => number; minIntervalMs?: number } = {}) {
   const now = options.now ?? Date.now;
   const minIntervalMs = options.minIntervalMs ?? 60_000;
-  const known = new Map<string, readonly CatalogModelSummary[]>();
+  const known = new Map<string, { readonly models: readonly CatalogModelSummary[]; readonly readAt: number }>();
   const lastRefreshByTarget = new Map<string, number>();
-  const busy = new Set<string>();
+  const queues = new Map<string, Promise<void>>();
+  const watched = new Set<ObservedAgent>();
+  let unsubscribe: (() => void) | null = null;
+  let recheckQueued = false;
 
   const list = async (provider: string): Promise<readonly CatalogModelSummary[]> =>
     ((await paseo.providers.listModels(provider)).models ?? []) as readonly CatalogModelSummary[];
 
-  return async function observe(agent: ObservedAgent): Promise<void> {
-    const { provider } = agent;
-    const rawModel = agent.runtimeInfo?.model?.trim() ?? "";
-    if (!provider.startsWith("mux-") || !rawModel || rawModel === NATIVE_DEFAULT_MODEL || busy.has(provider)) {
-      return;
-    }
-    const thinking = normalizeThinking(agent.runtimeInfo?.thinkingOptionId);
+  const check = async (provider: string, rawModel: string, thinking: string | null): Promise<void> => {
     const cached = known.get(provider);
-    if (cached && catalogSatisfies(cached, rawModel, thinking)) return;
+    const fresh = cached && now() - cached.readAt < KNOWN_TTL_MS ? cached.models : null;
+    if (fresh && catalogSatisfies(fresh, rawModel, thinking)) return;
 
     const targetKey = `${provider}\0${rawModel}\0${thinking ?? ""}`;
-    busy.add(provider);
     try {
-      let models = cached ?? (await list(provider));
+      let models = fresh ?? (await list(provider));
       if (
         !catalogSatisfies(models, rawModel, thinking) &&
         now() - (lastRefreshByTarget.get(targetKey) ?? -Infinity) >= minIntervalMs
@@ -73,11 +76,52 @@ export function createCatalogFollower(paseo: Paseo, options: { now?: () => numbe
         await paseo.providers.refresh({ providers: [provider] });
         models = await list(provider);
       }
-      known.set(provider, models);
+      known.set(provider, { models, readAt: now() });
     } catch {
       // Best effort: the built-in picker keeps showing its current value until the next refresh.
-    } finally {
-      busy.delete(provider);
     }
   };
+
+  /** One check at a time per provider, so chats on different models each get theirs. */
+  const observe = (agent: ObservedAgent): Promise<void> => {
+    const { provider } = agent;
+    const rawModel = agent.runtimeInfo?.model?.trim() ?? "";
+    if (!provider.startsWith("mux-") || !rawModel || rawModel === NATIVE_DEFAULT_MODEL) return Promise.resolve();
+    const thinking = normalizeThinking(agent.runtimeInfo?.thinkingOptionId);
+    const next = (queues.get(provider) ?? Promise.resolve()).then(() => check(provider, rawModel, thinking));
+    queues.set(provider, next);
+    return next;
+  };
+
+  const onCatalogChanged = (): void => {
+    known.clear();
+    // One refresh can announce several changes; checks still queued read the list after all of them.
+    if (recheckQueued) return;
+    recheckQueued = true;
+    void Promise.all(queues.values()).then(() => {
+      recheckQueued = false;
+      for (const agent of watched) void observe(agent);
+    });
+  };
+
+  /** Check `agent` now and after every model list change, until the returned cleanup runs. */
+  const watch = (agent: ObservedAgent): (() => void) => {
+    watched.add(agent);
+    if (!unsubscribe) {
+      try {
+        unsubscribe = paseo.providers.subscribe(onCatalogChanged);
+      } catch {
+        // Without the event, the next mount or foreground still checks.
+      }
+    }
+    void observe(agent);
+    return () => {
+      watched.delete(agent);
+      if (watched.size > 0) return;
+      unsubscribe?.();
+      unsubscribe = null;
+    };
+  };
+
+  return { observe, watch };
 }

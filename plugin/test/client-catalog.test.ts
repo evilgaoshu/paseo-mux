@@ -15,11 +15,22 @@ function rig(initial: MockModel[], afterRefresh: MockModel[]) {
     return {};
   });
   let clock = 0;
-  const follow = createCatalogFollower(
-    { providers: { listModels, refresh } } as never,
+  const handlers = new Set<() => void>();
+  const subscribe = vi.fn((handler: () => void) => {
+    handlers.add(handler);
+    return () => { handlers.delete(handler); };
+  });
+  const { observe: follow, watch } = createCatalogFollower(
+    { providers: { listModels, refresh, subscribe } } as never,
     { now: () => clock, minIntervalMs: 60_000 },
   );
-  return { follow, listModels, refresh, advance: (ms: number) => { clock += ms; } };
+  return {
+    follow, watch, listModels, refresh, handlers,
+    advance: (ms: number) => { clock += ms; },
+    /** The daemon restarted: Paseo's list is back to what the CLI offers. */
+    restart: () => { models = initial; },
+    announce: () => { for (const handler of handlers) handler(); },
+  };
 }
 
 const chat = (
@@ -91,7 +102,7 @@ describe("createCatalogFollower", () => {
   });
 
   it("swallows SDK failures", async () => {
-    const follow = createCatalogFollower({
+    const { observe: follow } = createCatalogFollower({
       providers: {
         listModels: async () => {
           throw new Error("offline");
@@ -100,5 +111,47 @@ describe("createCatalogFollower", () => {
       },
     } as never);
     await expect(follow(chat("p/a"))).resolves.toBeUndefined();
+  });
+
+  const listed = [{ id: "opus" }];
+  const withObserved = [...listed, { id: "claude-opus-5-6", thinkingOptions: [{ id: "high" }] }];
+  const opusChat = () => chat("claude-opus-5-6", "mux-claude", "high");
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it("refreshes again for an open chat when a daemon restart dropped its model", async () => {
+    const { watch, refresh, advance, restart, announce, handlers } = rig(listed, withObserved);
+    const stop = watch(opusChat());
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    // An announcement that changes nothing for this chat costs no refresh.
+    advance(120_000);
+    announce();
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    restart();
+    announce();
+    announce();
+    await settle();
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    stop();
+    expect(handlers.size).toBe(0);
+  });
+
+  it("does not trust an old list when the restart was never announced", async () => {
+    const { follow, refresh, advance, restart } = rig(listed, withObserved);
+    await follow(opusChat());
+    restart();
+    advance(120_000);
+    await follow(opusChat());
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks every chat when two on one provider open together", async () => {
+    const { follow, refresh } = rig(listed, withObserved);
+    await Promise.all([follow(chat("opus", "mux-claude")), follow(opusChat())]);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 });
