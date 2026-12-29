@@ -408,7 +408,7 @@ describe("Claude live sub-agent limits and cost", () => {
     } finally { session.close(); }
   });
 
-  it("stops watching once only a failed launch is left", async () => {
+  it("does not look for a failed launch again on later parent updates", async () => {
     const env = await setUp("sess-life-failed", [
       user("u1", null, "go"), assistant("a1", "u1", [call("t1", "Agent")]), result("r1", "a1", "t1", undefined, true), assistant("a2", "r1", [say("gave up")], "end_turn"),
     ], {});
@@ -423,12 +423,15 @@ describe("Claude live sub-agent limits and cost", () => {
     const { session, pushParentUpdate } = await openLiveClaudeSession({ sessionId: "sess-life-failed", cwd: env.cwd, configDir: env.configDir });
     try {
       await pushParentUpdate();
-      await waitFor(() => discover.mock.calls.length > 0 && watching === 0);
+      await waitFor(() => discover.mock.calls.length > 0);
+      await settle();
       discover.mockClear();
       await pushParentUpdate();
       await settle();
       expect(discover).not.toHaveBeenCalled();
-      expect(watching).toBe(0);
+      // One watch stays for agents that no spawn announces; it is the only one, and it goes with the chat.
+      expect(watching).toBe(1);
     } finally { session.close(); }
+    expect(watching).toBe(0);
   });
 });

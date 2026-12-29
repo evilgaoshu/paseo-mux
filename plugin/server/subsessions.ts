@@ -96,11 +96,16 @@ export class SubsessionManager {
     return id;
   }
 
-  /** Discover and snapshot confined, evidence-linked sub-agents during open (0 FS calls when none, unnegotiated, or remote). */
+  /**
+   * Discover and snapshot confined sub-agents during open. No FS calls when unnegotiated or remote, or without spawns
+   * for an adapter that only finds announced ones.
+   */
   async prepareReplay(parentLocator: TranscriptLocator, parentSnapshot: TranscriptSnapshot): Promise<ReadonlyMap<string, string>> {
     this.discardPrepared();
     const support = this.session.adapter.subagents;
-    if (!support || !this.isLocalEligible() || !parentSnapshot.subagentSpawns?.length) return this.rootLinks.unambiguous;
+    if (!support || !this.isLocalEligible() || (!parentSnapshot.subagentSpawns?.length && !support.discoversUnannounced)) {
+      return this.rootLinks.unambiguous;
+    }
 
     const maxSubagents = Math.max(1, this.session.deps.subsessionMaxCount ?? DEFAULT_MAX_SUBAGENTS);
     const { cwd } = this.session.state.binding;
@@ -116,7 +121,8 @@ export class SubsessionManager {
       parentAgentId: string | null, parentSessionId: string, depth: number,
       parentLinksOut: SubagentChildLinks, parentNode: PreparedSubsession | null,
     ): Promise<PreparedSubsession[]> => {
-      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return [];
+      const mayBeUnannounced = parentNode ? parentNode.discovered.hasUnannouncedChildren : support.discoversUnannounced;
+      if (this.closed || this.session.isAborted || depth > MAX_SUBAGENT_DEPTH || (!snapshot.subagentSpawns?.length && !mayBeUnannounced)) return [];
       const discovered = await support.discover({
         parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId, parentAgentId, cwd, host, signal: this.session.signal,
       }).catch(() => [] as readonly DiscoveredSubagent[]);
@@ -127,14 +133,15 @@ export class SubsessionManager {
       for (let i = discovered.length - 1; i >= 0; i--) {
         const child = discovered[i]!;
         if (this.closed || this.session.isAborted) return [];
-        if (visited.has(child.canonicalId)) continue;
+        const keys = child.childAgentId ? [child.canonicalId, child.childAgentId] : [child.canonicalId];
+        if (keys.some((key) => visited.has(key))) continue;
         if (totalSelected >= maxSubagents) {
           capped = true;
           // Live discovery must not bring these back in place of newer ones.
           this.live.dismiss(parentSessionId, discovered.slice(0, i + 1));
           break;
         }
-        visited.add(child.canonicalId);
+        for (const key of keys) visited.add(key);
         totalSelected++;
         const sessionId = this.allocateId(child.canonicalId);
         allocatedIds.push(sessionId);
@@ -146,7 +153,7 @@ export class SubsessionManager {
         try { childSnapshot = await reader.snapshot(this.session.signal); } catch { readFailed = true; } finally { reader.close(); }
         if (this.closed || this.session.isAborted) return [];
 
-        const parentSpawn = findParentSpawnForDiscovered(spawnsByToolId.get(child.toolCallId), child);
+        const parentSpawn = findParentSpawnForDiscovered(spawnsByToolId.get(child.toolCallId ?? ""), child);
         const turnState = childSnapshot ? support.childTurnState({ discovered: child, childSnapshot, parentSpawn }) : null;
         const node: PreparedSubsession = {
           sessionId, parentSessionId, discovered: child, depth, snapshot: childSnapshot, readFailed, fileKey, turnState,
@@ -156,7 +163,8 @@ export class SubsessionManager {
         if (parentNode) parentNode.hasDiscoveredChildren = true;
         if (child.parentTimelineItemId) parentLinksOut.record(child.parentTimelineItemId, sessionId);
         let descendants: PreparedSubsession[] = [];
-        if (support.supportsNesting && childSnapshot && !childSnapshot.unreadable && childSnapshot.subagentSpawns?.length && depth < MAX_SUBAGENT_DEPTH) {
+        if (support.supportsNesting && childSnapshot && !childSnapshot.unreadable && depth < MAX_SUBAGENT_DEPTH &&
+          (childSnapshot.subagentSpawns?.length || child.hasUnannouncedChildren)) {
           descendants = await visit(child.locator, childSnapshot, child.canonicalId, child.childAgentId ?? null, sessionId, depth + 1, node.childLinks, node);
         }
         if (this.closed || this.session.isAborted) return [];
