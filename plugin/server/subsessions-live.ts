@@ -12,6 +12,7 @@ import {
 import type { TranscriptLocator, TranscriptReader, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
 import { ChildRowBudget } from "./subsessions-bounds.js";
+import { DismissedChildren, scopedKey } from "./subsessions-dismissed.js";
 import { diffTimeline, emptyTimelineState, seedTimeline, type TimelineEntry, type TimelineRow, type TimelineState } from "./timeline.js";
 
 export const DEFAULT_MAX_SUBAGENTS = 32;
@@ -162,10 +163,7 @@ export function isTerminal(state: SubagentTurnState): state is SubagentTerminalS
 export class LiveSubsessionRunner {
   private readonly byId = new Map<string, LiveSubsession>();
   private readonly byCanonical = new Map<string, LiveSubsession>();
-  /** Children that must not be opened (again): closed by the user, or given up for newer ones at the count cap. */
-  private readonly dismissed = new Set<string>();
-  /** Per-parent spawn keys for dismissed children whose `canonicalId` may differ from `linkedChildId`. */
-  private readonly dismissedSpawns = new Set<string>();
+  private readonly dismissed = new DismissedChildren();
   /** Finished spawns (scoped by parent + spawn key) a discovery pass found no child for; they do not re-trigger discovery. */
   private readonly childless = new Set<string>();
   private parentLocator: TranscriptLocator | null = null;
@@ -199,28 +197,7 @@ export class LiveSubsessionRunner {
   }
 
   dismiss(parentSessionId: string, omitted: readonly DiscoveredSubagent[]): void {
-    for (const child of omitted) {
-      this.dismissed.add(child.canonicalId);
-      this.recordDismissedSpawn(parentSessionId, child);
-    }
-  }
-
-  private scopedKey(parentSessionId: string, key: string): string {
-    return `${parentSessionId}\0${key}`;
-  }
-
-  private recordDismissedSpawn(
-    parentSessionId: string,
-    child: Pick<DiscoveredSubagent, "canonicalId" | "toolCallId" | "childAgentId">,
-  ): void {
-    this.dismissedSpawns.add(
-      this.scopedKey(parentSessionId, subagentSpawnKey({ toolCallId: child.toolCallId, linkedChildId: child.canonicalId })),
-    );
-    if (child.childAgentId && child.childAgentId !== child.canonicalId) {
-      this.dismissedSpawns.add(
-        this.scopedKey(parentSessionId, subagentSpawnKey({ toolCallId: child.toolCallId, linkedChildId: child.childAgentId })),
-      );
-    }
+    for (const child of omitted) this.dismissed.add(parentSessionId, child);
   }
 
   /** Adopt a replayed subsession from `SubsessionManager.emitPreparedReplay()` into live tracking. */
@@ -252,13 +229,13 @@ export class LiveSubsessionRunner {
     return node;
   }
 
-  /** Handle an accepted parent snapshot update (0 overhead when no spawns and no active subsessions). */
+  /** Handle an accepted parent snapshot update (no overhead without spawns, children or unannounced discovery). */
   onParentSnapshot(locator: TranscriptLocator | null, snapshot: TranscriptSnapshot): void {
     if (this.closingOrFrozen || !this.host.isLocalEligible()) return;
     if (locator) this.parentLocator = locator;
     if (!this.parentLocator) return;
     this.parentSnapshot = snapshot;
-    if (!snapshot.subagentSpawns?.length && this.byId.size === 0) {
+    if (!snapshot.subagentSpawns?.length && this.byId.size === 0 && !this.session.adapter.subagents?.discoversUnannounced) {
       this.stopDirWatch();
       return;
     }
@@ -318,8 +295,7 @@ export class LiveSubsessionRunner {
   private untrack(child: LiveSubsession): void {
     this.byId.delete(child.sessionId);
     this.byCanonical.delete(child.discovered.canonicalId);
-    this.dismissed.add(child.discovered.canonicalId);
-    this.recordDismissedSpawn(child.parentSessionId, child.discovered);
+    this.dismissed.add(child.parentSessionId, child.discovered);
   }
 
   /** Freeze/rebind teardown: snapshot old children synchronously, flush readable unsettled ones (≤ 250ms), never race with a new conversation. */
@@ -372,7 +348,6 @@ export class LiveSubsessionRunner {
     this.byId.clear();
     this.byCanonical.clear();
     this.dismissed.clear();
-    this.dismissedSpawns.clear();
     this.childless.clear();
     return children;
   }
@@ -417,14 +392,6 @@ export class LiveSubsessionRunner {
       : undefined;
   }
 
-  private isDismissedSpawn(parentSessionId: string, spawn: ParentSubagentSpawn, siblingCount: number): boolean {
-    if (spawn.linkedChildId !== undefined) {
-      if (this.dismissed.has(spawn.linkedChildId)) return true;
-      if (this.dismissedSpawns.has(this.scopedKey(parentSessionId, subagentSpawnKey(spawn)))) return true;
-    }
-    return siblingCount === 1 && this.dismissed.has(spawn.toolCallId);
-  }
-
   private needsDiscovery(parentSessionId: string, spawns: readonly ParentSubagentSpawn[] | undefined): boolean {
     if (!spawns?.length) return false;
     const spawnsByTool = groupParentSpawnsByToolCallId(spawns);
@@ -432,8 +399,8 @@ export class LiveSubsessionRunner {
       const siblingCount = spawnsByTool.get(s.toolCallId)?.length ?? 1;
       return (
         !this.findBySpawn(parentSessionId, s, siblingCount) &&
-        !this.isDismissedSpawn(parentSessionId, s, siblingCount) &&
-        !this.childless.has(this.scopedKey(parentSessionId, subagentSpawnKey(s)))
+        !this.dismissed.hasSpawn(parentSessionId, s, siblingCount) &&
+        !this.childless.has(scopedKey(parentSessionId, subagentSpawnKey(s)))
       );
     });
   }
@@ -453,7 +420,9 @@ export class LiveSubsessionRunner {
     }
     const support = this.session.adapter.subagents;
     if (!support?.watchForNewSubagents) return;
+    // A child without a spawn shows up in no transcript update, so the watch cannot wait for one.
     const needWatch =
+      support.discoversUnannounced ||
       this.awaitsNewChild() ||
       this.hasUnsettled() ||
       (this.byId.size > 0 && this.parentSnapshot?.turnState === "working");
@@ -514,7 +483,8 @@ export class LiveSubsessionRunner {
     const support = this.session.adapter.subagents;
     // Paseo drops the whole provider connection when a child names a closed parent, so re-check it after every await.
     const isStale = () => !this.isCurrent(epoch) || parent?.closed === true;
-    if (!support || isStale() || depth > MAX_SUBAGENT_DEPTH || !snapshot.subagentSpawns?.length) return;
+    const mayBeUnannounced = parent ? parent.discovered.hasUnannouncedChildren : support?.discoversUnannounced;
+    if (!support || isStale() || depth > MAX_SUBAGENT_DEPTH || (!snapshot.subagentSpawns?.length && !mayBeUnannounced)) return;
     const discovered = await support.discover({
       parentLocator: locator, parentSnapshot: snapshot, parentCanonicalId: parent?.discovered.canonicalId ?? null,
       parentAgentId: parent?.discovered.childAgentId ?? null,
@@ -525,7 +495,7 @@ export class LiveSubsessionRunner {
     const { maxSubagents } = this;
     const parentSessionId = parent?.sessionId ?? this.session.sessionId;
     const spawnsByTool = groupParentSpawnsByToolCallId(snapshot.subagentSpawns);
-    const unseen = discovered.filter((child) => !this.byCanonical.has(child.canonicalId) && !this.dismissed.has(child.canonicalId));
+    const unseen = discovered.filter((child) => !this.findTracked(child) && !this.dismissed.has(child));
     if (unseen.length > maxSubagents) {
       this.dismiss(parentSessionId, unseen.slice(0, unseen.length - maxSubagents));
       this.host.emitCapNotice(maxSubagents, "older-omitted");
@@ -533,9 +503,16 @@ export class LiveSubsessionRunner {
 
     for (const child of discovered) {
       if (isStale()) return;
-      const existing = this.byCanonical.get(child.canonicalId);
+      const existing = this.findTracked(child);
       if (existing) {
         const previous = existing.discovered;
+        if (previous.canonicalId !== child.canonicalId) {
+          // Same agent under another key: a spawn link appeared (take it over) or was lost (keep the one we had).
+          if (!child.toolCallId || existing.parentSessionId !== parentSessionId) continue;
+          this.byCanonical.delete(previous.canonicalId);
+          this.byCanonical.set(child.canonicalId, existing);
+          if (child.parentTimelineItemId) this.linkToParent(parent, child.parentTimelineItemId, existing.sessionId);
+        }
         existing.discovered = child;
         if (child.cancelledWithParentTurn !== undefined) existing.cancelledWithParentTurn = child.cancelledWithParentTurn;
         if (!existing.settled && child.statusHint && (child.statusHint !== previous.statusHint || child.statusHintAtMs !== previous.statusHintAtMs)) {
@@ -544,7 +521,7 @@ export class LiveSubsessionRunner {
         if (existing.canParentNested && existing.snapshot) await this.discoverTree(epoch, child.locator, existing.snapshot, existing, depth + 1);
         continue;
       }
-      if (this.dismissed.has(child.canonicalId)) continue;
+      if (this.dismissed.has(child)) continue;
       if (!this.makeRoom(parent)) {
         this.blockedByCap = true;
         this.host.emitCapNotice(maxSubagents, "all-running");
@@ -555,20 +532,39 @@ export class LiveSubsessionRunner {
         child,
         parent,
         depth,
-        findParentSpawnForDiscovered(spawnsByTool.get(child.toolCallId), child),
+        findParentSpawnForDiscovered(spawnsByTool.get(child.toolCallId ?? ""), child),
       );
     }
     if (isStale()) return;
     const foundSpawns = new Set<string>();
     for (const child of discovered) {
-      const matched = findParentSpawnForDiscovered(spawnsByTool.get(child.toolCallId), child);
+      const matched = findParentSpawnForDiscovered(spawnsByTool.get(child.toolCallId ?? ""), child);
       if (matched) foundSpawns.add(subagentSpawnKey(matched));
     }
-    for (const s of snapshot.subagentSpawns) {
+    for (const s of snapshot.subagentSpawns ?? []) {
       const spawnKey = subagentSpawnKey(s);
       if (s.parentOutcome !== null && !foundSpawns.has(spawnKey)) {
-        this.childless.add(this.scopedKey(parentSessionId, spawnKey));
+        this.childless.add(scopedKey(parentSessionId, spawnKey));
       }
+    }
+  }
+
+  /** The open child for this discovery: by its key, else by agent id, which outlives a change of key. */
+  private findTracked(child: DiscoveredSubagent): LiveSubsession | undefined {
+    const byKey = this.byCanonical.get(child.canonicalId);
+    if (byKey || !child.childAgentId) return byKey;
+    for (const node of this.byId.values()) if (node.discovered.childAgentId === child.childAgentId) return node;
+    return undefined;
+  }
+
+  /** Point the parent's `sub_agent` card at an already opened child session. */
+  private linkToParent(parent: LiveSubsession | null, timelineItemId: string, sessionId: string): void {
+    if (parent) {
+      if (parent.childLinks.record(timelineItemId, sessionId) && parent.snapshot) {
+        this.emitRows(parent, this.takeRows(parent, parent.snapshot, false));
+      }
+    } else if (this.host.recordRootLink(timelineItemId, sessionId)) {
+      this.session.refreshParentSubagentItems();
     }
   }
 
@@ -608,7 +604,8 @@ export class LiveSubsessionRunner {
     const turnState = snapshot ? support.childTurnState({ discovered, childSnapshot: snapshot, parentSpawn }) : null;
     const settled = isTerminal(turnState);
     const hasNestedSpawns = Boolean(snapshot && !snapshot.unreadable && snapshot.subagentSpawns?.length);
-    const canParentNested = depth < MAX_SUBAGENT_DEPTH && Boolean(support.supportsNesting) && (!settled || hasNestedSpawns);
+    const canParentNested = depth < MAX_SUBAGENT_DEPTH && Boolean(support.supportsNesting) &&
+      (!settled || hasNestedSpawns || Boolean(discovered.hasUnannouncedChildren));
     const node = this.track({
       sessionId, parentSessionId, depth, canParentNested, discovered, fileKey, settled, outcome: isTerminal(turnState) ? turnState : null,
       snapshot: null, timeline: emptyTimelineState(), budget: this.newBudget(sessionId), turnStarted: turnState === "running",
@@ -632,15 +629,7 @@ export class LiveSubsessionRunner {
     this.session.emit({ type: "session.ready", sessionId });
 
     // Link & upsert parent's `sub_agent` tool card AFTER child `session.opened` + `session.ready` (no dangling childSessionId).
-    if (discovered.parentTimelineItemId) {
-      if (parent) {
-        if (parent.childLinks.record(discovered.parentTimelineItemId, sessionId) && parent.snapshot) {
-          this.emitRows(parent, this.takeRows(parent, parent.snapshot, false));
-        }
-      } else if (this.host.recordRootLink(discovered.parentTimelineItemId, sessionId)) {
-        this.session.refreshParentSubagentItems();
-      }
-    }
+    if (discovered.parentTimelineItemId) this.linkToParent(parent, discovered.parentTimelineItemId, sessionId);
 
     if (settled || node.stopped) {
       reader.close();
@@ -782,7 +771,10 @@ export class LiveSubsessionRunner {
       node.turnStarted = true;
       this.session.emit({ type: "session.turn", sessionId: node.sessionId, turnId: `${node.sessionId}:turn:${node.turnNumber}`, state: "started" });
     }
-    if (node.canParentNested && this.needsDiscovery(node.sessionId, snap.subagentSpawns)) this.scheduleDiscover();
+    // An unannounced child's outcome is recorded in this transcript only: look again once it has been read.
+    if (node.canParentNested && (node.discovered.hasUnannouncedChildren || this.needsDiscovery(node.sessionId, snap.subagentSpawns))) {
+      this.scheduleDiscover();
+    }
   }
 
   private async flushOneBeforeFreeze(node: LiveSubsession): Promise<void> {

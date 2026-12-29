@@ -6,7 +6,7 @@ import {
   normalizeRetryErrorKey,
   type CollapsedRetryRun,
 } from "../kit/retry-collapse.js";
-import type { ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
+import type { ChildAgentOutcome, ParentSubagentSpawn, SubagentTerminalStatus } from "../subagent-types.js";
 import {
   buildClaudePlanToolItem,
   extractClaudePlanFilePath,
@@ -70,8 +70,9 @@ function mapTaskNotificationStatus(raw: string | undefined): SubagentTerminalSta
   return null;
 }
 
-function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, text: string | undefined, at: string | undefined): void {
+function applyTaskNotificationText(state: ClaudeTimelineState, text: string | undefined, at: string | undefined): void {
   if (!text?.includes("<task-notification>")) return;
+  const spawns = state.subagentSpawns;
   for (const match of text.matchAll(TASK_NOTIF_BLOCK_RE)) {
     const block = match[1];
     if (!block) continue;
@@ -79,6 +80,8 @@ function applyTaskNotificationText(spawns: Map<string, MutableSubagentSpawn>, te
     if (!status) continue;
     const toolUseId = TASK_NOTIF_TOOL_ID_RE.exec(block)?.[1]?.trim();
     const taskId = TASK_NOTIF_TASK_ID_RE.exec(block)?.[1]?.trim();
+    // Also kept by agent id: an agent launched without an `Agent` call has no spawn to carry it.
+    if (taskId) state.childAgentOutcomes.set(taskId, { outcome: status, ...(at ? { at } : {}) });
     // A resumed agent's notification names the `SendMessage` call that resumed it, so fall back to the agent id.
     const target =
       (toolUseId ? spawns.get(toolUseId) : undefined) ??
@@ -154,6 +157,8 @@ export interface ClaudeTimelineState {
   unresolvedPlanFiles?: Map<string, UnresolvedClaudePlanFile>;
   pending: Map<string, PendingClaudeTool>;
   subagentSpawns: Map<string, MutableSubagentSpawn>;
+  /** Latest `<task-notification>` outcome by task id. */
+  childAgentOutcomes: Map<string, ChildAgentOutcome>;
   tasks: ClaudeTaskTracker;
   turnActive: boolean;
   lastEntryWasRejectedToolResult: boolean;
@@ -171,6 +176,7 @@ export function createClaudeTimelineState(
     timestamps: {},
     pending: new Map(),
     subagentSpawns: new Map(),
+    childAgentOutcomes: new Map(),
     tasks: createClaudeTaskTracker(),
     turnActive: false,
     lastEntryWasRejectedToolResult: false,
@@ -276,7 +282,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     if (entry.type === "attachment") {
       const attachment = record(entry.raw.attachment);
       if (attachment?.type === "queued_command" && typeof attachment.prompt === "string") {
-        applyTaskNotificationText(state.subagentSpawns, attachment.prompt, entry.timestamp);
+        applyTaskNotificationText(state, attachment.prompt, entry.timestamp);
       }
       const text = extractUserPromptText(entry);
       if (text) {
@@ -438,7 +444,7 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
       // Never truncate: the closing tag and any later blocks follow the full sub-agent result.
       const rawNotifText = contentText(content, Number.MAX_SAFE_INTEGER);
       if (rawNotifText && (isExplicitTaskNotif || (!isExplicitHuman && rawNotifText.trimStart().startsWith("<task-notification>")))) {
-        applyTaskNotificationText(state.subagentSpawns, rawNotifText, entry.timestamp);
+        applyTaskNotificationText(state, rawNotifText, entry.timestamp);
       }
 
       const interruptKind = classifyClaudeInterruptEntry(entry, {
@@ -654,5 +660,6 @@ export function mapClaudeBranchToProviderItems(
     ...(state.uncutUserText ? { uncutUserText: state.uncutUserText } : {}),
     ...(state.userCommands ? { userCommands: state.userCommands } : {}),
     ...(state.subagentSpawns.size > 0 ? { subagentSpawns: serializeSubagentSpawns(state.subagentSpawns) } : {}),
+    ...(state.childAgentOutcomes.size > 0 ? { childAgentOutcomes: state.childAgentOutcomes } : {}),
   };
 }
