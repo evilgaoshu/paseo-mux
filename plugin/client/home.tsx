@@ -555,7 +555,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
 
   useEffect(() => {
     if (!foreground || !provider || !rawModel || !paseo?.providers) return;
-    void getCatalogFollower(paseo)({
+    return getCatalogFollower(paseo).watch({
       provider,
       runtimeInfo: { model: rawModel, thinkingOptionId: rawThinking },
     });
