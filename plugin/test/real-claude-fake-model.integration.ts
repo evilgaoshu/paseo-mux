@@ -413,6 +413,19 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect((await overviewRow())?.backgroundShellCount).toBe(1);
     }, 90_000);
 
+    // With an agent beside the shell, Claude's report names no shells and its footer only a total (#709).
+    it("a background agent beside the shell is counted from the footer's total", async () => {
+      await send("agent: hold: helper");
+      await waitFor("the agent to run", async () => (api.startedHolds.has("helper") ? true : undefined));
+      await waitFor("the task total", async () => {
+        const row = await overviewRow();
+        return row?.backgroundTaskCount === 2 && row.backgroundShellCount === undefined ? true : undefined;
+      });
+      api.releaseHold("helper");
+      await waitFor("the shell count again", async () => ((await overviewRow())?.backgroundShellCount === 1 ? true : undefined));
+      await waitForIdle();
+    }, 90_000);
+
     it("+ New resumes the conversation from before /clear with its history, once, and never the one that is open", async () => {
       const savedSessions = async () => {
         const result = await sandbox.client.invokePluginRpc("paseo-mux", muxPastSessionsRpc.name, { provider: "mux-claude", cwd: workDir });

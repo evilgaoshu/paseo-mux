@@ -1,6 +1,6 @@
 import type { BlockingSubprocess } from "../shared/rpc.js";
 import type { FlatAgent } from "./view.js";
-import { backgroundShellDetailLine } from "./background-shells.js";
+import { backgroundDetailLine, rowBackgroundText } from "./background-shells.js";
 import { agentSpeech, isFinishedUnseen, statusLabel } from "./helpers.js";
 import { paneText, plainState, shortPath, tabText, workspaceText } from "./helpers-place.js";
 import { agoText, cacheColdAtMs, classifyCache, cacheText, clockText, clockTextMs, isCacheAlert, stateDurationText, TICK_SLOW_MS, TICK_SPEECH_MS, tickIntervalMs, type CacheState } from "./time.js";
@@ -134,6 +134,8 @@ export function rowTexts(
   const tab = addedName(tabText(item.tab), item, label);
   const cacheAlert = isCacheAlert(state, agent.status);
   const statusWord = isFinishedUnseen(agent) ? "Finished" : statusLabel(agent.status);
+  // Right after the status word, which wide rows put in front of `place`: `Idle · 2 shells`.
+  const background = rowBackgroundText(agent);
   const blockingHint =
     !agent.plain && agent.status === "working" ? formatBlockingSubprocess(agent.blockingSubprocess) : null;
   let place: string;
@@ -146,9 +148,9 @@ export function rowTexts(
     const inlineStateDur = !inputAlert && !(cacheAlert && cache) && !blockingHint && !active && Boolean(stateDur);
     if (opts.compact) {
       const head = agent.plain ? plainState(agent) : `${statusWord}${inlineStateDur ? ` ${stateDur}` : ""}`;
-      place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
+      place = [head, background, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     } else {
-      place = [extraContext, grouped(item, opts.grouped, tab)].filter(Boolean).join(" · ");
+      place = [background, extraContext, grouped(item, opts.grouped, tab)].filter(Boolean).join(" · ");
       headSuffix = inlineStateDur ? stateDur : null;
     }
     const one = inlineStateDur
@@ -159,11 +161,11 @@ export function rowTexts(
     times = one ? [one] : [];
   } else if (opts.compact) {
     const head = agent.plain ? plainState(agent) : `${statusWord}${stateDur ? ` ${stateDur}` : ""}`;
-    place = [head, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
+    place = [head, background, extraContext, opts.grouped ? null : workspaceText(item.workspace), tab].filter(Boolean).join(" · ");
     times = [blockingHint, active ? `active ${stripAgo(active)}` : null, cache].filter((part): part is string => Boolean(part));
   } else {
     // The pane number is returned apart from the place, so a narrow row can shorten the place and still show it.
-    place = [extraContext, grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
+    place = [background, extraContext, grouped(item, opts.grouped, tab), showCwd ? shortPath(agent.cwd as string) : null].filter(Boolean).join(" · ");
     times = [
       blockingHint,
       active ? `active ${active}` : null,
@@ -219,7 +221,7 @@ export function detailLines(item: FlatAgent, nowMs: number): DetailLine[] {
     const formatted = formatBlockingSubprocess(agent.blockingSubprocess);
     if (formatted) lines.push({ label: "Running", value: formatted });
   }
-  const shells = backgroundShellDetailLine(agent.backgroundShellCount);
+  const shells = backgroundDetailLine(agent);
   if (shells) lines.push(shells);
   const pidTty = [agent.pid ? `PID ${agent.pid}` : null, agent.tty ?? null].filter(Boolean);
   if (pidTty.length > 0) lines.push({ label: "Process", value: pidTty.join(" · ") });

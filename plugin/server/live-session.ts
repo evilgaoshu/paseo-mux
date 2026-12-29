@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AgentInfo } from "./backend/protocol.js";
+import { refreshBackgroundCountsWhileWaiting } from "./background-shells.js";
 import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
 import {
   evaluateBusyVerdict,
@@ -554,6 +555,7 @@ export class LiveSession {
         else this.checkEarlyAbort(generation);
         this.updateUnknownNotice(this.evaluateVerdict(agent.agent_status));
         if (!overlayChecked && !skipOverlay) await reconcileTerminalOverlay(session, agent, generation);
+        await refreshBackgroundCountsWhileWaiting(session, agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;
         await session.config.refreshScreenConfigIfIdle(agent, generation);
         if (!session.current(generation) || state.outcome !== "active") return;

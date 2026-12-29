@@ -920,7 +920,8 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done", 
           ],
         }
       : planSpec;
-  let served = 0;
+  /** Triggers served so far per conversation, keyed by its first trigger (a sub-agent's conversation has its own). @type {Map<string, number>} */
+  const served = new Map();
   /** @param {unknown} msgs */
   const plan = (msgs) => {
     if (!Array.isArray(msgs)) return [];
@@ -936,8 +937,9 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done", 
       }
     }
     const hits = words.filter((w) => Object.hasOwn(triggerMap, w));
-    if (hits.length <= served) return [];
-    served = hits.length;
+    const conversation = hits[0] ?? "";
+    if (hits.length <= (served.get(conversation) ?? 0)) return [];
+    served.set(conversation, hits.length);
     const key = hits.at(-1);
     return key ? (triggerMap[key] ?? []) : [];
   };
@@ -2317,7 +2319,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
          * @param {string} trigger
          * @param {number} shells
          * @param {RegExp} waitPattern
-         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string; statusLine?: string }} [cfg]
+         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string; statusLine?: string; agent?: boolean }} [cfg]
          * @returns {ScenarioSpec}
          */
         const claudeBackgroundShellScenario = (scenario, description, trigger, shells, waitPattern, cfg = {}) => ({
@@ -2358,10 +2360,17 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
               ),
             );
             const srv = await startFakeAnthropicMessagesServer({
-              [trigger]: Array.from({ length: shells }, (_, i) => ({
-                name: "Bash",
-                input: { command: cfg.command ?? "sleep 900", description: `Background sleep ${i + 1}`, run_in_background: true },
-              })),
+              [trigger]: [
+                ...Array.from({ length: shells }, (_, i) => ({
+                  name: "Bash",
+                  input: { command: cfg.command ?? "sleep 900", description: `Background sleep ${i + 1}`, run_in_background: true },
+                })),
+                ...(cfg.agent
+                  ? [{ name: "Agent", input: { description: "Background agent", prompt: "subwork", subagent_type: "general-purpose", run_in_background: true } }]
+                  : []),
+              ],
+              // The background agent stays busy in a foreground command of its own.
+              ...(cfg.agent ? { subwork: [{ name: "Bash", input: { command: "sleep 600", description: "Agent sleep", timeout: 600_000 } }] } : {}),
             });
             fakeServers.set(configDir, srv.close);
             return { extraEnv: { ANTHROPIC_BASE_URL: srv.baseUrl } };
@@ -2449,6 +2458,22 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             2,
             /third row[\s\S]*· 2 shells\b/,
             { statusLine: "printf 'model │ ctx 10%%\\n5h 20%% · 7d 30%%\\nthird row'" },
+          ),
+          claudeBackgroundShellScenario(
+            "background-tasks-mixed",
+            "One background agent and one background shell after the main turn ended: the footer names only the total, `· 2 background tasks` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "mix",
+            1,
+            /Waiting for 1 background agent[\s\S]*· 2 background tasks\b/,
+            { agent: true },
+          ),
+          claudeBackgroundShellScenario(
+            "background-agent-only",
+            "One background agent and no shell after the main turn ended (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "solo",
+            0,
+            /Waiting for 1 background agent/,
+            { agent: true },
           ),
         );
 
