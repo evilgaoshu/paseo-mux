@@ -33,6 +33,7 @@ import {
   type TabCreatedResult,
   type WorkspaceCreatedResult,
 } from "../backend/protocol.js";
+import { assertAgentStillRunsUnderScript } from "../backend/launch-script.js";
 import { isPlainShellForeground } from "../shell.js";
 import {
   hcMachineOfAddress,
@@ -313,6 +314,7 @@ export class HerdrCoreAgents {
               preWrite: true,
             });
           }
+          await this.assertNotAtScript(addr, liveTerm);
         }
         await options.confirmBeforeWrite?.();
       } catch (error) {
@@ -364,6 +366,7 @@ export class HerdrCoreAgents {
             preWrite: true,
           });
         }
+        await this.assertNotAtScript(addr, liveTerm);
       } catch (error) {
         if (isAbortError(error)) throw error;
         throw toPreWriteBackendError(error, "Could not verify herdr-core terminal before interrupting");
@@ -429,6 +432,7 @@ export class HerdrCoreAgents {
         if (liveProc.foreground_process_group_id !== options.expectedPid) {
           throw new BackendError("process_changed", "The foreground process in the terminal changed");
         }
+        await this.assertNotAtScript(addr, fetched);
         liveTerm = fetched;
       }
       await this.rpc.sendFramedBracketedPaste(addr, safeText, DEFAULT_REQUEST_TIMEOUT_MS, options.signal, liveTerm);
@@ -455,6 +459,7 @@ export class HerdrCoreAgents {
         if (liveProc.foreground_process_group_id !== options.expectedPid) {
           throw new BackendError("process_changed", "The foreground process in the terminal changed");
         }
+        await this.assertNotAtScript(addr, fetched);
         liveTerm = fetched;
       }
       // `terminal.keys` only accepts named/unshifted key names and rejects punctuation like `_` or `%`;
@@ -469,6 +474,12 @@ export class HerdrCoreAgents {
     }
     this.snapshots.invalidate();
     return { type: "ok" };
+  }
+
+  /** A remote terminal's processes are on another host and are never looked up in the local process table. */
+  private async assertNotAtScript(addr: string, term: HcTerminal): Promise<void> {
+    if (hcMachineOfAddress(addr) !== null) return;
+    await assertAgentStillRunsUnderScript(buildProcessInfo(term, null), this.config.getProbes(), this.config.launchScript);
   }
 
   private async fetchLiveTerminal(addr: string, options: RequestOptions): Promise<HcTerminal | null> {
@@ -840,6 +851,8 @@ export class HerdrCoreAgents {
     if (params.expectedPid !== undefined && liveProc.foreground_process_group_id !== params.expectedPid) {
       throw new BackendError("process_changed", "The foreground process in the terminal changed");
     }
+
+    await this.assertNotAtScript(addr, liveTerm);
 
     // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.
     // Server-side `force: false` still refuses `"blocked"` atomically on the daemon side.

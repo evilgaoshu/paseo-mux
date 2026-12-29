@@ -193,15 +193,6 @@ export class RexInspector {
     return proc;
   }
 
-  /** Live, uncached foreground process group check performed immediately before guarded text writes. */
-  async inspectLiveForegroundPid(
-    block: Pick<RawRexBlock, "sessionId" | "id">,
-    options: RequestOptions,
-  ): Promise<number | null> {
-    const proc = await this.inspectLiveForegroundProcess(block, options);
-    return proc.foreground_process_group_id ?? null;
-  }
-
   /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */
   async inspectLiveForeground(
     block: RawRexBlock,

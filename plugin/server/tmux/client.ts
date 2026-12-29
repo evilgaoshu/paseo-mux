@@ -60,6 +60,7 @@ import {
   toTmuxWorkspaceId,
 } from "./ids.js";
 import { createPollObserver, DEFAULT_POLL_MS, type PollObserverSnapshot } from "../backend/poll-observer.js";
+import type { LaunchScriptDeps } from "../backend/launch-script.js";
 import { createTmuxProcessInspector, type ProcessInspectDeps, type TmuxProcessInspector } from "./process.js";
 import {
   createRawTmuxExec,
@@ -107,6 +108,8 @@ export interface TmuxClientOptions {
   processDeps?: Partial<ProcessInspectDeps>;
   /** Injectable terminal input mode reader (default `stty`), used while an agent is launching. */
   readTtyInputMode?: TtyInputModeReader;
+  /** Injectable reads for the launch-script check before a write (see `backend/launch-script.ts`). */
+  launchScript?: LaunchScriptDeps;
   /** Options for locating the tmux session hook state dir and agent config dirs. */
   hookStore?: TmuxHookStoreOptions;
   /** Delay between typing literal prompt text and pressing Enter (default 120ms). */
@@ -208,6 +211,7 @@ export class TmuxClient implements PaneBackend {
       processes: this.processes,
       inspectProcess,
       getProbes,
+      launchScript: { readTtyInputMode: options.readTtyInputMode, ...options.launchScript },
       promptEnterDelayMs: options.promptEnterDelayMs ?? DEFAULT_PROMPT_ENTER_DELAY_MS,
       sleep: sleepFn,
     });

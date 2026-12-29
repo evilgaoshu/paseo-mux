@@ -25,6 +25,7 @@ import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground } from "../server/shell.js";
 import { createRexClient, type RexClient } from "../server/rex/client.js";
+import { expectNothingTypedOnceOnlyTheScriptIsLeft } from "./support/launch-script-smoke.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import { prepareIsolatedRexShellEnv } from "./support/e2e-sandbox.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
@@ -483,6 +484,11 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
   it("delivers one guarded shift+tab as a back-tab, and none for a stale screen or another PID (#589)", async () => {
     await expectGuardedShiftTab(client, workDir);
   }, 30_000);
+
+  // Linux only: how a shebang script is named on macOS has not been checked.
+  it.runIf(process.platform === "linux")("types nothing once only the script that ran the agent is left (#657)", async () => {
+    await expectNothingTypedOnceOnlyTheScriptIsLeft(client, workDir);
+  }, 40_000);
 
   it("refuses restartAgent on a direct-launch Rex block while keeping the process and pane alive", async () => {
     const claudeDir = join(workDir, "claude");

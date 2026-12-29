@@ -1,3 +1,4 @@
+import type { LaunchScriptDeps } from "../backend/launch-script.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import type { DisposeScope } from "../backend/dispose-scope.js";
@@ -50,6 +51,8 @@ export interface RexClientOptions {
   readProcTty?: (pid: number) => Promise<string | null>;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
+  /** Injectable reads for the launch-script check before a write (see `backend/launch-script.ts`). */
+  launchScript?: LaunchScriptDeps;
   /** Process/PID probe table injected from the harness registry (defaults to registered probes). */
   probes?: AgentProbeTable;
 }
@@ -196,6 +199,7 @@ export interface RexCoreConfig {
   readonly readProcArgv: (pid: number) => Promise<string[] | null>;
   readonly readProcTty: (pid: number) => Promise<string | null>;
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
+  readonly launchScript?: LaunchScriptDeps;
   /** The injected probe table, else the registered default (resolved on every call). */
   getProbes(): AgentProbeTable;
 }
@@ -222,6 +226,7 @@ export function resolveRexCoreConfig(options: RexClientOptions = {}): RexCoreCon
     readProcArgv: options.readProcArgv ?? (injectedRunner ? async () => null : defaultReadProcArgv),
     readProcTty: options.readProcTty ?? (injectedRunner ? async () => null : defaultReadProcTty),
     readProcessInstanceId: options.readProcessInstanceId,
+    launchScript: options.launchScript ?? (injectedRunner ? { listProcessGroup: async () => null } : undefined),
     getProbes: () => explicitProbes ?? getDefaultAgentProbes(),
   };
 }

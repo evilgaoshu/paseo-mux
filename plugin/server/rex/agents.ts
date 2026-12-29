@@ -20,6 +20,7 @@ import type {
   AgentInfoResult,
   AgentListResult,
   AgentPromptedResult,
+  PaneProcessInfo,
   PaneReadResult,
   TabCreatedResult,
   WorkspaceCreatedResult,
@@ -33,6 +34,7 @@ import {
   sanitizeBracketedText,
   stripAnsi,
 } from "../backend/shell-quote.js";
+import { assertAgentStillRunsUnderScript } from "../backend/launch-script.js";
 import { isPlainShellForeground } from "../shell.js";
 import { captureRexViaFormat } from "./capture.js";
 import { clearRexSessionHook } from "./hooks.js";
@@ -298,6 +300,7 @@ export class RexAgents {
             preWrite: true,
           });
         }
+        if (liveProc) await this.assertNotAtScript(liveProc);
       }
       await options.confirmBeforeWrite?.();
     } catch (error) {
@@ -409,14 +412,17 @@ export class RexAgents {
     const notSent = rethrowAsPreWrite("Could not verify Rex block before sending text");
     const block = await this.inspector.resolveBlockTarget(paneId, options, expectedPid !== undefined).catch(notSent);
     const nsPaneId = toRexPaneId(block.id);
-    const [{ inputMode, modes }, livePid] = await Promise.all([
+    const [{ inputMode, modes }, liveProc] = await Promise.all([
       bracketed
         ? this.inspector.inspectWriteState(block, options)
         : this.inspector.inspectInputMode(block, options).then((mode) => ({ inputMode: mode, modes: null })),
-      expectedPid !== undefined ? this.inspector.inspectLiveForegroundPid(block, options) : Promise.resolve(undefined),
+      expectedPid !== undefined ? this.inspector.inspectLiveForegroundProcess(block, options) : null,
     ]).catch(notSent);
-    if (expectedPid !== undefined && livePid !== expectedPid) {
-      throw new BackendError("process_changed", "The foreground process in the terminal changed");
+    if (liveProc) {
+      if (liveProc.foreground_process_group_id !== expectedPid) {
+        throw new BackendError("process_changed", "The foreground process in the terminal changed");
+      }
+      await this.assertNotAtScript(liveProc);
     }
     const blockReason = rexPaneWriteBlockReason(nsPaneId, inputMode);
     if (blockReason) {
@@ -744,6 +750,7 @@ export class RexAgents {
     if (blockReason) {
       throw new BackendError("agent_not_ready", blockReason);
     }
+    await this.assertNotAtScript(live.proc);
     const safeText = sanitizeBracketedText(params.text);
     if (writeState.modes?.bracketedPaste === false) {
       if (/[\r\n]/.test(params.text)) {
@@ -782,6 +789,10 @@ export class RexAgents {
         revision: this.blocks.nextRevision(agent.pane_id),
       },
     };
+  }
+
+  private assertNotAtScript(proc: PaneProcessInfo): Promise<void> {
+    return assertAgentStillRunsUnderScript(proc, this.config.getProbes(), this.config.launchScript);
   }
 
   private async captureVisiblePlain(block: RawRexBlock, options: RequestOptions): Promise<string> {
@@ -824,6 +835,7 @@ export class RexAgents {
       if (expectedPid !== undefined && postLive.proc.foreground_process_group_id !== expectedPid) {
         throw new Error("the foreground process in the terminal changed");
       }
+      await this.assertNotAtScript(postLive.proc);
       if (postLive.status === "blocked") {
         throw new Error(`Rex agent ${target} is blocked and requires interactive approval`);
       }
