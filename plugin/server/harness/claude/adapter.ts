@@ -129,7 +129,7 @@ export function parseClaudeSnapshot(
   options?: ClaudeTranscriptParseOptions,
 ): ParsedJsonlSnapshot & { usage?: ClaudeUsageSummary } {
   const parsed = parseClaudeTranscript(lines, options);
-  const { items, timestamps, uncutUserText, userCommands, subagentSpawns } = mapClaudeBranchToProviderItems(
+  const { items, timestamps, uncutUserText, userCommands, subagentSpawns, childAgentOutcomes } = mapClaudeBranchToProviderItems(
     parsed.branch,
     namespace,
     { isSubagent: options?.includeSidechain === true },
@@ -147,6 +147,7 @@ export function parseClaudeSnapshot(
     ...(uncutUserText ? { uncutUserText } : {}),
     ...(userCommands ? { userCommandNames: commandRowNames(userCommands, parsed.skills) } : {}),
     ...(subagentSpawns ? { subagentSpawns } : {}),
+    ...(childAgentOutcomes ? { childAgentOutcomes } : {}),
     ...(parsed.title ? { title: parsed.title } : {}),
     ...(updatedAt ? { updatedAt } : {}),
     chainHead: chainIds.at(-1) ?? null,
@@ -264,6 +265,7 @@ export function createClaudeIncrementalParser(
           ? { userCommandNames: commandRowNames(state.timeline.userCommands, state.transcript.skills) }
           : {}),
         ...(subagentSpawns ? { subagentSpawns } : {}),
+        ...(state.timeline.childAgentOutcomes.size > 0 ? { childAgentOutcomes: new Map(state.timeline.childAgentOutcomes) } : {}),
         ...(state.transcript.title ? { title: state.transcript.title } : {}),
         ...(updatedAt ? { updatedAt } : {}),
         chainHead: chainIds.at(-1) ?? null,

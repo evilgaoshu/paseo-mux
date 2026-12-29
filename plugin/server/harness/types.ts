@@ -10,7 +10,7 @@ import type {
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 import type { PastSessionCapable } from "./past-session-types.js";
-import type { ParentSubagentSpawn, SubagentSupport } from "./subagent-types.js";
+import type { SubagentSupport, TranscriptSubagentFields } from "./subagent-types.js";
 
 export type {
   DiscoveredSubagent, ParentSubagentSpawn,
@@ -201,7 +201,7 @@ export interface HarnessCommand {
  */
 export type TranscriptUnreadableReason = "oversized" | "unsafe";
 
-export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot {
+export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot, TranscriptSubagentFields {
   items: ProviderTimelineItem[];
   timestamps: Readonly<Record<string, string>>;
   title?: string;
@@ -238,8 +238,6 @@ export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot
    * Consumers must report this reason instead of reading the empty snapshot as a branched or busy conversation.
    */
   unreadable?: TranscriptUnreadableReason;
-  /** Sub-agent spawn invocations declared in the active branch, when supported by the adapter. */
-  readonly subagentSpawns?: readonly ParentSubagentSpawn[];
   extendsPrevious(previous: TranscriptSnapshot): boolean;
 }
 

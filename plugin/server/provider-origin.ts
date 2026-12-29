@@ -7,7 +7,7 @@ import type { AgentInfo } from "./backend/protocol.js";
 import type { ModelCache } from "./config.js";
 import type { LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
-import { liveChat, muxChats, paneProcesses } from "./rpc-chats.js";
+import { liveChat, muxChats, paneProcesses, type MuxChat } from "./rpc-chats.js";
 import type { MuxHarnessSession } from "./session.js";
 import type { SessionDeps } from "./session-types.js";
 import type { OpenSessions } from "./bound-sessions.js";
@@ -235,49 +235,48 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
   }
 
   const candidate: ParsedOrigin = parsedOrigin;
-  let allowReuse = true;
+  // Reuse resets the pane, so it needs positive evidence. Anything that can't be read is unknown, never "nobody else
+  // owns this pane": the replacement chat then launches in a new one.
   const paseo = hooks.getPaseo?.() ?? null;
+  const list = paseo?.agents.list;
+  if (!paseo || typeof list !== "function") return null;
   const knownArchived = hooks.isAgentArchived?.(candidate.agentId) === true;
-  if (!knownArchived && paseo) {
-    try {
-      const refreshed = await paseo.agents.ref(candidate.agentId).refresh?.();
-      if (refreshed?.agent && !refreshed.agent.archivedAt) allowReuse = false;
-    } catch {
-      // Best-effort check when `refresh` is unsupported or the archived agent was pruned.
-    }
-  }
+  if (!knownArchived && !(await archivedOrGone(paseo, candidate.agentId))) return null;
   if (isClosed() || reqSignal.aborted) return null;
-  if (allowReuse && typeof paseo?.agents?.list === "function") {
-    const listFn = paseo.agents.list.bind(paseo.agents);
-    const [liveAgents, chats] = await Promise.all([
-      deps.listAgents(reqSignal, candidate.terminalId).catch(() => []),
-      muxChats({ agents: { list: listFn } } as never, resolver.all ?? [adapter], { signal: reqSignal }).catch(() => []),
+  let listed: [AgentInfo[], MuxChat[]];
+  try {
+    listed = await Promise.all([
+      deps.listAgents(reqSignal, candidate.terminalId),
+      muxChats({ agents: { list: list.bind(paseo.agents) } } as never, resolver.all ?? [adapter], { signal: reqSignal }),
     ]);
-    if (isClosed() || reqSignal.aborted) return null;
-    if (!knownArchived && chats.some((chat) => chat.agentId === candidate.agentId)) {
-      allowReuse = false;
-    }
-    if (allowReuse) {
-      const liveMap = new Map(
-        liveAgents.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]),
-      );
-      const processes = await paneProcesses(chats, liveMap, resolver, deps.request, { signal: reqSignal }).catch(() => undefined);
-      if (isClosed() || reqSignal.aborted) return null;
-      const hasOtherOwner = chats.some(
-        (chat) =>
-          chat.terminalId === candidate.terminalId &&
-          chat.agentId !== candidate.agentId &&
-          chat.agentId !== currentAgentId &&
-          Boolean(liveChat(chat, liveMap, resolver, processes, { openSessions: hooks.openSessions })),
-      );
-      if (hasOtherOwner) allowReuse = false;
-    }
+  } catch {
+    return null;
   }
+  const [liveAgents, chats] = listed;
   if (isClosed() || reqSignal.aborted) return null;
-  if (allowReuse && !consumedOrigins.has(candidate.agentId)) {
-    return candidate;
+  // The list holds unarchived chats only, so this overrides an archive event seen before the chat came back.
+  if (chats.some((chat) => chat.agentId === candidate.agentId)) return null;
+  const liveMap = new Map(liveAgents.map((agent): [string, AgentInfo] => [agent.terminal_id, agent]));
+  // A pane whose process can't be read keeps its chat as an owner (see `liveChat`).
+  const processes = await paneProcesses(chats, liveMap, resolver, deps.request, { signal: reqSignal });
+  if (isClosed() || reqSignal.aborted) return null;
+  const hasOtherOwner = chats.some(
+    (chat) =>
+      chat.terminalId === candidate.terminalId &&
+      chat.agentId !== currentAgentId &&
+      Boolean(liveChat(chat, liveMap, resolver, processes, { openSessions: hooks.openSessions })),
+  );
+  return hasOtherOwner || consumedOrigins.has(candidate.agentId) ? null : candidate;
+}
+
+/** `true` only when Paseo says so: the chat is archived, or (`null`) no agent has that id any more. */
+async function archivedOrGone(paseo: PaseoSessionApi, agentId: string): Promise<boolean> {
+  try {
+    const refreshed = await paseo.agents.ref(agentId).refresh?.();
+    return refreshed === null || Boolean(refreshed?.agent?.archivedAt);
+  } catch {
+    return false;
   }
-  return null;
 }
 
 export interface WrapLaunchWithOriginReuseParams {

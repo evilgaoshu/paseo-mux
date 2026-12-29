@@ -22,10 +22,26 @@ export interface ParentSubagentSpawn {
   readonly linkedChildId?: string;
 }
 
+/** A terminal outcome a parent transcript recorded for one child agent id, spawn or no spawn. */
+export interface ChildAgentOutcome {
+  readonly outcome: SubagentTerminalStatus;
+  /** ISO timestamp of the record. */
+  readonly at?: string;
+}
+
+/** What a `TranscriptSnapshot` says about sub-agents, when the adapter supports them. */
+export interface TranscriptSubagentFields {
+  /** Sub-agent spawn invocations declared in the active branch. */
+  readonly subagentSpawns?: readonly ParentSubagentSpawn[];
+  /** Keyed by `DiscoveredSubagent.childAgentId`. */
+  readonly childAgentOutcomes?: ReadonlyMap<string, ChildAgentOutcome>;
+}
+
 export interface DiscoveredSubagent {
   readonly canonicalId: string;
   readonly parentCanonicalId: string | null;
-  readonly toolCallId: string;
+  /** Absent for a child that no spawn in the parent transcript announced. */
+  readonly toolCallId?: string;
   readonly parentTimelineItemId?: string;
   readonly locator: TranscriptLocator;
   readonly title?: string;
@@ -36,6 +52,8 @@ export interface DiscoveredSubagent {
   /** When `statusHint` was last written (epoch milliseconds). */
   readonly statusHintAtMs?: number;
   readonly childAgentId?: string;
+  /** Some of this child's own children have no spawn, so look for them even when its transcript declares none. */
+  readonly hasUnannouncedChildren?: boolean;
 }
 
 export interface SubagentDiscoveryContext {
@@ -57,6 +75,11 @@ export interface SubagentWatchContext {
 
 export interface SubagentSupport {
   readonly supportsNesting?: boolean;
+  /**
+   * `discover` can find children that no spawn announced. It then runs even for a parent without spawns, and
+   * `watchForNewSubagents` stays on while the chat is open.
+   */
+  readonly discoversUnannounced?: boolean;
   discover(ctx: SubagentDiscoveryContext): Promise<readonly DiscoveredSubagent[]>;
   openSubagentTranscript(locator: TranscriptLocator, options?: { pollMs?: number }): TranscriptReader;
   /**
