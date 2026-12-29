@@ -36,6 +36,7 @@ import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { parseRexVersionJson } from "../server/rex/parse.js";
 import { muxChatCurrentOpenRpc } from "../shared/current-chat.js";
+import { paseoKeepsReportedModel } from "./support/paseo-version.js";
 import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {
@@ -1164,10 +1165,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       });
 
       // The chat's own model follows, still before any message: Paseo copies that one into the draft of the next `/clear`.
-      await waitFor("the chat's own model to stop being native-default", async () => {
-        const snap = (await ctx.client.fetchAgent(newAgentId)) as { agent?: { model?: string | null }; model?: string | null };
-        return (snap.agent?.model ?? snap.model) === "claude-sonnet-4-5" ? true : undefined;
-      });
+      if (paseoKeepsReportedModel()) {
+        await waitFor("the chat's own model to stop being native-default", async () => {
+          const snap = (await ctx.client.fetchAgent(newAgentId)) as { agent?: { model?: string | null }; model?: string | null };
+          return (snap.agent?.model ?? snap.model) === "claude-sonnet-4-5" ? true : undefined;
+        });
+      }
 
       await ctx.client.sendMessage(newAgentId, "after-new-turn", { messageId: "lc-after-new" });
       await waitFor("after-new turn completion", async () => {
