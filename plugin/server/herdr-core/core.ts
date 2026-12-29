@@ -1,3 +1,4 @@
+import type { LaunchScriptDeps } from "../backend/launch-script.js";
 import type { LocalProcessIdentityReader } from "../backend/process-identity.js";
 import { homedir } from "node:os";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
@@ -30,6 +31,8 @@ export interface HerdrCoreClientOptions {
   resolveTty?: (pid: number) => Promise<string | null>;
   /** Injectable local process instance ID reader (default `/proc/<pid>/stat` or `/bin/ps`). */
   readProcessInstanceId?: LocalProcessIdentityReader;
+  /** Injectable reads for the launch-script check before a write (see `backend/launch-script.ts`). */
+  launchScript?: LaunchScriptDeps;
   /** TTL in ms for caching `buildSnapshot()` results (default 1200ms; `0` disables caching). */
   snapshotCacheTtlMs?: number;
   /** Clock in ms (for tests). Defaults to `Date.now`. */
@@ -52,6 +55,7 @@ export interface HerdrCoreConfig {
   readonly sessionResolveOpts: HcSessionResolveOptions;
   readonly resolveTty: (pid: number) => Promise<string | null>;
   readonly readProcessInstanceId?: LocalProcessIdentityReader;
+  readonly launchScript?: LaunchScriptDeps;
   readonly snapshotCacheTtlMs: number;
   readonly now: () => number;
   readonly reconnectBaseDelayMs: number;
@@ -85,6 +89,7 @@ export function resolveHerdrCoreConfig(options: HerdrCoreClientOptions = {}): He
     },
     resolveTty: options.resolveTty ?? defaultResolveTty,
     readProcessInstanceId: options.readProcessInstanceId,
+    launchScript: options.launchScript,
     snapshotCacheTtlMs: Math.max(0, options.snapshotCacheTtlMs ?? DEFAULT_HC_SNAPSHOT_CACHE_TTL_MS),
     now: options.now ?? Date.now,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_MS,

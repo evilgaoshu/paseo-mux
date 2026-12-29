@@ -28,6 +28,7 @@ import { createHerdrCoreClient, type HerdrCoreClient } from "../server/herdr-cor
 import { resetAgentInPane } from "../server/reset.js";
 import { RestartError, restartAgent } from "../server/restart.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { expectNothingTypedOnceOnlyTheScriptIsLeft } from "./support/launch-script-smoke.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 
 const execFileAsync = promisify(execFile);
@@ -878,6 +879,11 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
       await client.closePane(sleepPaneId).catch(() => undefined);
     }
   }, 25_000);
+
+  // Linux only: how a shebang script is named on macOS has not been checked.
+  it.runIf(process.platform === "linux")("types nothing once only the script that ran the agent is left (#657)", async () => {
+    await expectNothingTypedOnceOnlyTheScriptIsLeft(client, workDir);
+  }, 40_000);
 
   it("refuses restartAgent on a direct-launch herdr-core terminal while keeping the process and pane alive", async () => {
     const rawRpcCall = (method: string, params: Record<string, unknown>, timeoutMs = 5000): Promise<unknown> =>

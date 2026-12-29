@@ -9,6 +9,7 @@ import {
 } from "../backend/types.js";
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
+import { assertAgentStillRunsUnderScript, type LaunchScriptDeps } from "../backend/launch-script.js";
 import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
@@ -91,6 +92,7 @@ export interface TmuxPaneIoDeps {
   processes: TmuxPaneProcesses;
   inspectProcess: TmuxProcessInspector;
   getProbes: () => AgentProbeTable;
+  launchScript?: LaunchScriptDeps;
   promptEnterDelayMs: number;
   sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -152,6 +154,7 @@ export class TmuxPaneIo {
   private readonly processes: TmuxPaneProcesses;
   private readonly inspectProcess: TmuxProcessInspector;
   private readonly getProbes: () => AgentProbeTable;
+  private readonly launchScript?: LaunchScriptDeps;
   private readonly promptEnterDelayMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private bufferSeq = 0;
@@ -165,6 +168,7 @@ export class TmuxPaneIo {
     this.processes = deps.processes;
     this.inspectProcess = deps.inspectProcess;
     this.getProbes = deps.getProbes;
+    this.launchScript = deps.launchScript;
     this.promptEnterDelayMs = deps.promptEnterDelayMs;
     this.sleep = deps.sleep;
   }
@@ -244,6 +248,7 @@ export class TmuxPaneIo {
               preWrite: true,
             });
           }
+          await assertAgentStillRunsUnderScript(live.proc, this.getProbes(), this.launchScript);
         } else if (options.checkWritable) {
           await this.assertPaneWritable(paneId, rawPane, options);
         }
@@ -276,6 +281,7 @@ export class TmuxPaneIo {
         throw new BackendError("process_changed", "The foreground process in the terminal changed");
       }
       options.verifyLive?.(live);
+      await assertAgentStillRunsUnderScript(proc, this.getProbes(), this.launchScript);
       return;
     }
     const rawPanes = await safeRawListPanes(this.execTmux, options);
@@ -684,6 +690,7 @@ export class TmuxPaneIo {
       if (expectedPid !== undefined && proc.foreground_process_group_id !== expectedPid) {
         throw new Error("the foreground process in the terminal changed");
       }
+      await assertAgentStillRunsUnderScript(proc, probes, this.launchScript);
       const postWriteScreen = await this.readPane(paneId, { source: "visible", stripAnsi: true }, options);
       if (detectBlockedPromptBeforeEnter(expectedKind, stripAnsi(postWriteScreen.read.text), text) !== null) {
         throw new Error(`agent ${target} is now showing a blocking dialog`);

@@ -27,6 +27,7 @@ import { RestartError, restartAgent } from "../server/restart.js";
 import { isPlainShellForeground, isShellProcess } from "../server/shell.js";
 import { createTmuxClient, parseTmuxPaneId, parseTmuxWorkspaceId } from "../server/tmux/client.js";
 import { createTmuxProcessInspector } from "../server/tmux/process.js";
+import { expectNothingTypedOnceOnlyTheScriptIsLeft } from "./support/launch-script-smoke.js";
 import { readTtyInputMode } from "../server/tmux/launch-settle.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
@@ -1240,6 +1241,20 @@ describe("TmuxClient real tmux integration smoke", () => {
     },
     20_000,
   );
+
+  // Linux only: how a shebang script is named on macOS has not been checked.
+  it.runIf(process.platform === "linux")("types nothing once only the script that ran the agent is left (#657)", async () => {
+    const client = createTmuxClient({
+      hookStore: { stateDir: join(smokeRoot, "hooks-script"), home: smokeRoot, env: {} },
+      promptEnterDelayMs: 50,
+      snapshotCacheTtlMs: 0,
+    });
+    try {
+      await expectNothingTypedOnceOnlyTheScriptIsLeft(client, smokeRoot);
+    } finally {
+      client.dispose();
+    }
+  }, 40_000);
 
   it("restarts and /clear-resets a dirty-mode agent cleanly in /bin/sh under extended-keys on + csi-u with stale shell buffer and quoted/spaced args (#498, #501)", async () => {
     const fakeCodex = await createDirtyModeFakeCodex(workDir);
