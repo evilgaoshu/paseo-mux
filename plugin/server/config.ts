@@ -27,7 +27,7 @@ import {
   validateConfigureChanges,
   withTimeout,
 } from "./config-capabilities.js";
-import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
+import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, PARKED_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -696,8 +696,8 @@ export class ConfigController {
     this.publish(true);
   }
 
-  /** Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
-  private adoptIdleScreenMode(mode: string): void {
+  /** Also what a resume launched in place of a skipped mode. Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
+  adoptIdleScreenMode(mode: string): void {
     this.screenMode.record(mode, this.session.state.snapshot);
     this.selection = { ...(this.selection ?? { model: this.initialModel ?? null, thinkingLevel: this.initialThinkingOption ?? null }), mode };
     this.publish(false, undefined, { authoritative: this.publishedAuthoritative });
@@ -729,7 +729,7 @@ export class ConfigController {
       const mode = changes.mode ?? undefined;
       const text = mode === undefined ? MODEL_CHANGE_TEXT : MODE_CHANGE_TEXT;
       const throughTui = caps.transport === "tui-slash" || mode !== undefined;
-      if (state.outcome !== "active") return fail(text.readOnly, "read_only");
+      if (state.outcome !== "active") return fail(session.resume.parked ? PARKED_CHANGE_TEXT : text.readOnly, "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
       if (throughTui) {
         if (

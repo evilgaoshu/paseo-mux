@@ -856,6 +856,7 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   readonly legacyQuotaRefreshRpc?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */
   resumeArgs?(ref: AgentSessionRef): string[];
+  canRequestModel?(model: string): boolean; // Optional: false when a model name read from a transcript may be refused as a request (a gateway's own name).
   /**
    * Optional: cheap check (no round trip) for process `pid`'s input channel state:
    * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), `"readonly"` (or `false`), or null when

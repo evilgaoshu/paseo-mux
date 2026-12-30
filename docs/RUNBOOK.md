@@ -143,6 +143,8 @@ Prompt failed
 
 ## 2. Chat unexpectedly frozen read-only (`freeze`)
 
+A read-only chat is not always a freeze: a chat reopened after its agent is gone logs `[paseo-mux:session] level=info event=session_resumable` instead of `session_frozen`, and the next prompt resumes it in a new pane (`plugin/server/resume-chat.ts`). A refused resume fails that prompt with `not_written` and a `resume_*` reason.
+
 `MuxHarnessSession.freeze(title, description, meta?)` (`plugin/server/session.ts`) is **irreversible**: it logs `[paseo-mux:session] level=warn event=session_frozen`, records the freeze in `observability.sessions`, sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
 
 ### Start here

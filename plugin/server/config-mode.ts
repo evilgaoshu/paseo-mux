@@ -19,6 +19,9 @@ export const MODE_CHANGE_TEXT: typeof MODEL_CHANGE_TEXT = {
   notIdle: "The agent is working or its turn state is unknown; change the permission mode between turns",
 };
 
+/** For a chat that waits for a message to resume its session. */
+export const PARKED_CHANGE_TEXT = "The agent is not running; send a message to resume its session first";
+
 /** Modes of an adapter that can switch them in a running session, or `null`. */
 export function switchableModes(adapter: HarnessAdapter): PermissionModesSpec | null {
   return typeof adapter.switchMode === "function" ? (adapter.permissionModes ?? null) : null;

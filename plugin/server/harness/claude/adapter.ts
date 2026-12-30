@@ -19,6 +19,7 @@ import { claudeQuotaCachePath, readClaudeQuotaCache } from "./quota.js";
 import { createClaudeWindowSettingsSource, type ClaudeWindowSettingsSource } from "./context-window.js";
 import { createClaudeConfigureSupport } from "./configure.js";
 import { claudeCatalogCacheKey, claudeLaunchArgs, readClaudeCatalog } from "./models.js";
+import { parseClaudeModelVersion } from "./model-window.js";
 import { createClaudeModeSwitchSupport } from "./mode-switch.js";
 import { createClaudeSendNowSupport } from "./send-queued-now.js";
 import { CLAUDE_PERMISSION_MODES } from "./modes.js";
@@ -483,6 +484,7 @@ export const claudeAdapter: ClaudeAdapter = {
   inProcessResetCommand: "/clear",
   cliVersion: { command: "claude", args: ["--version"], verifiedBaseline: "2.1.332" },
   resumeArgs,
+  canRequestModel: (model) => parseClaudeModelVersion(model) !== null,
   pastSessions: claudePastSessions,
   sessionRoots: (ctx) => claudeSessionRoots(ctx),
   resolveSessionFile: (ref, ctx) => resolveClaudeSessionFile(ref, ctx),

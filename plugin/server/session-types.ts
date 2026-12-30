@@ -41,8 +41,10 @@ export interface SessionDeps {
   emit(event: ProviderEvent): void;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
-  /** Create path: launch a new agent. Absent when the provider cannot create agents. */
+  /** Create and resume: launch an agent. Absent when the provider cannot create agents. */
   launch?(config: ProviderSessionConfig, signal: AbortSignal): Promise<LaunchResult>;
+  /** Whether this agent is turned on in the plugin settings; asked before a chat resumes its session. */
+  isEnabled?: () => Promise<boolean>;
   /** Install-wide model list shared by every session of the provider (catalog source). */
   modelCache?: ModelCache;
   /** Bind path: fallback wait before re-sending history if the client never calls `flushHistory` (default {@link BIND_HISTORY_FALLBACK_MS}). */

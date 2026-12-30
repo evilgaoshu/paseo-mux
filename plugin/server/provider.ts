@@ -193,6 +193,7 @@ export function createMuxProvider(
             ...(hooks.onSessionFreeze ? { onSessionFreeze: hooks.onSessionFreeze } : {}),
             ...(hooks.onOverlayChange ? { onOverlayChange: hooks.onOverlayChange } : {}),
             ...(hooks.bindHistoryDelayMs !== undefined ? { bindHistoryDelayMs: hooks.bindHistoryDelayMs } : {}),
+            ...(hooks.isEnabled ? { isEnabled: hooks.isEnabled } : {}),
             // An adapter without a launch spec is import/bind only; `session.open` refuses to create.
             ...(adapter.launch
               ? {
@@ -298,7 +299,7 @@ export function createMuxProvider(
             return;
           case "session.can_stop_runtime": {
             const session = sessions.get(input.sessionId);
-            const canStop = !session || session.isAborted || session.state.outcome !== "active";
+            const canStop = !session || session.isAborted || (session.state.outcome !== "active" && !session.resume.busy);
             if (closed || reqSignal.aborted) return;
             emit({
               type: "session.can_stop_runtime",

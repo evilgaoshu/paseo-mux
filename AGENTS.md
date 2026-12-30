@@ -114,6 +114,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - Cross-backend dedup needs the same host, PID and non-null TTY. If unsure, show a duplicate row rather than hide a pane.
 - herdr-core ids for remote panes, workspaces and tabs include the machine. Dropping it merges hosts and opens panes on the wrong one.
 - `freeze` makes the open chat read-only with no way back. Call it on evidence of a mismatch, not because a check timed out or was superseded.
+- **One exception, for reopened chats (`server/resume-chat.ts`):** when the check made while a chat is **reopened** succeeds and finds no agent at all for its binding, the pane is local, the session ref is known and the adapter can launch and resume, the chat is not frozen but waits read-only (no process, polling or writes). Only a user prompt may resume it, through the `+ New` resume checks and launch; it never resumes into an `isUnattended` mode, and a start with no clear result is never followed by a second one while its pane exists. Every other case above still freezes, including an agent that disappears from an open chat. Do not widen this.
 
 ## Working rules
 

@@ -35,6 +35,7 @@ import { setSettledWorkingHead } from "./settled-head.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import { SendNowController } from "./send-now.js";
+import { ChatResume } from "./resume-chat.js";
 import type { SendNowResult } from "../shared/pending-steers.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
@@ -79,6 +80,8 @@ export class MuxHarnessSession {
   readonly approvals: ApprovalController;
   private readonly sendNow = new SendNowController(this);
   readonly subsessions: SubsessionManager;
+  /** Resumes a reopened chat's native session in a new pane (see {@link ChatResume}). */
+  readonly resume: ChatResume;
   private readonly telemetry: SessionTelemetry;
   private readonly validator: SessionValidator;
   /** This session launched its agent (create path), so its open is not an import. */
@@ -144,6 +147,11 @@ export class MuxHarnessSession {
     this.telemetry = new SessionTelemetry(this);
     this.validator = new SessionValidator(this, {
       originOptionValue: () => this.originOptionValue(),
+      syncAgentMetadata: () => this.syncAgentMetadata(),
+    });
+    this.resume = new ChatResume(this, {
+      validate: () => this.validator.validateOnOpen(),
+      awaitLaunchedInput: (paneId) => this.awaitLaunchedInput(paneId),
       syncAgentMetadata: () => this.syncAgentMetadata(),
     });
   }
@@ -324,7 +332,7 @@ export class MuxHarnessSession {
   }
 
   /**
-   * Create path only: give the adapter a bounded chance to see its input channel on the process it just launched before
+   * Launch paths only: give the adapter a bounded chance to see its input channel on the process it just launched before
    * the first validation records the occupant identity. Best effort: a failed read is unknown and `open` validates from
    * scratch either way, so this never freezes, binds or writes anything itself.
    */
@@ -444,6 +452,7 @@ export class MuxHarnessSession {
     if (this.state.outcome === "active") {
       openValidation = await this.validator.validateOnOpen();
     }
+    this.resume.seal();
     if (this.isAborted) return;
     const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
     const clearMuxWorkspace = config.providerOptions?.[MUX_WORKSPACE_OPTION] !== undefined && config.providerOptions?.[MUX_WORKSPACE_OPTION] !== null;
@@ -631,7 +640,7 @@ export class MuxHarnessSession {
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
-  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.prompts.interrupt(requestId)); }
+  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId)); }
   sendQueuedNow(): Promise<SendNowResult> { return this.sendNow.run(); }
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
