@@ -1,0 +1,47 @@
+{
+  "about": "Codex composers as the tmux (`capture-pane -p -e`, 3.6) and Rex (`capture --format=vt --trim`, 1.0.1) drivers read them. Real captures: never write or edit one by hand. Isolated HOME, a provider on a closed local port, no model. Rex has no CLI client to attach, so a pty relay around Codex answered its colour queries.",
+  "cols": 100,
+  "rows": 30,
+  "capturedOn": "2026-12-30",
+  "redactions": [
+    "temp_cwd -> /work/demo"
+  ],
+  "cases": [
+    {
+      "backend": "tmux",
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "attached client answering #808080 on #000000",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": "\n  \u001b[38;2;99;168;248m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/demo\u001b[0m\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m\n\u001b[1m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m \u001b[2mAsk Codex to do anything\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m\n\n\u001b[39m\u001b[49m  \u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[38;2;117;117;117m · \u001b[38;2;171;223;167m/work/demo\u001b[39m\n  \u001b[1m\u001b[38;2;128;128;128m←\u001b[0m\u001b[38;2;117;117;117m for agents · \u001b[1m\u001b[38;2;128;128;128m?\u001b[0m\u001b[38;2;117;117;117m for shortcuts\u001b[39m\n"
+    },
+    {
+      "backend": "tmux",
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "attached client answering #808080 on #000000",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": "\n  \u001b[38;2;99;168;248m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.180.0)\u001b[0m\n     \u001b[2m/work/demo\u001b[0m\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m\n\u001b[1m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m please run the sample tests\n\n\u001b[39m\u001b[49m  \u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[38;2;117;117;117m · \u001b[38;2;171;223;167m/work/demo\u001b[39m\n\n"
+    },
+    {
+      "backend": "rex",
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "pty relay answering #808080 on #000000",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \r\n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\r\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                \u001b[0m\r\n\u001b[0m\u001b[1m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m \u001b[0m\u001b[2m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30mAsk Codex to do anything\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                      \u001b[0m\r\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                \u001b[0m\r\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;117;117;117m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\r\n  \u001b[0m\u001b[1m\u001b[38;2;128;128;128m←\u001b[0m\u001b[38;2;117;117;117m for agents · \u001b[0m\u001b[1m\u001b[38;2;128;128;128m?\u001b[0m\u001b[38;2;117;117;117m for shortcuts\u001b[0m\n"
+    },
+    {
+      "backend": "rex",
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "pty relay answering #808080 on #000000",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \r\n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\r\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n \r\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                \u001b[0m\r\n\u001b[0m\u001b[1m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m please run the sample tests                                                   \u001b[0m\r\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                \u001b[0m\r\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;117;117;117m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\r\n \n"
+    }
+  ]
+}
