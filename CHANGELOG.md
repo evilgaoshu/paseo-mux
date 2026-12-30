@@ -14,6 +14,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- `herdr-core`: a message sent to a terminal that has only just started is no longer reported as possibly delivered when nothing was typed. herdr-core refuses such a terminal until its output settles; Mux now checks everything again and sends once more, and if that is refused too, the message is marked as not sent so you can send it again. With pasted images it is not resent.
 - `/clear` and `/new`: the new draft keeps showing the chat's model, thinking level and backend. For a chat opened from a running terminal the draft showed `native-default` and no thinking level. Keeping the model and thinking level of such a chat needs Paseo 0.22.0 or later. The draft no longer has a **Backend** select while it goes on in the same terminal; to use another backend, start the agent with **+ New**. The select stays when that terminal is gone.
 - Claude Code: the **Terminal** button and Details now also show background work when agents run beside shells, as the total the terminal gives, such as `Terminal · 4 background tasks`. Before, they showed nothing (#709).
 - Claude Code: running a custom command or skill, such as `/simplify`, from Paseo no longer adds a second message of raw `<command-message>` tags. The chat shows one message, `/name args`, also for a skill the `/` menu lists under another name and for a command typed in the terminal (#692).

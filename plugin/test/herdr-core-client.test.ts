@@ -122,10 +122,10 @@ class FakeHerdrCore {
         try {
           return { id: req.id, result: handler(req.params ?? {}, sock) };
         } catch (err) {
-          const e = err as { kind?: string; message?: string };
+          const e = err as { kind?: string; message?: string; hint?: string };
           return {
             id: req.id,
-            error: { code: -32000, message: e.message ?? "error", data: { kind: e.kind ?? "hc_error" } },
+            error: { code: -32000, message: e.message ?? "error", data: { kind: e.kind ?? "hc_error", hint: e.hint } },
           };
         }
       };
@@ -486,6 +486,38 @@ describe("HerdrCoreClient (mock JSON-RPC 2.0 Unix socket)", () => {
       terminal: "t6",
       keys: ["esc", "ctrl+c"],
     });
+  });
+
+  it("resends once when the hint on the wire says nothing was typed, through request()", async () => {
+    const term = {
+      address: "t6", pid: 200, cwd: "/repo", state: "live", turn: 1, reported: true, title: "claude",
+      labels: {}, status: { app: "claude-code", state: "idle" }, foreground: { pid: 201, name: "claude", argv: ["claude"], cwd: "/repo" },
+    };
+    let refusals = 1;
+    let drop = false;
+    fake
+      .on("terminal.list", () => ({ terminals: [term], hidden_finished: 0, machines: [] }))
+      .on("terminal.get", () => term)
+      .on("terminal.send", (_params, socket) => {
+        if (drop) socket.destroy();
+        if (refusals-- > 0) {
+          throw { kind: "unavailable", hint: "nothing was typed; check hc read t6, then retry", message: "t6 is still starting" };
+        }
+        return { turn: 2, started: true };
+      });
+    const client = createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {} });
+    const sends = () => fake.calls.filter((c) => c.method === "terminal.send").length;
+    const prompt = () => client.request("agent.prompt", { target: "hc:t6", text: "Next", expected_pid: 201 });
+
+    await expect(prompt()).resolves.toMatchObject({ type: "agent_prompted" });
+    expect(sends()).toBe(2);
+
+    refusals = 0;
+    drop = true;
+    const error = await prompt().catch((e: unknown) => e);
+    expect(classifyPromptDelivery(undefined, error, { terminalId: "hc:t6", sessionRef: null, accepts: () => true }).type).toBe("uncertain");
+    expect(sends()).toBe(3);
+    client.dispose();
   });
 
   it("treats an agent whose only running work is background shells as idle: prompts go through and it finishes once", async () => {
