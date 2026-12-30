@@ -260,9 +260,9 @@ interface PaintCase {
   typed: boolean;
   screen: string;
 }
-const CAPTURES = (["claude", "codex", "agy"] as const).flatMap(
-  (agent) =>
-    (JSON.parse(readFileSync(new URL(`./fixtures/herdr-core-paint/${agent}.json`, import.meta.url), "utf8")) as { cases: PaintCase[] })
+const CAPTURES = ["claude", "codex", "codex-0.180.0", "agy"].flatMap(
+  (file) =>
+    (JSON.parse(readFileSync(new URL(`./fixtures/herdr-core-paint/${file}.json`, import.meta.url), "utf8")) as { cases: PaintCase[] })
       .cases,
 );
 
@@ -283,14 +283,60 @@ describe("real input boxes as herdr-core paints them (#587)", () => {
 
   it.each(named(false))("never take the agent's own text for a draft: %s", async (_name, c) => {
     expect(stripAnsi(c.screen)).toContain(c.text);
-    expect(isProvenDraft(c.screen, c.text)).toBe(false);
+    expect(isProvenDraft(c.screen, c.text, c.agent)).toBe(false);
     expect(await send(c)).toEqual({ type: "accepted" });
   });
 
   it.each(named(true))("recognise typed text, unless the agent uses no colour: %s", async (_name, c) => {
     const proven = c.env !== "NO_COLOR=1";
-    expect(isProvenDraft(c.screen, c.text)).toBe(proven);
+    expect(isProvenDraft(c.screen, c.text, c.agent)).toBe(proven);
     expect(await send(c)).toEqual(proven ? { type: "rejected", message: OLD_MESSAGE(c.text) } : { type: "accepted" });
+  });
+});
+
+describe("Codex 0.180.0 paints typed text in an explicit colour (#587)", () => {
+  const painted = CAPTURES.filter((c) => c.agent === "codex" && c.cliVersion === "0.180.0");
+  const named = (typed: boolean) => painted.filter((c) => c.typed === typed).map((c) => [`${c.theme}, ${c.env}`, c] as const);
+  const look = (c: PaintCase) => pane("codex", stripAnsi(c.screen), c.screen);
+
+  it.each(named(true))("never pastes a slash command onto the draft: %s", async (_name, c) => {
+    const backend = look(c);
+    expect((await check("codex", backend))?.type).toBe("rejected");
+    expect((await codexAdapter.submitPrompt(target, "/clear", context(backend.request))).type).toBe("rejected");
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it.each(named(true).filter(([, c]) => c.env !== "NO_COLOR=1"))("refuses a message with nothing written: %s", async (_name, c) => {
+    const backend = look(c);
+    const refusal = { type: "rejected", message: OLD_MESSAGE(c.text) };
+    expect(await codexAdapter.checkPromptInput!(target, "hello", context(backend.request))).toEqual(refusal);
+    expect(await codexAdapter.submitPrompt(target, "hello", context(backend.request))).toEqual(refusal);
+    expect(backend.writes()).toEqual([]);
+  });
+
+  it.each(named(false))("still lets a slash command onto its placeholder: %s", async (_name, c) => {
+    expect(await check("codex", look(c))).toBeNull();
+  });
+
+  it("needs no coloured footer once the composer painted its own colour", () => {
+    const composer = (content: string) => `\x1b[38;2;255;255;255m› ${content}\x1b[0m\n\n  ? for shortcuts`;
+    expect(isProvenDraft(composer(SUGGESTION), SUGGESTION, "codex")).toBe(true);
+    expect(isProvenDraft(composer(`\x1b[2m${SUGGESTION}`), SUGGESTION, "codex")).toBe(false);
+  });
+
+  // tmux and Rex: the read itself carries the styling. A grey of the terminal's own must not read as a placeholder.
+  const styledRead = (
+    JSON.parse(readFileSync(new URL("./fixtures/styled-read/codex.json", import.meta.url), "utf8")) as {
+      cases: (PaintCase & { backend: string })[];
+    }
+  ).cases.map((c) => [`${c.backend}, ${c.typed ? "draft" : "placeholder"}`, c] as const);
+  const STYLED: BackendCapabilities = { ...HC, ansiScreenRead: true, styledObservation: false };
+
+  it.each(styledRead)("decides on a grey composer read with styling: %s", async (_name, c) => {
+    const backend = pane("codex", c.screen, null);
+    const delivery = await codexAdapter.submitPrompt(target, "hello", context(backend.request, STYLED));
+    expect(delivery.type).toBe(c.typed ? "rejected" : "accepted");
+    expect(backend.writes()).toEqual(c.typed ? [] : ["pane.send_text", "pane.guarded_send_keys"]);
   });
 });
 
