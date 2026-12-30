@@ -17,6 +17,7 @@ import {
   type LivePaneIdentity,
   type ObservePaneInput,
   type PaneBaseline,
+  type SameSession,
   type SetViewingInput,
   type ViewingLeaseHandle,
 } from "./finished-unseen-identity.js";
@@ -37,6 +38,7 @@ const log = createLogger("unseen");
  */
 export class FinishedUnseenStore {
   private readonly now: () => number;
+  private readonly same: SameSession;
   private readonly maxEntries: number;
 
   /** Unseen entries keyed by `paneSessionKey`, ordered oldest -> newest for eviction. */
@@ -58,6 +60,7 @@ export class FinishedUnseenStore {
   constructor(options: FinishedUnseenStoreOptions = {}) {
     const filePath = options.filePath ?? null;
     this.now = options.now ?? Date.now;
+    this.same = options.sameSession ?? sameRef;
     const viewerLeaseTtlMs = Math.max(1, options.viewerLeaseTtlMs ?? DEFAULT_VIEWER_LEASE_TTL_MS);
     this.maxEntries = Math.max(1, options.maxEntries ?? MAX_FINISHED_UNSEEN_ENTRIES);
     this.persistence = new FinishedUnseenPersistence({
@@ -77,6 +80,7 @@ export class FinishedUnseenStore {
       viewerLeases: this.viewerLeases,
       agentTerminalHint: this.agentTerminalHint,
       viewerSeqs: this.viewerSeqs,
+      sameSession: this.same,
     });
   }
 
@@ -95,7 +99,7 @@ export class FinishedUnseenStore {
    * agent never matches a different `agentKind` now running in the pane.
    */
   isUnseen(terminalId: string, sessionRef: AgentSessionRef | null, agentKind?: string | null): boolean {
-    const entry = this.entries.get(paneSessionKey(terminalId, sessionRef));
+    const entry = this.entries.get(this.entryKey(terminalId, sessionRef));
     if (!entry) return false;
     return !(entry.sessionRef === null && kindsDiffer(entry.agentKind, agentKind));
   }
@@ -172,7 +176,7 @@ export class FinishedUnseenStore {
 
     // Session switch (or another kind of agent in the pane): reset baseline (the old session's unseen entry stops
     // matching and will be pruned).
-    if ((prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
+    if ((prev.sessionRef !== null && !this.same(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
       this.leases.forgetTerminalViewers(terminalId, paseoAgentId !== undefined ? paseoAgentId : prev.paseoAgentId);
       if (status === "working" || status === "blocked") {
         this.clearTerminal(terminalId);
@@ -437,7 +441,7 @@ export class FinishedUnseenStore {
       if (!mayPrune(entry.terminalId)) continue;
       const live = liveWithAgent.get(entry.terminalId);
       const gone = !allLiveTerminals.has(entry.terminalId);
-      if (gone || (live !== undefined && entryContradicts(entry, live))) {
+      if (gone || (live !== undefined && entryContradicts(entry, live, this.same))) {
         this.entries.delete(key);
         removed += 1;
       }
@@ -504,8 +508,9 @@ export class FinishedUnseenStore {
   private markEntryUnseen(terminalId: string, sessionRef: AgentSessionRef | null, agentKind: string | null): boolean {
     const key = paneSessionKey(terminalId, sessionRef);
     const finishedAt = new Date(this.now()).toISOString();
-    const existing = this.entries.get(key);
-    this.entries.delete(key);
+    const known = this.entryKey(terminalId, sessionRef);
+    const existing = this.entries.get(known);
+    this.entries.delete(known);
     this.entries.set(key, agentKind ? { terminalId, sessionRef, finishedAt, agentKind } : { terminalId, sessionRef, finishedAt });
     const evicted = this.evictOverflow() > 0;
     if (!existing || existing.finishedAt !== finishedAt || existing.agentKind !== (agentKind ?? undefined)) {
@@ -515,6 +520,16 @@ export class FinishedUnseenStore {
       this.notifyChange();
     }
     return true;
+  }
+
+  /** The key `(terminalId, sessionRef)` is stored under, which may write the same session another way. */
+  private entryKey(terminalId: string, sessionRef: AgentSessionRef | null): string {
+    const key = paneSessionKey(terminalId, sessionRef);
+    if (this.entries.has(key)) return key;
+    for (const [other, entry] of this.entries) {
+      if (entry.terminalId === terminalId && this.same(entry.sessionRef, sessionRef)) return other;
+    }
+    return key;
   }
 
   private evictOverflow(): number {

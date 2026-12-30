@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import { remoteHostOf } from "../shared/remote.js";
 import type { NativeFork, TranscriptLocator } from "./harness/types.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import type { MuxHarnessSession } from "./session.js";
 
 export const FORK_SCAN_INTERVAL_MS = 30_000;
@@ -98,8 +98,9 @@ export class ForkWatcher {
     const agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
     if (!agent) return null;
     const ref = sessionRefOf(agent);
-    if (!sameRef(ref, binding.sessionRef)) return null;
-    return new Set(ref ? [ref.value] : []);
+    if (!sameSession(session.adapter, ref, binding.sessionRef)) return null;
+    // Both ways of writing the pane's own session, so neither reads as a fork of it.
+    return new Set([ref, binding.sessionRef].flatMap((own) => (own ? [own.value] : [])));
   }
 
   private notify(fork: NativeFork): void {

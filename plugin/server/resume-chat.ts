@@ -2,7 +2,7 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { attachHint } from "./backend/attach.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import { PaneListResultSchema, type AgentSessionRef } from "./backend/protocol.js";
-import { sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { createLogger } from "./log.js";
@@ -184,7 +184,7 @@ export class ChatResume {
     const agent = (await deps.listAgents(session.signal, pending.terminalId)).find((candidate) => {
       const reported = sessionRefOf(candidate);
       return candidate.terminal_id === pending.terminalId && adapterAcceptsKind(adapter, candidate.agent) &&
-        reported !== null && adapter.nativeSessionKey(reported) === adapter.nativeSessionKey(ref);
+        reported !== null && (adapter.nativeSessionKey(reported) === adapter.nativeSessionKey(ref) || sameSession(adapter, reported, ref));
     });
     if (!agent) {
       return {
@@ -263,9 +263,9 @@ export class ChatResume {
     this.awaitingRef = launched.sessionRef === null;
     state.binding.terminalId = launched.terminalId;
     state.binding.agentName = launched.agentName || null;
-    state.binding.sessionRef = launched.sessionRef
-      ? { kind: launched.sessionRef.kind, value: launched.sessionRef.value }
-      : ref;
+    // Keep the binding's own way of writing it when the launch only names that session another way: row ids follow it.
+    const named = launched.sessionRef && !sameSession(session.adapter, launched.sessionRef, ref) ? launched.sessionRef : ref;
+    state.binding.sessionRef = { kind: named.kind, value: named.value };
     delete state.binding.occupant;
     state.paneId = null;
     state.process = null;

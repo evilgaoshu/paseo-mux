@@ -30,6 +30,8 @@ export interface FinishedUnseenEntry {
 }
 
 export interface FinishedUnseenStoreOptions {
+  /** Literal equality by default. */
+  sameSession?: SameSession;
   /** Persisted JSON path (omit for in-memory only, e.g. in tests). */
   filePath?: string;
   /** Clock in ms (for tests); defaults to `Date.now`. */
@@ -113,6 +115,9 @@ export interface ViewingLeaseHandle {
   /** Idempotent release: removes this lease and invalidates baseline signals on attached terminals. */
   release(): void;
 }
+
+/** Whether two refs name one session (`sessionMatcher`). */
+export type SameSession = (a: AgentSessionRef | null, b: AgentSessionRef | null) => boolean;
 
 export interface PaneBaseline {
   sessionRef: AgentSessionRef | null;
@@ -198,10 +203,10 @@ export function livePaneIdentities(agents: readonly AgentInfo[], panes: readonly
 }
 
 /** The pane's current agent is provably not the one that left `entry`: another session, or another kind of agent. */
-export function entryContradicts(entry: FinishedUnseenEntry, live: LivePaneIdentity): boolean {
+export function entryContradicts(entry: FinishedUnseenEntry, live: LivePaneIdentity, same: SameSession = sameRef): boolean {
   if (live.sessionRef === null) {
     // No session reported now (not resolved yet, or resolution failed): only a session-less entry can be checked.
     return entry.sessionRef === null && kindsDiffer(entry.agentKind, live.agentKind);
   }
-  return entry.sessionRef === null || !sameRef(entry.sessionRef, live.sessionRef);
+  return entry.sessionRef === null || !same(entry.sessionRef, live.sessionRef);
 }

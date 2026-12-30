@@ -1,5 +1,5 @@
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "./harness/types.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -49,7 +49,8 @@ export function canConsumeDeferredSessionSwitch(
 ): PendingSessionSwitch | null {
   const pending = session.state.pendingSessionSwitch;
   if (!session.lazySessionRef || !pending || reportedRef === null) return null;
-  if (!sameRef(session.state.binding.sessionRef, pending.fromRef) || sameRef(reportedRef, pending.fromRef)) return null;
+  const { adapter } = session;
+  if (!sameSession(adapter, session.state.binding.sessionRef, pending.fromRef) || sameSession(adapter, reportedRef, pending.fromRef)) return null;
   const createdAtMs = session.adapter.lazySessionReset?.createdAtMs(reportedRef) ?? null;
   if (createdAtMs === null) return null;
   return createdAtMs >= pending.submittedAtMs && createdAtMs <= pending.armedAtMs ? pending : null;
@@ -73,7 +74,7 @@ export function disarmPendingSessionSwitchIfOldTranscriptAdvanced(
 ): void {
   const pending = session.state.pendingSessionSwitch;
   if (!pending) return;
-  if (!sameRef(session.state.binding.sessionRef, pending.fromRef)) {
+  if (!sameSession(session.adapter, session.state.binding.sessionRef, pending.fromRef)) {
     session.state.pendingSessionSwitch = null;
     return;
   }
@@ -152,7 +153,7 @@ export async function tryArmDeferredLazyReset(params: {
     !updated ||
     !adapterAcceptsKind(session.adapter, updated.agent) ||
     updated.agent_session_unreadable === true ||
-    !sameRef(sessionRefOf(updated), oldRef)
+    !sameSession(session.adapter, sessionRefOf(updated), oldRef)
   ) {
     return "not_armed";
   }

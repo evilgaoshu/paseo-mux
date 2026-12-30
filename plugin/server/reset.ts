@@ -37,7 +37,7 @@ import { extractSessionRefFromArgv, stripSessionArgsFromArgv } from "./backend/s
 import { BackendError } from "./backend/types.js";
 
 export { stripSessionArgsFromArgv };
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
 import { createBlockedGate, LaunchError, type LaunchResult } from "./launch.js";
 import { readPaneActivity } from "./origin-pre-reset.js";
@@ -491,7 +491,7 @@ export async function resetAgentInPane(
               updated.interactive_ready &&
               (updated.agent_status === "idle" || updated.agent_status === "done") &&
               newRef !== null &&
-              !sameRef(newRef, oldRef)
+              !sameSession(adapter, newRef, oldRef)
             ) {
               const after = await foreground().catch(() => null);
               if (!after || after.pane_id !== target.paneId || after.foreground_process_group_id !== pid || !adapter.isOccupant(after)) {
@@ -787,7 +787,7 @@ export async function resetAgentInPane(
 
     const reportedRef = sessionRefOf(info);
     // Reject stale pre-exit session refs if the backend hasn't refreshed away from `oldRef` yet.
-    if (oldRef !== null && reportedRef !== null && sameRef(reportedRef, oldRef)) return null;
+    if (oldRef !== null && reportedRef !== null && sameSession(adapter, reportedRef, oldRef)) return null;
     if (reportedRef === null && adapter.sessionRefTiming !== "lazy") return null;
 
     const after = await foreground().catch(() => null);

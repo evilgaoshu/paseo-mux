@@ -3,7 +3,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import { processInstanceId, type ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneReadResultSchema } from "./backend/protocol.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import { observeBackgroundShells } from "./background-shells.js";
 import { tryArmDeferredLazyReset } from "./deferred-session-rebind.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
@@ -805,7 +805,7 @@ export async function deliverSessionSlashCommand(params: {
       // An unreadable ref is unknown and proves neither a new ref nor a cleared lazy ref.
       if (updated && adapterAcceptsKind(session.adapter, updated.agent) && updated.agent_session_unreadable !== true) {
         const newRef = sessionRefOf(updated);
-        const switchedToNewRef = newRef !== null && !sameRef(newRef, oldRef);
+        const switchedToNewRef = newRef !== null && !sameSession(session.adapter, newRef, oldRef);
         // After an `uncertain` delivery, a cleared `null` ref is too weak to prove the command ran
         // (hooks/probes can drop to null without a reset); require a concrete new ref instead.
         const clearedLazyRef =

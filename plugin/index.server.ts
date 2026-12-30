@@ -2,6 +2,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { FINISHED_UNSEEN_STATE_FILE } from "./shared/persisted-names.js";
+import { sessionMatcher } from "./server/binding.js";
 import { defaultAgentProbes, harnesses } from "./server/harness/registry.js";
 import { createResolver } from "./server/harness/resolve.js";
 import type { HarnessAdapter, HookApprovalRuntime } from "./server/harness/types.js";
@@ -51,9 +52,10 @@ export default function contribute(server: PluginServerContext) {
   const finishedUnseenFilePath = env.VITEST
     ? undefined
     : join(pluginStateBase({ home, env }), FINISHED_UNSEEN_STATE_FILE);
-  const finishedUnseen = new FinishedUnseenStore(
-    finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {},
-  );
+  const finishedUnseen = new FinishedUnseenStore({
+    sameSession: sessionMatcher(harnesses),
+    ...(finishedUnseenFilePath ? { filePath: finishedUnseenFilePath } : {}),
+  });
   if (finishedUnseenFilePath) void finishedUnseen.load();
   const settledHeads = env.VITEST ? undefined : new SettledHeadStore(pluginStateBase({ home, env }));
   const hookRuntimes = new Map<string, HookApprovalRuntime>();

@@ -31,6 +31,7 @@ import { createPiPastSessions } from "./past-sessions.js";
 import { rewritePiSkillPrompt } from "./skill-expansion.js";
 import {
   isOfficialPiRef,
+  isSamePiSessionRef,
   normalizePiSessionPath,
   piAgentDir,
   resolvePiSession,
@@ -211,6 +212,9 @@ export const piAdapter: PiAdapter = {
   muxIntegration: "pi",
   matches: (agent) => agent.agent === "pi",
   sessionRefTiming: "lazy",
+  sameSessionRef: isSamePiSessionRef,
+  // `/new` always names another session; no name means neither the companion nor the backend could tell.
+  unreportedSessionRefIsUnknown: true,
   unresolvedSessionNotice: PI_UNRESOLVED_SESSION_NOTICE,
   predictUnresolvableSessionRef: predictPiUnresolvableSessionRef,
   turnEvidence: "transcript",

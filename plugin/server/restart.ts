@@ -1,4 +1,5 @@
 import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import { sameSession } from "./binding.js";
 import type { HarnessAdapter } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { remoteHostOf } from "../shared/remote.js";
@@ -260,7 +261,7 @@ export async function restartAgent(deps: RestartDeps, adapter: HarnessAdapter, t
     await sleep(POLL_MS);
     const restarted: AgentInfo | undefined = (await agents()).find((candidate) => candidate.pane_id === target.paneId);
     const sessionMatches = restarted?.agent_session != null
-      ? restarted.agent_session.kind === ref.kind && restarted.agent_session.value === ref.value
+      ? sameSession(adapter, restarted.agent_session, ref)
       : adapter.sessionRefTiming === "lazy";
     // While `launch_pending`, the backend refuses prompts: reporting success then would lose the next message.
     if (restarted?.terminal_id === target.terminalId && restarted.agent === kind && !restarted.launch_pending &&
