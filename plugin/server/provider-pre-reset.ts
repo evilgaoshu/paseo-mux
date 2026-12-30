@@ -159,6 +159,7 @@ async function runPreReset(
           freshProcess: { ...launched.freshProcess, activity: settled.activity, previousRef: previous },
           ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
           ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+          ...(launched.omittedModel ? { omittedModel: launched.omittedModel } : {}),
         };
       }
     }
@@ -170,6 +171,7 @@ async function runPreReset(
       ref: freshRef,
       ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
       ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+      ...(launched.omittedModel ? { omittedModel: launched.omittedModel } : {}),
     };
   } catch {
     return null;

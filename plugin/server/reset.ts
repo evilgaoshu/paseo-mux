@@ -151,7 +151,7 @@ export async function resetAgentInPane(
   if (remoteHostOf(origin.terminalId) !== null || (origin.paneId && remoteHostOf(origin.paneId) !== null)) {
     return null;
   }
-  const { config: effectiveConfig, origin: effectiveOrigin } = normalizeResetInputs(
+  const { config: effectiveConfig, origin: effectiveOrigin, omittedModel } = normalizeResetInputs(
     adapter,
     config,
     origin,
@@ -372,6 +372,7 @@ export async function resetAgentInPane(
           ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef,
           ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
           ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
+          ...(origin.freshOmittedModel ? { omittedModel: origin.freshOmittedModel } : {}),
         };
       }
 
@@ -803,6 +804,7 @@ export async function resetAgentInPane(
       agentName: name, terminalId: target.terminalId, paneId: target.paneId,
       tabId: target.tabId, workspaceId: target.workspaceId, createdWorkspace: false, cwd, sessionRef: reportedRef,
       ...(nextInstanceId ? { freshProcess: { pid: nextPid, instanceId: nextInstanceId } } : {}),
+      ...(omittedModel ? { omittedModel } : {}),
     };
   };
 

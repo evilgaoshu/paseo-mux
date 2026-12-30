@@ -3,6 +3,7 @@ import { attachHint } from "./backend/attach.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import { PaneListResultSchema, type AgentSessionRef } from "./backend/protocol.js";
 import { sameSession, sessionRefOf } from "./binding.js";
+import { isUnrequestableModel } from "./config-capabilities.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { createLogger } from "./log.js";
@@ -220,16 +221,12 @@ export class ChatResume {
     return { launch: id, replacedBy: id ?? null };
   }
 
-  /**
-   * Paseo keeps the model the replies name as the chat's model. A gateway can answer under a name it refuses as a
-   * request, and then every reply of the resumed agent would fail. Null when the model can be asked for.
-   */
+  /** The chat's model when it is a reply name that cannot be asked for (see `isUnrequestableModel`), else null. */
   private unrequestableModel(): string | null {
     const { session } = this;
     const model = typeof this.config!.model === "string" ? this.config!.model.trim() : "";
     if (!model || model !== session.state.snapshot?.model) return null;
-    if (session.config.cache.models?.some((candidate) => candidate.id === model)) return null;
-    return session.adapter.canRequestModel?.(model) === false ? model : null;
+    return isUnrequestableModel(session.adapter, model, session.config.cache.models) ? model : null;
   }
 
   /** What `+ New` → Resume session would launch with, on the old pane's backend where it still answers. */

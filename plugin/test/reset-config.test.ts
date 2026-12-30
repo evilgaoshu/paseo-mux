@@ -2,13 +2,15 @@ import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { describe, expect, it } from "vitest";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { agyLaunchArgs } from "../server/harness/agy/models.js";
-import { claudeLaunchArgs } from "../server/harness/claude/models.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
+import { buildClaudeCatalog, claudeLaunchArgs } from "../server/harness/claude/models.js";
 import { codexLaunchArgs } from "../server/harness/codex/models.js";
 import { piLaunchArgs } from "../server/harness/pi/models.js";
 import {
   argvAlreadyHasFlags,
   canStage1TuiSlashConfigure,
   filterCompanionSyncChanges,
+  normalizeResetInputs,
   planInPaneResetConfig,
   sameStringArray,
 } from "../server/reset-config.js";
@@ -816,5 +818,45 @@ describe("planInPaneResetConfig", () => {
         { catalogModels: claudeCatalog, agentKind: "claude", nativeDefaultSelectable: false },
       ).unchanged,
     ).toBe(true);
+  });
+});
+
+describe("normalizeResetInputs: a carried-over model that cannot be asked for", () => {
+  const catalog = buildClaudeCatalog({ configuredModel: "sonnet" }).models;
+  const origin = { terminalId: "tmux:%1", model: "acme-large-v2", thinkingOption: "high" };
+  const normalize = (model: string | undefined, adapter = claudeAdapter, models = catalog) =>
+    normalizeResetInputs(adapter, { ...BASE_CONFIG, ...(model ? { model } : {}) }, origin, models);
+
+  it("is taken out of the draft and the origin, so no restart flag and no post-reset sync names it", () => {
+    const inputs = normalize("acme-large-v2");
+    expect(inputs.omittedModel).toBe("acme-large-v2");
+    const plan = planInPaneResetConfig(claudeLaunchArgs, inputs.config, inputs.origin, ["claude", "--model", "sonnet"]);
+    expect(plan.stage2Config.model).toBeUndefined();
+    expect(plan.clearArgv.model).toBe(false);
+    expect(plan.syncChanges).not.toHaveProperty("model");
+  });
+
+  it("is taken out of the origin when the draft names no model, with nothing to tell", () => {
+    const inputs = normalize(undefined);
+    expect(inputs.origin.model).toBeUndefined();
+    expect(inputs).not.toHaveProperty("omittedModel");
+  });
+
+  it("is handled the same for an adapter that normalizes model ids", () => {
+    const inputs = normalize("acme-large-v2", { ...claudeAdapter, normalizeModelConfig: (selection) => ({ model: selection.model ?? undefined }) });
+    expect(inputs.config.model).toBeUndefined();
+    expect(inputs.origin.model).toBeUndefined();
+  });
+
+  it("leaves another pick, a catalog entry and an adapter without the rule as they are", () => {
+    for (const inputs of [
+      normalize("opus"),
+      normalize("acme-large-v2", claudeAdapter, buildClaudeCatalog({ configuredModel: "acme-large-v2" }).models),
+      normalize("acme-large-v2", { ...claudeAdapter, canRequestModel: undefined }),
+    ]) {
+      expect(inputs.origin.model).toBe("acme-large-v2");
+      expect(inputs.config.model).toBeDefined();
+      expect(inputs).not.toHaveProperty("omittedModel");
+    }
   });
 });
