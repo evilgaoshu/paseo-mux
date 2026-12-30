@@ -174,6 +174,8 @@ export interface ResumeTarget {
   /** Check once more that nothing has the session open; throws {@link ResumeError}. Call right before starting the agent. */
   verify(): Promise<void>;
   matches(ref: AgentSessionRef): boolean;
+  /** The requested session's own ref, as the listing writes it. */
+  readonly ref: AgentSessionRef;
   /** `uncertain`: the start may still happen. */
   release(uncertain?: boolean): void;
 }
@@ -220,5 +222,5 @@ export async function resolveResumeTarget(
     release();
     throw error;
   }
-  return { args, verify, matches: (ref) => isSessionRef(adapter, session, ref), release };
+  return { args, verify, ref: session.ref, matches: (ref) => isSessionRef(adapter, session, ref), release };
 }

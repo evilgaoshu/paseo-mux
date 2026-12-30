@@ -14,7 +14,7 @@ import { remoteHostOf } from "../shared/remote.js";
 import type { BackendKind } from "../shared/rpc.js";
 import type { AgentSessionRef, AgentStatus, BlockedOn } from "./backend/protocol.js";
 import { sameRef } from "./binding.js";
-import { backendKindOfTerminalId, type LivePaneIdentity } from "./finished-unseen-identity.js";
+import { backendKindOfTerminalId, type LivePaneIdentity, type SameSession } from "./finished-unseen-identity.js";
 import { createLogger, extractErrorCode } from "./log.js";
 
 const log = createLogger("notify");
@@ -52,6 +52,8 @@ export interface MuxNotifierOptions {
   isViewing?: (terminalId: string, paseoAgentId?: string | null) => boolean;
   /** Optional host-dedup check: return `true` when Paseo's native agent notification already covers this transition. */
   isHandledByHost?: (terminalId: string, kind: MuxNotificationKind, paseoAgentId?: string | null) => boolean;
+  /** Which refs name one session ({@link sameRef} by default). */
+  sameSession?: SameSession;
 }
 
 export interface MuxNotifier {
@@ -275,7 +277,7 @@ export function createMuxNotifier(options: MuxNotifierOptions = {}): MuxNotifier
     }
 
     // Session or agent-kind switch: reset baseline without emitting a stale transition.
-    if ((prev.sessionRef !== null && !sameRef(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
+    if ((prev.sessionRef !== null && !(options.sameSession ?? sameRef)(prev.sessionRef, sessionRef)) || kindsDiffer(prev.agentKind, agentKind)) {
       baselines.set(terminalId, fresh(false));
       return false;
     }

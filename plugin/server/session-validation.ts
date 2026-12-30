@@ -1,5 +1,7 @@
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type { UnresolvableSessionRefPrediction } from "./harness/types.js";
+import { processInstanceId } from "./harness/process-identity.js";
+import { normalizeExpectedInstanceId } from "./harness/tui-menu-nav.js";
 import {
   PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
@@ -10,7 +12,7 @@ import {
 } from "./backend/protocol.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
-import { sameRef, sessionRefOf, type Binding } from "./binding.js";
+import { sameSession, sessionRefOf, type Binding } from "./binding.js";
 import {
   applyDeferredSessionRebind,
   canConsumeDeferredSessionSwitch,
@@ -115,12 +117,16 @@ export class SessionValidator {
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
     const awaitingLazyRef = session.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
-    const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
+    const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameSession(session.adapter, reportedRef, binding.sessionRef);
     if (agent && !refDiffers) session.resume.awaitingRef = false;
     // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session,
     // and neither is a just-resumed agent that has not named its session yet.
-    const refUnknown = refDiffers && binding.sessionRef !== null &&
+    let refUnknown = refDiffers && binding.sessionRef !== null &&
       (agent?.agent_session_unreadable === true || (session.resume.awaitingRef && reportedRef === null));
+    if (agent && refDiffers && !refUnknown && reportedRef === null && session.adapter.unreportedSessionRefIsUnknown) {
+      refUnknown = await this.runsBoundProcess(agent, binding.occupant);
+      if (!session.current(generation) || session.state.outcome !== "active") return null;
+    }
     const deferredSwitch =
       agent && refDiffers && !refUnknown ? canConsumeDeferredSessionSwitch(session, reportedRef) : null;
     if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown && !deferredSwitch))) {
@@ -147,7 +153,7 @@ export class SessionValidator {
           remoteHostOf(candidate.terminal_id) === bindingRemoteHost &&
           remoteHostOf(candidate.pane_id) === bindingRemoteHost &&
           adapterAcceptsKind(session.adapter, candidate.agent) &&
-          sameRef(sessionRefOf(candidate), binding.sessionRef))
+          sameSession(session.adapter, sessionRefOf(candidate), binding.sessionRef))
         : [];
       // Recovery never trusts a native path alone; require retained process evidence below.
       if (matches.length !== 1 || !binding.occupant) {
@@ -448,6 +454,30 @@ export class SessionValidator {
       }
     }
     return committed;
+  }
+
+  /**
+   * Whether the pane's foreground is provably the very process the chat is bound to: local, same PID and start time.
+   * Anything remote or unreadable is no proof.
+   */
+  private async runsBoundProcess(agent: AgentInfo, occupant: Binding["occupant"]): Promise<boolean> {
+    const session = this.session;
+    if (!occupant || remoteHostOf(agent.terminal_id) !== null || remoteHostOf(agent.pane_id) !== null) return false;
+    const params = { pane_id: agent.pane_id };
+    const options = { signal: session.signal };
+    try {
+      if (session.deps.capabilities?.(agent.pane_id).processIdentity.remote) {
+        const identity = PaneProcessIdentityResultSchema.parse(await session.deps.request("pane.process_identity", params, options));
+        if (identity.remote || identity.host != null) return false;
+      }
+      const { process_info: process } = PaneProcessInfoResultSchema.parse(await session.deps.request("pane.process_info", params, options));
+      if (process.pane_id !== agent.pane_id || process.foreground_unknown ||
+          process.foreground_process_group_id !== occupant.pid || !session.adapter.isOccupant(process)) return false;
+      const read = session.deps.readProcessInstanceId ?? processInstanceId;
+      return await read(occupant.pid, { fresh: true }) === normalizeExpectedInstanceId(occupant.instanceId);
+    } catch {
+      return false;
+    }
   }
 
   /**

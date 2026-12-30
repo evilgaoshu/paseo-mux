@@ -4,6 +4,9 @@
  * Spends LLM tokens (two short prompts per agent), so it is gated on `PASEO_MUX_REAL_CLI_PROMPTS=1` and is part of
  * neither PR CI nor `npm test`. Run from `plugin/`:
  *   PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-resume
+ * As root, `herdr-core` does not report Pi's session by id, so the Pi case cannot meet the two ways of naming one
+ * session. To cover that, run it as another user, for example from a root shell:
+ *   unshare --user --map-user=1000 --map-group=1000 -- env PASEO_MUX_REAL_CLI_PROMPTS=1 npm run test:e2e:real-cli-resume
  */
 import { randomInt } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
@@ -80,7 +83,10 @@ describe.skipIf(!runnable)("real CLI: resume an archived chat (opt-in, spends to
     { id: "pi", cwd: () => sb.piWorkDir },
   ]) {
     it.skipIf(!hasBinary(spec.id, ["--version"]))(`${spec.id}: remembers the conversation, in the same chat and a new pane`, async () => {
-      if (spec.id === "pi") expect((await sb.call(muxCompanionRpc, { action: "install" })).state).toBe("current");
+      if (spec.id === "pi") {
+        expect((await sb.call(muxCompanionRpc, { action: "install" })).state).toBe("current");
+        if (process.getuid?.() === 0) console.warn("[real-cli-resume] running as root: NOT covered for Pi naming its session by id (see the file header)");
+      }
       const { agentId, oldTerminal, word, before } = await archivedChat(spec.id, spec.cwd());
 
       const startedAt = Date.now();

@@ -34,6 +34,7 @@ import {
   type PiCompanionProbe,
   type PiInputDeps,
 } from "./input.js";
+import { isSamePiSessionRef } from "./session-path.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
@@ -626,6 +627,7 @@ async function submitPiViaBackendPrompt(
   const expectation = {
     terminalId: target.terminalId,
     sessionRef,
+    adapter: { sameSessionRef: isSamePiSessionRef },
     accepts: (kind: string | null | undefined) => kind === "pi",
   };
   try {

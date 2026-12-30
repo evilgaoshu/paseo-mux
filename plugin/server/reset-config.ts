@@ -3,7 +3,7 @@ import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
-import { sameRef } from "./binding.js";
+import { sameSession } from "./binding.js";
 import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
@@ -22,7 +22,7 @@ export interface ResetOrigin {
    * The conversation an eager `/clear` already left in the pane (`origin-pre-reset.ts`). While the pane still runs it
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
    */
-  readonly freshSessionRef?: { readonly kind: string; readonly value: string };
+  readonly freshSessionRef?: AgentSessionRef;
   /**
    * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that had no
    * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running and its pane's
@@ -42,7 +42,7 @@ export interface ResetOrigin {
  * A missing ref alone proves nothing: some panes never report one.
  */
 export function matchesEagerFreshOrigin(params: {
-  adapter: Pick<HarnessAdapter, "sessionRefTiming">;
+  adapter: Pick<HarnessAdapter, "sessionRefTiming" | "sameSessionRef">;
   origin: Pick<ResetOrigin, "freshSessionRef" | "freshProcess">;
   liveRef: AgentSessionRef | null;
   sessionUnreadable?: boolean;
@@ -51,13 +51,13 @@ export function matchesEagerFreshOrigin(params: {
   liveActivity: string | null;
 }): boolean {
   const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId, liveActivity } = params;
-  if (origin.freshSessionRef && liveRef && sameRef(liveRef, origin.freshSessionRef)) {
+  if (origin.freshSessionRef && liveRef && sameSession(adapter, liveRef, origin.freshSessionRef)) {
     return true;
   }
   const freshProc = origin.freshProcess;
   return Boolean(
     freshProc &&
-      !(liveRef && sameRef(liveRef, freshProc.previousRef)) &&
+      !(liveRef && sameSession(adapter, liveRef, freshProc.previousRef)) &&
       !sessionUnreadable &&
       adapter.sessionRefTiming === "lazy" &&
       pid === freshProc.pid &&

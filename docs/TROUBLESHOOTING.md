@@ -48,6 +48,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft. … / Pi is showing a dialog; … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Could not read which session Pi is running | Nothing was written. The same Pi process still runs in the pane, but neither its input companion nor the backend says which session it has. Check that the [companion is current](#pi-input-companion); if this stays, open the agent again from the Mux screen. |
 | Mux could not load this skill the way Pi would (…), so nothing was sent. Run it in the terminal instead. | Nothing was written. With the Pi input companion, Mux expands `/skill:name` itself and only from a file it is sure Pi would load; the reason in brackets says what stopped it (see [Chatting](USAGE.md#chatting)). Type the same command in Pi's terminal. |
 | The message is too large for the Pi input companion, so nothing was sent. | The companion takes up to 1 MiB. Shorten the message, or type it in Pi's terminal. |
 | Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). … | Nothing was written. Clear or send the draft in the terminal, or install/reload the Pi input companion for exact draft and dialog protection. |

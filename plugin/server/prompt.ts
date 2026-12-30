@@ -10,7 +10,7 @@ import {
   type AgentSessionRef,
 } from "./backend/protocol.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameRef, sameSession, sessionRefOf } from "./binding.js";
 import {
   assertSafeAttachmentPath,
   formatPromptWithAttachments,
@@ -81,8 +81,8 @@ export interface PromptExpectation {
   terminalId: string;
   /** The bound native session the reply must name; null (a lazy ref not reported yet) accepts whatever ref the agent reports. */
   sessionRef: AgentSessionRef | null;
-  /** Whether the backend's `agent` kind in the reply belongs to the bound adapter. */
   accepts(kind: string | null | undefined): boolean;
+  adapter?: Parameters<typeof sameSession>[0];
 }
 
 /** Only server errors proven to occur before input submission are definite rejection. */
@@ -106,7 +106,7 @@ export function classifyPromptDelivery(result: unknown, error: unknown, expect: 
     mismatchReason = "terminal_mismatch";
   } else if (!expect.accepts(parsed.data.agent.agent)) {
     mismatchReason = "agent_kind_mismatch";
-  } else if (expect.sessionRef !== null && !sameRef(sessionRefOf(parsed.data.agent), expect.sessionRef)) {
+  } else if (expect.sessionRef !== null && !sameSession(expect.adapter, sessionRefOf(parsed.data.agent), expect.sessionRef)) {
     mismatchReason = "session_ref_mismatch";
   }
   if (mismatchReason !== null) {

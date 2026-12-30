@@ -25,6 +25,7 @@ const HARNESS_CORE_FILES = [
   "user-row-types.ts",
   "config-types.ts",
   "resolve.ts",
+  "session-ref-types.ts",
   "jsonl-tail.ts",
   "process-identity.ts",
   "tui-configure.ts",

@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { sessionMatcher } from "./binding.js";
 import type { HarnessHostContext } from "./harness/types.js";
 import { createResolver } from "./harness/resolve.js";
 import { StateStamper, TranscriptSummaryCache } from "./activity.js";
@@ -40,8 +41,10 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   const isStopped = () => stopped;
   const transcripts = deps.transcripts ?? new TranscriptSummaryCache();
   const stamper = new StateStamper();
-  const finishedUnseen = deps.finishedUnseen ?? new FinishedUnseenStore({ now });
+  const sameSession = sessionMatcher(deps.harnesses);
+  const finishedUnseen = deps.finishedUnseen ?? new FinishedUnseenStore({ now, sameSession });
   const notifier = createMuxNotifier({
+    sameSession,
     send: deps.notifications?.send?.bind(deps.notifications),
     isViewing: (terminalId, paseoAgentId) => finishedUnseen.isViewing(terminalId, paseoAgentId),
     isHandledByHost: (terminalId, kind) => {
