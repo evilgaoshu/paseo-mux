@@ -4,7 +4,7 @@ import type { BackendCapabilities } from "./backend/pane-backend.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import { sameSession } from "./binding.js";
-import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
+import { isUnrequestableModel, type ResolvedConfigureCapabilities } from "./config-capabilities.js";
 import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
 import type { EagerFreshProcess } from "./origin-pre-reset.js";
@@ -33,6 +33,8 @@ export interface ResetOrigin {
   readonly freshResolvedConfig?: ResetResolvedConfig;
   /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
   readonly freshConfigureAttempted?: boolean;
+  /** The carried-over model the eager pre-reset left out when it started a process, for the chat to be told. */
+  readonly freshOmittedModel?: string;
 }
 
 /**
@@ -68,15 +70,43 @@ export function matchesEagerFreshOrigin(params: {
   );
 }
 
-/** Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported. */
+interface ResetInputs {
+  config: ProviderSessionConfig;
+  origin: ResetOrigin;
+  /** The model the draft carried over and no process may be started with. */
+  omittedModel?: string;
+}
+
+/**
+ * A model that only came over from the old chat and cannot be asked for is taken out of both sides: the restart then
+ * names no model, so the old process's own `--model` flag stays, and no post-reset sync asks for it. A different model
+ * picked in the draft is left as it is.
+ */
+function withoutCarriedModel(
+  adapter: HarnessAdapter,
+  inputs: ResetInputs,
+  catalogModels: readonly HarnessModel[] | null | undefined,
+): ResetInputs {
+  const model = trimmedString(inputs.origin.model);
+  const requested = trimmedString(inputs.config.model);
+  if ((requested && requested !== model) || !isUnrequestableModel(adapter, model, catalogModels)) return inputs;
+  const { model: _requested, ...config } = inputs.config;
+  const { model: _carried, ...origin } = inputs.origin;
+  return { config, origin, ...(requested ? { omittedModel: model } : {}) };
+}
+
+/**
+ * Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported, and drop a
+ * carried-over model that cannot be asked for. The eager pre-reset and the send path both pass through here.
+ */
 export function normalizeResetInputs(
   adapter: HarnessAdapter,
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   catalogModels?: readonly HarnessModel[] | null,
-): { config: ProviderSessionConfig; origin: ResetOrigin } {
+): ResetInputs {
   if (typeof adapter.normalizeModelConfig !== "function") {
-    return { config, origin };
+    return withoutCarriedModel(adapter, { config, origin }, catalogModels);
   }
   const normalizedOrigin = adapter.normalizeModelConfig(
     { model: origin.model, thinkingOption: origin.thinkingOption },
@@ -110,7 +140,7 @@ export function normalizeResetInputs(
       ? { thinkingOption: normalizedConfig.thinkingOption }
       : {}),
   };
-  return { config: nextConfig, origin: nextOrigin };
+  return withoutCarriedModel(adapter, { config: nextConfig, origin: nextOrigin }, catalogModels);
 }
 
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {

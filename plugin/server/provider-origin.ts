@@ -5,6 +5,7 @@ import type { AdapterResolver } from "./harness/resolve.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import type { ModelCache } from "./config.js";
+import { isUnrequestableModel } from "./config-capabilities.js";
 import type { LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
 import { liveChat, muxChats, paneProcesses, type MuxChat } from "./rpc-chats.js";
@@ -76,6 +77,15 @@ export function parseOriginOption(
     ...(normalized.thinkingOption ? { thinkingOption: normalized.thinkingOption } : {}),
     ...(mode ? { mode } : {}),
   };
+}
+
+/**
+ * The model a `/clear`, `/new` or fork draft copied from its old chat. Read from the raw `muxOrigin`, which names no
+ * pane once a draft probe found the old one unusable.
+ */
+export function carriedModelOf(providerOptions: Readonly<Record<string, unknown>> | undefined): string | undefined {
+  const parsed = OriginOptionSchema.pick({ model: true }).safeParse(providerOptions?.[MUX_ORIGIN_OPTION]);
+  return (parsed.success && parsed.data.model?.trim()) || undefined;
 }
 
 /**
@@ -294,6 +304,8 @@ export interface WrapLaunchWithOriginReuseParams {
   /** Whether `NATIVE_DEFAULT_MODEL` is a selectable catalog entry (default `true`). */
   nativeDefaultSelectable?: boolean;
   modelCache?: ModelCache;
+  /** The model the draft copied from its old chat (`carriedModelOf`). */
+  carriedModel?: string;
   /** Eager `/clear` resets started from the draft probe, reused here instead of resetting a second time. */
   preResets?: PreResetStore;
   isClosed: () => boolean;
@@ -357,6 +369,7 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
     requestedNativeDefaultModel,
     nativeDefaultSelectable,
     modelCache,
+    carriedModel,
     preResets,
     isClosed,
   } = params;
@@ -382,6 +395,7 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
                 ...(preReset.freshProcess ? { freshProcess: preReset.freshProcess } : {}),
                 ...(preReset.resolvedConfig ? { freshResolvedConfig: preReset.resolvedConfig } : {}),
                 ...(preReset.configureAttempted ? { freshConfigureAttempted: true } : {}),
+                ...(preReset.omittedModel ? { freshOmittedModel: preReset.omittedModel } : {}),
               }
             : eligibleOrigin,
           signal,
@@ -418,8 +432,13 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
         claims.delete(session);
       }
     }
-    const launched = await launch(config, signal);
+    // A new pane: a model the user did not pick is left out when it cannot be asked for.
+    const omit =
+      carriedModel !== undefined &&
+      config.model?.trim() === carriedModel &&
+      isUnrequestableModel(adapter, carriedModel, modelCache?.models);
+    const launched = await launch(omit ? { ...config, model: undefined } : config, signal);
     if (!isClosed() && !signal.aborted) claim(session, deps.socketPath, launched.terminalId);
-    return launched;
+    return omit ? { ...launched, omittedModel: carriedModel } : launched;
   };
 }

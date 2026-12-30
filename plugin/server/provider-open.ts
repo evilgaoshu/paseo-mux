@@ -18,6 +18,7 @@ import type { PendingSteerStore } from "./pending-steers.js";
 import type { PaseoSessionApi } from "./host.js";
 import {
   buildResetInPane,
+  carriedModelOf,
   parseOriginOption,
   resolveEligibleOrigin,
   resolveNativeDefaultSelectable,
@@ -178,12 +179,16 @@ async function handleDraftControlsProbe(
     }
   }
   if (ctx.isClosed() || reqSignal.aborted) return;
-  const clearOptions: Record<string, null> = {};
+  const clearOptions: Record<string, { model: string } | null> = {};
   if (flags.hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
   if (flags.hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
   if (flags.hasResumeOption) clearOptions[MUX_RESUME_OPTION] = null;
-  // Only what the draft shows: the composer names the origin pane's backend while this option is there.
-  if (parsedOrigin && !reusesOrigin) clearOptions[MUX_ORIGIN_OPTION] = null;
+  // Only what the draft shows: the composer names the origin pane's backend while this option names a pane. A model
+  // that may not be one to ask for stays in it, so the create can tell it from a model the user picks.
+  if (parsedOrigin && !reusesOrigin) {
+    const { model } = parsedOrigin;
+    clearOptions[MUX_ORIGIN_OPTION] = model && ctx.adapter.canRequestModel?.(model) === false ? { model } : null;
+  }
 
   let probeModel: string | undefined;
   let probeThinkingOption: string | undefined;
@@ -393,6 +398,7 @@ async function handleCreateSessionOpen(
       getNativeDefaultSelectable: () => nativeDefaultSelectable,
       modelCache: ctx.modelCache,
     });
+    const carriedModel = carriedModelOf(input.config.providerOptions);
     // A resumed session always gets its own pane; an origin pane belongs to another session.
     const eligibleOrigin = hasResumeOption ? null : await resolveEligibleOrigin({
       adapter: ctx.adapter,
@@ -408,7 +414,8 @@ async function handleCreateSessionOpen(
       reqSignal,
     });
     if (ctx.isClosed() || reqSignal.aborted) return;
-    if (eligibleOrigin) {
+    // Both need the catalog: a carried-over model is kept when it lists it.
+    if (eligibleOrigin || carriedModel) {
       nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
         allowFastRead: true,
         cwd: input.config.cwd,
@@ -437,6 +444,7 @@ async function handleCreateSessionOpen(
       requestedNativeDefaultModel,
       nativeDefaultSelectable,
       modelCache: ctx.modelCache,
+      ...(carriedModel ? { carriedModel } : {}),
       isClosed: ctx.isClosed,
     });
     const onCancel = () => session.close();

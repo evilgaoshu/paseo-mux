@@ -86,6 +86,8 @@ export class MuxHarnessSession {
   private readonly validator: SessionValidator;
   /** This session launched its agent (create path), so its open is not an import. */
   private launchedHere = false;
+  /** A carried-over model the launch left out (`LaunchResult.omittedModel`), told while opening. */
+  private omittedModel: string | undefined;
   /** Bind path: live timeline/subsession events held back until the replayed history has been sent. */
   private heldEvents: ProviderEvent[] | null = null;
   /** Model and thinking Paseo opened this chat with, until {@link announceConfig} compared them with the real ones. */
@@ -296,6 +298,7 @@ export class MuxHarnessSession {
     const launched = await this.deps.launch(config, this.signal);
     if (this.isAborted) return;
     this.launchedHere = true;
+    this.omittedModel = launched.omittedModel;
     this.state.binding = {
       harness: this.adapter.id,
       terminalId: launched.terminalId,
@@ -510,6 +513,13 @@ export class MuxHarnessSession {
       this.state.connected = false;
     }
     if (history === "replay") this.subsessions.emitPreparedReplay();
+    // Before `session.ready`: Paseo keeps a notice from the opening, but can miss one sent right after it.
+    if (this.omittedModel) {
+      this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
+        id: "omitted-model", severity: "info", title: `${this.adapter.label} started without the old model name`,
+        description: `The model name in its replies (${this.omittedModel}) may not be one it can be started with, so Mux did not pass it.`,
+      } });
+    }
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
       this.announceTimer = setTimeout(() => this.announceConfig(), CONFIG_ANNOUNCE_DELAY_MS);

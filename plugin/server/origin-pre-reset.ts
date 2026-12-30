@@ -37,6 +37,7 @@ export interface PreResetOutcome {
   readonly freshProcess?: EagerFreshProcess;
   readonly resolvedConfig?: ResetResolvedConfig;
   readonly configureAttempted?: boolean;
+  readonly omittedModel?: string;
 }
 
 /** The restarted process an eager reset left without a session ref, and what its pane showed then. */

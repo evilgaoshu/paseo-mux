@@ -84,6 +84,8 @@ export interface LaunchResult {
   resolvedConfig?: ResetResolvedConfig;
   /** True when a post-reset TUI slash configure was already attempted for this fresh session (prevents resending on reuse). */
   configureAttempted?: boolean;
+  /** A carried-over model that cannot be asked for, left out when the process was started. */
+  omittedModel?: string;
 }
 
 /**
