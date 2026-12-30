@@ -82,7 +82,7 @@ export type NavigateAndConfirmMenuResult<TDialog, TItem> =
   | { readonly ok: true; readonly result: Extract<GuardedSendKeysResult, { type: "ok" }>; readonly live: TDialog; readonly matched: TItem }
   | { readonly ok: false; readonly response: ResolveResult };
 
-function normalizeExpectedInstanceId(instanceId: string): string {
+export function normalizeExpectedInstanceId(instanceId: string): string {
   const stripped = instanceId.startsWith("backend:") ? instanceId.slice("backend:".length) : instanceId;
   const pipeIdx = stripped.lastIndexOf("|");
   return pipeIdx >= 0 ? stripped.slice(0, pipeIdx) : stripped;

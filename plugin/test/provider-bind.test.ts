@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { MUX_BIND_OPTION } from "../shared/model.js";
+import { MUX_BIND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { BoundSessions } from "../server/bound-sessions.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { FakeConfig, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
@@ -227,7 +227,7 @@ it("clears muxBind from providerOptions via session.config before ready so Paseo
 });
 
 it("preserves model and thinking when clearing muxBind on bind (live config)", async () => {
-  const { events, open } = await rig({ config: new FakeConfig() });
+  const { events, open } = await rig({ config: new FakeConfig(), delay: 60_000 });
   await open("a", "open");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
   const configEvents = events.filter((event) => event.type === "session.config");
@@ -244,7 +244,7 @@ it("preserves model and thinking when clearing muxBind on bind (live config)", a
 });
 
 it("preserves model and thinking when clearing muxBind on bind (transcript-sourced config)", async () => {
-  const { events, open } = await rig({ transcriptModel: "gemini-4-neon-high", transcriptThinking: "high" });
+  const { events, open } = await rig({ transcriptModel: "gemini-4-neon-high", transcriptThinking: "high", delay: 60_000 });
   await open("a", "open");
   await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
   const configEvents = events.filter((event) => event.type === "session.config");
@@ -258,6 +258,63 @@ it("preserves model and thinking when clearing muxBind on bind (transcript-sourc
       providerOptions: { [MUX_BIND_OPTION]: null },
     },
   });
+});
+
+// Paseo copies the chat's own model into the draft of `/clear`, and updates it only on events sent after `session.ready`.
+const configsAfterReady = (events: ProviderEvent[], requestId = "open") => events
+  .slice(events.findIndex((event) => event.type === "session.ready" && event.requestId === requestId) + 1)
+  .filter((event): event is Extract<ProviderEvent, { type: "session.config" }> => event.type === "session.config");
+
+it("announces the real model and thinking again once Paseo listens to a chat opened with native-default", async () => {
+  const boundSessions = new BoundSessions();
+  const { events, open } = await rig({ delay: 60_000, boundSessions, transcriptModel: "claude-opus-5-6", transcriptThinking: "high" });
+  await open("a", "open", { ...bound(), model: NATIVE_DEFAULT_MODEL });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "open")).toBe(true));
+  expect(configsAfterReady(events)).toEqual([]);
+  boundSessions.flushHistory("term-live");
+  expect(configsAfterReady(events)).toMatchObject([{ sessionId: "a", config: { model: "claude-opus-5-6", thinkingOption: "high" } }]);
+  // Once per open.
+  boundSessions.flushHistory("term-live");
+  expect(configsAfterReady(events)).toHaveLength(1);
+});
+
+it("announces the real model on its own when nothing tells the chat that Paseo listens", async () => {
+  const { events, open } = await rig({ delay: 60_000, transcriptModel: "claude-opus-5-6", transcriptThinking: "high" });
+  // No history to hold back, as after a restart of the daemon: only the timer is left.
+  await open("a", "open", { ...bound(), model: NATIVE_DEFAULT_MODEL });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.opened")).toBe(true));
+  const opened = events.find((event) => event.type === "session.opened");
+  if (opened?.type !== "session.opened" || !opened.persistence) throw new Error("Missing persistence");
+  await connections[0]!.send({ type: "session.close", requestId: "close", sessionId: "a" });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "request.completed" && event.requestId === "close")).toBe(true));
+  await connections[0]!.send({
+    type: "session.open", requestId: "reopen", sessionId: "b", persistence: opened.persistence,
+    config: { ...config, model: NATIVE_DEFAULT_MODEL }, history: "skip",
+  });
+  await vi.waitFor(() => expect(events.some((event) => event.type === "session.ready" && event.requestId === "reopen")).toBe(true));
+  expect(configsAfterReady(events, "reopen")).toEqual([]);
+  await vi.waitFor(
+    () => expect(configsAfterReady(events, "reopen")).toMatchObject([{ sessionId: "b", config: { model: "claude-opus-5-6", thinkingOption: "high" } }]),
+    { timeout: 5_000 },
+  );
+});
+
+it("announces nothing when Paseo already has the real model and thinking, or when they are unknown", async () => {
+  const boundSessions = new BoundSessions();
+  const known = await rig({ delay: 60_000, boundSessions, transcriptModel: "claude-opus-5-6", transcriptThinking: "high" });
+  await known.open("a", "open", { ...bound(), model: "claude-opus-5-6", thinkingOption: "high" });
+  await vi.waitFor(() => expect(known.events.some((event) => event.type === "session.ready")).toBe(true));
+  boundSessions.flushHistory("term-live");
+  expect(configsAfterReady(known.events)).toEqual([]);
+
+  await connections.pop()!.close();
+  await new Promise<void>((resolve) => server?.close(() => resolve()));
+  await rm(directory!, { recursive: true, force: true });
+  const unknown = await rig({ delay: 60_000, boundSessions });
+  await unknown.open("a", "open", { ...bound(), model: NATIVE_DEFAULT_MODEL });
+  await vi.waitFor(() => expect(unknown.events.some((event) => event.type === "session.ready")).toBe(true));
+  boundSessions.flushHistory("term-live");
+  expect(configsAfterReady(unknown.events)).toEqual([]);
 });
 
 it("clears muxBind on readonly binds and when resuming legacy persisted chats that still carry muxBind", async () => {

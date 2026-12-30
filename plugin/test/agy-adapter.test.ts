@@ -140,7 +140,7 @@ describe("agyAdapter contract & process identity", () => {
     expect(req1).toHaveBeenCalledWith(
       "agent.prompt",
       { target: "pane-agy-1", text: "hello turn 1", expected_pid: process.pid },
-      { signal: ctrl.signal },
+      { signal: ctrl.signal, confirmBeforeResend: expect.any(Function) },
     );
 
     // Turn 2: ref is populated and verified against response.
@@ -177,7 +177,7 @@ describe("agyAdapter contract & process identity", () => {
     expect(reqSteer).toHaveBeenCalledWith(
       "agent.prompt",
       { target: "pane-agy-1", text: "steer turn 2", allowWorking: true, expected_pid: process.pid },
-      { signal: ctrl.signal },
+      { signal: ctrl.signal, confirmBeforeResend: expect.any(Function) },
     );
 
     // Mismatched session ref returns uncertain.

@@ -224,6 +224,23 @@ export async function* scanPiFiles(root: string, descend: boolean, check: () => 
   }
 }
 
+/** Pi names a session file `<ISO time with : and . as ->_<session id>.jsonl`; only a full UUID id is taken from it. */
+const PI_SESSION_FILE = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/;
+
+/**
+ * Pi's companion names a session by its file, its backend resume report (OSC 7577) by its id. A path and an id are one
+ * session only when the file is named for exactly that id. Two paths or two ids are compared by the caller, literally.
+ *
+ * Not told apart: a copy of the file, same name, in another folder, opened by this same process while the companion
+ * answers nothing. The id is all there is to compare then; with the companion up the paths differ and do not match.
+ */
+export function isSamePiSessionRef(a: AgentSessionRef, b: AgentSessionRef): boolean {
+  const [file, id] = a.kind === "path" ? [a, b] : [b, a];
+  if (file.kind !== "path" || id.kind !== "id") return false;
+  const path = normalizePiSessionPath(file.value);
+  return path !== undefined && PI_SESSION_FILE.exec(basename(path))?.[1] === id.value;
+}
+
 export interface ResolvedPiSession {
   path: string;
   nativeSessionKey: string;

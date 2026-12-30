@@ -32,6 +32,7 @@ import { bounded, contentText, extractToolDetail } from "./tool-detail.js";
 import { count, record, string, type ClaudeEntry } from "./transcript.js";
 import {
   classifyClaudeInterruptEntry,
+  claudePromptContent,
   claudeRecordedCommand,
   extractUserPromptText,
   isClaudeSystemTurnEntry,
@@ -281,8 +282,8 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
     if (entry.type === "attachment") {
       const attachment = record(entry.raw.attachment);
-      if (attachment?.type === "queued_command" && typeof attachment.prompt === "string") {
-        applyTaskNotificationText(state, attachment.prompt, entry.timestamp);
+      if (attachment?.type === "queued_command") {
+        applyTaskNotificationText(state, claudePromptContent(attachment.prompt)?.text, entry.timestamp);
       }
       const text = extractUserPromptText(entry);
       if (text) {

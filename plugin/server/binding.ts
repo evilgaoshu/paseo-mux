@@ -135,3 +135,28 @@ function storedDecisionsOf(raw: unknown[]): StoredDecision[] {
 export function sameRef(a: { kind: string; value: string } | null, b: { kind: string; value: string } | null): boolean {
   return a?.kind === b?.kind && a?.value === b?.value;
 }
+
+/** Whether two refs name the same native session: written alike, or alike by the adapter's own rule. */
+export function sameSession(
+  adapter: Pick<HarnessAdapter, "sameSessionRef"> | null | undefined,
+  a: AgentSessionRef | null,
+  b: AgentSessionRef | null,
+): boolean {
+  return sameRef(a, b) || (a !== null && b !== null && adapter?.sameSessionRef?.(a, b) === true);
+}
+
+/** {@link sameSession} for code that holds refs but no adapter: any adapter's own rule counts. */
+export function sessionMatcher(
+  adapters: readonly Pick<HarnessAdapter, "sameSessionRef">[],
+): (a: AgentSessionRef | null, b: AgentSessionRef | null) => boolean {
+  return (a, b) => sameRef(a, b) || adapters.some((adapter) => sameSession(adapter, a, b));
+}
+
+/** `known`, when it is a path and `reported` only names the same session another way; otherwise `reported`. */
+export function richerRef(
+  adapter: Pick<HarnessAdapter, "sameSessionRef">,
+  known: AgentSessionRef,
+  reported: AgentSessionRef,
+): AgentSessionRef {
+  return known.kind === "path" && sameSession(adapter, known, reported) ? known : reported;
+}

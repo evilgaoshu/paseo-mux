@@ -552,6 +552,26 @@ describe("Claude sub-agent historical replay", () => {
     expect(foldClaudeTranscriptLines(EMPTY_SUMMARY, [j(typed)]).lastUserAt).toBeNull();
   });
 
+  it("settles a spawn from a queued <task-notification> recorded as content blocks", () => {
+    const notice = "<task-notification><tool-use-id>tu-q</tool-use-id><status>completed</status></task-notification>";
+    const snap = parseClaudeSnapshot(
+      [
+        j({ type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "Launch" } }),
+        j({
+          type: "assistant", uuid: "a1", parentUuid: "u1",
+          message: { id: "m1", role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu-q", name: "Agent", input: { run_in_background: true } }] },
+        }),
+        j({
+          type: "attachment", uuid: "att-tn", parentUuid: "a1",
+          attachment: { type: "queued_command", commandMode: "task-notification", prompt: [{ type: "text", text: notice }] },
+        }),
+      ],
+      "claude:queued-notif",
+    );
+    expect(snap.subagentSpawns?.map((s) => [s.toolCallId, s.parentOutcome])).toEqual([["tu-q", "completed"]]);
+    expect(snap.items.filter((i) => i.type === "user_message")).toHaveLength(1);
+  });
+
   it("settles every spawn when <task-notification> results exceed 16 KiB", () => {
     const ids = ["tu-long", "tu-next"];
     const block = (id: string) =>

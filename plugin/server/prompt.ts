@@ -10,7 +10,7 @@ import {
   type AgentSessionRef,
 } from "./backend/protocol.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError } from "./backend/types.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameRef, sameSession, sessionRefOf } from "./binding.js";
 import {
   assertSafeAttachmentPath,
   formatPromptWithAttachments,
@@ -81,8 +81,8 @@ export interface PromptExpectation {
   terminalId: string;
   /** The bound native session the reply must name; null (a lazy ref not reported yet) accepts whatever ref the agent reports. */
   sessionRef: AgentSessionRef | null;
-  /** Whether the backend's `agent` kind in the reply belongs to the bound adapter. */
   accepts(kind: string | null | undefined): boolean;
+  adapter?: Parameters<typeof sameSession>[0];
 }
 
 /** Only server errors proven to occur before input submission are definite rejection. */
@@ -106,7 +106,7 @@ export function classifyPromptDelivery(result: unknown, error: unknown, expect: 
     mismatchReason = "terminal_mismatch";
   } else if (!expect.accepts(parsed.data.agent.agent)) {
     mismatchReason = "agent_kind_mismatch";
-  } else if (expect.sessionRef !== null && !sameRef(sessionRefOf(parsed.data.agent), expect.sessionRef)) {
+  } else if (expect.sessionRef !== null && !sameSession(expect.adapter, sessionRefOf(parsed.data.agent), expect.sessionRef)) {
     mismatchReason = "session_ref_mismatch";
   }
   if (mismatchReason !== null) {
@@ -371,13 +371,15 @@ export class PromptController {
           ...(backendErrorCode ? { backendErrorCode } : {}),
         },
       );
-    if (state.outcome !== "active") {
+    if (session.resume.busy) return fail("The session is still being resumed in a new pane; input was not sent", "not_written", "resume_in_progress");
+    const resuming = session.resume.parked;
+    if (state.outcome !== "active" && !resuming) {
       return fail(state.binding.sessionRef === null
           ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
-          : "This conversation is read-only; import the current native session separately to continue",
+          : "This conversation is read-only. Tap Open current chat above the chat input, or use + New → Resume session on the Mux screen.",
         "not_written", "session_readonly");
     }
-    if (!state.connected) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");
+    if (!state.connected && !resuming) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");
     const overlayMsg = terminalOverlayBlockMessage(state.terminalOverlay);
     if (overlayMsg) return fail(overlayMsg, "not_written", "terminal_overlay_open");
     if (prompt.delivery !== "auto" && prompt.delivery !== "steer") {
@@ -489,7 +491,7 @@ export class PromptController {
     if (endedTurnId !== null) this.endedSteer = { clientMessageId: prompt.clientMessageId, turnId: endedTurnId };
     // Only track `this.inFlight` once entering the `state.admitting = true` critical section so
     // fast-fail rejections and duplicate dedup hits never clobber an active admission's `inFlight`.
-    const run = this.admitAndDeliver(endedTurnId !== null ? { ...prompt, delivery: "auto" } : prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, rewritten: rewritten !== null, slash }, fail, progress);
+    const run = resuming ? session.resume.run(fail, () => this.admit(prompt, progress)) : this.admitAndDeliver(endedTurnId !== null ? { ...prompt, delivery: "auto" } : prompt, { isSteer, steerTurnId, imageParts, uploadedPaths, rawText, hasAttachments, rewritten: rewritten !== null, slash }, fail, progress);
     this.inFlight = run;
     try {
       await run;
@@ -665,7 +667,7 @@ export class PromptController {
         ...(parsed.rewritten ? { mayOpenCompletion: true } : {}),
         cwd: state.binding.cwd, listedCommands: state.discoveredCommands,
         signal: session.signal,
-        request: session.deps.request,
+        request: this.interrupts.gateResend(session.deps.request, generation),
       };
       const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
       if (!isSteer && slash?.effect === "local") {

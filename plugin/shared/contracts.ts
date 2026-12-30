@@ -54,6 +54,8 @@ export const muxAgentMetadataSchema = z.object({
    * omitted when the adapter cannot read it or by older servers). Display-only integer.
    */
   backgroundShellCount: z.number().int().min(0).nullable().optional(),
+  /** Optional: total of mixed background tasks when the footer names only that; same `null` and omission rules. */
+  backgroundTaskCount: z.number().int().min(0).nullable().optional(),
 });
 
 export type MuxAgentMetadata = z.infer<typeof muxAgentMetadataSchema>;

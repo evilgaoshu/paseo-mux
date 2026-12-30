@@ -397,6 +397,7 @@ export async function buildOverviewSnapshot(
             let pendingDecision: OverviewAgent["pendingDecision"] = null;
             let terminalOverlay: OverviewAgent["terminalOverlay"];
             let backgroundShellCount: number | undefined;
+            let backgroundTaskCount: number | undefined;
             if (!plain && bound && deps.openSessions) {
               const matching = deps.openSessions
                 .byAgentId(bound.owner.agentId)
@@ -418,6 +419,7 @@ export async function buildOverviewSnapshot(
                   terminalOverlay = overlay;
                 }
                 backgroundShellCount = activeMatch.state.backgroundShellCount ?? undefined;
+                backgroundTaskCount = activeMatch.state.backgroundTaskCount ?? undefined;
               }
             }
             const lastReply: OverviewAgent["lastReply"] =
@@ -509,6 +511,7 @@ export async function buildOverviewSnapshot(
               ...(closeIdentity ? { closeIdentity } : {}),
               ...(terminalOverlay ? { terminalOverlay } : {}),
               ...(backgroundShellCount !== undefined ? { backgroundShellCount } : {}),
+              ...(backgroundTaskCount !== undefined ? { backgroundTaskCount } : {}),
             };
           }),
         }));

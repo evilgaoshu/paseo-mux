@@ -10,7 +10,10 @@ import type {
 import type { InputMode } from "../../shared/rpc.js";
 import type { HarnessSettingKey } from "../../shared/settings.js";
 import type { PastSessionCapable } from "./past-session-types.js";
+import type { SessionRefIdentity, SessionRefTiming, UnresolvableSessionRefContext, UnresolvableSessionRefPrediction } from "./session-ref-types.js";
 import type { SubagentSupport, TranscriptSubagentFields } from "./subagent-types.js";
+
+export type { SessionRefTiming, UnresolvableSessionRefContext, UnresolvableSessionRefPrediction };
 
 export type {
   DiscoveredSubagent, ParentSubagentSpawn,
@@ -37,35 +40,6 @@ export type TurnEvidence = "transcript" | "status";
 
 /** How a harness receives attached image file paths: native TUI bracketed paste (all-in-one or one-by-one) or inline text. */
 export type ImagePasteMode = "bracketed-line" | "bracketed-each" | "text";
-
-/**
- * When the backend populates `agent_session`:
- * - `"immediate"` (default): `agent_session` is expected at open; a missing ref freezes the chat.
- * - `"lazy"`: `agent_session` may initially be `null` (e.g. a hook that fires on the first prompt turn). The session
- *   stays active using the backend status evidence until the first non-null `agent_session` arrives on the bound terminal,
- *   adopts and persists it once, attaches the transcript reader, and freezes on any later session change.
- */
-export type SessionRefTiming = "immediate" | "lazy";
-
-/** Context passed to an adapter's open-time unresolvable-session-ref predictor. */
-export interface UnresolvableSessionRefContext {
-  readonly isRemote: boolean;
-  readonly host?: HarnessHostContext;
-  readonly signal?: AbortSignal;
-}
-
-/**
- * Result of predicting at chat open time whether a lazy-ref session can ever resolve its native session reference:
- * - `true` or `{ unresolvable: true, notice? }`: deterministically unresolvable (emit warning immediately on open).
- * - `false` or `"unknown"`: resolvable or uncertain (stay quiet on open; fall back to post-turn warning if still null).
- */
-export type UnresolvableSessionRefPrediction =
-  | boolean
-  | "unknown"
-  | {
-      readonly unresolvable: true;
-      readonly notice?: { readonly title: string; readonly description: string };
-    };
 
 /** Daemon host paths/env passed to adapter discovery and overview helpers. */
 export interface HarnessHostContext {
@@ -603,7 +577,7 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable, QueueSendSupport {
+export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable, QueueSendSupport, SessionRefIdentity {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;
@@ -838,6 +812,8 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   detectTerminalPanelMarker?(screenText: string): boolean;
   /** Optional: pure count of background shells in the composer footer; `null` = unknown, `0` only when the footer is recognised. */
   parseBackgroundShellCount?(screenText: string): number | null;
+  /** Optional: the footer's total when it only names mixed background tasks (the shell count is `null` then); same `null` and `0`. */
+  parseBackgroundTaskCount?(screenText: string): number | null;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
   /** Optional: passive subscription quota windows (5h / weekly) surfaced inside Paseo's Context Window (`session.metrics`). */
@@ -854,6 +830,7 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   readonly legacyQuotaRefreshRpc?: string;
   /** Optional: arguments that reopen `ref` in a fresh process (in-place restart, R35). Without it the harness can't be restarted from Paseo. */
   resumeArgs?(ref: AgentSessionRef): string[];
+  canRequestModel?(model: string): boolean; // Optional: false when a model name read from a transcript may be refused as a request (a gateway's own name).
   /**
    * Optional: cheap check (no round trip) for process `pid`'s input channel state:
    * `"companion"` (or `true`), `"degraded"` (backend fallback without companion), `"readonly"` (or `false`), or null when

@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendCapabilities } from "../server/backend/pane-backend.js";
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
+import { WAITING_FOOTER_READ_MS } from "../server/background-shells.js";
 import { STALE_WORKING_EXPIRE_MS } from "../server/busy-verdict.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
-import { parseClaudeBackgroundShellCount } from "../server/harness/claude/background-shells.js";
+import { parseClaudeBackgroundShellCount, parseClaudeBackgroundTaskCount } from "../server/harness/claude/background-shells.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { classifyHcStatusState, type HcStatus, mapHcStatusState } from "../server/herdr-core/parse.js";
@@ -18,7 +19,7 @@ import { buildMuxAgentMetadata } from "../server/session-types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
 import { MUX_METADATA_KEY, muxAgentMetadataSchema, type MuxAgentMetadata } from "../shared/contracts.js";
-import { backgroundShellText, parseBackgroundShellCount, withBackgroundShells } from "../client/background-shells.js";
+import { backgroundText, parseBackgroundCount, withBackgroundWork } from "../client/background-shells.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -110,6 +111,26 @@ describe("parseClaudeBackgroundShellCount on real Claude Code 2.1.353 screens", 
   });
 });
 
+describe("a footer that names only a total of mixed tasks (#709), on real Claude Code 2.1.358 screens", () => {
+  it("reads the total, and leaves the number of shells unknown", () => {
+    expect(parseClaudeBackgroundTaskCount(fixture("background-tasks-mixed"))).toBe(2);
+    expect(parseClaudeBackgroundShellCount(fixture("background-tasks-mixed"))).toBeNull();
+  });
+
+  it("has nothing to count for an agent that runs alone: Claude's footer does not name it", () => {
+    expect(parseClaudeBackgroundTaskCount(fixture("background-agent-only"))).toBe(0);
+    expect(parseClaudeBackgroundShellCount(fixture("background-agent-only"))).toBe(0);
+  });
+
+  it("is 0 beside a plain shell count and unknown on an unrecognised or cut-off footer", () => {
+    expect(parseClaudeBackgroundTaskCount(fixture("background-shell-two"))).toBe(0);
+    expect(parseClaudeBackgroundTaskCount(fixture("approval-bash"))).toBeNull();
+    const cut = fixture("background-tasks-mixed").replace("2 background tasks", "2 background ta…");
+    expect(parseClaudeBackgroundTaskCount(cut)).toBeNull();
+    expect(parseClaudeBackgroundShellCount(cut)).toBeNull();
+  });
+});
+
 describe("herdr-core and Rex `working` reports that only mean background shells", () => {
   it.each([
     ["herdr-core", classifyHcStatusState],
@@ -143,17 +164,19 @@ describe("herdr-core and Rex `working` reports that only mean background shells"
 
 describe("client helpers", () => {
   it("appends the count to the Terminal label only when at least one shell runs", () => {
-    expect(withBackgroundShells("Terminal", 1)).toBe("Terminal · 1 shell");
-    expect(withBackgroundShells("Terminal", 2)).toBe("Terminal · 2 shells");
-    expect(withBackgroundShells("Terminal", 0)).toBe("Terminal");
-    expect(withBackgroundShells("Terminal", null)).toBe("Terminal");
-    expect(backgroundShellText(3)).toBe("3 shells");
+    expect(withBackgroundWork("Terminal", { backgroundShellCount: 1 })).toBe("Terminal · 1 shell");
+    expect(withBackgroundWork("Terminal", { backgroundShellCount: 2 })).toBe("Terminal · 2 shells");
+    expect(withBackgroundWork("Terminal", { backgroundShellCount: 0 })).toBe("Terminal");
+    expect(withBackgroundWork("Terminal", { backgroundShellCount: null })).toBe("Terminal");
+    expect(withBackgroundWork("Terminal", { backgroundShellCount: null, backgroundTaskCount: 4 })).toBe("Terminal · 4 background tasks");
+    expect(backgroundText({ backgroundTaskCount: 1 })).toBe("1 background task");
+    expect(backgroundText({})).toBeNull();
   });
 
   it("parses the mirrored metadata value as a non-negative integer, otherwise null", () => {
-    expect(parseBackgroundShellCount(2)).toBe(2);
-    expect(parseBackgroundShellCount(0)).toBe(0);
-    for (const bad of [undefined, null, -1, 1.5, "2", Number.NaN, {}]) expect(parseBackgroundShellCount(bad)).toBeNull();
+    expect(parseBackgroundCount(2)).toBe(2);
+    expect(parseBackgroundCount(0)).toBe(0);
+    for (const bad of [undefined, null, -1, 1.5, "2", Number.NaN, {}]) expect(parseBackgroundCount(bad)).toBeNull();
   });
 });
 
@@ -366,6 +389,72 @@ describe("a turn that leaves a background shell running", () => {
 
     await r.session.prompt({ clientMessageId: "m-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "next" }] } });
     expect(r.submitted).toEqual(["next"]);
+  });
+});
+
+describe("waiting for a background agent after the turn (#709)", () => {
+  const waiting = async () => {
+    const r = await rig({
+      adapter: claudeAdapter, kind: "claude", screen: fixture("idle"), capabilities: { requireRecognisedInputBox: true },
+    });
+    r.setReport({ state: "working" });
+    r.transcript.append({ id: "u1", kind: "user", text: "start both" });
+    await r.session.live.reconcile();
+    return r;
+  };
+
+  it("reads the footer though the backend still says working, at most every WAITING_FOOTER_READ_MS", async () => {
+    const r = await waiting();
+    r.setScreen(fixture("background-tasks-mixed"));
+    const during = r.reads.length;
+    r.skipTime(WAITING_FOOTER_READ_MS + 1);
+    await r.session.live.reconcile();
+    // The turn is still running: no read.
+    expect(r.reads.length).toBe(during);
+
+    r.transcript.append({ id: "a1", kind: "assistant", text: "started", end: "completed" });
+    for (let i = 0; i < 3; i++) await r.session.live.reconcile();
+    expect(r.reads.length).toBe(during + 1);
+    expect(r.session.state).toMatchObject({ status: "working", backgroundShellCount: null, backgroundTaskCount: 2 });
+    await vi.waitFor(() => expect(r.lastWrite()).toMatchObject({ backgroundShellCount: null, backgroundTaskCount: 2 }));
+
+    r.setScreen(fixture("background-agent-only"));
+    r.skipTime(WAITING_FOOTER_READ_MS + 1);
+    await r.session.live.reconcile();
+    expect(r.reads.length).toBe(during + 2);
+    expect(r.session.state).toMatchObject({ backgroundShellCount: 0, backgroundTaskCount: 0 });
+  });
+
+  it("also reads it after a turn started from Paseo, but not before that turn has ended", async () => {
+    const r = await rig({
+      adapter: claudeAdapter, kind: "claude", screen: fixture("idle"), capabilities: { requireRecognisedInputBox: true },
+    });
+    await r.session.prompt({ clientMessageId: "m-1", delivery: "auto", input: { type: "message", content: [{ type: "text", text: "start both" }] } });
+    // The delivery's own follow-up check still sees an idle agent.
+    await r.session.live.reconcile();
+    r.setReport({ state: "working" });
+    r.setScreen(fixture("background-tasks-mixed"));
+    const before = r.reads.length;
+    await r.session.live.reconcile();
+    expect(r.session.state.pending).not.toBeNull();
+    expect(r.reads.length).toBe(before);
+
+    r.transcript.append({ id: "u1", kind: "user", text: "start both" });
+    r.transcript.append({ id: "a1", kind: "assistant", text: "started", end: "completed" });
+    await r.session.live.reconcile();
+    expect(r.session.state).toMatchObject({ status: "working", backgroundTaskCount: 2 });
+  });
+
+  it("goes unknown when that read fails, and does not disconnect the chat", async () => {
+    const r = await waiting();
+    r.transcript.append({ id: "a1", kind: "assistant", text: "started", end: "completed" });
+    r.setScreen(fixture("background-tasks-mixed"));
+    await r.session.live.reconcile();
+    expect(r.session.state.backgroundTaskCount).toBe(2);
+    r.setScreen(new Error("pane read failed"));
+    r.skipTime(WAITING_FOOTER_READ_MS + 1);
+    await r.session.live.reconcile();
+    expect(r.session.state).toMatchObject({ connected: true, backgroundShellCount: null, backgroundTaskCount: null });
   });
 });
 

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { PaneReadResultSchema, type AgentInfo, type AgentSessionRef } from "./backend/protocol.js";
-import { sameRef, sessionRefOf } from "./binding.js";
+import { sameSession, sessionRefOf } from "./binding.js";
 import type { PaseoSessionApi } from "./host.js";
 import type { FreshProcessIdentity, ResetResolvedConfig } from "./launch.js";
 
@@ -37,6 +37,7 @@ export interface PreResetOutcome {
   readonly freshProcess?: EagerFreshProcess;
   readonly resolvedConfig?: ResetResolvedConfig;
   readonly configureAttempted?: boolean;
+  readonly omittedModel?: string;
 }
 
 /** The restarted process an eager reset left without a session ref, and what its pane showed then. */
@@ -204,12 +205,13 @@ export async function waitForFreshRef(
   previous: AgentSessionRef | null,
   signal: AbortSignal,
   now: () => number = Date.now,
+  adapter?: Parameters<typeof sameSession>[0],
 ): Promise<AgentSessionRef | null> {
   const deadline = now() + FRESH_REF_WAIT_MS;
   for (;;) {
     if (signal.aborted) return null;
     const ref = await liveSessionRef(listAgents, pane, signal);
-    if (ref && !sameRef(ref, previous)) return ref;
+    if (ref && !sameSession(adapter, ref, previous)) return ref;
     if (now() >= deadline) return null;
     await sleep(ARCHIVE_POLL_MS, signal);
   }

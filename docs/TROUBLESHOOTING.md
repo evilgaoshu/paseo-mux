@@ -18,7 +18,7 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked). Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked); if the agent is gone, use **+ New** → **Resume session** there. A chat you reopen after its agent is gone says that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 
@@ -40,6 +40,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 | Message | Fix |
 |---|---|
+| The terminal is still starting, so the message was not typed | Nothing was written. `herdr-core` only: it does not type into a young terminal whose output has not settled, and Mux already tried twice. Wait a few seconds and send again. |
 | Agent is already working | Wait, steer, or press **Stop**. If you already pressed **Stop** and saw **Interrupt has not ended the turn**, the turn is still running: check the terminal and stop it there. |
 | Stop is still finishing for the current turn; nothing was sent. Try again in a moment. | Nothing was written. Wait a moment for the previous **Stop** to finish settling, then send again. If **Stop** does not end the turn, Mux warns **Interrupt has not ended the turn** and later messages get **Agent is already working** until the turn ends. |
 | A panel is open in the terminal; click Close panel or close it in the terminal, then send again. | Nothing was written. An interactive panel (such as `/config`, `/settings`, `/model`, or `/diff`) is open in the terminal. Click **Close panel** above the chat input to send one guarded `Esc`; if the toast reports `Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.`, click **Close panel** once more for two-`Esc` panels or close external editors (such as `vi`) directly in the terminal. |
@@ -48,6 +49,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft. … / Pi is showing a dialog; … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Could not read which session Pi is running | Nothing was written. The same Pi process still runs in the pane, but neither its input companion nor the backend says which session it has. Check that the [companion is current](#pi-input-companion); if this stays, open the agent again from the Mux screen. |
 | Mux could not load this skill the way Pi would (…), so nothing was sent. Run it in the terminal instead. | Nothing was written. With the Pi input companion, Mux expands `/skill:name` itself and only from a file it is sure Pi would load; the reason in brackets says what stopped it (see [Chatting](USAGE.md#chatting)). Type the same command in Pi's terminal. |
 | The message is too large for the Pi input companion, so nothing was sent. | The companion takes up to 1 MiB. Shorten the message, or type it in Pi's terminal. |
 | Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). … | Nothing was written. Clear or send the draft in the terminal, or install/reload the Pi input companion for exact draft and dialog protection. |

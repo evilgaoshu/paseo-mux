@@ -24,6 +24,7 @@
  * Zero LLM token usage.
  */
 import { type ChildProcess, execFile, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
@@ -36,7 +37,8 @@ import type { ZodType, z } from "zod";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
 import { parseRexVersionJson } from "../server/rex/parse.js";
 import { muxChatCurrentOpenRpc } from "../shared/current-chat.js";
-import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
+import { paseoKeepsReportedModel } from "./support/paseo-version.js";
+import { MUX_BIND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL, MUX_RESUME_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc, type PendingSteersSnapshot, pendingSteersSnapshotSchema } from "../shared/pending-steers.js";
 import {
   muxOverviewRpc,
@@ -430,8 +432,18 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       endMs: number;
       allowSuspended?: boolean;
     }> = [];
+    let resumeSendWindow: { startMs: number; endMs: number } | null = null;
     const daemonLogGateOptions: DaemonLogGateOptions = {
       allowlist: [
+        {
+          id: "send_waits_for_resume",
+          pattern: /ws_slow_request .*requestType=send_agent_message_request/,
+          // Scoped to the one send of test 10, which returns only after a new pane runs the resumed agent.
+          match: ({ parsed, timestampMs }) =>
+            resumeSendWindow !== null && timestampMs !== null && timestampMs >= resumeSendWindow.startMs &&
+            timestampMs <= resumeSendWindow.endMs && Number(parsed?.durationMs) <= 30_000,
+          reason: "Test 10: sending to a chat whose agent is gone includes starting it in a new pane.",
+        },
         createScopedAgentWriteRefusalAllowlistEntry({
           id: "intentional_frozen_chat_write",
           getWindows: () => intentionalWriteWindows,
@@ -1163,6 +1175,14 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         model: "claude-sonnet-4-5",
       });
 
+      // The chat's own model follows, still before any message: Paseo copies that one into the draft of the next `/clear`.
+      if (paseoKeepsReportedModel()) {
+        await waitFor("the chat's own model to stop being native-default", async () => {
+          const snap = (await ctx.client.fetchAgent(newAgentId)) as { agent?: { model?: string | null }; model?: string | null };
+          return (snap.agent?.model ?? snap.model) === "claude-sonnet-4-5" ? true : undefined;
+        });
+      }
+
       await ctx.client.sendMessage(newAgentId, "after-new-turn", { messageId: "lc-after-new" });
       await waitFor("after-new turn completion", async () => {
         const tl = await ctx.client.fetchAgentTimeline(newAgentId);
@@ -1446,6 +1466,59 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         const baseMessage = error instanceof Error ? error.message : String(error);
         throw new Error(`${baseMessage}\n\n${diagnostics}`, { cause: error });
       }
+    }, 120_000);
+
+    it("10. a message to an archived chat whose agent is gone resumes its session in a new pane, in the same chat", async () => {
+      await driver.assertNewPanesResolveFakeClaude?.(ctx);
+      if (driver.backend === "tmux") {
+        await ctx.tmux(["set-option", "-g", "default-command",
+          `env PATH=${JSON.stringify(`${ctx.binDir}${delimiter}${ctx.env.PATH ?? ""}`)} /bin/sh`]);
+      }
+      // A saved session with a real id: only those can be resumed, and fake-claude's own ids are not UUIDs.
+      const sessionId = randomUUID();
+      const projectDir = join(ctx.root, "h", ".claude", "projects", ctx.workDir.replace(/[^A-Za-z0-9]/g, "-"));
+      await mkdir(projectDir, { recursive: true });
+      const entry = (uuid: string, parentUuid: string | null, rest: object) =>
+        JSON.stringify({ uuid, parentUuid, sessionId, cwd: ctx.workDir, timestamp: new Date().toISOString(), ...rest });
+      await writeFile(join(projectDir, `${sessionId}.jsonl`), `${[
+        entry("seed-1", null, { type: "user", message: { role: "user", content: "seeded question" } }),
+        entry("seed-2", "seed-1", { type: "assistant", message: { id: "seed-msg", role: "assistant", model: "claude-sonnet-4-5",
+          stop_reason: "end_turn", content: [{ type: "text", text: "seeded answer" }] } }),
+        entry("seed-3", "seed-2", { type: "system", subtype: "turn_duration", durationMs: 1 }),
+      ].join("\n")}\n`, "utf8");
+
+      const starts = async () => (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "session_init" && e.sessionId === sessionId);
+      const created = await ctx.client.createAgent({ provider: "mux-claude", cwd: ctx.workDir, providerOptions: { [MUX_RESUME_OPTION]: sessionId } });
+      await ctx.client.sendMessage(created.id, "before-archive", { messageId: "lc-before-archive" });
+      await waitForReply(ctx, created.id, "before-archive");
+      const terminalOf = async () =>
+        ((await ctx.client.fetchAgent(created.id)) as { agent?: { metadata?: { mux?: { terminalId?: string } } } } | null)?.agent?.metadata?.mux?.terminalId;
+      const oldTerminal = await terminalOf();
+      expect(oldTerminal).toBeTruthy();
+      const oldPid = (await starts())[0]!.pid;
+
+      await ctx.client.archiveAgent(created.id);
+      process.kill(oldPid, "SIGTERM");
+      await waitFor("fake-claude exit", () => (pidAlive(oldPid) ? undefined : true), 10_000);
+      await waitFor("no claude agent left in the old pane", async () =>
+        findOverviewAgent(await ctx.call(muxOverviewRpc, {}), oldTerminal!)?.kind === "claude" ? undefined : true);
+
+      resumeSendWindow = { startMs: Date.now(), endMs: Number.MAX_SAFE_INTEGER };
+      await ctx.client.sendMessage(created.id, "after-archive", { messageId: "lc-after-archive" });
+      await waitForReply(ctx, created.id, "after-archive");
+      resumeSendWindow.endMs = Date.now();
+
+      const [, resumed, ...more] = await starts();
+      expect(more).toEqual([]);
+      expect(resumed!.argv).toEqual(expect.arrayContaining(["--resume", sessionId]));
+      const received = (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "prompt_received" && e.text === "after-archive");
+      expect(received.map((e) => e.pid)).toEqual([resumed!.pid]);
+      const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(created.id)).map((item) => item.text);
+      for (const text of ["seeded question", "seeded answer", "before-archive", "echo: before-archive", "after-archive"]) {
+        expect(texts.filter((candidate) => candidate === text), text).toHaveLength(1);
+      }
+      expect(await terminalOf()).not.toBe(oldTerminal);
+      expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(created.id))).toBe("active");
     }, 120_000);
 
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {

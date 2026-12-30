@@ -8,6 +8,8 @@ const MODE_SEGMENT_RE = /^(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypa
 const SHORTCUTS_SEGMENT_RE = /^\?\s*for shortcuts\b/i;
 /** Footer segment counting background shells: `1 shell`, `2 shells`. */
 const SHELL_SEGMENT_RE = /^([1-9]\d{0,3}) shells?$/i;
+/** Footer segment once other work (an agent, a monitor) runs beside the shells: only the total, `4 background tasks`. */
+const TASK_SEGMENT_RE = /^([1-9]\d{0,3}) background tasks?$/i;
 /** The prompt row of the composer, directly under its top rule. */
 const PROMPT_ROW_RE = /^\s*❯/;
 /** How far above the footer's rule the composer's top rule may sit (a multi-line draft grows the box). */
@@ -21,13 +23,31 @@ const MAX_FOOTER_LINES = 10;
  * `statusLine` is drawn between the composer and that line, so the last recognised row is the one that counts.
  *
  * - `null`: unknown. The composer box or its footer is not positively recognised (a panel, dialog, working screen,
- *   or an unreadable screen), or the footer is cut off with `…` before a shell segment could be seen.
+ *   or an unreadable screen), the footer is cut off with `…` before a shell segment could be seen, or it names only a
+ *   total of mixed tasks (see `parseClaudeBackgroundTaskCount`).
  * - `0`: the footer is positively recognised (mode or shortcuts segment) and has no shell segment.
  * - `n >= 1`: the footer lists exactly one `n shell(s)` segment.
  *
  * Pure. Only the integer leaves this function: the footer text is never logged or stored.
  */
 export function parseClaudeBackgroundShellCount(screenText: string): number | null {
+  const segments = footerModeSegments(screenText);
+  const shells = segments && countOf(segments, SHELL_SEGMENT_RE);
+  return segments && shells === 0 && countOf(segments, TASK_SEGMENT_RE) !== 0 ? null : shells;
+}
+
+/**
+ * The footer's total when it names background tasks of mixed kinds (`⏸ manual mode on · 4 background tasks`), with the
+ * same `null` (unknown) and `0` (recognised, no such segment) as the shell count. The footer does not say how many of
+ * them are shells, and leaves out agents that run alone.
+ */
+export function parseClaudeBackgroundTaskCount(screenText: string): number | null {
+  const segments = footerModeSegments(screenText);
+  return segments && countOf(segments, TASK_SEGMENT_RE);
+}
+
+/** Segments of the mode line under a recognised composer box, or `null` when there is none. */
+function footerModeSegments(screenText: string): string[] | null {
   const lines = screenText.split("\n").map((line) => stripAnsi(line).trimEnd());
   let bottomRule = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -39,15 +59,17 @@ export function parseClaudeBackgroundShellCount(screenText: string): number | nu
   if (bottomRule < 0 || !isComposerAbove(lines, bottomRule)) return null;
   const footerLines = lines.slice(bottomRule + 1).filter((line) => line.trim() !== "");
   if (footerLines.length === 0 || footerLines.length > MAX_FOOTER_LINES) return null;
-  const segments = footerLines.map(footerSegments).findLast(isModeLine);
-  if (!segments) return null;
+  return footerLines.map(footerSegments).findLast(isModeLine) ?? null;
+}
+
+function countOf(segments: readonly string[], pattern: RegExp): number | null {
   const counts = segments.flatMap((segment) => {
-    const match = SHELL_SEGMENT_RE.exec(segment);
+    const match = pattern.exec(segment);
     return match ? [Number(match[1])] : [];
   });
   if (counts.length > 1) return null;
   if (counts.length === 1) return counts[0]!;
-  // A footer cut off with `…` may have lost its shell segment: unknown, not zero.
+  // A footer cut off with `…` may have lost its count: unknown, not zero.
   return segments.some((segment) => segment.includes("…")) ? null : 0;
 }
 

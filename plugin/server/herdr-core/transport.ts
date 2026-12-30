@@ -151,6 +151,9 @@ export function resolveHerdrCoreSocketPath(opts: {
   return join(stateDir, `${session}.sock`);
 }
 
+/** Shown in the chat; also follows "could not be sent:" when images were already pasted. */
+export const HC_STILL_STARTING_MESSAGE = "The terminal is still starting, so the message was not typed";
+
 export function mapHcRpcError(err: { code?: number; message?: string; data?: { kind?: string; hint?: string } }): BackendError {
   const kind = err.data?.kind ?? "hc_error";
   const message = err.message ?? kind;
@@ -165,6 +168,13 @@ export function mapHcRpcError(err: { code?: number; message?: string; data?: { k
     case "invalid_params":
     case "invalid_request":
       return new BackendError("invalid_params", message);
+    case "unavailable":
+      // `terminal.send` refuses a terminal whose output has not settled, and only its hint says nothing was typed.
+      // Any other `unavailable` may follow a write.
+      if (typeof err.data?.hint === "string" && err.data.hint.startsWith("nothing was typed")) {
+        return new BackendError("unavailable", HC_STILL_STARTING_MESSAGE, { preWrite: true, reason: "still_starting" });
+      }
+      return new BackendError(kind, message);
     default:
       return new BackendError(kind, message);
   }

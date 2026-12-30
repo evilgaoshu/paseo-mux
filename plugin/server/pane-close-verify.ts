@@ -1,6 +1,6 @@
-import type { PaneCloseIdentity, PaneCloseSessionRef } from "../shared/rpc.js";
-import type { AgentInfo, PaneProcessIdentityResult, PaneProcessInfo } from "./backend/protocol.js";
-import { sessionRefOf } from "./binding.js";
+import type { PaneCloseIdentity } from "../shared/rpc.js";
+import type { AgentInfo, AgentSessionRef, PaneProcessIdentityResult, PaneProcessInfo } from "./backend/protocol.js";
+import { sameRef, sessionRefOf } from "./binding.js";
 import { isPlainShellForeground, programName } from "./shell.js";
 
 export type PaneCloseVerifyResult =
@@ -26,6 +26,8 @@ export interface PaneCloseVerifyInput {
   liveIdentityError?: string | null;
   /** Live process instance ID of the pane's root shell (`liveProcess.shell_pid`), when readable. */
   liveShellInstanceId: string | null;
+  /** Which refs name one session ({@link sameRef} by default). */
+  sameSession?: (expected: AgentSessionRef, live: AgentSessionRef | null) => boolean;
   /** Remote host name when closing a remote pane via herdr-core / Rex (local OS start-time checks are skipped). */
   remoteHost?: string | null;
 }
@@ -37,10 +39,6 @@ function positivePid(value: number | null | undefined): number | null {
 function nonEmpty(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed ? trimmed : null;
-}
-
-function sameSessionRef(expected: PaneCloseSessionRef, actual: PaneCloseSessionRef | null): boolean {
-  return actual !== null && expected.kind === actual.kind && expected.value === actual.value;
 }
 
 function liveProgramNameOf(proc: PaneProcessInfo | null): string | null {
@@ -115,7 +113,7 @@ export function verifyPaneCloseIdentity(input: PaneCloseVerifyInput): PaneCloseV
     }
     if (expected.sessionRef && agentListOk && liveAgent) {
       const liveRef = sessionRefOf(liveAgent);
-      if (!sameSessionRef(expected.sessionRef, liveRef)) {
+      if (!(input.sameSession ?? sameRef)(expected.sessionRef as AgentSessionRef, liveRef)) {
         return { outcome: "changed", reason: "The session running in this pane changed; nothing was closed." };
       }
     }

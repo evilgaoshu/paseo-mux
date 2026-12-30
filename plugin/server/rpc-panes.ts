@@ -2,6 +2,7 @@ import { basename, isAbsolute } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { muxAgentRestartRpc, muxDuplicatesArchiveRpc, muxFoldersSuggestRpc, muxPaneCloseRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type FolderSuggestion } from "../shared/rpc.js";
 import type { BackendMode, LaunchBackend } from "../shared/settings.js";
+import { sessionMatcher } from "./binding.js";
 import { expandHome, suggestFolders } from "./folders.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { RestartError, restartAgent } from "./restart.js";
@@ -444,6 +445,7 @@ export function registerPaneCloseRpc(server: Pick<PluginServerContext, "handle">
         liveIdentityError,
         liveShellInstanceId,
         remoteHost,
+        sameSession: sessionMatcher(deps.harnesses),
       });
 
       if (verified.outcome === "changed") {

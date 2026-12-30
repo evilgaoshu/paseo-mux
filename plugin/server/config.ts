@@ -27,7 +27,7 @@ import {
   validateConfigureChanges,
   withTimeout,
 } from "./config-capabilities.js";
-import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
+import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, PARKED_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -474,6 +474,13 @@ export class ConfigController {
     });
   }
 
+  /** Send the known selection again when it is not what Paseo has on record for the chat (see `MuxHarnessSession.announceConfig`). */
+  reannounce(recorded: { model?: string; thinkingOption?: string }): void {
+    const { model, thinkingOption } = this.publishedConfig();
+    if (!model || (model === recorded.model && (!thinkingOption || thinkingOption === recorded.thinkingOption))) return;
+    this.publish(true, undefined, { authoritative: this.publishedAuthoritative });
+  }
+
   /** Read live config through the adapter. Returns null (never throws) when unavailable. */
   private async read(timeoutMs: number, signal?: AbortSignal): Promise<HarnessConfig | null> {
     const target = this.target();
@@ -504,17 +511,8 @@ export class ConfigController {
   }
 
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
-  async initialRead(options?: {
-    clearOptions?: readonly string[];
-    providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>;
-  }): Promise<boolean> {
-    const clearPatch = options?.clearOptions?.length
-      ? Object.fromEntries(options.clearOptions.map((key) => [key, null] as const))
-      : undefined;
-    const mergedPatch =
-      clearPatch || options?.providerOptions
-        ? { ...clearPatch, ...options?.providerOptions }
-        : undefined;
+  async initialRead(options?: { providerOptions?: NonNullable<ProviderConfigState["providerOptions"]> }): Promise<boolean> {
+    const mergedPatch = options?.providerOptions;
     if (supportsLiveReadConfig(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
@@ -698,8 +696,8 @@ export class ConfigController {
     this.publish(true);
   }
 
-  /** Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
-  private adoptIdleScreenMode(mode: string): void {
+  /** Also what a resume launched in place of a skipped mode. Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
+  adoptIdleScreenMode(mode: string): void {
     this.screenMode.record(mode, this.session.state.snapshot);
     this.selection = { ...(this.selection ?? { model: this.initialModel ?? null, thinkingLevel: this.initialThinkingOption ?? null }), mode };
     this.publish(false, undefined, { authoritative: this.publishedAuthoritative });
@@ -731,7 +729,7 @@ export class ConfigController {
       const mode = changes.mode ?? undefined;
       const text = mode === undefined ? MODEL_CHANGE_TEXT : MODE_CHANGE_TEXT;
       const throughTui = caps.transport === "tui-slash" || mode !== undefined;
-      if (state.outcome !== "active") return fail(text.readOnly, "read_only");
+      if (state.outcome !== "active") return fail(session.resume.parked ? PARKED_CHANGE_TEXT : text.readOnly, "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
       if (throughTui) {
         if (

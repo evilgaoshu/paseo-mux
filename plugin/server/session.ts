@@ -18,6 +18,7 @@ import { MetadataMirror } from "./metadata-mirror.js";
 import { formatPendingSteerWireText } from "../shared/pending-steers.js";
 import {
   BIND_HISTORY_FALLBACK_MS,
+  CONFIG_ANNOUNCE_DELAY_MS,
   buildMuxAgentMetadata,
   canConfigureModel,
   canConfigureThinking,
@@ -34,6 +35,7 @@ import { setSettledWorkingHead } from "./settled-head.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import { SendNowController } from "./send-now.js";
+import { ChatResume } from "./resume-chat.js";
 import type { SendNowResult } from "../shared/pending-steers.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
@@ -78,12 +80,19 @@ export class MuxHarnessSession {
   readonly approvals: ApprovalController;
   private readonly sendNow = new SendNowController(this);
   readonly subsessions: SubsessionManager;
+  /** Resumes a reopened chat's native session in a new pane (see {@link ChatResume}). */
+  readonly resume: ChatResume;
   private readonly telemetry: SessionTelemetry;
   private readonly validator: SessionValidator;
   /** This session launched its agent (create path), so its open is not an import. */
   private launchedHere = false;
+  /** A carried-over model the launch left out (`LaunchResult.omittedModel`), told while opening. */
+  private omittedModel: string | undefined;
   /** Bind path: live timeline/subsession events held back until the replayed history has been sent. */
   private heldEvents: ProviderEvent[] | null = null;
+  /** Model and thinking Paseo opened this chat with, until {@link announceConfig} compared them with the real ones. */
+  private recordedConfig: Pick<ProviderSessionConfig, "model" | "thinkingOption"> | null = null;
+  private announceTimer: NodeJS.Timeout | null = null;
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHistory: TimelineRow[] | null = null;
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
@@ -112,7 +121,7 @@ export class MuxHarnessSession {
       binding, paneId: null, process: null, locator: null, reader: null, timeline: emptyTimelineState(), snapshot: null,
       outcome: "active", connected: false, status: "unknown", generation: 0, admitting: false,
       pending: null, uncorrelatedPrompts: [], pendingSteers: [], turnBaselineEndId: null, workingSeen: false, staleWorking: null, settledWorkingHead: null,
-      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null,
+      discoveredCommands: [], terminalOverlay: "closed", backgroundShellCount: null, backgroundTaskCount: null,
       tracker: new TurnTracker({
         mode: lazyNoRef ? "status" : deps.adapter.turnEvidence,
         thresholds: {
@@ -140,6 +149,11 @@ export class MuxHarnessSession {
     this.telemetry = new SessionTelemetry(this);
     this.validator = new SessionValidator(this, {
       originOptionValue: () => this.originOptionValue(),
+      syncAgentMetadata: () => this.syncAgentMetadata(),
+    });
+    this.resume = new ChatResume(this, {
+      validate: () => this.validator.validateOnOpen(),
+      awaitLaunchedInput: (paneId) => this.awaitLaunchedInput(paneId),
       syncAgentMetadata: () => this.syncAgentMetadata(),
     });
   }
@@ -284,6 +298,7 @@ export class MuxHarnessSession {
     const launched = await this.deps.launch(config, this.signal);
     if (this.isAborted) return;
     this.launchedHere = true;
+    this.omittedModel = launched.omittedModel;
     this.state.binding = {
       harness: this.adapter.id,
       terminalId: launched.terminalId,
@@ -320,7 +335,7 @@ export class MuxHarnessSession {
   }
 
   /**
-   * Create path only: give the adapter a bounded chance to see its input channel on the process it just launched before
+   * Launch paths only: give the adapter a bounded chance to see its input channel on the process it just launched before
    * the first validation records the occupant identity. Best effort: a failed read is unknown and `open` validates from
    * scratch either way, so this never freezes, binds or writes anything itself.
    */
@@ -362,6 +377,7 @@ export class MuxHarnessSession {
   async open(config: ProviderSessionConfig, history: "replay" | "skip" | "replay-live", requestId?: string): Promise<void> {
     let live: TimelineRow[] = [];
     this.config.seedInitialConfig(config, { seedMode: this.launchedHere });
+    this.recordedConfig = { model: config.model, thinkingOption: config.thinkingOption };
     this.approvals.begin(config);
     this.paseoAgentId = config.env?.PASEO_AGENT_ID || null;
     if (this.state.pendingSteers.length === 0) this.clearPendingSteers(true);
@@ -439,6 +455,7 @@ export class MuxHarnessSession {
     if (this.state.outcome === "active") {
       openValidation = await this.validator.validateOnOpen();
     }
+    this.resume.seal();
     if (this.isAborted) return;
     const clearMuxBind = config.providerOptions?.[MUX_BIND_OPTION] !== undefined && config.providerOptions?.[MUX_BIND_OPTION] !== null;
     const clearMuxWorkspace = config.providerOptions?.[MUX_WORKSPACE_OPTION] !== undefined && config.providerOptions?.[MUX_WORKSPACE_OPTION] !== null;
@@ -496,8 +513,17 @@ export class MuxHarnessSession {
       this.state.connected = false;
     }
     if (history === "replay") this.subsessions.emitPreparedReplay();
+    // Before `session.ready`: Paseo keeps a notice from the opening, but can miss one sent right after it.
+    if (this.omittedModel) {
+      this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
+        id: "omitted-model", severity: "info", title: `${this.adapter.label} started without the old model name`,
+        description: `The model name in its replies (${this.omittedModel}) may not be one it can be started with, so Mux did not pass it.`,
+      } });
+    }
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
     if (active) {
+      this.announceTimer = setTimeout(() => this.announceConfig(), CONFIG_ANNOUNCE_DELAY_MS);
+      this.announceTimer.unref();
       // Live loop's initial reconcile emits `session.usage` / `session.metrics` after `session.ready`,
       // once Paseo's AgentManager has attached its live subscriber.
       this.live.start(
@@ -579,6 +605,7 @@ export class MuxHarnessSession {
     const held = this.heldEvents ?? [];
     this.pendingHistory = null;
     this.heldEvents = null;
+    this.announceConfig();
     if (!rows || this.isAborted) return;
     if (source === "fallback_timer") {
       observability.recordTranscriptEvent("bind_fallback_flush");
@@ -595,6 +622,19 @@ export class MuxHarnessSession {
   }
 
   /**
+   * Once per open, when Paseo listens: send the model and thinking level again if they differ from what it opened the
+   * chat with. What a session reports before `session.ready` only reaches Paseo's runtime info; the chat's own model,
+   * which `/clear` and `/new` copy into the new draft, changes only on a live event and would stay `native-default`.
+   */
+  private announceConfig(): void {
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announceTimer = null;
+    const recorded = this.recordedConfig;
+    this.recordedConfig = null;
+    if (recorded && !this.isAborted && this.state.outcome === "active") this.config.reannounce(recorded);
+  }
+
+  /**
    * After an early-abort cancel the harness may have restored the prompt into its input box. Ask it once to drop that
    * text; keep anything else. Never retried; uncertainty is reported to the user rather than resolved by guessing.
    */
@@ -604,12 +644,13 @@ export class MuxHarnessSession {
 
   prompt(prompt: ProviderPrompt): Promise<void> {
     if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    this.announceConfig();
     return this.prompts.prompt(prompt);
   }
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
-  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.prompts.interrupt(requestId)); }
+  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId)); }
   sendQueuedNow(): Promise<SendNowResult> { return this.sendNow.run(); }
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
@@ -620,6 +661,8 @@ export class MuxHarnessSession {
     this.metadata.close();
     if (this.historyTimer) clearTimeout(this.historyTimer);
     this.historyTimer = null;
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announceTimer = null;
     this.heldEvents = null;
     this.pendingHistory = null;
     this.prompts.close();
@@ -795,6 +838,9 @@ export class MuxHarnessSession {
       // Only adapters that can read the count report it; a frozen or readonly chat's count is unknown.
       ...(this.adapter.parseBackgroundShellCount
         ? { backgroundShellCount: this.state.outcome === "active" ? this.state.backgroundShellCount : null }
+        : {}),
+      ...(this.adapter.parseBackgroundTaskCount
+        ? { backgroundTaskCount: this.state.outcome === "active" ? this.state.backgroundTaskCount : null }
         : {}),
     });
     if (payload) this.metadata.update(payload);
