@@ -5,6 +5,7 @@ import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { pidExists } from "./backend/process-instance.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { listPaneTargets } from "./backend/targets.js";
+import { sameSession } from "./binding.js";
 import { DEFAULT_SCAN_LIMITS } from "./harness/kit/past-session-scan.js";
 import type { PastSession, PastSessionContext, PastSessionListing, PastSessionSupport, SessionProcess } from "./harness/past-session-types.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
@@ -139,20 +140,23 @@ export function resumeRefusal(adapter: HarnessAdapter, use: SessionUse): string 
 }
 
 /** Sessions being started, by adapter and native session: between typing the command and the agent showing up as a process. */
-const holds = new Map<string, number>();
+const holds = new Map<string, { adapterId: string; ref: AgentSessionRef; until: number }>();
 const holdKey = (adapter: HarnessAdapter, ref: AgentSessionRef) => `${adapter.id}\0${adapter.nativeSessionKey(ref)}`;
 
 /** Reserve a session for one start. Null when another start holds it. `release(true)` keeps it for a while longer. */
 export function holdSession(adapter: HarnessAdapter, ref: AgentSessionRef, now: () => number = Date.now): ((uncertain?: boolean) => void) | null {
   const key = holdKey(adapter, ref);
-  const until = holds.get(key);
-  if (until !== undefined && until > now()) return null;
-  holds.set(key, Number.POSITIVE_INFINITY);
+  // By key, or as one session written another way (a restart holds what the backend reports, a resume what is listed).
+  const taken = [...holds].some(([held, hold]) =>
+    hold.until > now() && (held === key || (hold.adapterId === adapter.id && sameSession(adapter, hold.ref, ref))));
+  if (taken) return null;
+  const holdUntil = (until: number) => holds.set(key, { adapterId: adapter.id, ref: { kind: ref.kind, value: ref.value }, until });
+  holdUntil(Number.POSITIVE_INFINITY);
   let released = false;
   return (uncertain = false) => {
     if (released) return;
     released = true;
-    if (uncertain) holds.set(key, now() + UNCERTAIN_START_HOLD_MS);
+    if (uncertain) holdUntil(now() + UNCERTAIN_START_HOLD_MS);
     else holds.delete(key);
   };
 }

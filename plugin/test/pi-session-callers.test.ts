@@ -15,6 +15,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { submitPiPrompt } from "../server/harness/pi/input-routing.js";
 import { createResolver } from "../server/harness/resolve.js";
 import type { NativeFork, TranscriptSnapshot } from "../server/harness/types.js";
+import { holdSession } from "../server/past-sessions.js";
 import { createMuxNotifier } from "../server/notifications.js";
 import { waitForFreshRef } from "../server/origin-pre-reset.js";
 import { verifyPaneCloseIdentity } from "../server/pane-close-verify.js";
@@ -70,6 +71,20 @@ describe("comparisons of one Pi session written as a path and as an id", () => {
           ansiScreenRead: true, nativeInterrupt: false, liveSessionRef: false, requireRecognisedInputBox: false }) });
     expect(await send(ID)).toEqual({ type: "accepted" });
     expect((await send(OTHER_ID)).type).toBe("uncertain");
+  });
+
+  it("lets only one start hold it, whichever way each start names it", () => {
+    const release = holdSession(piAdapter, ID);
+    expect(release).not.toBeNull();
+    expect(holdSession(piAdapter, PATH)).toBeNull();
+    const other = holdSession(piAdapter, OTHER_ID);
+    expect(other).not.toBeNull();
+    other!();
+    release!(true);
+    expect(holdSession(piAdapter, PATH)).toBeNull();
+    const later = holdSession(piAdapter, PATH, () => Date.now() + 3_600_000);
+    expect(later).not.toBeNull();
+    later!();
   });
 
   it("still finds the pane's chat", () => {
