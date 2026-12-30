@@ -667,7 +667,7 @@ export class PromptController {
         ...(parsed.rewritten ? { mayOpenCompletion: true } : {}),
         cwd: state.binding.cwd, listedCommands: state.discoveredCommands,
         signal: session.signal,
-        request: session.deps.request,
+        request: this.interrupts.gateResend(session.deps.request, generation),
       };
       const followUpText = uploadedPaths.length > 0 ? formatPromptWithAttachments(rawText, [], uploadedPaths) : rawText;
       if (!isSteer && slash?.effect === "local") {

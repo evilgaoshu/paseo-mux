@@ -5,6 +5,13 @@
 export interface RequestOptions {
   /** Abort the in-flight request; rejects with `BackendError` code `aborted`. */
   signal?: AbortSignal;
+  /**
+   * `agent.prompt` only, for a backend that sends a prompt again after a refusal that typed nothing. Both can only
+   * stop that second send: `confirmBeforeResend` repeats the caller's own look at the terminal (before the backend's
+   * checks), `mayResend` is asked last, right before the write.
+   */
+  confirmBeforeResend?: () => Promise<boolean>;
+  mayResend?: () => boolean;
 }
 
 export interface SubscriptionDescriptor {
@@ -38,6 +45,9 @@ export interface ReconnectOptions {
 /** Structured reason why a backend health/ping probe failed (never inferred by string-matching messages). */
 export type BackendProbeFailureReason = "not_installed" | "not_running" | "failed";
 
+/** Which of several failures with the same `code` this is, for the callers that treat it differently. */
+export type BackendErrorReason = "still_starting";
+
 /** A backend refused or failed a request; `code` is a stable machine-readable reason (`agent_blocked`, `aborted`, …). */
 export class BackendError extends Error {
   readonly code: string;
@@ -48,10 +58,12 @@ export class BackendError extends Error {
    * Transport, timeout, abort, and write-command errors must leave this unset so callers fail closed to `uncertain`.
    */
   readonly preWrite?: boolean;
+  /** Set by a backend that recognised this particular refusal; safe to log (never free text). */
+  readonly reason?: BackendErrorReason;
   constructor(
     code: string,
     message: string,
-    options?: { cause?: unknown; healthReason?: BackendProbeFailureReason; preWrite?: boolean },
+    options?: { cause?: unknown; healthReason?: BackendProbeFailureReason; preWrite?: boolean; reason?: BackendErrorReason },
   ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "BackendError";
@@ -61,6 +73,9 @@ export class BackendError extends Error {
     }
     if (options?.preWrite === true) {
       this.preWrite = true;
+    }
+    if (options?.reason !== undefined) {
+      this.reason = options.reason;
     }
   }
 }

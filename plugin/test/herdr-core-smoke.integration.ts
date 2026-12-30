@@ -1,9 +1,9 @@
 import { execFile, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   OkResultSchema,
   PaneInterruptResultSchema,
@@ -716,6 +716,72 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     }
     await client.request("pane.close", { pane_id: paneId });
   }, 30_000);
+
+  it("types a message exactly once into a new tab whose output has not settled", async () => {
+    const script = join(workDir, "starting-box.mjs");
+    const log = join(workDir, "starting-box.log");
+    await writeFile(
+      script,
+      [
+        'import { appendFileSync } from "node:fs";',
+        'process.stdin.setRawMode(true);',
+        'const w = (s) => process.stdout.write(s);',
+        `process.stdin.on("data", (data) => appendFileSync(${JSON.stringify(log)}, data));`,
+        'const rule = "\\x1b[38;5;8m" + "\\u2500".repeat(40) + "\\x1b[39m";',
+        'w("\\x1b]7501;app=claude:state=idle\\x1b\\\\");',
+        'w(["\\x1b[2J\\x1b[Hstarting", "", rule, "\\u276f\\u00a0", rule, "  ? for shortcuts"].join("\\r\\n"));',
+        '// Redraws one line forever, like a startup spinner.',
+        'let frame = 0;',
+        'setInterval(() => w("\\x1b7\\x1b[2;1Hloading " + frame++ + "\\x1b8"), 100);',
+      ].join("\n"),
+      "utf8",
+    );
+    const created = await client.request("workspace.create", { cwd: workDir, label: "starting" });
+    const paneId = WorkspaceCreatedResultSchema.parse(created).root_pane.pane_id;
+    const agentClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([{ kind: "claude", appHints: ["claude"], isProcess: () => false }]),
+    });
+    const rpc = vi.spyOn((agentClient as unknown as { rpc: { rpcCall(method: string): Promise<unknown> } }).rpc, "rpcCall");
+    try {
+      await client.request("pane.send_text", { pane_id: paneId, text: `exec ./node-bin ${script}` });
+      await client.request("pane.send_keys", { pane_id: paneId, keys: ["enter"] });
+      let pid = 0;
+      const deadline = Date.now() + 4_000;
+      while (pid === 0 && Date.now() < deadline) {
+        const info = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: paneId })).process_info;
+        const read = await client.request("pane.read", { pane_id: paneId, source: "visible" });
+        const drawn = PaneReadResultSchema.parse(read).read.text.includes("loading");
+        if (drawn && JSON.stringify(info.foreground_processes).includes(script)) pid = info.foreground_process_group_id ?? 0;
+        else await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(pid).toBeGreaterThan(0);
+
+      const delivery = await claudeAdapter.submitPrompt(
+        { pid, ref: null, instanceId: "starting", paneId, terminalId: paneId, agentKind: "claude" },
+        "hello starting agent",
+        {
+          request: agentClient.request.bind(agentClient),
+          signal: new AbortController().signal,
+          capabilities: (id?: string) => agentClient.capabilities(id),
+          delivery: "auto",
+        },
+      );
+      expect(delivery).toEqual({ type: "accepted" });
+      // Refused while the terminal was young, then typed: without the refusal this test would prove nothing.
+      expect(rpc.mock.calls.filter(([method]) => method === "terminal.send")).toHaveLength(2);
+      const received = await waitForOutput(() => readFile(log, "utf8").catch(() => ""), "\r");
+      expect(received.match(/hello starting agent/g)).toHaveLength(1);
+    } finally {
+      rpc.mockRestore();
+      agentClient.dispose();
+    }
+    await client.request("pane.close", { pane_id: paneId });
+  }, 40_000);
 
   it("delivers one guarded shift+tab as a back-tab, and none for a stale screen or another PID (#589)", async () => {
     await expectGuardedShiftTab(client, workDir);
