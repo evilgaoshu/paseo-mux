@@ -34,6 +34,7 @@ import {
   type WorkspaceCreatedResult,
 } from "../backend/protocol.js";
 import { assertAgentStillRunsUnderScript } from "../backend/launch-script.js";
+import { verifyHcPromptTarget, type HcPromptReads } from "./prompt-target.js";
 import { isPlainShellForeground } from "../shell.js";
 import {
   hcMachineOfAddress,
@@ -56,9 +57,7 @@ import {
   DEFAULT_SPACE_ID,
   DEFAULT_TAB_ID,
   detectHcAgentKind,
-  effectiveHcStatus,
   type HcTerminal,
-  mapHcStatusState,
   mapKeyNameForHc,
   pickHcTitle,
 } from "./parse.js";
@@ -789,79 +788,39 @@ export class HerdrCoreAgents {
       throw new BackendError("invalid_params", "agent prompt must not contain control characters");
     }
 
-    const probes = this.config.getProbes();
-    const hcAddr = isHerdrCoreId(params.target) ? parseHcPaneId(params.target) : null;
-    let agent: AgentInfo;
-    let addr: string;
-    let liveTerm: HcTerminal | null;
-    const notSent = rethrowAsPreWrite(`Could not verify agent ${params.target}; the prompt was not sent`);
-
-    if (hcAddr) {
-      liveTerm = await this.fetchLiveTerminal(hcAddr, options).catch(notSent);
-      if (!liveTerm) {
-        throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
-      }
-      const proc = buildProcessInfo(liveTerm, null);
-      if (isPlainShellForeground(proc)) {
-        throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
-      }
-      const mapped = await this.snapshots.mapTerminal(liveTerm).catch(notSent);
-      if (!mapped.agent) {
-        throw new BackendError("agent_not_found", `herdr-core agent not found: ${params.target}`);
-      }
-      agent = mapped.agent;
-      addr = hcAddr;
-    } else {
-      const resolved = await this.agentGet(params.target, options).catch(notSent);
-      agent = resolved.agent;
-      addr = parseHcPaneId(agent.pane_id)!;
-      liveTerm = await this.fetchLiveTerminal(addr, options).catch(notSent);
-    }
-
-    if (agent.agent_status === "blocked") {
-      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
-    }
-    if ((agent.agent_status === "working" && !params.allowWorking) || agent.launch_pending || !agent.agent) {
-      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
-    }
-
-    // Re-verify live foreground occupant, status, and optional expected_pid right before writing so we never
-    // send a prompt into a shell, a different process, or a newly blocked agent.
-    if (!liveTerm) {
-      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
-    }
-    const liveStatus = mapHcStatusState(effectiveHcStatus(liveTerm));
-    if (liveStatus === "blocked") {
-      throw new BackendError("agent_blocked", `agent ${params.target} is blocked and requires interactive input`);
-    }
-    if (liveStatus === "working" && !params.allowWorking) {
-      throw new BackendError("agent_not_ready", `agent ${params.target} is not ready for input`);
-    }
-    const liveProc = buildProcessInfo(liveTerm, null);
-    if (liveProc.foreground_unknown) {
-      if (params.expectedPid !== undefined) {
-        throw new BackendError("process_changed", "The foreground process in the terminal changed");
-      }
-      throw new BackendError("agent_not_ready", `Could not verify the foreground process for agent ${params.target}`);
-    }
-    const liveKind = detectHcAgentKind(liveTerm, liveProc, probes);
-    if (isPlainShellForeground(liveProc) || !liveKind || liveKind !== agent.agent) {
-      throw new BackendError("agent_not_ready", `agent ${params.target} is no longer the pane foreground process`);
-    }
-    if (params.expectedPid !== undefined && liveProc.foreground_process_group_id !== params.expectedPid) {
-      throw new BackendError("process_changed", "The foreground process in the terminal changed");
-    }
-
-    await this.assertNotAtScript(addr, liveTerm);
-
+    const reads: HcPromptReads = {
+      probes: this.config.getProbes(),
+      liveTerminal: (addr) => this.fetchLiveTerminal(addr, options),
+      mapTerminal: (term) => this.snapshots.mapTerminal(term),
+      agentGet: (target) => this.agentGet(target, options),
+      assertNotAtScript: (addr, term) => this.assertNotAtScript(addr, term),
+    };
+    let { agent, addr } = await verifyHcPromptTarget(reads, params);
     // Do NOT pass `if: "idle"` because idle `herdr-core` agents frequently sit in `"done"`.
     // Server-side `force: false` still refuses `"blocked"` atomically on the daemon side.
-    const sendResult = (await this.rpc.rpcCall(
-      "terminal.send",
-      { terminal: addr, text: params.text, force: false },
-      HC_SEND_TIMEOUT_MS,
-      options.signal,
-    )) as { turn?: number; started?: boolean | null };
+    const send = async (timeoutMs: number) =>
+      (await this.rpc.rpcCall("terminal.send", { terminal: addr, text: params.text, force: false }, timeoutMs, options.signal)) as {
+        turn?: number;
+        started?: boolean | null;
+      };
+    const startedAt = this.config.now();
+    let sendResult: Awaited<ReturnType<typeof send>>;
+    try {
+      sendResult = await send(HC_SEND_TIMEOUT_MS);
+    } catch (refusal) {
+      // herdr-core typed nothing into a terminal that is still starting. Try exactly once more, after every check again.
+      if (!(refusal instanceof BackendError) || refusal.reason !== "still_starting") throw refusal;
+      if ((await options.confirmBeforeResend?.().catch(() => false)) === false) throw refusal;
+      this.snapshots.invalidate();
+      ({ agent, addr } = await verifyHcPromptTarget(reads, params));
+      // No `await` from here to the write.
+      if (options.signal?.aborted) {
+        throw new BackendError("aborted", "herdr-core request aborted; the prompt was not sent", { preWrite: true });
+      }
+      if (options.mayResend?.() === false) throw refusal;
+      // One budget for both attempts, so the retry does not lengthen the longest possible delivery.
+      sendResult = await send(HC_SEND_TIMEOUT_MS - (this.config.now() - startedAt));
+    }
     this.snapshots.invalidate();
 
     const turn = typeof sendResult?.turn === "number" ? sendResult.turn : agent.state_change_seq + 1;

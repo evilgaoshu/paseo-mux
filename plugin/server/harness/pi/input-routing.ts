@@ -35,9 +35,9 @@ import {
   type PiInputDeps,
 } from "./input.js";
 import { isSamePiSessionRef } from "./session-path.js";
-import { hasPiPanelMarker } from "./panel-markers.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
+import { checkFallbackScreenState, hasVisiblePiPanelMarker, piResendCheck } from "./fallback-screen.js";
 
 export { detectPiScreenDraft };
 
@@ -146,49 +146,6 @@ function piPanelOpenRejection(): PromptRejection {
   };
 }
 
-async function readPiVisibleScreenText(
-  request: BackendRequestFn,
-  paneId: string,
-  signal: AbortSignal,
-): Promise<string | null> {
-  if (signal.aborted) return null;
-  try {
-    const readSignal = AbortSignal.any([signal, AbortSignal.timeout(1000)]);
-    const parsed = PaneReadResultSchema.safeParse(
-      await request("pane.read", { pane_id: paneId, source: "visible", lines: 25, strip_ansi: true }, { signal: readSignal }),
-    );
-    if (!parsed.success || signal.aborted) return null;
-    return parsed.data.read.text;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Best-effort screen check for Pi's built-in `showSelector` panels (`/settings`, `/model`, `/thinking`,
- * `/resume`) which Pi's extension API does not report via `ui_prompt_start`. A failed/unparseable
- * screen read returns `false` so the companion stays authoritative when no panel can be proven open.
- */
-async function hasVisiblePiPanelMarker(
-  request: BackendRequestFn,
-  paneId: string,
-  signal: AbortSignal,
-): Promise<boolean> {
-  const text = await readPiVisibleScreenText(request, paneId, signal);
-  return text !== null && hasPiPanelMarker(text);
-}
-
-async function checkFallbackScreenState(
-  request: BackendRequestFn,
-  paneId: string,
-  signal: AbortSignal,
-): Promise<"panel" | "draft" | "empty" | "unknown" | "read_failed"> {
-  const text = await readPiVisibleScreenText(request, paneId, signal);
-  if (text === null) return "read_failed";
-  if (hasPiPanelMarker(text)) return "panel";
-  return detectPiScreenDraft(text);
-}
-
 const PI_RELOAD_POLL_MS = 150;
 const PI_RELOAD_TIMEOUT_MS = 4000;
 
@@ -264,7 +221,7 @@ export async function reloadPiCompanion(
           text: "/reload",
           ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
         },
-        { signal: ctx.signal },
+        { signal: ctx.signal, confirmBeforeResend: piResendCheck(ctx.request, target.paneId, ctx.signal, true) },
       ),
       undefined,
       expectation,
@@ -640,7 +597,7 @@ async function submitPiViaBackendPrompt(
           ...(delivery === "steer" ? { allowWorking: true } : {}),
           ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
         },
-        { signal },
+        { signal, confirmBeforeResend: piResendCheck(request, target.paneId, signal, text.startsWith("/")) },
       ),
       undefined,
       expectation,

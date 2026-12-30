@@ -1,3 +1,4 @@
+import type { BackendRequestFn } from "./backend/pane-backend.js";
 import {
   PaneInterruptResultSchema,
   PaneProcessInfoResultSchema,
@@ -38,6 +39,8 @@ export class PromptInterruptController {
   private readonly stoppingTurns = new Map<string, number>();
   /** Count of `interrupt()` calls waiting on an in-flight prompt delivery before arming a turn stop. */
   private awaitingInFlightStops = 0;
+  /** Every `interrupt()` waiting on a delivery, armed or not: a delivery must not send again under any of them. */
+  private stopsWaitingOnDelivery = 0;
   /** Turn-scoped latch armed after a hook interrupt write (`interrupted` or `uncertain`) so repeat Stop sends no keys. */
   private hookInterruptLatch: {
     readonly turnId: string;
@@ -46,6 +49,20 @@ export class PromptInterruptController {
   } | null = null;
 
   constructor(private readonly session: MuxHarnessSession) {}
+
+  /**
+   * `request` for one delivery: a backend that sends a prompt again after a refusal that typed nothing is told not
+   * to once Stop was pressed, or the chat closed, turned read-only, disconnected or moved to another conversation.
+   */
+  gateResend(request: BackendRequestFn, generation: number): BackendRequestFn {
+    const mayResend = () =>
+      this.stopsWaitingOnDelivery === 0 &&
+      // A freeze or a close fails `current`; a lost backend only clears `connected`.
+      this.session.current(generation) &&
+      this.session.state.connected;
+    return (method, params, options) =>
+      request(method, params, method === "agent.prompt" ? { ...options, mayResend } : options);
+  }
 
   /** True while an `interrupt()` call is actively in flight for `turnId`. */
   isStoppingTurn(turnId: string | null): boolean {
@@ -249,7 +266,9 @@ export class PromptInterruptController {
         armedAwaiting = true;
         this.awaitingInFlightStops += 1;
       }
+      this.stopsWaitingOnDelivery += 1;
       await inFlight.catch(() => undefined);
+      this.stopsWaitingOnDelivery -= 1;
     }
     if (session.isAborted) { clearAwaiting(); return; }
     const stoppable = () => state.tracker.isActive || state.tracker.isUncertain;
