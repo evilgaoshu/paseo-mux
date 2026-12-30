@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.4 (unreleased)
+## 0.6.4 (2026-12-30)
 
 ### Features
 
@@ -25,7 +25,7 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code on `tmux` and `herdr-core`: if such a script keeps running after the agent has exited (for example it waits for input, or sleeps before ending), Mux no longer types your message or a key into it. Before, the script's `read` could take the text, or the shell could run it as a command once the script ended. Checked on Linux; panes on a remote `herdr-core` host are unchanged (#657).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
 - Claude Code: a message with an image, sent while Claude is working, now appears in the chat and leaves the **Queued** list once Claude takes it. Before, it stayed listed as queued and was missing from the chat.
-- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546).
+- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546, thanks @spellyaohui).
 - Claude Code: sub-agents started without an `Agent` tool call, such as a skill that runs forked in the background (`/code-review`), now appear in Paseo's subagents track, both live and in history. Stopping the parent does not cancel them. Local panes only. One started on a branch you later rewound may still be listed.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
@@ -38,6 +38,13 @@ All notable changes to `paseo-mux` are documented in this file.
 - Paseo 0.23.0: Mux no longer keeps using the connection Paseo gives it for a single request after that request has ended. That broke work done later, such as updating the chat details Mux shares with Paseo (the log repeated `Caller-scoped context.paseo cannot be used after its handler returned`). Earlier Paseo versions behave as before (#703).
 - `/clear` and `/new`: Mux now reuses the chat's terminal only when Paseo confirms that the old chat is archived or gone, and the check for another chat using that terminal succeeds. When either cannot be read, the new chat opens in a new pane. Before, the terminal could be reset while another chat was using it; with Paseo 0.23.0 this check failed once a request had ended (#703).
 - After the Paseo daemon restarted, an open app could stop showing the thinking level next to the model, and show the wrong model name, until the app was reloaded. Mux now asks Paseo to reload its model list again. This could happen with any agent when its model is not in the agent's built-in list, such as `claude-opus-5-6` in Claude Code.
+
+### Known issues
+
+- Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there (#691).
+- Pi with the input companion: `/compact`, with or without instructions, and custom prompt templates sent from Paseo are not run. Their text goes to the model as an ordinary message, although Mux reports it as sent. Commands registered by Pi extensions behave the same. Run these in the terminal (#693).
+- Pi with the input companion: `/reload` reloads Pi but leaves the chat read-only, whether you send it from Paseo or run it in the terminal. **Open current chat** above the chat input starts a new chat (#693).
+- Paseo 0.23.0 or later with accounts limited to some projects: live updates of the Mux overview are built with one viewer's access and sent to everyone who has it open. A limited account can therefore see the titles and ids of chats in other projects, and another account can miss chats it may open. If all your devices use an account with full access, you are not affected.
 
 ## 0.6.3 (2026-12-27)
 
