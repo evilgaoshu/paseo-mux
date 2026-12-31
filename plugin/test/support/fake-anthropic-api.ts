@@ -2,6 +2,7 @@
 // a login, tokens or network access. The last user text decides the answer:
 // - `bash: <command>`  one Bash tool call; after its result, `tool done: <result>` (or `tool refused: …`)
 // - `bg: <command>`    the same with `run_in_background`, so the turn ends while the command still runs
+// - `monitor: <command>` one Monitor call; the turn ends while the monitor goes on
 // - `agent: <prompt>`  one Agent call with `run_in_background`; the sub-agent gets its own answer to `<prompt>`
 // - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
@@ -80,6 +81,9 @@ function answerFor(messages: ApiMessage[]): Answer {
   const text = typed ?? "";
   if (text.startsWith("bash: ")) return bash(text.slice("bash: ".length));
   if (text.startsWith("bg: ")) return bash(text.slice("bg: ".length), { run_in_background: true });
+  if (text.startsWith("monitor: ")) {
+    return { tool: "Monitor", input: { command: text.slice("monitor: ".length), description: "test monitor", timeout_ms: 300_000 } };
+  }
   if (text.startsWith("agent: ")) {
     const prompt = text.slice("agent: ".length);
     return { tool: "Agent", input: { description: "test agent", prompt, subagent_type: "general-purpose", run_in_background: true } };

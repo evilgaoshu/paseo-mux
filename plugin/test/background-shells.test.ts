@@ -122,6 +122,15 @@ describe("a footer that names only a total of mixed tasks (#709), on real Claude
     expect(parseClaudeBackgroundShellCount(fixture("background-agent-only"))).toBe(0);
   });
 
+  it("counts monitors, alone or beside shells", () => {
+    expect(parseClaudeBackgroundTaskCount(fixture("background-monitor-one"))).toBe(1);
+    expect(parseClaudeBackgroundTaskCount(fixture("background-shell-monitor"))).toBe(2);
+    for (const name of ["background-monitor-one", "background-shell-monitor"]) {
+      expect(parseClaudeBackgroundShellCount(fixture(name)), name).toBeNull();
+      expect(classifyTmuxScreenStatus("claude", fixture(name), { changedSinceLastSample: true }).status, name).toBe("idle");
+    }
+  });
+
   it("is 0 beside a plain shell count and unknown on an unrecognised or cut-off footer", () => {
     expect(parseClaudeBackgroundTaskCount(fixture("background-shell-two"))).toBe(0);
     expect(parseClaudeBackgroundTaskCount(fixture("approval-bash"))).toBeNull();
@@ -131,17 +140,21 @@ describe("a footer that names only a total of mixed tasks (#709), on real Claude
   });
 });
 
-describe("herdr-core and Rex `working` reports that only mean background shells", () => {
+describe("herdr-core and Rex `working` reports that only mean background shells or monitors", () => {
   it.each([
     ["herdr-core", classifyHcStatusState],
     ["rex", classifyRexProgramStatus],
   ])("%s: idle only for the exact message", (_name, classify) => {
-    for (const msg of ["1 shell still running", "2 shells still running", " 12 shells still running\n"]) {
-      expect(classify({ state: "working", msg }), msg).toEqual({ status: "idle", rule: "osc_working_shells_only" });
+    for (const msg of [
+      "1 shell still running", "2 shells still running", " 12 shells still running\n",
+      "1 monitor still running", "2 monitors still running", "1 shell, 1 monitor still running",
+    ]) {
+      expect(classify({ state: "working", msg }), msg).toEqual({ status: "idle", rule: "osc_working_background_only" });
     }
     for (const msg of [
       undefined, "", "Running sleep 300", "Running echo 1 shell still running", "1 shell still running tests",
       "0 shells still running", "1 shells still running", "shell still running", "1 shell", "1 agent still running",
+      "1 monitors still running", "1 shell, 1 agent still running", "testing monitor",
       "1 shell still running\nThinking",
     ]) {
       expect(classify({ state: "working", msg }), String(msg)).toEqual({ status: "working", rule: "osc_working" });

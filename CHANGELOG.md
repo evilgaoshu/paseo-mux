@@ -8,6 +8,10 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Paseo's **Import session** now also lists, for one folder, the saved sessions that are not running, such as the one before `/clear` or one whose pane you closed, as Mux rows. Before, they appeared only under Paseo's own providers. Importing one shows its history and starts nothing; the first message resumes it in a new pane, with the same checks as **+ New** → **Resume session**. A session that runs in a pane by then is attached there.
 
+### Fixes
+
+- Claude Code chats on `herdr-core` and Rex no longer stay shown as running after the turn has ended while only a monitor, alone or beside background shells, is left (messages were refused too). The **Terminal** button and Details now count monitors too, such as `Terminal · 1 background task`; before, they showed nothing, on tmux as well.
+
 ## 0.6.4 (2026-12-30)
 
 ### Features

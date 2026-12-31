@@ -2319,7 +2319,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
          * @param {string} trigger
          * @param {number} shells
          * @param {RegExp} waitPattern
-         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string; statusLine?: string; agent?: boolean }} [cfg]
+         * @param {{ argv?: string[]; command?: string; afterShells?: RegExp; cols?: number; draft?: string; statusLine?: string; agent?: boolean; monitor?: boolean }} [cfg]
          * @returns {ScenarioSpec}
          */
         const claudeBackgroundShellScenario = (scenario, description, trigger, shells, waitPattern, cfg = {}) => ({
@@ -2352,7 +2352,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
               path.join(configDir, "settings.json"),
               JSON.stringify(
                 {
-                  permissions: { allow: ["Bash(sleep:*)"] },
+                  permissions: { allow: ["Bash(sleep:*)", ...(cfg.monitor ? ["Monitor"] : [])] },
                   ...(cfg.statusLine ? { statusLine: { type: "command", command: cfg.statusLine } } : {}),
                 },
                 null,
@@ -2368,6 +2368,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
                 ...(cfg.agent
                   ? [{ name: "Agent", input: { description: "Background agent", prompt: "subwork", subagent_type: "general-purpose", run_in_background: true } }]
                   : []),
+                ...(cfg.monitor ? [{ name: "Monitor", input: { command: "sleep 900", description: "Background monitor", timeout_ms: 900_000 } }] : []),
               ],
               // The background agent stays busy in a foreground command of its own.
               ...(cfg.agent ? { subwork: [{ name: "Bash", input: { command: "sleep 600", description: "Agent sleep", timeout: 600_000 } }] } : {}),
@@ -2474,6 +2475,22 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
             0,
             /Waiting for 1 background agent/,
             { agent: true },
+          ),
+          claudeBackgroundShellScenario(
+            "background-monitor-one",
+            "Idle composer after the turn ended with one monitor running: footer `· 1 monitor · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "watch",
+            0,
+            /1 monitor still running[\s\S]*· 1 monitor\b/,
+            { monitor: true },
+          ),
+          claudeBackgroundShellScenario(
+            "background-shell-monitor",
+            "One background shell and one monitor after the turn ended: footer `· 1 shell, 1 monitor · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+            "both",
+            1,
+            /1 shell, 1 monitor still running[\s\S]*· 1 shell, 1 monitor\b/,
+            { monitor: true },
           ),
         );
 
