@@ -14,6 +14,7 @@ vi.mock("../client/sidebar", () => ({
 }));
 vi.mock("../client/chat-viewer", () => ({ MuxChatViewer: () => null }));
 vi.mock("../client/pending-steers-pill", () => ({ MuxPendingSteersPill: () => null }));
+vi.mock("../client/goal-pill", () => ({ MuxGoalPill: () => null }));
 vi.mock("../client/decision-row", () => ({ DecisionRow: () => null }));
 vi.mock("../client/activity-group-row", () => ({ ActivityGroupRow: () => null }));
 vi.mock("../client/home", () => ({
@@ -135,6 +136,7 @@ describe("client contributions", () => {
       { id: "mux-reconnect", title: "Reconnect", Component: expect.any(Function) },
       { id: "mux-current-chat", title: "Open current chat", Component: expect.any(Function) },
       { id: "mux-close-panel", title: "Close panel", Component: expect.any(Function) },
+      { id: "mux-goal", title: "Goal", Component: expect.any(Function) },
       { id: "mux-pending-steers", title: "Queued", Component: expect.any(Function) },
       { id: "mux-chat-viewer", title: "Mux", Component: expect.any(Function) },
     ]);
