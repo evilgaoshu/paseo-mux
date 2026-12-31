@@ -60,6 +60,8 @@ class World {
   paneLists = 0;
   /** Runs at the writability check, the last backend call before SIGTERM. */
   beforeSignal: () => void = () => {};
+  /** Runs at the draft check's screen read, after the reset's first look at the session. */
+  beforeTyping: (() => void) | null = null;
   private extra: Array<{ pane: string; name: string; pid: number }> = [];
   private sessions = 0;
   constructor(readonly cwd: string) {}
@@ -103,7 +105,10 @@ class World {
       this.paneLists++;
       return { type: "pane_list", panes: [this.pane(PANE), ...this.extra.map((e) => this.pane(e.pane))] };
     });
-    on("pane.read", (req) => ({ type: "pane_read", read: { pane_id: req.params.pane_id, text: "❯ \n" } }));
+    on("pane.read", (req) => {
+      if (this.paneLists > 0) this.beforeTyping?.();
+      return { type: "pane_read", read: { pane_id: req.params.pane_id, text: "❯ \n" } };
+    });
     on("pane.process_info", (req) => {
       const id = String(req.params.pane_id);
       const pid = id === PANE ? (this.alive ? this.pid : SHELL_PID) : this.extra.find((e) => e.pane === id)?.pid || SHELL_PID;
@@ -405,6 +410,18 @@ describe("/clear of a chat that still owns its pane", () => {
     await t.clear("s1", "paseo-1", "first message");
     expect(t.w.originWrites).toEqual(["SIGTERM", "agent.start"]);
     expect(t.w.newPanes).toBe(0);
+  }, 30_000);
+
+  it("types nothing when the session changes while the input box is being checked", async () => {
+    const t = await setup();
+    await t.bind("s1", "paseo-1");
+    t.w.paneLists = 0; // the reset starts by listing the panes
+    const typing = vi.fn(() => { t.w.session = OTHER; });
+    t.w.beforeTyping = typing;
+    await t.clear("s1", "paseo-1", "first message");
+    expect(typing).toHaveBeenCalled();
+    expect(t.w.originWrites).toEqual([]);
+    expect(t.w.newPanes).toBe(1);
   }, 30_000);
 
   it("sends no signal when the session changes while the restart is being checked", async () => {

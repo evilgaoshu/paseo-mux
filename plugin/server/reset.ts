@@ -417,8 +417,19 @@ export async function resetAgentInPane(
         }
       }
 
+      const checkedRef = oldRef;
+      const stillChecked = async (): Promise<boolean> =>
+        stillRunsSession(
+          adapter,
+          (await listTargetedAgents().catch(() => [])).find((candidate) => candidate.terminal_id === origin.terminalId),
+          checkedRef,
+        );
       let stage1Wrote = false;
       if (resetCmd && oldRef !== null && !hasArgvPinnedSession && canApplyConfigInProcess) {
+        // The checks since the first look take a while: look again right before typing.
+        const unchanged = await stillChecked();
+        if (signal.aborted) throw abortedError();
+        if (!unchanged) return null;
         const submitReset = adapter.submitInProcessReset
           ? () => adapter.submitInProcessReset!(resetTarget, promptCtx)
           : () => adapter.submitPrompt({ ...resetTarget, ref: null }, resetCmd, promptCtx);
@@ -610,9 +621,9 @@ export async function resetAgentInPane(
           throw fail("not_ready", `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`);
         }
         // Last look before the signal: the pane must still run the conversation that passed the check above.
-        const last = (await listTargetedAgents().catch(() => [])).find((candidate) => candidate.terminal_id === origin.terminalId);
+        const unchanged = await stillChecked();
         if (signal.aborted) throw abortedError();
-        if (!stillRunsSession(adapter, last, oldRef)) {
+        if (!unchanged) {
           if (!stage1Wrote) return null;
           throw fail("not_ready", `The session in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
         }
