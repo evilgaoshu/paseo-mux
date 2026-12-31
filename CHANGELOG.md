@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.5 (unreleased)
+## 0.6.5 (2026-12-31)
 
 ### Features
 
@@ -10,9 +10,20 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- `/clear` and `/new` no longer clear, or stop and restart, a different conversation that has since taken over the chat's terminal. This could happen in a chat that had gone read-only, for example after `/resume` or `/clear` in the terminal, also in 0.6.4. Mux now reuses the terminal only while it still runs the old chat's own conversation, or is back at its shell prompt. Otherwise, or when Mux cannot tell, the new chat starts in a new pane and the old terminal is left alone.
 - Paseo 0.23.0 and later: the Mux screen's live updates no longer show one account's chats to another. All open screens were built from one viewer's chat list, so an account limited to some projects could receive the titles and ids of chats in projects it cannot open, and an account with more access could miss chats. Each screen is now built from the chats its own account can list. The terminal panes themselves, with their last replies, are still listed for every account as before.
 - Claude Code chats on `herdr-core` and Rex no longer stay shown as running after the turn has ended while only a monitor, alone or beside background shells, is left (messages were refused too). The **Terminal** button and Details now count monitors too, such as `Terminal · 1 background task`; before, they showed nothing, on tmux as well.
 - Claude Code: a chat no longer stays shown as running after a background sub-agent has reported back. Claude Code then records one more notification that starts no turn, and Mux waited for its end, so the next message was refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.`
+- Reopening a chat that `/clear` archived no longer leaves it read-only for good when its terminal has moved on to another conversation: sending a message resumes the chat's own session in a new pane. The other conversation is left alone. Local panes only, and only when the same agent process still runs there and the old session is saved and open nowhere.
+- A chat that is read-only when you reopen it now says why, and whether sending a message resumes it. Before, the refused message was the first sign. The text now explains that **Open current chat** opens what the terminal runs now, and that **+ New** → **Resume session** continues this conversation. Read-only chats no longer show **Reconnect** or **Sync status**, which could not change them.
+- Claude Code: a chat opened after `/clear`, before its first message, now shows the permission mode the terminal is in instead of **Plan mode**. Codex chats without messages get the model from the screen in the same case.
+- Claude Code 2.1.358: a message that contains an earlier pasted block, such as a chat history summary, no longer appears twice in the chat or is reported as failed after it was delivered.
+
+### Known issues
+
+- Paseo 0.23.0 or later with accounts limited to some projects: an account that may manage the daemon, which Mux requires, still sees every terminal pane with its folder, title and last reply, and can list the saved sessions of any folder. **Open current chat** can also open a chat of another project when that chat now uses the terminal, including its queued messages. If all your devices use an account with full access, you are not affected.
+- Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there (#691).
+- Pi with the input companion: `/compact`, custom prompt templates and commands registered by Pi extensions are not run when sent from Paseo. Their text goes to the model as an ordinary message, although Mux reports it as sent. `/reload` leaves the chat read-only. Run these in the terminal (#693).
 
 ## 0.6.4 (2026-12-30)
 
