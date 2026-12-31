@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · API Usage Billing
+ ▝▝   ▝▝   /tmp/pmx-workspace
+
+
+❯ watch
+
+● Monitor(Background monitor)
+  ⎿  Monitor started · task bgyk6oe8u · timeout 15m
+
+● done
+
+✻ Sautéed for 0s · done 7:39 AM · 1 monitor still running
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ manual mode on · 1 monitor · ← for agents · ↓ to manage

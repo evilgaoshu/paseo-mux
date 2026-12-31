@@ -576,8 +576,8 @@ export class HerdrCoreSnapshots {
     const validTs = (value: unknown): number | null =>
       typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
     const statusChangedMs: number | null = validTs(term.status_ms);
-    // herdr-core counts a turn once its report leaves `working`, which is only when the last background shell exits.
-    const endedTurns = classifyHcStatusState(effectiveStatus).rule === "osc_working_shells_only" ? turn + 1 : turn;
+    // herdr-core counts a turn once its report leaves `working`, which is only when the last background shell or monitor ends.
+    const endedTurns = classifyHcStatusState(effectiveStatus).rule === "osc_working_background_only" ? turn + 1 : turn;
     const completionSeq: number | null = (status === "idle" || status === "done") && endedTurns > 0 ? endedTurns : null;
     const revision = this.addresses.revisionByAddr.get(term.address) ?? Math.max(1, turn + 1);
 
