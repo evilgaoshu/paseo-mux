@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "dialog-goal-replace-120x10",
+  "description": "Codex `Replace goal?` dialog in a 10-row pane: it is painted over both borders of the composer (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 10
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T15:54:45.096Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "171875a7923c4826ba833b9862f4c8e125417791c946ea58d4eaca49068c807d"
+}

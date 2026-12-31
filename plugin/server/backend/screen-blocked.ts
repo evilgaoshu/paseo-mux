@@ -1,3 +1,4 @@
+import { hasCodexFloatingDialog } from "./codex-floating-dialog.js";
 import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
 import { withoutTypedDraft } from "./typed-draft.js";
 
@@ -273,6 +274,11 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
   if (isInteractiveModelPickerScreen(kind, plainScreen)) {
     return null;
   }
+  // So is a confirmation dialog floating above the composer: no card can answer it, and Close panel needs the pane idle.
+  // Every write is refused over it by the panel marker and by `detectBlockedPromptBeforeEnter`.
+  if (kind === "codex" && hasCodexFloatingDialog(plainScreen)) {
+    return null;
+  }
 
   if (looksLikeSelectionMenu(bottom12Lines)) {
     return "selection_menu";
@@ -306,6 +312,8 @@ export function detectBlockedPromptBeforeEnter(
   plainScreen: string,
   typedText: string,
 ): ScreenBlockedRule | null {
+  // A dialog floating above the composer takes `Enter`, but is no blocked state: the composer under it looks idle.
+  if (kind === "codex" && hasCodexFloatingDialog(plainScreen)) return "selection_menu";
   const rule = detectScreenBlockedPrompt(kind, plainScreen);
   if (rule === null) return null;
   const rest = withoutTypedDraft(plainScreen, typedText, COMPOSER_PROMPT_RE[kind]);

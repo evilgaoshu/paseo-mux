@@ -1198,7 +1198,8 @@ function panelTurnScenarios(agent) {
       if (entry) await entry.close();
     },
     interact: async (ctx) => {
-      if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+      // A 30-column pane cuts the hint off after `← for agents`.
+      if ((await ctx.waitFor(/\? for shortcuts|\u2190 for agents/, 30_000)) === null) return null;
       const submit = async (/** @type {string} */ text) => {
         await ctx.sendText(text);
         await ctx.sleep(700);
@@ -1273,6 +1274,19 @@ function panelTurnScenarios(agent) {
     }
     await ctx.slash("/resume");
     return ctx.waitFor(/Resume session[\s\S]*second saved session[\s\S]*first saved session/, 15_000);
+  };
+
+  /**
+   * Set a goal, then interrupt its first turn: the thread is left with a paused (unfinished) goal. The objective says
+   * `stream-now`, so the goal's turn is still streaming when `Escape` arrives.
+   * @param {InteractContext & { slash: (c: string) => Promise<void> }} ctx
+   * @returns {Promise<boolean>}
+   */
+  const pausedGoal = async (ctx) => {
+    await ctx.slash("/goal stream-now fixture objective");
+    if ((await ctx.waitFor(/streamed line [2-9]/, 30_000)) === null) return false;
+    await ctx.sendKeys(["Escape"]);
+    return (await ctx.waitFor(/Goal paused/, 15_000)) !== null;
   };
 
   if (agent === "claude") {
@@ -1392,6 +1406,74 @@ function panelTurnScenarios(agent) {
     ),
     scene("slash-popup-midturn-a-80x24", "Codex `/` autocomplete popup over a streaming reply (hides esc to interrupt)", midTurnSlashPopup(1500, codexSlashPopup)),
     scene("slash-popup-midturn-b-80x24", "Codex `/` autocomplete popup over the same reply, later (turn running)", midTurnSlashPopup(4500, codexSlashPopup)),
+    // Centred confirmation dialogs float over an intact composer; `Enter` picks the highlighted row.
+    scene(
+      "dialog-goal-replace-120x40",
+      "Codex `Replace goal?` dialog floating above the idle composer",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 120, rows: 40 },
+    ),
+    scene(
+      "dialog-goal-replace-30x20",
+      "Codex `Replace goal?` dialog in a 30x20 pane, where its rows cover the left margin of the transcript",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 30, rows: 20 },
+    ),
+    scene(
+      "dialog-goal-replace-120x10",
+      "Codex `Replace goal?` dialog in a 10-row pane: it is painted over both borders of the composer",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 120, rows: 10 },
+    ),
+    scene("dialog-goal-resume-80x24", "Codex `Resume paused goal?` dialog after `/resume` of a session with a paused goal", async (ctx) => {
+      if (!(await pausedGoal(ctx))) return null;
+      await ctx.slash("/new");
+      await ctx.sleep(1500);
+      await ctx.slash("/resume");
+      if ((await ctx.waitFor(/Resume a previous session[\s\S]*fixture objective/, 15_000)) === null) return null;
+      await ctx.sendKeys(["Enter"]);
+      return ctx.waitFor(/Resume paused goal\?[\s\S]*esc back/, 15_000);
+    }),
+    scene("dialog-archive-80x24", "Codex `/archive` confirmation dialog (the same centred dialog, not about goals)", async (ctx) => {
+      await ctx.slash("first saved session");
+      if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null) return null;
+      await ctx.slash("/archive");
+      return ctx.waitFor(/Archive this session\?[\s\S]*esc back/, 15_000);
+    }),
+    scene(
+      "dialog-quoted-80x24",
+      "No dialog: a sent message and the unsent draft both quote one, rows and footer included",
+      async (ctx) => {
+        const quoted = "\u203a Resume goal\n  Leave paused\n\n  enter select \u00b7 esc back";
+        await ctx.pasteText(`why does codex show\n${quoted}`);
+        await ctx.sleep(700);
+        await ctx.sendKeys(["Enter"]);
+        if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null) return null;
+        await ctx.pasteText(`and this one\n${quoted}`);
+        return ctx.waitFor(/and this one[\s\S]*esc back/, 15_000);
+      },
+    ),
+    scene(
+      "dialog-quoted-draft-60x24",
+      "No dialog: the unsent draft quotes one in a 60-column pane, where its cursor row lands in the dialog's column",
+      async (ctx) => {
+        await ctx.pasteText("and this one\n\u203a Resume goal\n  Leave paused\n\n  enter select \u00b7 esc back");
+        return ctx.waitFor(/and this one[\s\S]*esc back/, 15_000);
+      },
+      { cols: 60, rows: 24 },
+    ),
   ];
 }
 

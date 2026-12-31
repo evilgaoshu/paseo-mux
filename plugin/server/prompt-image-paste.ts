@@ -202,6 +202,10 @@ export async function deliverBracketedImagePrompt(
           if (!parsedRead.success) {
             log.warn("image_paste_pre_enter_read_failed", { ...logCtx, reason: "schema_invalid", pastedCount });
             screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
+          } else if (session.adapter.detectTerminalPanelMarker?.(parsedRead.data.read.text)) {
+            // A panel that opened over the input box takes `Enter`.
+            log.warn("image_paste_pre_enter_read_failed", { ...logCtx, reason: "panel_marker", pastedCount });
+            screenReadError = "A panel is open in the terminal after images were pasted; Enter was not sent";
           } else {
             expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
           }

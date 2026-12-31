@@ -1798,6 +1798,69 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-120x40",
+      "screenFile": "codex/dialog-goal-replace-120x40.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-120x40.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-30x20",
+      "screenFile": "codex/dialog-goal-replace-30x20.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-30x20.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-120x10",
+      "screenFile": "codex/dialog-goal-replace-120x10.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-120x10.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-resume-80x24",
+      "screenFile": "codex/dialog-goal-resume-80x24.screen.txt",
+      "metaFile": "codex/dialog-goal-resume-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-archive-80x24",
+      "screenFile": "codex/dialog-archive-80x24.screen.txt",
+      "metaFile": "codex/dialog-archive-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-80x24",
+      "screenFile": "codex/dialog-quoted-80x24.screen.txt",
+      "metaFile": "codex/dialog-quoted-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-draft-60x24",
+      "screenFile": "codex/dialog-quoted-draft-60x24.screen.txt",
+      "metaFile": "codex/dialog-quoted-draft-60x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [

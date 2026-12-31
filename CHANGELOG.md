@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- Codex: a message from Paseo can no longer confirm a pop-up dialog such as `Replace goal?` or `Resume paused goal?`. Codex draws these above its input box, which still looked ready, so sending could press Enter on the highlighted choice and replace your goal, or resume it and start Codex working on its own. Mux now writes nothing while such a dialog is open, refuses the message as it does for any open panel, and offers **Close panel**, which leaves the goal as it was.
+
 ## 0.6.5 (2026-12-31)
 
 ### Features

@@ -1,3 +1,5 @@
+import { hasCodexFloatingDialog } from "../../backend/codex-floating-dialog.js";
+import { stripAnsi } from "../../backend/shell-quote.js";
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
 import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 
@@ -20,11 +22,7 @@ const CODEX_PANEL_ACTION_ESC_FOOTER_RE =
 /** Tabbed Session status panel footer (`←/→ tabs · ...`, e.g. `/status`). */
 const CODEX_TABBED_STATUS_FOOTER_RE = /^\s*←\/→\s+tabs\s*·/i;
 
-/**
- * Detect interactive Codex TUI panels, pickers, and split sidebars from real screen chrome and footers,
- * including right-hand sidebars drawn beside an intact composer (such as `/diff` and `/btw`).
- */
-export const hasCodexPanelMarker: (screenText: string) => boolean = createPanelMarkerDetector(
+const hasCodexPanelChrome = createPanelMarkerDetector(
   [
     (line) => CODEX_SPLIT_SIDEBAR_RULE_RE.test(line),
     (line) => !CODEX_MENTION_POPUP_HINT_RE.test(line) && CODEX_ESC_CLOSE_FOOTER_RE.test(line),
@@ -36,3 +34,12 @@ export const hasCodexPanelMarker: (screenText: string) => boolean = createPanelM
     excludeScreen: hasApprovalDialogOnScreen,
   },
 );
+
+/**
+ * Detect interactive Codex TUI panels, pickers, and split sidebars from real screen chrome and footers,
+ * including right-hand sidebars drawn beside an intact composer (such as `/diff` and `/btw`) and confirmation
+ * dialogs drawn above it (such as `Replace goal?`).
+ */
+export function hasCodexPanelMarker(screenText: string): boolean {
+  return hasCodexPanelChrome(screenText) || hasCodexFloatingDialog(stripAnsi(screenText));
+}

@@ -591,11 +591,15 @@ export function createTuiPromptSupport(
             };
           }
 
-          const check = verifyPastedInput(options.harness, postScreen, text, {
-            allowLeadingAttachments: hasAttachments,
-            ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-            ...(preBoxText !== undefined ? { preBoxText } : {}),
-          });
+          // A panel that opened after the paste takes `Enter`, even when the input box under it still holds the text.
+          const panelOpen = options.detectPanelMarker?.(postScreen) === true;
+          const check = panelOpen
+            ? ({ ok: false, reason: "unrecognised", detail: undefined } as const)
+            : verifyPastedInput(options.harness, postScreen, text, {
+                allowLeadingAttachments: hasAttachments,
+                ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
+                ...(preBoxText !== undefined ? { preBoxText } : {}),
+              });
           if (!check.ok) {
             // The box may not show the whole text yet, or a menu opened by its first characters is still up: look again.
             // Shell mode is not something a later frame of our own text undoes.
@@ -623,6 +627,7 @@ export function createTuiPromptSupport(
             return {
               type: "written_not_submitted",
               message: formatWrittenNotSubmitted(check.reason, check.detail, pastedSubject),
+              ...(panelOpen ? { reason: "terminal_panel_open" as const } : {}),
             };
           }
 

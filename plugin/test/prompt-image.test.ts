@@ -1052,6 +1052,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         setProc: (patch: { pid: number; name: string }) => void;
         throwOnNextProcessInfo: () => void;
       }) => void;
+      detectTerminalPanelMarker?: (screen: string) => boolean;
     }) {
       const transcript = new FakeTranscript();
       const base = makeFakeAdapter(transcript);
@@ -1059,6 +1060,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         ...base,
         imagePasteMode: "bracketed-line" as const,
         submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
+        ...(opts.detectTerminalPanelMarker ? { detectTerminalPanelMarker: opts.detectTerminalPanelMarker } : {}),
       };
       let currentAgent = fakeAgent();
       let currentProc = { pid: 100, name: "fake" };
@@ -1091,6 +1093,7 @@ describe("native two-step bracketed-paste image delivery", () => {
               throwOnNextProcessInfo: () => { failProcessInfo = true; },
             });
           }
+          if (method === "pane.read") return { type: "pane_read", read: { pane_id: currentAgent.pane_id, text: "> [Image]" } };
           return { type: "ok" };
         }),
         subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -1124,6 +1127,20 @@ describe("native two-step bracketed-paste image delivery", () => {
         type: "session.prompt_result",
         clientMessageId: "img-guard",
         result: { type: "failed", error: { message: expect.stringMatching(/approval.*Enter was not sent/i), code: "written_not_submitted" } },
+      }),
+    );
+
+    // A panel opens over the input box after paste -> Enter MUST NOT be sent.
+    let panelOpen = false;
+    const panel = await runPureImageScenario({
+      onPaste: () => { panelOpen = true; },
+      detectTerminalPanelMarker: () => panelOpen,
+    });
+    expect(panel.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
+    expect(panel.events).toContainEqual(
+      expect.objectContaining({
+        type: "session.prompt_result",
+        result: { type: "failed", error: { message: expect.stringMatching(/panel is open.*Enter was not sent/i), code: "written_not_submitted" } },
       }),
     );
 
