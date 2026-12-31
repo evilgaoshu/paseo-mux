@@ -1,3 +1,4 @@
+import { sleep } from "../backend/async.js";
 import type { BackendRequestFn } from "../backend/pane-backend.js";
 import {
   AgentInfoResultSchema,
@@ -52,6 +53,35 @@ export async function readVisibleScreen(
 export function sameRows(styled: string, plain: string): boolean {
   const rows = (text: string) => text.split(/\r\n?|\n/).map((row) => row.trimEnd()).join("\n").trimEnd();
   return rows(stripAnsi(styled)) === rows(plain);
+}
+
+/** A counter that ticks once a second repaints within this: a screen that stays the same for so long is not ticking. */
+const NEXT_REPAINT_WAIT_MS = 1_200;
+const NEXT_REPAINT_POLL_MS = 50;
+
+/**
+ * After guarded `Enter` was refused because the screen changed (no key written): wait for its next change, so that the
+ * pass started then has as long as possible before the one after. A pass that takes much of a second would otherwise
+ * keep straddling the ticks of a counter on screen (Claude Code's `◎ /goal active (Ns)`). Reads only, and never past
+ * `until`, not even for a read that hangs; a screen that does not change, or cannot be read, ends the wait.
+ */
+export async function waitForNextRepaint(
+  request: BackendRequestFn,
+  paneId: string,
+  signal: AbortSignal,
+  adapter: string,
+  until: number,
+): Promise<void> {
+  const end = Math.min(until, Date.now() + NEXT_REPAINT_WAIT_MS);
+  const read = () => readVisibleScreen(request, paneId, signal, true, { phase: "post_paste", adapter });
+  const watch = async () => {
+    const refused = await read();
+    while (refused !== null && !signal.aborted && Date.now() < end) {
+      await sleep(NEXT_REPAINT_POLL_MS, signal);
+      if ((await read()) !== refused) return;
+    }
+  };
+  await Promise.race([watch(), sleep(end - Date.now(), signal)]);
 }
 
 function errorText(error: unknown): string {
