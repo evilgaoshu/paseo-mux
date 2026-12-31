@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext, PluginSubscriptionContext } from "@getpaseo/plugin/server";
 import {
   emptyPendingSteersSnapshot,
@@ -10,7 +10,10 @@ import {
   type PendingSteersSnapshot,
 } from "../shared/pending-steers.js";
 import { MAX_PENDING_STEER_ENTRIES, PendingSteerStore } from "../server/pending-steers.js";
+import { STEERS_ACCESS_RETRY_MS } from "../server/rpc-steers.js";
+import { CHAT_ACCESS_REFUSAL } from "../server/rpc-support.js";
 import { registerManagementRpcs } from "../server/rpc.js";
+import { callerPaseo, outsideScope } from "./fake-chat-access.js";
 import { makeFakeAdapter } from "./fake-harness.js";
 
 function makeSnapshot(agentId: string, texts: string[], overrides: Partial<PendingSteersSnapshot> = {}): PendingSteersSnapshot {
@@ -28,10 +31,9 @@ function makeSnapshot(agentId: string, texts: string[], overrides: Partial<Pendi
   };
 }
 
+/** Lets the access check and the push that follows it finish. */
 async function flushMicrotasks(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 describe("shared pending-steers contract", () => {
@@ -256,16 +258,16 @@ describe("mux.steers.get RPC and mux.steers.subscribe subscription", () => {
       const getHandler = rpcHandlers.get(muxPendingSteersRpc.name)!;
       expect(getHandler).toBeTypeOf("function");
 
-      const empty = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, {}));
+      const empty = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, callerPaseo()));
       expect(empty).toEqual(emptyPendingSteersSnapshot("agent-1"));
 
       const snap = makeSnapshot("agent-1", ["queued follow-up"]);
       store.set("agent-1", snap);
-      const live = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, {}));
+      const live = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, callerPaseo()));
       expect(live).toEqual(snap);
 
       store.clear("agent-1");
-      const cleared = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, {}));
+      const cleared = muxPendingSteersRpc.output.parse(await getHandler({ agentId: "agent-1" }, callerPaseo()));
       expect(cleared).toEqual(emptyPendingSteersSnapshot("agent-1"));
     } finally {
       stop();
@@ -288,7 +290,7 @@ describe("mux.steers.get RPC and mux.steers.subscribe subscription", () => {
         pushed.push(muxPendingSteersSub.event.parse(event));
       });
       const subContext = {
-        paseo: {} as PluginSubscriptionContext["paseo"],
+        paseo: callerPaseo().paseo as unknown as PluginSubscriptionContext["paseo"],
         push,
         signal: controller.signal,
       } satisfies PluginSubscriptionContext<PendingSteersSnapshot>;
@@ -330,14 +332,14 @@ describe("mux.steers.get RPC and mux.steers.subscribe subscription", () => {
     const preAborted = new AbortController();
     preAborted.abort();
     const prePush = vi.fn(async () => {});
-    subHandler({ agentId: "agent-1" }, { paseo: {}, push: prePush, signal: preAborted.signal });
+    subHandler({ agentId: "agent-1" }, { ...callerPaseo(), push: prePush, signal: preAborted.signal });
     await flushMicrotasks();
     expect(prePush).not.toHaveBeenCalled();
 
     // Active subscription torn down on plugin stop()
     const liveController = new AbortController();
     const livePush = vi.fn(async () => {});
-    subHandler({ agentId: "agent-2" }, { paseo: {}, push: livePush, signal: liveController.signal });
+    subHandler({ agentId: "agent-2" }, { ...callerPaseo(), push: livePush, signal: liveController.signal });
     await flushMicrotasks();
     expect(livePush).toHaveBeenCalledTimes(1);
 
@@ -345,5 +347,113 @@ describe("mux.steers.get RPC and mux.steers.subscribe subscription", () => {
     store.set("agent-2", makeSnapshot("agent-2", ["after stop"]));
     await flushMicrotasks();
     expect(livePush).toHaveBeenCalledTimes(1);
+  });
+
+  describe("access of the caller", () => {
+    const RETRIES_MS = STEERS_ACCESS_RETRY_MS.reduce((sum, ms) => sum + ms, 0);
+    const secret = makeSnapshot("agent-1", ["secret follow-up"]);
+    const later = makeSnapshot("agent-1", ["secret follow-up", "another secret"]);
+    const failed = () => { throw new Error("Timeout waiting for message"); };
+    let stop: (() => void) | undefined;
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => {
+      stop?.();
+      vi.useRealTimers();
+    });
+
+    function subscribe(read?: Parameters<typeof callerPaseo>[0]) {
+      const store = new PendingSteerStore();
+      store.set("agent-1", secret);
+      const rpcs = setupRpcs(store);
+      stop = rpcs.stop;
+      const caller = callerPaseo(read);
+      const pushed: PendingSteersSnapshot[] = [];
+      const controller = new AbortController();
+      rpcs.rpcHandlers.get(muxPendingSteersSub.name)!({ agentId: "agent-1" }, {
+        paseo: caller.paseo,
+        push: async (event: PendingSteersSnapshot) => { pushed.push(event); },
+        signal: controller.signal,
+      });
+      const get = async () => rpcs.rpcHandlers.get(muxPendingSteersRpc.name)!({ agentId: "agent-1" }, caller);
+      return { store, pushed, controller, refresh: caller.refresh, get };
+    }
+    const settle = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+    it.each<[string, (id: string) => unknown]>([
+      ["the chat is outside the account's projects", outsideScope],
+      ["there is no such chat", () => null],
+      ["Paseo cannot be asked", failed],
+      ["Paseo does not answer", () => new Promise(() => {})],
+    ])("gives no text when %s", async (_name, read) => {
+      const sub = subscribe(read);
+      const refused = expect(sub.get()).rejects.toThrow(CHAT_ACCESS_REFUSAL);
+      await settle(5_000 * 4 + RETRIES_MS);
+      await refused;
+      sub.store.set("agent-1", later);
+      await settle(5_000 * 4 + RETRIES_MS);
+      sub.store.clear("agent-1");
+      await settle(5_000 * 4 + RETRIES_MS);
+      expect(sub.pushed).toEqual([]);
+    });
+
+    it("tries again after a failed check", async () => {
+      let answers = false;
+      const sub = subscribe((id) => (answers ? { agent: { id } } : failed()));
+      await settle();
+      expect(sub.pushed).toEqual([]);
+      answers = true;
+      await settle(STEERS_ACCESS_RETRY_MS[0]);
+      expect(sub.pushed).toEqual([secret]);
+    });
+
+    it("stops trying after the last retry and starts over at the next queue change", async () => {
+      let answers = false;
+      const sub = subscribe((id) => (answers ? { agent: { id } } : failed()));
+      await settle(RETRIES_MS * 3);
+      expect(sub.refresh).toHaveBeenCalledTimes(STEERS_ACCESS_RETRY_MS.length + 1);
+      answers = true;
+      sub.store.set("agent-1", later);
+      await settle();
+      expect(sub.pushed).toEqual([later]);
+    });
+
+    it("pushes nothing before the check passes, then what changed meanwhile", async () => {
+      let pass!: () => void;
+      const gate = new Promise<void>((resolve) => { pass = resolve; });
+      const sub = subscribe(async (id) => { await gate; return { agent: { id } }; });
+      await settle();
+      sub.store.set("agent-1", later);
+      await settle();
+      expect(sub.pushed).toEqual([]);
+      pass();
+      await settle();
+      expect(sub.pushed).toEqual([later]);
+    });
+
+    it("drops the subscription when it is aborted during the check", async () => {
+      let pass!: () => void;
+      const gate = new Promise<void>((resolve) => { pass = resolve; });
+      const sub = subscribe(async (id) => { await gate; return { agent: { id } }; });
+      await settle();
+      sub.controller.abort();
+      pass();
+      await settle();
+      sub.store.set("agent-1", later);
+      await settle(RETRIES_MS);
+      expect(sub.pushed).toEqual([]);
+      expect(sub.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends no further text once the account can no longer open the chat", async () => {
+      let allowed = true;
+      const sub = subscribe((id) => (allowed ? { agent: { id } } : outsideScope(id)));
+      await settle();
+      expect(sub.pushed).toEqual([secret]);
+      allowed = false;
+      sub.store.set("agent-1", later);
+      await settle(RETRIES_MS);
+      expect(sub.pushed).toEqual([secret]);
+    });
   });
 });

@@ -22,6 +22,8 @@ import { MuxHarnessSession } from "../server/session.js";
 import { applyTerminalOverlayState } from "../server/slash-commands.js";
 import { MUX_METADATA_KEY, type MuxAgentMetadata } from "../shared/contracts.js";
 import { muxChatClosePanelRpc, muxOverviewRpc } from "../shared/rpc.js";
+import { CHAT_ACCESS_REFUSAL } from "../server/rpc-support.js";
+import { callerPaseo, outsideScope } from "./fake-chat-access.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
@@ -71,10 +73,10 @@ function createClosePanelRpcInvoker(
 
   registerChatClosePanelRpc(server as never, ctx, { isStopped });
 
-  const invoke = async (agentId: string) => {
+  const invoke = async (agentId: string, caller = callerPaseo()) => {
     const handler = handlers.get(muxChatClosePanelRpc.name);
     expect(handler).toBeTypeOf("function");
-    const raw = await handler!({ agentId }, { paseo: {} });
+    const raw = await handler!({ agentId }, caller);
     return muxChatClosePanelRpc.output.parse(raw);
   };
 
@@ -281,7 +283,7 @@ async function setupFixtureRig(opts: FixtureRigOptions) {
     metadataWrites,
     onOverlayChange,
     readProcessInstanceId,
-    invokeClosePanel: () => rpc.invoke("agent-close-1"),
+    invokeClosePanel: (caller?: ReturnType<typeof callerPaseo>) => rpc.invoke("agent-close-1", caller),
     notifyOverviewDirty: rpc.notifyOverviewDirty,
     setScreen: (next: string) => {
       screen = next;
@@ -498,6 +500,31 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
         },
       },
     });
+  });
+
+  it("sends no key and reads nothing for a caller who cannot open the chat", async () => {
+    let screen = readFixture("claude/idle.screen.txt");
+    const rig = await setupFixtureRig({
+      adapter: claudeAdapter,
+      agentKind: "claude",
+      processName: "claude",
+      initialScreen: screen,
+      onPaneRead: () => screen,
+      onSendKeys: () => { screen = readFixture("claude/idle.screen.txt"); },
+    });
+    screen = readFixture("claude/slash-config-collapsed-80x24.screen.txt");
+    await rig.session.live.reconcile();
+    expect(rig.session.state.terminalOverlay).toBe("open");
+    rig.clearLogs();
+
+    const failed = () => { throw new Error("Transport not connected"); };
+    for (const read of [outsideScope, () => null, failed]) {
+      expect(await rig.invokeClosePanel(callerPaseo(read))).toEqual({ result: "refused", reason: CHAT_ACCESS_REFUSAL });
+    }
+    expect(rig.sentReqs).toEqual([]);
+    expect(rig.session.state.terminalOverlay).toBe("open");
+
+    expect(await rig.invokeClosePanel()).toEqual({ result: "closed" });
   });
 
   it("returns not_open and sends zero keys when terminalOverlay is closed", async () => {
@@ -774,7 +801,7 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
 
     // Missing session -> refused.
     const missing = muxChatClosePanelRpc.output.parse(
-      await handler({ agentId: "unknown-agent" }, { paseo: {} }),
+      await handler({ agentId: "unknown-agent" }, callerPaseo()),
     );
     expect(missing.result).toBe("refused");
 
@@ -782,7 +809,7 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
     applyTerminalOverlayState(rig.session, "open");
     rig.session.state.connected = false;
     const disconnected = muxChatClosePanelRpc.output.parse(
-      await handler({ agentId: "agent-close-1" }, { paseo: {} }),
+      await handler({ agentId: "agent-close-1" }, callerPaseo()),
     );
     expect(disconnected.result).toBe("refused");
     rig.session.state.connected = true;
@@ -790,14 +817,14 @@ describe("mux.chat.close-panel RPC and overlay close safety", () => {
     // Frozen/readonly session -> refused.
     rig.session.freeze("Frozen", "Test freeze");
     const readonly = muxChatClosePanelRpc.output.parse(
-      await handler({ agentId: "agent-close-1" }, { paseo: {} }),
+      await handler({ agentId: "agent-close-1" }, callerPaseo()),
     );
     expect(readonly.result).toBe("refused");
 
     // Plugin stopped -> refused.
     stop();
     const stopped = muxChatClosePanelRpc.output.parse(
-      await handler({ agentId: "agent-close-1" }, { paseo: {} }),
+      await handler({ agentId: "agent-close-1" }, callerPaseo()),
     );
     expect(stopped).toEqual({ result: "refused", reason: "Mux plugin is stopping." });
   });

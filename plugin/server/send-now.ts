@@ -3,6 +3,7 @@ import { muxSteersSendNowRpc, type SendNowResult } from "../shared/pending-steer
 import { remoteHostOf } from "../shared/remote.js";
 import type { OpenSessions } from "./bound-sessions.js";
 import { createLogger, extractErrorCode } from "./log.js";
+import { callerCanReadChat, CHAT_ACCESS_REFUSAL } from "./rpc-support.js";
 import type { MuxHarnessSession } from "./session.js";
 
 const log = createLogger("session");
@@ -116,8 +117,11 @@ export function registerSteersSendNowRpc(
   openSessions: Pick<OpenSessions, "byAgentId"> | undefined,
   isStopped: () => boolean,
 ): void {
-  server.handle(muxSteersSendNowRpc, async ({ agentId }) => {
+  server.handle(muxSteersSendNowRpc, async ({ agentId }, { paseo }) => {
+    // Asked before anything is held or read, so no network wait sits between the live checks and the keys.
+    const readable = !isStopped() && (await callerCanReadChat(paseo, agentId));
     if (isStopped()) return refused("Mux plugin is stopping.");
+    if (!readable) return refused(CHAT_ACCESS_REFUSAL);
     const active = openSessions?.byAgentId(agentId).find((session) => session.state.outcome === "active");
     return active ? active.sendQueuedNow() : refused("This chat is not connected to a live terminal session.");
   });

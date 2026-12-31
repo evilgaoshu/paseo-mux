@@ -52,6 +52,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
 
 1. **Workspace `Terminal` focus (PR #175, updated #263)**: on a workspace with an existing mounted chat tab, clicking `Terminal` switches the active tab to `workspace-tab-terminal_*` (`aria-selected="true"`) and renders a visible `.xterm` terminal.
 2. **Composer `/sw` & `hello /sw` autocomplete (PR #169)**: typing `/sw` at start-of-line and `hello /sw` mid-line in a bound `mux-agy` chat both surface `/swarm` (`kind: "skill"`).
+   Text typed in the composer of a `mux-claude` chat, with a skill picked from the `/` menu, two spaces, quotes, markup, non-ASCII and a line break, reaches the pane unchanged. The input is found through `test/e2e-frontend/composer.ts` (a `textarea` up to Paseo 0.22, a rich-text editor from 0.23).
 3. **`+ New` Backend selector, inline `×` close, & cold-start model/thinking selectors (PR #166, PR #167, PR #178)**:
    - Selecting an existing workspace in `+ New` keeps `BACKEND` (`Auto` / `herdr-core` / `tmux`) visible and switchable.
    - Row overflow `···` opens `PaneSheet`, where `Close pane` under Danger zone exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).

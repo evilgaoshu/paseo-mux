@@ -433,7 +433,8 @@ function render() {
     lines.push(`Fake Claude ready (${currentSessionId})`);
   }
   lines.push(RULE);
-  lines.push(`❯ ${draft}`);
+  // A pasted line break arrives as CR, which would overwrite the row; Claude Code indents continuation lines.
+  lines.push(`❯ ${draft.replace(/\r\n?|\n/g, "\n  ")}`);
   lines.push(RULE);
   lines.push(`  ${modeLines[mode]}${working ? "esc to interrupt" : "? for shortcuts"}`);
   process.stdout.write(`\x1b[2J\x1b[H${lines.join("\n")}\n`);
@@ -1118,7 +1119,11 @@ function cleanupAndExit(code) {
   }
   runningHookProcs.clear();
   try {
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(false);
+      // Left on, the shell would take the next command sent to this pane as a paste and never run it.
+      process.stdout.write("\x1b[?2004l");
+    }
   } catch {
     // ignore
   }
@@ -1138,6 +1143,8 @@ const resumeSessionId = parseResumeSessionId(process.argv);
 initSession(resumeSessionId ? "resume" : "startup", resumeSessionId);
 if (process.stdin.isTTY) {
   process.stdin.setRawMode(true);
+  // Claude Code asks for bracketed paste; without it tmux pastes a line break as Enter.
+  process.stdout.write("\x1b[?2004h");
 }
 process.stdin.setEncoding("utf8");
 process.stdin.resume();
