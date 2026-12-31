@@ -37,6 +37,7 @@ import {
   loadStaticTuiFixture,
   sequenceToReplayScript,
 } from "./support/tui-replay.js";
+import { owning } from "./support/origin-owner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1348,7 +1349,7 @@ describe("TmuxClient real tmux integration smoke", () => {
         { request: client.request.bind(client), capabilities: client.capabilities.bind(client) },
         stage2Adapter,
         { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
-        { terminalId: paneId, paneId },
+        { terminalId: paneId, paneId, owner: owning(sessionUuid) },
         new AbortController().signal,
       );
       expect(resetRes).not.toBeNull();

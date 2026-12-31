@@ -24,6 +24,7 @@ import { encodeHcFrame, HC_FRAME_KIND, HC_OBSERVE_MAX_BYTES } from "../server/he
 import { resetAgentInPane } from "../server/reset.js";
 import { mockBackendRequest } from "./fake-backend.js";
 import { REAL_HERDR_CORE_CAPS } from "./support/backend-caps.js";
+import { owning } from "./support/origin-owner.js";
 
 const SUGGESTION = "run the sample tests";
 const RULE = "─".repeat(40);
@@ -458,7 +459,7 @@ describe("the /clear reset before a new chat's first message", () => {
       },
       { ...claudeAdapter, inspectInput: async () => ({ pid: 4242, instanceId: "inst-4242" }) },
       { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true },
-      { terminalId: "hc:t1", paneId: "hc:t1" },
+      { terminalId: "hc:t1", paneId: "hc:t1", owner: owning("claude-old") },
       new AbortController().signal,
     );
     return { result, writes: backend.writes };

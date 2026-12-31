@@ -15,6 +15,7 @@ import { resetAgentInPane, type ResetInPaneDeps } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 import { noChats } from "./support/paseo-handles.js";
+import { owning, savedChat } from "./support/origin-owner.js";
 
 const GATEWAY = "acme-large-v2";
 const CWD = tmpdir();
@@ -126,7 +127,9 @@ async function setup(options: { argv?: string[]; adapter?: HarnessAdapter; repor
       agents: {
         ref: (id: string) => ({
           respondToPermission: async () => {},
-          refresh: async () => ({ agent: { id, archivedAt: new Date().toISOString() } }),
+          refresh: async () => ({
+            agent: { id, archivedAt: new Date().toISOString(), persistence: savedChat("claude", "tmux:%1", { kind: "id", value: "old-session" }) },
+          }),
         }),
         list: noChats,
       },
@@ -250,7 +253,7 @@ describe("a carried-over model name when the old pane is reset", () => {
       { ...terminal.deps, catalogModels: buildClaudeCatalog({ configuredModel: "sonnet" }).models },
       adapter,
       { cwd: CWD, env: {}, mcpServers: {}, settings: {}, persist: true, ...config },
-      { terminalId: "tmux:%1", paneId: "tmux:%1", model: GATEWAY, thinkingOption: "high" },
+      { terminalId: "tmux:%1", paneId: "tmux:%1", model: GATEWAY, thinkingOption: "high", owner: owning("old-session") },
       signal(),
     );
 

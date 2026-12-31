@@ -36,6 +36,7 @@ import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import { SendNowController } from "./send-now.js";
 import { ChatResume } from "./resume-chat.js";
+import { OpeningNotices } from "./opening-notices.js";
 import type { SendNowResult } from "../shared/pending-steers.js";
 import type { ChatClosePanelOutput } from "../shared/close-panel.js";
 import { annotateSubagentToolItems, SubsessionManager } from "./subsessions.js";
@@ -93,6 +94,7 @@ export class MuxHarnessSession {
   /** Model and thinking Paseo opened this chat with, until {@link announceConfig} compared them with the real ones. */
   private recordedConfig: Pick<ProviderSessionConfig, "model" | "thinkingOption"> | null = null;
   private announceTimer: NodeJS.Timeout | null = null;
+  private readonly openingNotices = new OpeningNotices((event) => this.emit(event));
   private historyTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingHistory: TimelineRow[] | null = null;
   /** Paseo's id for this agent (from the provider env at open); lets management RPCs reach the live session. */
@@ -107,6 +109,8 @@ export class MuxHarnessSession {
   private metadataArmed = false;
   /** True once post-validation initial setup (`config.initialRead` + validated `muxOrigin`) has run. */
   private initialValidated = false;
+  /** The bound session and process {@link persist} last saw. */
+  private savedIdentity = "";
   /** Live view of this session's pane; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
@@ -176,6 +180,7 @@ export class MuxHarnessSession {
   current(generation: number): boolean { return !this.isAborted && this.state.generation === generation; }
   emit(event: ProviderEvent): void {
     if (this.isAborted) return;
+    this.openingNotices.note(event);
     if (
       this.heldEvents &&
       (event.type === "timeline.item" || ("sessionId" in event && event.sessionId !== this.sessionId))
@@ -287,6 +292,13 @@ export class MuxHarnessSession {
       this.state.binding.submittedMessages = capSubmittedMessages(this.state.binding.submittedMessages);
     }
     this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence: persistenceOf(this.state.binding) });
+    // Paseo saves persistence to its record of the chat only on some events, a config event among them. `/clear` reads
+    // that record to learn which conversation the chat owns (`origin-owner.ts`), so a new identity is saved at once.
+    const identity = JSON.stringify([this.state.binding.sessionRef, this.state.binding.occupant]);
+    if (identity === this.savedIdentity) return;
+    this.savedIdentity = identity;
+    const origin = this.initialValidated ? this.originOptionValue() : null;
+    if (origin) this.config.publishProviderOptions({ [MUX_ORIGIN_OPTION]: origin });
   }
 
   /**
@@ -386,6 +398,8 @@ export class MuxHarnessSession {
     // this session's own launch. Read before validation, which records the occupant; `importTitled` guards later
     // resumes of chats that never validated an occupant.
     const imported = history === "replay" && !this.launchedHere && !this.state.binding.occupant && !this.state.binding.importTitled;
+    // Paseo replays history only for an import or a reopen, and keeps what an import says itself.
+    if (history === "replay" && !imported) this.openingNotices.collect();
     let openValidation: { validated: boolean; disconnectReason?: string; disconnectReasonCode?: string } = { validated: false };
     const generation = this.state.generation;
     const emitOpened = () => {
@@ -521,6 +535,7 @@ export class MuxHarnessSession {
       } });
     }
     this.emit({ type: "session.ready", requestId, sessionId: this.sessionId });
+    this.openingNotices.sendLater();
     if (active) {
       this.announceTimer = setTimeout(() => this.announceConfig(), CONFIG_ANNOUNCE_DELAY_MS);
       this.announceTimer.unref();
@@ -646,6 +661,8 @@ export class MuxHarnessSession {
     // A parked chat still names its old pane, which may be another conversation's now.
     if (this.state.binding.terminalId && !this.resume.parked) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
     this.announceConfig();
+    // A message resumes a parked chat or says why not, so "sending a message resumes it" is not news any more.
+    this.openingNotices.forget("resume-chat");
     return this.prompts.prompt(prompt);
   }
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
@@ -664,6 +681,7 @@ export class MuxHarnessSession {
     this.historyTimer = null;
     if (this.announceTimer) clearTimeout(this.announceTimer);
     this.announceTimer = null;
+    this.openingNotices.close();
     this.heldEvents = null;
     this.pendingHistory = null;
     this.prompts.close();
@@ -746,6 +764,7 @@ export class MuxHarnessSession {
     this.state.locator = null;
     this.subsessions.onParentFreeze(description);
     this.approvals.withdrawAll(title);
+    this.openingNotices.clear();
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
     } });

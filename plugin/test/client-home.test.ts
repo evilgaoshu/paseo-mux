@@ -1283,6 +1283,25 @@ describe("Declarative Mux composer pills", () => {
     expect(mockReconnectRpc).toHaveBeenLastCalledWith({ agentId: "rec-bg" });
   });
 
+  it.each([
+    ["errored", { status: "error", lastError: null }],
+    ["closed with an error", { status: "closed", lastError: "Provider connection closed" }],
+  ])("offers no Reconnect or Sync status on a read-only chat that %s, and reconnects nothing by itself", async (_name, state) => {
+    const { MuxReconnectPill } = await loadHomeModule();
+    const agentId = `ro-${state.status}`;
+    const metadata = { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0", outcome: "readonly" } };
+    const snapshot = { id: agentId, provider: "mux-claude", workspaceId: "ws-1", metadata, ...state };
+    mockAgentSnapshots.set(agentId, snapshot);
+    mockFullAgents.set(agentId, snapshot);
+
+    const root = createInstance(MuxReconnectPill, makePillProps({ agentId }));
+    renderInstance(root);
+    await flushMicrotasks();
+    expect(renderInstance(root)).toBeNull();
+    expect(mockReconnectRpc).not.toHaveBeenCalled();
+    expect(mockResyncRpc).not.toHaveBeenCalled();
+  });
+
   it("switches MuxReconnectPill to Sync status on already_connected, invokes mux.chat.resync, and handles unknown/readonly/stopped/disconnected/rejection", async () => {
     const { MuxReconnectPill } = await loadHomeModule();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

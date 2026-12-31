@@ -33,13 +33,6 @@ type Pane = NonNullable<LaunchError["resources"]>;
  */
 const unsettled = new Map<string, Pane>();
 
-/**
- * Chats parked while their pane runs another conversation, by Paseo agent and pane. Paseo copies the chat's `muxOrigin`
- * into a `/clear` draft, which must not reset that pane (see `resolveEligibleOrigin`).
- */
-const movedOn = new Set<string>();
-export const paneMovedOn = (agentId: string, terminalId: string): boolean => movedOn.has(`${agentId}\0${terminalId}`);
-
 export interface ResumeHooks {
   validate(): Promise<{ validated: boolean; disconnectReason?: string; disconnectReasonCode?: string }>;
   awaitLaunchedInput(paneId: string): Promise<void>;
@@ -113,7 +106,6 @@ export class ChatResume {
     if (reason === "agent_gone") {
       this.notice(`${adapter.label} is not running`, "No terminal pane is running it. Sending a message resumes this session in a new pane.");
     } else {
-      if (session.paseoAgentId) movedOn.add(`${session.paseoAgentId}\0${state.binding.terminalId}`);
       this.notice(`${adapter.label} moved to another conversation`, "Its terminal pane now runs another conversation. Sending a message resumes this one in a new pane.");
     }
     this.hooks.syncAgentMetadata();

@@ -18,11 +18,11 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked); if the agent is gone, use **+ New** → **Resume session** there. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: **Open current chat** above the chat input, or the agent on the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked), opens what the terminal is running now. If that is not this conversation, continue it with **+ New** → **Resume session** on the Mux screen. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 
-When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). If the daemon still holds an active session for that chat (for example after a failed or stuck turn), the pill switches to **Sync status** to re-read live backend and transcript state without reloading the chat, while **Reconnect** remains for disconnected chats. Tapping **Reconnect** or **Sync status** shows the reason in a toast and pill tooltip if it fails:
+When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). If the daemon still holds an active session for that chat (for example after a failed or stuck turn), the pill switches to **Sync status** to re-read live backend and transcript state without reloading the chat, while **Reconnect** remains for disconnected chats. A [read-only](#a-chat-went-read-only) chat shows neither, because neither can change it. Tapping **Reconnect** or **Sync status** shows the reason in a toast and pill tooltip if it fails:
 
 | Message | Fix |
 |---|---|
@@ -33,7 +33,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | `Reconnect failed: failed to reload the chat` | Reload the chat or open it again from the Mux screen. |
 | `Reconnect failed: Mux plugin is stopping` | Wait for the plugin reload/restart to finish, then try again. |
 | `Sync status failed: turn state is still unknown; check the terminal.` | Live backend or transcript inspection could not confirm whether the agent is idle or working; inspect the terminal, then tap **Sync status** again. |
-| `Sync status failed: chat is read-only.` | The session is frozen and read-only ([above](#a-chat-went-read-only)); tap **Open current chat** or open the running agent again from the Mux screen. |
+| `Sync status failed: chat is read-only.` | The session is read-only but Paseo does not show that yet, so the pill was still there; see [above](#a-chat-went-read-only) for how to continue. |
 | `Sync status failed: Mux plugin is stopping.` | Wait for the plugin reload/restart to finish, then try again. |
 
 ## Messages from Paseo are refused

@@ -15,6 +15,7 @@ import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { REAL_HERDR_CORE_CAPS, REAL_TMUX_CAPS } from "./support/backend-caps.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 import { noChats } from "./support/paseo-handles.js";
+import { owning } from "./support/origin-owner.js";
 
 const FIXTURES = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "tui", "codex");
 const PICKER_KEEP = readFileSync(join(FIXTURES, "new-worktree-picker-keep.02-after-enter.screen.txt"), "utf8");
@@ -338,7 +339,8 @@ function createCodexResetRig(options: {
       },
       adapter,
       config,
-      origin,
+      // The chat that runs `/clear` owns the session the pane is on at that moment.
+      { owner: owning(sessionId), ...origin },
       new AbortController().signal,
     );
 

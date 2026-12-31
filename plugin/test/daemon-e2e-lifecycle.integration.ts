@@ -376,6 +376,11 @@ function extractAgentNotices(snapshot: unknown): Array<{ id?: string; title?: st
   return rec?.agent?.notices ?? rec?.notices ?? [];
 }
 
+interface ArchivedRecord {
+  persistence?: { metadata?: { pluginProviderPersistence?: { data: { sessionRef?: { value: string } | null } } } } | null;
+  metadata?: { mux?: { sessionRef?: unknown } };
+}
+
 interface BackendDriver {
   readonly backend: "tmux" | "herdr-core" | "rex";
   readonly suiteName: string;
@@ -432,18 +437,18 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       endMs: number;
       allowSuspended?: boolean;
     }> = [];
-    /** The sends that return only after a new pane runs the resumed agent (tests 10 and 11). */
+    /** The sends that return only after a new pane runs the resumed agent (tests 10 and 12). */
     const resumeSendWindows: Array<{ startMs: number; endMs: number }> = [];
     const daemonLogGateOptions: DaemonLogGateOptions = {
       allowlist: [
         {
           id: "send_waits_for_resume",
           pattern: /ws_slow_request .*requestType=send_agent_message_request/,
-          // Scoped to the one send of tests 10 and 11 each.
+          // Scoped to the one send of tests 10 and 12 each.
           match: ({ parsed, timestampMs }) =>
             timestampMs !== null && Number(parsed?.durationMs) <= 30_000 &&
             resumeSendWindows.some((window) => timestampMs >= window.startMs && timestampMs <= window.endMs),
-          reason: "Tests 10 and 11: sending to a chat whose agent is gone includes starting it in a new pane.",
+          reason: "Tests 10 and 12: sending to a chat whose agent is gone includes starting it in a new pane.",
         },
         createScopedAgentWriteRefusalAllowlistEntry({
           id: "intentional_frozen_chat_write",
@@ -1049,6 +1054,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
       // Step 5a: `/clear` flow (archive old chat + create replacement cloning model/thinking and muxOrigin).
       await ctx.client.archiveAgent(agentId);
+      // The pane is reused only on what Paseo still answers for the archived chat: the session it was bound to.
+      const archived = (await ctx.client.fetchAgent(agentId)) as { agent?: ArchivedRecord } & ArchivedRecord;
+      const { persistence, metadata } = archived.agent ?? archived;
+      const boundRef = persistence?.metadata?.pluginProviderPersistence?.data.sessionRef;
+      expect(boundRef?.value).toBeTruthy();
+      expect(metadata?.mux?.sessionRef).toEqual(boundRef);
       const cleared = await ctx.client.createAgent({
         provider: "mux-claude",
         cwd: ctx.workDir,
@@ -1310,6 +1321,28 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(await ctx.call(muxChatCurrentOpenRpc, { agentId: newAgentId })).toEqual({ agentId: currentAgentId, reason: null });
       expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(newAgentId))).toBe("readonly");
       expect((await readEvents(ctx.eventLogPath)).filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
+
+      // `/clear` in the read-only chat, with no other chat left on the pane: its draft still names the pane, but the
+      // reset the draft probe starts must not clear or stop the replacement, which is not that chat's conversation.
+      const staleOrigin = extractProviderOptions(await ctx.client.fetchAgent(newAgentId))?.[MUX_ORIGIN_OPTION];
+      expect(staleOrigin).toMatchObject({ terminalId, agentId: newAgentId });
+      await ctx.client.archiveAgent(currentAgentId!);
+      await ctx.client.archiveAgent(newAgentId);
+      const probe = await ctx.client.listProviderControls({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        model: (staleOrigin as PublishedMuxOrigin).model,
+        providerOptions: { [MUX_ORIGIN_OPTION]: staleOrigin as PublishedMuxOrigin },
+      });
+      expect(probe.error ?? null).toBeNull();
+      expect(probe.options?.[MUX_ORIGIN_OPTION]).toEqual(staleOrigin);
+      // Nothing is reported when the reset leaves the pane alone: give it the time a reset takes.
+      await new Promise((r) => setTimeout(r, 3_000));
+      const touched = (await readEvents(ctx.eventLogPath)).filter(
+        (e) => e.pid === replacementPid && (e.event === "reset_completed" || e.event === "prompt_received"),
+      );
+      expect(touched).toEqual([]);
+      expect(pidAlive(replacementPid)).toBe(true);
     }, 60_000);
 
     it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and switches or refuses runtime setAgentMode (#589)", async () => {
@@ -1528,7 +1561,29 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(created.id))).toBe("active");
     }, 120_000);
 
-    it("11. a saved session nothing runs is offered by Import, starts nothing when imported, and resumes on the first message", async () => {
+    it("11. a chat reopened with no message after its agent is gone offers to resume it, in one row of its timeline", async () => {
+      const ws = await ctx.call(muxWorkspaceCreateRpc, { cwd: ctx.workDir, label: `ro-${driver.backend}`, backend: driver.backend });
+      const paneId = ws.terminalId!;
+      const pid = await launchIdleAgent(ctx, driver, paneId);
+      const chat = await bindChat(ctx, paneId);
+      await ctx.client.sendMessage(chat, "before-unarchive", { messageId: "lc-before-unarchive" });
+      await waitForReply(ctx, chat, "before-unarchive");
+      const resumeOffers = async () =>
+        ((await ctx.client.fetchAgentTimeline(chat)) as { entries: Array<{ item: { type: string; message?: string } }> })
+          .entries.filter(({ item }) => item.type === "notification" && item.message?.includes("Sending a message resumes this session"));
+
+      await ctx.client.archiveAgent(chat);
+      process.kill(pid, "SIGTERM");
+      await waitFor("fake-claude exit", () => (pidAlive(pid) ? undefined : true), 10_000);
+      await waitFor("no claude agent left in the pane", async () =>
+        findOverviewAgent(await ctx.call(muxOverviewRpc, {}), paneId)?.kind === "claude" ? undefined : true);
+      // Unarchive: the chat's timeline exists, so Paseo drops what a session says while it opens.
+      await ctx.client.refreshAgent(chat);
+      await waitFor("offer to resume in the timeline", async () => ((await resumeOffers()).length > 0 ? true : undefined), 15_000);
+      expect(await resumeOffers()).toHaveLength(1);
+    }, 120_000);
+
+    it("12. a saved session nothing runs is offered by Import, starts nothing when imported, and resumes on the first message", async () => {
       const sessionId = randomUUID();
       await seedSavedSession(sessionId);
       const starts = async () => (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "session_init" && e.sessionId === sessionId);
