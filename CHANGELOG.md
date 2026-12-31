@@ -22,7 +22,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Known issues
 
-- Paseo 0.23.0 or later with accounts limited to some projects: an account that may manage the daemon, which Mux requires, still sees every terminal pane with its folder, title and last reply, and can list the saved sessions of any folder. **Open current chat** can also open a chat of another project when that chat now uses the terminal, including its queued messages. If all your devices use an account with full access, you are not affected.
+- Paseo 0.23.0 or later with accounts limited to some projects: an account that may manage the daemon, which Mux requires, still sees every terminal pane with its folder, title and last reply, can restart the agent in it, and can list the saved sessions of any folder (#732). If all your devices use an account with full access, you are not affected.
 - Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there (#691).
 - Pi with the input companion: `/compact`, custom prompt templates and commands registered by Pi extensions are not run when sent from Paseo. Their text goes to the model as an ordinary message, although Mux reports it as sent. `/reload` leaves the chat read-only. Run these in the terminal (#693).
 
