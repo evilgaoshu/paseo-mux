@@ -4,6 +4,8 @@ import type { SubscriptionDescriptor } from "./backend/types.js";
 import { mayReloadChats } from "./host.js";
 import type { ManagementContext, PaseoApi } from "./rpc-context.js";
 import { buildOverviewSnapshot } from "./rpc-overview.js";
+import { type ChatListing, type ChatListingResult, groupByListing, startChatListing, unionOfListings, withoutArchived } from "./rpc-overview-views.js";
+import { canonicalJson, withDeadline } from "./rpc-support.js";
 
 /** Minimum interval (ms) between coalesced overview push rebuilds during event bursts. */
 export const DEFAULT_OVERVIEW_PUSH_COALESCE_MS = 250;
@@ -15,6 +17,10 @@ export const DEFAULT_MAX_OVERVIEW_BUILD_FAILURES = 4;
 export const MAX_OVERVIEW_SUBSCRIPTIONS = 32;
 /** Maximum concurrent `mux.overview.subscribe` subscriptions per `clientId`. */
 export const MAX_OVERVIEW_SUBSCRIPTIONS_PER_CLIENT = 4;
+/** Longest a rebuild waits for a viewer's chat list; past it that viewer is served when the list arrives. */
+export const OVERVIEW_LISTING_DEADLINE_MS = 2_000;
+/** A chat list still unanswered after this long is given up and asked for again. */
+export const OVERVIEW_LISTING_ABANDON_MS = 30_000;
 
 const BACKEND_STREAM_RETRY_BASE_MS = 1_000;
 const BACKEND_STREAM_RETRY_MAX_MS = 30_000;
@@ -32,24 +38,6 @@ const OVERVIEW_BACKEND_SUBSCRIPTIONS: SubscriptionDescriptor[] = [
   { type: "pane.moved" },
 ];
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
-  }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  const parts: string[] = [];
-  for (const key of keys) {
-    const field = record[key];
-    if (field === undefined) continue;
-    parts.push(`${JSON.stringify(key)}:${canonicalJson(field)}`);
-  }
-  return `{${parts.join(",")}}`;
-}
-
 /** Canonical semantic fingerprint of an overview snapshot omitting `serverNow`. */
 export function canonicalOverviewKey(snapshot: MuxOverview): string {
   const { serverNow: _ignored, ...rest } = snapshot;
@@ -66,6 +54,12 @@ interface OverviewSubscriber {
   pushing: boolean;
   pending: MuxOverview | null;
   needsInitial: boolean;
+  /** The chat list being read with this viewer's `paseo`, until a rebuild uses it. */
+  listing: ChatListing | null;
+  /** The last list missed the deadline, so rebuilds no longer wait for this viewer's. */
+  slow: boolean;
+  /** A rebuild left without `listing`, and its arrival will start another. */
+  waiting: boolean;
   lastPushedKey: string | null;
   lastPushAt: number;
   cleanup: () => void;
@@ -106,6 +100,9 @@ export function createOverviewSubscriptionHub(
 
   let inFlight: Promise<void> | null = null;
   let dirty = false;
+  /** A late chat list arrived, or a hung one is due to be asked again. */
+  let arrived = false;
+  let listingRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let suppressUnseenDirty = false;
   let microtaskScheduled = false;
   let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -147,11 +144,65 @@ export function createOverviewSubscriptionHub(
     }
   };
 
+  const isLive = (sub: OverviewSubscriber): boolean => !sub.closed && !sub.signal.aborted;
+
   const hasPendingInitial = (): boolean => {
     for (const sub of subscribers) {
-      if (!sub.closed && !sub.signal.aborted && sub.needsInitial) return true;
+      if (isLive(sub) && sub.needsInitial && !sub.waiting) return true;
     }
     return false;
+  };
+
+  const clearListingRetryTimer = (): void => {
+    if (listingRetryTimer !== undefined) {
+      clearTimeout(listingRetryTimer);
+      listingRetryTimer = undefined;
+    }
+  };
+
+  /**
+   * Reads each viewer's chats with its own handle: `context.paseo` carries that caller's rights, so no viewer may be
+   * served from another's list. Waits a bounded time, and not at all for one that was too slow before.
+   */
+  const listForViewers = async (viewers: readonly OverviewSubscriber[], everyone: boolean): Promise<void> => {
+    // Paseo before 0.23.0 gives every call the same handle: one list serves those.
+    const started = new Map<PaseoApi, ChatListing>();
+    for (const sub of viewers) {
+      const hung = sub.listing !== null && sub.listing.result === null && now() - sub.listing.startedAt >= OVERVIEW_LISTING_ABANDON_MS;
+      // A late list arriving is no reason to ask other slow viewers again: they would keep waking each other.
+      if (!hung && (sub.listing !== null || (sub.slow && !everyone))) continue;
+      let listing = started.get(sub.paseo);
+      if (!listing) {
+        listing = startChatListing(ctx, sub.paseo);
+        started.set(sub.paseo, listing);
+      }
+      sub.listing = listing;
+      sub.waiting = false;
+    }
+    const awaited = viewers.flatMap((sub) => (sub.listing && !sub.slow ? [sub.listing.done] : []));
+    if (awaited.length > 0) {
+      await withDeadline(Promise.all(awaited).then(() => true), OVERVIEW_LISTING_DEADLINE_MS);
+    }
+  };
+
+  const awaitLateListing = (sub: OverviewSubscriber, listing: ChatListing): void => {
+    sub.slow = true;
+    if (listingRetryTimer === undefined) {
+      listingRetryTimer = setTimeout(() => {
+        listingRetryTimer = undefined;
+        arrived = true;
+        scheduleBuild();
+      }, OVERVIEW_LISTING_ABANDON_MS);
+      listingRetryTimer.unref?.();
+    }
+    if (sub.waiting) return;
+    sub.waiting = true;
+    void listing.done.then(() => {
+      if (sub.closed || sub.listing !== listing) return;
+      sub.waiting = false;
+      arrived = true;
+      scheduleBuild();
+    });
   };
 
   const enqueuePush = (sub: OverviewSubscriber, snapshot: MuxOverview): void => {
@@ -207,13 +258,89 @@ export function createOverviewSubscriptionHub(
     safetyTimer.unref?.();
   };
 
+  /** Takes every viewer's list that is in; the rest are served when theirs arrives. */
+  const takeListings = (viewers: readonly OverviewSubscriber[]) => {
+    const listed: Array<{ viewer: OverviewSubscriber; result: ChatListingResult }> = [];
+    for (const sub of viewers) {
+      const listing = sub.listing;
+      if (!listing) continue;
+      if (!listing.result) {
+        awaitLateListing(sub, listing);
+        continue;
+      }
+      sub.listing = null;
+      sub.waiting = false;
+      sub.slow = listing.tookMs > OVERVIEW_LISTING_DEADLINE_MS;
+      if (listing.superseded) dirty = true;
+      listed.push({ viewer: sub, result: withoutArchived(ctx, listing.result, listing.archiveSeq) });
+    }
+    return listed;
+  };
+
+  /**
+   * One snapshot per set of viewers that list the same chats. With more than one set, the server-wide state (unseen
+   * dots, notifications, chat maps) is first updated from all their chats together, in a build nobody receives.
+   */
+  const buildAndPush = async (viewers: readonly OverviewSubscriber[]): Promise<boolean> => {
+    const listed = takeListings(viewers);
+    if (listed.length === 0) return false;
+    const results = listed.map((entry) => entry.result);
+    const partial = listed.length < viewers.length
+      || (results.some((result) => result.status === "rejected") && results.some((result) => result.status === "fulfilled"));
+    const archiveSeq = ctx.archiveSeq();
+    const groups = groupByListing(listed);
+    const build = (paseo: PaseoApi, mayReload: boolean, result: ChatListingResult, observe: boolean) =>
+      buildOverviewSnapshot(ctx, {
+        paseo,
+        mayReload,
+        noAutoStart: false,
+        renewPollLease: false,
+        listing: { result, archiveSeq },
+        observe,
+        partial,
+        lastRequiresAttention: ctx.lastRequiresAttention,
+        runUnseenSync: (fn) => {
+          suppressUnseenDirty = true;
+          try {
+            fn();
+          } finally {
+            suppressUnseenDirty = false;
+          }
+        },
+      });
+    if (groups.length > 1) {
+      await build(listed[0]!.viewer.paseo, false, unionOfListings(results), true);
+    }
+    for (const group of groups) {
+      if (isStopped()) break;
+      // Only chats a viewer who may reload them listed itself are reconnected.
+      const reloader = group.viewers.find((sub) => isLive(sub) && sub.mayReload);
+      const snapshot = await build((reloader ?? group.viewers[0]!).paseo, reloader !== undefined, group.result, groups.length === 1);
+      if (isStopped()) break;
+      const key = canonicalOverviewKey(snapshot);
+      const at = now();
+      for (const sub of group.viewers) {
+        if (!isLive(sub)) continue;
+        if (sub.needsInitial || sub.lastPushedKey !== key) {
+          sub.needsInitial = false;
+          sub.lastPushedKey = key;
+          sub.lastPushAt = at;
+          enqueuePush(sub, snapshot);
+        }
+      }
+    }
+    return true;
+  };
+
   const flushBuild = (): void => {
     if (isStopped() || subscribers.size === 0 || inFlight) return;
-    if (!dirty && !hasPendingInitial()) return;
-    const lead = [...subscribers].find((sub) => !sub.closed && !sub.signal.aborted);
-    if (!lead) return;
+    if (!dirty && !arrived && !hasPendingInitial()) return;
+    const viewers = [...subscribers].filter(isLive);
+    if (viewers.length === 0) return;
+    const everyone = dirty || viewers.some((sub) => sub.needsInitial && !sub.listing);
 
     dirty = false;
+    arrived = false;
     clearCoalesceTimer();
     clearBuildRetryTimer();
 
@@ -222,42 +349,12 @@ export function createOverviewSubscriptionHub(
     let run: Promise<void> | null = null;
     run = (async () => {
       try {
-        const snapshot = await buildOverviewSnapshot(ctx, {
-          paseo: lead.paseo,
-          mayReload: lead.mayReload,
-          noAutoStart: false,
-          renewPollLease: false,
-          lastRequiresAttention: ctx.lastRequiresAttention,
-          runUnseenSync: (fn) => {
-            suppressUnseenDirty = true;
-            try {
-              fn();
-            } finally {
-              suppressUnseenDirty = false;
-            }
-          },
-        });
+        await listForViewers(viewers, everyone);
         if (isStopped() || subscribers.size === 0) return;
-        // The build used the lead's handle, which Paseo 0.23.0 closes when its subscription ends: the chats may be
-        // missing from this snapshot, so build again with another subscriber's.
-        if (lead.closed || lead.signal.aborted) {
-          dirty = true;
-          return;
-        }
-        consecutiveBuildFailures = 0;
-        const key = canonicalOverviewKey(snapshot);
-        const at = now();
-        lastBuildAt = at;
-        for (const sub of [...subscribers]) {
-          if (sub.closed || sub.signal.aborted) continue;
-          const changed = sub.lastPushedKey === null || sub.lastPushedKey !== key;
-          if (sub.needsInitial || changed) {
-            sub.needsInitial = false;
-            sub.lastPushedKey = key;
-            sub.lastPushAt = at;
-            enqueuePush(sub, snapshot);
-          }
-        }
+        // A viewer that left while its list was read is dropped along with that list.
+        const built = await buildAndPush(viewers.filter(isLive));
+        if (built) consecutiveBuildFailures = 0;
+        lastBuildAt = now();
       } catch (error) {
         buildFailed = true;
         buildError = error;
@@ -292,7 +389,7 @@ export function createOverviewSubscriptionHub(
             }
           } else {
             scheduleSafetyTimer();
-            if (dirty || hasPendingInitial()) {
+            if (dirty || arrived || hasPendingInitial()) {
               scheduleBuild();
             }
           }
@@ -316,7 +413,7 @@ export function createOverviewSubscriptionHub(
       }
       return;
     }
-    if (!dirty) return;
+    if (!dirty && !arrived) return;
     const remaining = lastBuildAt === null || coalesceMs <= 0
       ? 0
       : Math.max(0, coalesceMs - (now() - lastBuildAt));
@@ -344,6 +441,10 @@ export function createOverviewSubscriptionHub(
     if (isStopped() || subscribers.size === 0) return;
     clearBuildRetryTimer();
     dirty = true;
+    // A list read that started before this change may not show it.
+    for (const sub of subscribers) {
+      if (sub.listing) sub.listing.superseded = true;
+    }
     scheduleBuild();
   };
 
@@ -403,7 +504,9 @@ export function createOverviewSubscriptionHub(
     clearBuildRetryTimer();
     clearSafetyTimer();
     consecutiveBuildFailures = 0;
+    clearListingRetryTimer();
     dirty = false;
+    arrived = false;
     lastBuildAt = null;
     if (releaseStatePollLease) {
       const release = releaseStatePollLease;
@@ -437,6 +540,7 @@ export function createOverviewSubscriptionHub(
       if (sub.closed) return;
       sub.closed = true;
       sub.pending = null;
+      sub.listing = null;
       subscribers.delete(sub);
       const remaining = (clientCounts.get(clientKey) ?? 1) - 1;
       if (remaining <= 0) clientCounts.delete(clientKey);
@@ -459,6 +563,9 @@ export function createOverviewSubscriptionHub(
       pushing: false,
       pending: null,
       needsInitial: true,
+      listing: null,
+      slow: false,
+      waiting: false,
       lastPushedKey: null,
       lastPushAt: now(),
       cleanup: () => {

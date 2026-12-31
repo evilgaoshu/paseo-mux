@@ -8,6 +8,10 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Paseo's **Import session** now also lists, for one folder, the saved sessions that are not running, such as the one before `/clear` or one whose pane you closed, as Mux rows. Before, they appeared only under Paseo's own providers. Importing one shows its history and starts nothing; the first message resumes it in a new pane, with the same checks as **+ New** → **Resume session**. A session that runs in a pane by then is attached there.
 
+### Fixes
+
+- Paseo 0.23.0 and later: the Mux screen's live updates no longer show one account's chats to another. All open screens were built from one viewer's chat list, so an account limited to some projects could receive the titles and ids of chats in projects it cannot open, and an account with more access could miss chats. Each screen is now built from the chats its own account can list. The terminal panes themselves, with their last replies, are still listed for every account as before.
+
 ## 0.6.4 (2026-12-30)
 
 ### Features

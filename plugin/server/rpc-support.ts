@@ -70,6 +70,25 @@ export async function withDeadline<T>(promise: Promise<T | null>, ms: number): P
   }
 }
 
+/** JSON with sorted keys and without `undefined` fields, so equal content gives equal text. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const parts: string[] = [];
+  for (const key of keys) {
+    const field = record[key];
+    if (field === undefined) continue;
+    parts.push(`${JSON.stringify(key)}:${canonicalJson(field)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
 export const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export async function checkDirectory(path: string): Promise<string> {
