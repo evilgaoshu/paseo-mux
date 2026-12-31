@@ -409,3 +409,22 @@ export function collectBypassedAwaySummaryUuids(
 
   return preserved;
 }
+
+/**
+ * `/goal` run while a tool is running (Claude Code 2.1.353) writes its `goal_status` record as a child of the tool's
+ * call, then the tool's result as another child of that call. Nothing continues the record, so it falls off the active
+ * chain, which would read as a rewritten history. Such a record is kept while its parent is on the chain.
+ */
+export function collectBypassedGoalStatusUuids(
+  allNodes: readonly ClaudeEntry[],
+  activeUuids: ReadonlySet<string>,
+): string[] {
+  const parents = new Set(allNodes.map((entry) => entry.parentUuid));
+  return allNodes.flatMap((entry) =>
+    entry.uuid && !activeUuids.has(entry.uuid) && !parents.has(entry.uuid) &&
+    asRecord(entry.raw.attachment)?.type === "goal_status" &&
+    typeof entry.parentUuid === "string" && activeUuids.has(entry.parentUuid)
+      ? [entry.uuid]
+      : [],
+  );
+}

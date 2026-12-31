@@ -7,6 +7,7 @@
 // - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
+// Claude Code's check of a `/goal` condition (its Stop hook) is answered as met.
 // Claude Code's own "prompt suggestion" request (a grey hint in its input box) is answered with `PROMPT_SUGGESTION`.
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -27,6 +28,8 @@ export interface FakeAnthropicApi {
   readonly baseUrl: string;
   /** Texts the user typed, in order, as sent by the CLI in its latest main-conversation request. */
   userTexts(): string[];
+  /** How many times the CLI has asked whether a `/goal` condition is met. */
+  goalChecks(): number;
   /** Names of `hold:` turns whose request the CLI has since aborted. */
   readonly abortedHolds: ReadonlySet<string>;
   readonly startedHolds: ReadonlySet<string>;
@@ -66,6 +69,8 @@ export const PROMPT_SUGGESTION = "run the sample tests";
 const isSuggestionRequest = (messages: ApiMessage[]): boolean =>
   JSON.stringify(messages.at(-1)?.content ?? "").includes("SUGGESTION MODE");
 
+const isGoalCheck = (body: unknown): boolean => JSON.stringify(body).includes("evaluating a stop-condition hook");
+
 type Answer = { text: string; hold?: string } | { tool: string; input: Record<string, unknown> };
 const bash = (command: string, extra: Record<string, unknown> = {}): Answer =>
   ({ tool: "Bash", input: { command, description: "test command", ...extra } });
@@ -97,6 +102,7 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
   let conversation: ApiMessage[] = [];
   let lastModel: string | undefined;
   let counter = 0;
+  let goalChecks = 0;
   const startedHolds = new Set<string>();
   const abortedHolds = new Set<string>();
   const openHolds = new Map<string, () => void>();
@@ -119,18 +125,23 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
         model: string;
         messages: ApiMessage[];
         tools?: unknown[];
+        system?: unknown;
         stream?: boolean;
       };
+      const goalCheck = isGoalCheck(body.system);
       // Side requests (titles, summaries) carry no tools and are not part of the conversation.
       const suggestion = isSuggestionRequest(body.messages);
-      const main = !suggestion && (body.tools?.length ?? 0) > 0;
+      const main = !suggestion && !goalCheck && (body.tools?.length ?? 0) > 0;
       const firstUser = body.messages.find((m) => m.role === "user");
       const subagent = firstUser !== undefined && typedTexts(firstUser).some((text) => agentPrompts.has(text));
       if (main && !subagent) {
         conversation = body.messages;
         lastModel = body.model;
       }
-      const answer: Answer = suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
+      if (goalCheck) goalChecks++;
+      const answer: Answer = goalCheck
+        ? { text: JSON.stringify({ ok: true, reason: "done" }) }
+        : suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
       if ("tool" in answer && answer.tool === "Agent") agentPrompts.add(String(answer.input.prompt));
       const id = `${++counter}`;
       setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
@@ -191,6 +202,7 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     userTexts: () => conversation.flatMap(typedTexts),
     startedHolds,
+    goalChecks: () => goalChecks,
     releaseHold: (name) => {
       openHolds.get(name)?.();
       openHolds.delete(name);

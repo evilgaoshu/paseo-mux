@@ -3,11 +3,13 @@ import type { QueuedInputCounters } from "../queue-types.js";
 import { normalizeClaudePermissionMode } from "./modes.js";
 import {
   collectBypassedAwaySummaryUuids,
+  collectBypassedGoalStatusUuids,
   extractAutoCompactAnchorUuids,
   resolveAutoCompactFallbackParent,
   resolveManualCompactFallbackParent,
 } from "./transcript-continuity.js";
 import { foldQueueOperation } from "./queued-input.js";
+import { claudeGoalPrompt } from "./recorded-prompt.js";
 import { foldSkillListing, type ListedSkill } from "./skill-listing.js";
 
 export type Row = Record<string, unknown>;
@@ -61,6 +63,8 @@ export interface ClaudeEntry {
   readonly type: string;
   readonly timestamp?: string;
   readonly raw: Row;
+  /** `/goal <condition>`, on the record of a command that set that goal (see `claudeGoalPrompt`). */
+  readonly goalPrompt?: string;
 }
 
 function extractModelContextWindows(rawModelUsage: unknown, target: Map<string, number>): void {
@@ -287,6 +291,10 @@ function reconstructClaudeBranch(
     syntheticCompactUuids.add(recapUuid);
   }
 
+  for (const statusUuid of collectBypassedGoalStatusUuids(allNodes, activeUuids)) {
+    activeUuids.add(statusUuid);
+  }
+
   const branch: ClaudeEntry[] = [];
   const inactiveAssistantMsgIds = new Set<string>();
   const inactiveToolResultIds = new Set<string>();
@@ -393,6 +401,7 @@ export function parseClaudeTranscript(
       type,
       timestamp: iso(value.timestamp),
       raw: value,
+      goalPrompt: claudeGoalPrompt(value, byUuid.get(parentUuid ?? "")?.raw),
     };
     allNodes.push(entry);
     if (uuid) byUuid.set(uuid, entry);
@@ -534,6 +543,7 @@ export function foldClaudeTranscriptLinesIncremental(
       type,
       timestamp: iso(value.timestamp),
       raw: value,
+      goalPrompt: claudeGoalPrompt(value, state.byUuid.get(parentUuid ?? "")?.raw),
     };
 
     const duplicateUuid = Boolean(uuid && state.byUuid.has(uuid));

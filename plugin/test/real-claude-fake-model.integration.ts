@@ -96,6 +96,10 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           id: "send_now_waits_for_confirmation",
           pattern: /ws_slow_request .*method=mux\.steers\.send-now/,
           reason: "Send now answers only after Claude's transcript confirms it, and Rex runs one command per step.",
+        }, {
+          id: "bare_goal_is_refused",
+          pattern: /\/goal opens an interactive panel in the terminal/,
+          reason: "The /goal test expects this refusal.",
         }],
         env: (home) => ({
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
@@ -219,6 +223,33 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(await commandRows()).toHaveLength(1);
       await run("/front-name y");
       expect(await commandRows()).toHaveLength(2);
+    }, 90_000);
+
+    // Claude records a `/goal` like a local command, which stays out of the chat; one that set a goal is a message.
+    it("shows a /goal that set a goal as one message, from Paseo or typed, and refuses a bare one", async () => {
+      const terminalId = (await overviewRow())!.terminalId!;
+      const achieved = async (checks: number) => {
+        await waitFor("the goal to be checked", () => (api.goalChecks() >= checks ? true : undefined));
+        await waitForIdle();
+      };
+      const goalRows = async () =>
+        (await sandbox.client.fetchAgentTimeline(agentId)).entries.flatMap(({ item }) =>
+          item.type === "user_message" && item.text.includes("goal") ? [item.text] : []);
+
+      await send("/goal finish it");
+      await achieved(1);
+      await sandbox.typeLine(terminalId, "/goal typed by hand");
+      await achieved(2);
+      const expected = ["/goal finish it", "/goal typed by hand"];
+      await waitFor("both goals in the chat", async () => ((await goalRows()).length > 1 ? true : undefined));
+      expect(await goalRows()).toEqual(expected);
+      await sandbox.client.refreshAgent(agentId);
+      await waitForIdle();
+      await waitFor("both goals after a reload", async () => ((await goalRows()).length > 1 ? true : undefined));
+      expect(await goalRows()).toEqual(expected);
+
+      await expect(send("/goal")).rejects.toThrow(/opens an interactive panel/);
+      expect(await sandbox.readScreen(terminalId)).not.toMatch(/❯\s\/goal\s*$/m);
     }, 90_000);
 
     it("Allow on a tool approval runs the command, Deny does not", async () => {

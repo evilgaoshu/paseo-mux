@@ -4,8 +4,14 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## Unreleased
 
+### Features
+
+- Typing `/` in a Claude Code or Codex chat now lists `goal`. Claude Code's `/goal` without a condition, and Codex's `/goal edit`, open something only the terminal can answer, so Mux refuses them and points to **Open in terminal**.
+
 ### Fixes
 
+- Claude Code: a `/goal` that set a goal now appears in the chat as your message, once. Before, one typed in the terminal never appeared, and nothing in the chat's history showed what had started the work.
+- Claude Code: running `/goal` while a command or other tool is running no longer turns the chat read-only as if the conversation had branched, and the `Goal set:` line that Claude Code writes for itself no longer appears as your message.
 - Codex: the instructions Codex writes to itself for a `/goal` no longer appear as your messages or as the title of a saved session, and the goal no longer shows as a tool call. A chat no longer stays shown as running after the goal is paused or cleared between turns.
 
 ## 0.6.5 (2026-12-31)

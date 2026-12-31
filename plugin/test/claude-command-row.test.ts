@@ -1,6 +1,7 @@
 /**
  * A custom command or skill that Claude Code records as tags is one user row, `/name args`, linked to the Paseo message
- * that sent it (#692). The transcript lines here are synthetic, in the shape Claude Code 2.1.353 writes them.
+ * that sent it (#692), and so is a `/goal` that set a goal. The command lines here are synthetic, in the shape Claude
+ * Code 2.1.353 writes them; the goal lines are trimmed from a real 2.1.353 transcript.
  */
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -243,5 +244,128 @@ describe("a command sent from Paseo", () => {
     await s.flush();
     await s.session.live.reconcile();
     expect(s.rows()).toEqual([["start", "p1"], ["/dir-name queued", "steer-1"]]);
+  });
+});
+
+/** The records of `/goal PROBE-A done`, each the child of the one before. */
+const goalRecord = (name: string, args: string) =>
+  `<command-name>/${name}</command-name>\n            <command-message>${name}</command-message>\n            <command-args>${args}</command-args>`;
+const GOAL = {
+  set: { type: "attachment", attachment: { type: "goal_status", met: false, sentinel: true, condition: "PROBE-A done" } },
+  command: { type: "user", rowSource: "local", message: { role: "user", content: goalRecord("goal", "PROBE-A done") } },
+  receipt: { type: "user", rowSource: "local", turnOrigin: "human", message: { role: "user", content: "<local-command-stdout>Goal set: PROBE-A done</local-command-stdout>" } },
+  meta: { type: "user", isMeta: true, rowSource: "local", message: { role: "user", content: 'A session-scoped Stop hook is now active with condition: "PROBE-A done".' } },
+};
+type Transcript = ReturnType<typeof transcript>;
+const setGoal = (t: Transcript) => { for (const row of Object.values(GOAL)) t.add(row); };
+
+describe("a /goal that set a goal", () => {
+  it("is one user row that starts the turn, also with a condition of several lines and tags", () => {
+    const t = transcript();
+    setGoal(t);
+    expect(parseClaudeSnapshot(t.lines, "claude:s").turnState).toBe("working");
+    t.answer();
+    expect(userTexts(t.lines)).toEqual(["/goal PROBE-A done"]);
+    expect(parseClaudeSnapshot(t.lines, "claude:s")).toMatchObject({ turnState: "idle", lastTurnEnd: "completed" });
+
+    const condition = "line one\nline <b>two</b>\n</command-args>";
+    const multi = transcript();
+    multi.add({ ...GOAL.set, attachment: { ...GOAL.set.attachment, condition } });
+    multi.add({ ...GOAL.command, message: { role: "user", content: goalRecord("goal", condition) } });
+    expect(userTexts(multi.lines)).toEqual([`/goal ${condition}`]);
+  });
+
+  it("shows nothing for a /goal that set none, or for another command", () => {
+    const status = (extra: Record<string, unknown>) => ({ ...GOAL.set, attachment: { ...GOAL.set.attachment, ...extra } });
+    for (const before of [null, status({ condition: "another" }), status({ met: true }), status({ sentinel: undefined })]) {
+      const t = transcript();
+      if (before) t.add(before);
+      t.add(GOAL.command);
+      expect(userTexts(t.lines)).toEqual([]);
+      expect(parseClaudeSnapshot(t.lines, "claude:s").turnState).toBe("idle");
+    }
+    const other = transcript();
+    other.add(GOAL.set);
+    other.add({ ...GOAL.command, message: { role: "user", content: goalRecord("cost", "PROBE-A done") } });
+    expect(userTexts(other.lines)).toEqual([]);
+  });
+
+  it("stays one row linked to its message, live and after reopening, and titles a past session", async () => {
+    const s = await setup();
+    await s.send("p1", "/goal PROBE-A done");
+    s.setStatus("working");
+    // The set record arrives in an earlier read than the command.
+    s.t.add(GOAL.set);
+    await s.flush();
+    await s.session.live.reconcile();
+    for (const row of [GOAL.command, GOAL.receipt, GOAL.meta]) s.t.add(row);
+    await s.flush();
+    await s.session.live.reconcile();
+    expect(s.rows()).toEqual([["/goal PROBE-A done", "p1"]]);
+    s.t.answer();
+    await s.flush();
+    s.setStatus("idle");
+    await s.session.live.reconcile();
+    const reopened = await chat(s.file, structuredClone(s.session.state.binding));
+    expect(reopened.rows().at(-1)).toEqual(["/goal PROBE-A done", "p1"]);
+
+    const root = await mkdtemp(join(tmpdir(), "pmx-goal-row-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const dir = join(root, ".claude", "projects", encodeClaudeCwd("/work"));
+    await mkdir(dir, { recursive: true });
+    const t = transcript();
+    setGoal(t);
+    t.answer();
+    await writeFile(join(dir, "11111111-2222-3333-4444-555555555555.jsonl"), `${t.lines.join("\n")}\n`);
+    const { sessions } = await claudePastSessions.list({ cwd: "/work", host: { home: root, env: {} }, limit: 5 });
+    expect(sessions.map((session) => session.title)).toEqual(["/goal PROBE-A done"]);
+  });
+});
+
+describe("/goal during a turn", () => {
+  /** The rows a `/goal` run while a tool runs writes: its record and the tool's result are both children of the call. */
+  function duringTool() {
+    const lines: string[] = [];
+    const add = (uuid: string, parentUuid: string | null, value: Record<string, unknown>) =>
+      lines.push(JSON.stringify({ uuid, parentUuid, timestamp: "2026-10-01T10:00:00.000Z", ...value }));
+    add("u", null, { type: "user", promptSource: "typed", message: { role: "user", content: "run it" } });
+    add("a", "u", { type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "tool_use", id: "t", name: "Bash", input: {} }], stop_reason: "tool_use" } });
+    add("g", "a", GOAL.set);
+    const before = lines.length;
+    add("r", "a", { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] } });
+    add("q", "r", { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: "Goal set: PROBE-A done", origin: { kind: "auto-continuation" } } });
+    add("d", "q", { type: "user", origin: { kind: "auto-continuation" }, promptSource: "system", turnOrigin: "auto_continuation", message: { role: "user", content: "Goal set: PROBE-A done" } });
+    return { lines, before };
+  }
+
+  it("does not read as a rewritten history", async () => {
+    const { lines, before } = duringTool();
+    const root = await mkdtemp(join(tmpdir(), "pmx-goal-row-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const file = join(root, "s.jsonl");
+    await writeFile(file, lines.slice(0, before).join("\n") + "\n");
+    const reader = claudeAdapter.openTranscript({ path: file, nativeSessionKey: "s" });
+    cleanups.push(() => reader.close());
+    const previous = await reader.snapshot();
+    await appendFile(file, lines.slice(before).join("\n") + "\n");
+    expect((await reader.snapshot()).extendsPrevious(previous)).toBe(true);
+  });
+
+  it("shows nothing for the Goal set line Claude Code queues for the model", () => {
+    const { lines } = duringTool();
+    expect(userTexts(lines)).toEqual(["run it"]);
+    expect(parseClaudeSnapshot(lines, "claude:s").turnState).toBe("working");
+  });
+
+  it("counts that line as a turn when Claude Code hands it over after the turn", () => {
+    const lines = [
+      { uuid: "u", type: "user", promptSource: "typed", message: { role: "user", content: "run it" } },
+      { uuid: "a", parentUuid: "u", type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "text", text: "done" }], stop_reason: "end_turn" } },
+      { uuid: "s", parentUuid: "a", type: "system", subtype: "turn_duration" },
+      { uuid: "d", parentUuid: "s", type: "user", origin: { kind: "auto-continuation" }, promptSource: "system", turnOrigin: "auto_continuation", message: { role: "user", content: "Goal set: PROBE-A done" } },
+    ].map((row) => JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", ...row }));
+    expect(parseClaudeSnapshot(lines.slice(0, 3), "claude:s").turnState).toBe("idle");
+    expect(parseClaudeSnapshot(lines, "claude:s").turnState).toBe("working");
+    expect(userTexts(lines)).toEqual(["run it"]);
   });
 });

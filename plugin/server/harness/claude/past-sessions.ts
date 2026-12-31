@@ -12,6 +12,7 @@ import {
   ScanBudget,
 } from "../kit/past-session-scan.js";
 import { claudeConfigDir, claudeProjectsDir, encodeClaudeCwd, readClaudePidSessionId } from "./paths.js";
+import { claudeGoalPrompt } from "./recorded-prompt.js";
 import { extractUserPromptText } from "./transcript-entry.js";
 
 const HEAD_BYTES = 256 * 1024;
@@ -23,6 +24,7 @@ function readSession(lines: readonly string[], inFolder: (cwd: unknown) => boole
   let prompt: string | null = null;
   let named: string | null = null;
   let generated: string | null = null;
+  let previous: Record<string, unknown> | undefined;
   for (const [lineIndex, line] of lines.entries()) {
     const raw = parseObject(line);
     if (!raw || typeof raw.type !== "string") continue;
@@ -35,10 +37,12 @@ function readSession(lines: readonly string[], inFolder: (cwd: unknown) => boole
     else if (raw.type === "summary") generated = pickerTitle(raw.summary) ?? generated;
     else if (raw.type === "assistant") conversation = true;
     else if (raw.type === "user") {
-      const text = extractUserPromptText({ lineIndex, id: `line-${lineIndex}`, type: "user", raw });
+      const goalPrompt = claudeGoalPrompt(raw, previous);
+      const text = extractUserPromptText({ lineIndex, id: `line-${lineIndex}`, type: "user", raw, goalPrompt });
       if (text !== undefined) conversation = true;
       prompt ??= pickerTitle(text);
     }
+    if (typeof raw.uuid === "string") previous = raw;
   }
   // Claude Code has nothing to resume in a file without a message.
   return recordedHere && conversation ? { title: named ?? generated ?? prompt } : null;
