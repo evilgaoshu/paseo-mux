@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "background-monitor-one",
+  "description": "Idle composer after the turn ended with one monitor running: footer `· 1 monitor · ↓ to manage` (isolated CLAUDE_CONFIG_DIR + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2026-12-31T07:39:13.977Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "a9189a59902f11826c855488da6cb0c07ca7c8b3e80ba3bb9428904025c8d628"
+}

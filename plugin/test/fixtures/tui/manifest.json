@@ -1780,6 +1780,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-monitor-one",
+      "screenFile": "claude/background-monitor-one.screen.txt",
+      "metaFile": "claude/background-monitor-one.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "background-shell-monitor",
+      "screenFile": "claude/background-shell-monitor.screen.txt",
+      "metaFile": "claude/background-shell-monitor.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
     }
   ],
   "sequences": [

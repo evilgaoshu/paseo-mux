@@ -8,8 +8,10 @@ const MODE_SEGMENT_RE = /^(?:⏸|⏵⏵)\s*(?:manual|auto|plan|accept edits|bypa
 const SHORTCUTS_SEGMENT_RE = /^\?\s*for shortcuts\b/i;
 /** Footer segment counting background shells: `1 shell`, `2 shells`. */
 const SHELL_SEGMENT_RE = /^([1-9]\d{0,3}) shells?$/i;
-/** Footer segment once other work (an agent, a monitor) runs beside the shells: only the total, `4 background tasks`. */
+/** Footer segment once an agent runs beside other work: only the total, `4 background tasks`. */
 const TASK_SEGMENT_RE = /^([1-9]\d{0,3}) background tasks?$/i;
+/** Footer segment with monitors, alone or after the shells: `1 monitor`, `2 shells, 1 monitor`. */
+const MONITOR_SEGMENT_RE = /^(?:([1-9]\d{0,3}) shells?, )?([1-9]\d{0,3}) monitors?$/i;
 /** The prompt row of the composer, directly under its top rule. */
 const PROMPT_ROW_RE = /^\s*❯/;
 /** How far above the footer's rule the composer's top rule may sit (a multi-line draft grows the box). */
@@ -23,8 +25,8 @@ const MAX_FOOTER_LINES = 10;
  * `statusLine` is drawn between the composer and that line, so the last recognised row is the one that counts.
  *
  * - `null`: unknown. The composer box or its footer is not positively recognised (a panel, dialog, working screen,
- *   or an unreadable screen), the footer is cut off with `…` before a shell segment could be seen, or it names only a
- *   total of mixed tasks (see `parseClaudeBackgroundTaskCount`).
+ *   or an unreadable screen), the footer is cut off with `…` before a shell segment could be seen, or it names
+ *   monitors or only a total of mixed tasks (see `parseClaudeBackgroundTaskCount`).
  * - `0`: the footer is positively recognised (mode or shortcuts segment) and has no shell segment.
  * - `n >= 1`: the footer lists exactly one `n shell(s)` segment.
  *
@@ -33,17 +35,17 @@ const MAX_FOOTER_LINES = 10;
 export function parseClaudeBackgroundShellCount(screenText: string): number | null {
   const segments = footerModeSegments(screenText);
   const shells = segments && countOf(segments, SHELL_SEGMENT_RE);
-  return segments && shells === 0 && countOf(segments, TASK_SEGMENT_RE) !== 0 ? null : shells;
+  return segments && shells === 0 && countOf(segments, TASK_SEGMENT_RE, MONITOR_SEGMENT_RE) !== 0 ? null : shells;
 }
 
 /**
- * The footer's total when it names background tasks of mixed kinds (`⏸ manual mode on · 4 background tasks`), with the
- * same `null` (unknown) and `0` (recognised, no such segment) as the shell count. The footer does not say how many of
- * them are shells, and leaves out agents that run alone.
+ * The footer's total when more than plain shells run (`⏸ manual mode on · 4 background tasks`, or the sum of
+ * `2 shells, 1 monitor`), with the same `null` (unknown) and `0` (recognised, no such segment) as the shell count.
+ * The footer leaves out agents that run alone.
  */
 export function parseClaudeBackgroundTaskCount(screenText: string): number | null {
   const segments = footerModeSegments(screenText);
-  return segments && countOf(segments, TASK_SEGMENT_RE);
+  return segments && countOf(segments, TASK_SEGMENT_RE, MONITOR_SEGMENT_RE);
 }
 
 /** Segments of the mode line under a recognised composer box, or `null` when there is none. */
@@ -62,10 +64,11 @@ function footerModeSegments(screenText: string): string[] | null {
   return footerLines.map(footerSegments).findLast(isModeLine) ?? null;
 }
 
-function countOf(segments: readonly string[], pattern: RegExp): number | null {
+/** Sum of the numbers captured in the one segment that matches a pattern. */
+function countOf(segments: readonly string[], ...patterns: readonly RegExp[]): number | null {
   const counts = segments.flatMap((segment) => {
-    const match = pattern.exec(segment);
-    return match ? [Number(match[1])] : [];
+    const match = patterns.map((pattern) => pattern.exec(segment)).find((found) => found !== null);
+    return match ? [match.slice(1).reduce((sum, n) => sum + Number(n ?? 0), 0)] : [];
   });
   if (counts.length > 1) return null;
   if (counts.length === 1) return counts[0]!;

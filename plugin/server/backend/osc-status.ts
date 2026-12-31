@@ -1,14 +1,17 @@
 import type { BlockedOn } from "./protocol.js";
 
+const SHELLS = "(?:1 shell|(?:[2-9]|[1-9]\\d+) shells)";
+const MONITORS = "(?:1 monitor|(?:[2-9]|[1-9]\\d+) monitors)";
 /**
- * OSC 7501 `working` whose whole message is `1 shell still running` / `2 shells still running`: the agent has ended its
- * turn and sits at its prompt while background commands run. During a turn the message names the current work instead.
+ * OSC 7501 `working` whose whole message is `2 shells still running`, `1 monitor still running` or
+ * `1 shell, 1 monitor still running`: the agent has ended its turn and sits at its prompt while background commands or
+ * monitors run. During a turn the message names the current work instead.
  */
-const SHELLS_ONLY_MSG_RE = /^(?:1 shell|(?:[2-9]|[1-9]\d+) shells) still running$/;
+const BACKGROUND_ONLY_MSG_RE = new RegExp(`^(?:${SHELLS}(?:, ${MONITORS})?|${MONITORS}) still running$`);
 
-/** Whether a `working` report only means "background shells are running", so the agent itself is idle. */
-export function isShellsOnlyWorkingMsg(msg: string | null | undefined): boolean {
-  return SHELLS_ONLY_MSG_RE.test(msg?.trim() ?? "");
+/** Whether a `working` report only means "background shells or monitors are running", so the agent itself is idle. */
+export function isBackgroundOnlyWorkingMsg(msg: string | null | undefined): boolean {
+  return BACKGROUND_ONLY_MSG_RE.test(msg?.trim() ?? "");
 }
 
 interface OscReport {

@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { isShellsOnlyWorkingMsg } from "../backend/osc-status.js";
+import { isBackgroundOnlyWorkingMsg } from "../backend/osc-status.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { canonicalTtyDevicePath } from "../backend/ps-table-cache.js";
 import { asNumber, asRecord, asString, parseRexFileUrl } from "./parse.js";
@@ -20,7 +20,7 @@ export interface RexStatusClassification {
   rule:
     | "osc_blocked"
     | "osc_working"
-    | "osc_working_shells_only"
+    | "osc_working_background_only"
     | "osc_done"
     | "osc_idle"
     | "osc_error_with_kind_blocked"
@@ -35,8 +35,8 @@ export function classifyRexProgramStatus(status: RexProgramStatus | null | undef
   if (!state) return { status: "unknown", rule: "osc_absent" };
   if (state === "blocked") return { status: "blocked", rule: "osc_blocked" };
   if (state === "working") {
-    return isShellsOnlyWorkingMsg(status?.msg)
-      ? { status: "idle", rule: "osc_working_shells_only" }
+    return isBackgroundOnlyWorkingMsg(status?.msg)
+      ? { status: "idle", rule: "osc_working_background_only" }
       : { status: "working", rule: "osc_working" };
   }
   if (state === "done") return { status: "done", rule: "osc_done" };

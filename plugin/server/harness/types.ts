@@ -813,7 +813,7 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
   detectTerminalPanelMarker?(screenText: string): boolean;
   /** Optional: pure count of background shells in the composer footer; `null` = unknown, `0` only when the footer is recognised. */
   parseBackgroundShellCount?(screenText: string): number | null;
-  /** Optional: the footer's total when it only names mixed background tasks (the shell count is `null` then); same `null` and `0`. */
+  /** Optional: the footer's total when it names more than plain shells (the shell count is `null` then); same `null` and `0`. */
   parseBackgroundTaskCount?(screenText: string): number | null;
   /** Optional: local quota cache path and safe passive reader owned by this harness. */
   readonly quotaCache?: QuotaCacheCapability;
