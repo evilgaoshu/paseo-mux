@@ -11,6 +11,7 @@ All notable changes to `paseo-mux` are documented in this file.
 ### Fixes
 
 - Claude Code chats on `herdr-core` and Rex no longer stay shown as running after the turn has ended while only a monitor, alone or beside background shells, is left (messages were refused too). The **Terminal** button and Details now count monitors too, such as `Terminal · 1 background task`; before, they showed nothing, on tmux as well.
+- Claude Code: a chat no longer stays shown as running after a background sub-agent has reported back. Claude Code then records one more notification that starts no turn, and Mux waited for its end, so the next message was refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.`
 
 ## 0.6.4 (2026-12-30)
 

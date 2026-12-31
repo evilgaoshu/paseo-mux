@@ -212,6 +212,7 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
 /**
  * True when an entry the user did not write still gives the model work: a `<task-notification>`, or a message from
  * another agent queued during a turn. It keeps the turn working but is never shown as a user message.
+ * A `queueTranscriptOnly` entry is only recorded (the report of a sub-agent that already handed it back): no turn follows.
  */
 export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   if (entry.type === "attachment") {
@@ -224,6 +225,7 @@ export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   }
   if (entry.type !== "user") return false;
   if (entry.raw.isMeta === true || entry.raw.isCompactSummary === true) return false;
+  if (entry.raw.queueTranscriptOnly === true) return false;
   const originKind = string(record(entry.raw.origin)?.kind);
   const turnOrigin = string(entry.raw.turnOrigin);
   if (hasHumanOrigin(entry.raw)) return false;
