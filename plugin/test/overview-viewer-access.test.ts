@@ -39,6 +39,7 @@ function createRig() {
   const notifications: PluginNotificationSendInput[] = [];
   const handlers = new Map<string, (input: unknown, context: unknown) => unknown>();
   const dirtyListeners = new Set<() => void>();
+  let archive: (agentId: string) => void = () => {};
 
   const stop = registerManagementRpcs(
     { handle: ((contract: { name: string }, fn: never) => { handlers.set(contract.name, fn); }) as PluginServerContext["handle"] },
@@ -87,6 +88,10 @@ function createRig() {
         },
       },
       longLivedPaseo: () => ({ agents: { ref: (id: string) => ({ reload: async () => { reloads.push(id); } }) } }),
+      subscribeAgentArchived: (listener) => {
+        archive = listener;
+        return () => {};
+      },
       subscribeOverviewDirty: (listener) => {
         dirtyListeners.add(listener);
         return () => { dirtyListeners.delete(listener); };
@@ -128,6 +133,7 @@ function createRig() {
     reloads,
     notifications,
     get builds() { return builds; },
+    archive: (agentId: string) => archive(agentId),
     async change(next: Partial<Record<string, AgentStatus>> = {}) {
       Object.assign(status, next);
       for (const listener of [...dirtyListeners]) listener();
@@ -233,6 +239,19 @@ describe("mux.overview.subscribe: viewers with different access", () => {
     await rig.settle();
     expect(slow.seen()).toEqual(["chat-a", "chat-b"]);
     expect(leaked(small.pushed)).toBe(false);
+  });
+
+  it("gives a pane to its new chat once the old one is archived, also while a list keeps failing", async () => {
+    start();
+    const big = rig.viewer(full());
+    rig.viewer(full()).list.mockRejectedValue(new Error("list failed"));
+    await rig.settle();
+    const { agent } = chat("b");
+    big.setChats([chat("a"), { agent: { ...agent, id: "chat-b2", title: "Title of b2" } }]);
+    rig.archive("chat-b");
+    await rig.change();
+    await rig.change({ b: "blocked" });
+    expect(rig.notifications.at(-1)?.data).toMatchObject({ terminalId: "tmux:%b", agentId: "chat-b2" });
   });
 
   it("forgets nothing while a list is missing, and asks a hung one again", async () => {
