@@ -1521,6 +1521,28 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(created.id))).toBe("active");
     }, 120_000);
 
+    it("11. a chat reopened with no message after its agent is gone offers to resume it, in one row of its timeline", async () => {
+      const ws = await ctx.call(muxWorkspaceCreateRpc, { cwd: ctx.workDir, label: `ro-${driver.backend}`, backend: driver.backend });
+      const paneId = ws.terminalId!;
+      const pid = await launchIdleAgent(ctx, driver, paneId);
+      const chat = await bindChat(ctx, paneId);
+      await ctx.client.sendMessage(chat, "before-unarchive", { messageId: "lc-before-unarchive" });
+      await waitForReply(ctx, chat, "before-unarchive");
+      const resumeOffers = async () =>
+        ((await ctx.client.fetchAgentTimeline(chat)) as { entries: Array<{ item: { type: string; message?: string } }> })
+          .entries.filter(({ item }) => item.type === "notification" && item.message?.includes("Sending a message resumes this session"));
+
+      await ctx.client.archiveAgent(chat);
+      process.kill(pid, "SIGTERM");
+      await waitFor("fake-claude exit", () => (pidAlive(pid) ? undefined : true), 10_000);
+      await waitFor("no claude agent left in the pane", async () =>
+        findOverviewAgent(await ctx.call(muxOverviewRpc, {}), paneId)?.kind === "claude" ? undefined : true);
+      // Unarchive: the chat's timeline exists, so Paseo drops what a session says while it opens.
+      await ctx.client.refreshAgent(chat);
+      await waitFor("offer to resume in the timeline", async () => ((await resumeOffers()).length > 0 ? true : undefined), 15_000);
+      expect(await resumeOffers()).toHaveLength(1);
+    }, 120_000);
+
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {
       assertPluginLogsClean(await ctx.client.getPluginLogs(PLUGIN_ID));
       await assertDaemonLogClean({ paseoHome: ctx.paseoHome, daemonOutPath: ctx.daemonLog }, daemonLogGateOptions);
