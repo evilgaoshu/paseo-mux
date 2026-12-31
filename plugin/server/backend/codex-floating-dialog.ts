@@ -4,9 +4,10 @@
  * the highlighted row, so such a screen must never count as an input box that is ready.
  *
  * What gives such a dialog away is its highlighted row, `› …` drawn bold in the selection fill, or bold in reverse
- * video when the terminal reports no background colour (Codex 0.177.4). The composer and the menus that take its place
- * start that row in the first column; a centred dialog never does. Nothing here measures the screen: what stands left of
- * the dialog can be any text.
+ * video when the terminal reports no background colour (Codex 0.177.4). The highlight begins at the `›`: a bold `›`
+ * further into a filled run is transcript text, as in a diff of Markdown. The composer and the menus that take its place
+ * start that row in the first column; a centred dialog does not, except in a pane of 8 or 9 columns, where it is missed.
+ * Nothing here measures the screen: what stands left of the dialog can be any text.
  */
 
 /** `unstyled`: the screen may show such a dialog, and was read without the styling that would tell. */
@@ -16,6 +17,8 @@ const SGR_RE = /\x1b\[[0-9;:]*m/;
 const ESCAPE_RE = /\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 /** A cursor row that does not start in the first column, in plain text. */
 const INDENTED_CURSOR_RE = /^.+?›[ \u00a0]/;
+/** A numbered cursor row in plain text; the group is what stands left of it. */
+const NUMBERED_CURSOR_RE = /^(.*?)›[ \u00a0]\d+\./;
 /** The key hints of a dialog the user opened, two columns into it or after another hint. */
 const FOOTER_RE = /(?: {2}|· ?)esc +(?:back|close)\b/i;
 
@@ -45,17 +48,20 @@ function applySgr(style: Style, params: string): void {
   }
 }
 
-/** True when a highlighted cursor row starts past the first column of a styled screen. */
+/** True when a highlight starts at a cursor past the first column of a styled screen. */
 function hasHighlightedIndentedCursor(screen: string): boolean {
   const style: Style = { bold: false, reverse: false, background: false };
   for (const line of screen.split("\n")) {
     let column = 0;
     let cursor = false;
+    let litBefore = false;
     let end = 0;
     const take = (text: string): boolean => {
       for (const ch of text) {
         if (cursor && (ch === " " || ch === "\u00a0")) return true;
-        cursor = ch === "›" && column > 0 && style.bold && (style.reverse || style.background);
+        const lit = style.bold && (style.reverse || style.background);
+        cursor = ch === "›" && column > 0 && lit && !litBefore;
+        litBefore = lit;
         column++;
       }
       return false;
@@ -77,13 +83,15 @@ export function sightCodexDialog(screen: string): CodexDialogSight {
 
 /**
  * For telling the agent's status, which goes by the plain screen and writes nothing: the highlighted row when the screen
- * has styling, else an indented cursor row with the dialog's key hints below it. Quoted text can look like that, and a
- * dialog without hints is missed, so no write is decided by this.
+ * has styling, else the lowest numbered cursor row, if it is indented and has the dialog's key hints below it. Only the
+ * lowest counts, so that a dialog quoted above a real menu does not hide that menu. A quote alone can still look like a
+ * dialog, and one without hints is missed, so no write is decided by this.
  */
 export function hasCodexFloatingDialog(screen: string): boolean {
   const sight = sightCodexDialog(screen);
   if (sight !== "unstyled") return sight === "dialog";
   const lines = screen.split("\n");
-  const cursor = lines.findIndex((line) => INDENTED_CURSOR_RE.test(line));
-  return lines.slice(cursor + 1).some((line) => FOOTER_RE.test(line));
+  const cursor = lines.findLastIndex((line) => NUMBERED_CURSOR_RE.test(line));
+  const left = NUMBERED_CURSOR_RE.exec(lines[cursor] ?? "")?.[1];
+  return !!left && lines.slice(cursor + 1).some((line) => FOOTER_RE.test(line));
 }

@@ -1028,7 +1028,9 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done", 
  * Local loopback model for both the Anthropic Messages and the OpenAI Responses APIs (zero network, zero tokens). A
  * request that mentions `stream-now` gets `lines` text lines, one every 500 ms; any other request gets a short reply.
  * A request whose last input mentions a key of `replies` gets that text instead, and one that mentions `misalign-now`
- * fails with Codex's misalignment policy error.
+ * fails with Codex's misalignment policy error. One that mentions `ask-now` has Codex ask a question (Plan mode only),
+ * and `patch-now` has it add a Markdown file; the request that reports that edit is never answered, so `Escape`
+ * interrupts the turn.
  * @param {number} lines
  * @param {{ initialDelayMs?: number; replies?: Record<string, string> }} [opts]
  * @returns {Promise<{ baseUrl: string; done: Promise<void>; close: () => Promise<void> }>}
@@ -1064,6 +1066,30 @@ async function startStreamingModelServer(lines, opts = {}) {
       const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: null, output_tokens_details: null };
       const item = { type: "message", id: "item_1", role: "assistant", content: [] };
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (!anthropic && body.input?.at(-1)?.call_id === "call_patch") {
+        send({ type: "response.created", response: { id: "resp_1" } });
+        return;
+      }
+      /** @param {Record<string, unknown>} fields @param {Record<string, unknown>} args */
+      const callTool = (fields, args) => {
+        const call = { type: "function_call", id: "fc_1", ...fields, arguments: JSON.stringify(args) };
+        send({ type: "response.created", response: { id: "resp_1" } });
+        send({ type: "response.output_item.added", output_index: 0, item: call });
+        send({ type: "response.output_item.done", output_index: 0, item: call });
+        send({ type: "response.completed", response: { id: "resp_1", usage } });
+        res.end();
+      };
+      if (!anthropic && last.includes("patch-now")) {
+        const patch = "*** Begin Patch\n*** Add File: guide.md\n+Open **Settings \u203a Plugins** to install.\n*** End Patch";
+        callTool({ call_id: "call_patch", name: "exec_command" }, { cmd: `apply_patch <<'EOF'\n${patch}\nEOF` });
+        return;
+      }
+      if (!anthropic && last.includes("ask-now")) {
+        const options = [{ label: "Small", description: "Only the fix." }, { label: "Large", description: "Fix and refactor." }];
+        const question = { id: "scope", header: "Scope", question: "Which scope should I take?", options };
+        callTool({ call_id: "call_ask", namespace: "message_user", name: "request_user_input" }, { questions: [question] });
+        return;
+      }
       if (anthropic) {
         const message = { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null };
         send({ type: "message_start", message: { ...message, stop_sequence: null, usage } });
@@ -1540,6 +1566,30 @@ function panelTurnScenarios(agent) {
         return ctx.waitFor(/and this one[\s\S]*Leave paused/, 15_000);
       },
       { windowStyle: reportedColours },
+    ),
+    scene(
+      "dialog-quoted-diff-bg-80x24",
+      "No dialog: an interrupted turn leaves a Markdown diff open, with a bold `\u203a` inside an added line's fill",
+      async (ctx) => {
+        await ctx.slash("patch-now");
+        if ((await ctx.waitFor(/Settings \u203a Plugins[\s\S]*esc to interrupt/, 30_000)) === null) return null;
+        await ctx.sendKeys(["Escape"]);
+        return ctx.waitFor(/Settings \u203a Plugins[\s\S]*Conversation interrupted/, 15_000);
+      },
+      { windowStyle: reportedColours },
+    ),
+    scene(
+      "dialog-quoted-question-80x30",
+      "A real question below an answer that quotes a dialog: the question, not the quote, is what takes `Enter`",
+      async (ctx) => {
+        await ctx.slash("/plan");
+        await ctx.sleep(1000);
+        await ctx.slash("quote-now");
+        if ((await ctx.waitFor(/Pick one there/, 30_000)) === null) return null;
+        await ctx.slash("ask-now");
+        return ctx.waitFor(/Which scope should I take\?[\s\S]*enter to submit answer/, 15_000);
+      },
+      { rows: 30, expectedStatus: "blocked", replies: { "quote-now": quotingReply } },
     ),
     scene("dialog-archive-80x24", "Codex `/archive` confirmation dialog (the same centred dialog, not about goals)", async (ctx) => {
       await ctx.slash("first saved session");

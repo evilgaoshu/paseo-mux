@@ -82,6 +82,8 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
     "dialog-goal-replace-emoji-120x30",
     "dialog-goal-resume-80x24",
     "dialog-misalignment-80x24",
+    // A real question overlay under a quoted dialog: its highlighted row is indented too, and it takes `Enter`.
+    "dialog-quoted-question-80x30",
     "slash-btw-1.5s",
     "slash-diff-1.5s",
     "slash-diff-midturn-a",
@@ -236,7 +238,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 55 slash panel and dialog fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 56 slash panel and dialog fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -248,7 +250,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(55);
+    expect(checkedSlashPanels).toBe(56);
 
     for (const stepFile of OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);

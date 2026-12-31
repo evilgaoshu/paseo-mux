@@ -1,0 +1,29 @@
+[1;2m[38;2;238;238;238m[48;2;68;68;68m› [0m[38;2;238;238;238m[48;2;68;68;68mquote-now
+
+[39m[49m
+[2m• [0mThe pop-up looks like this:
+
+  › 1. Replace current goal
+    2. Cancel
+
+    enter select · esc back
+
+  [38;2;148;226;213m• [1m[38;2;243;139;168m› Replace[0m is highlighted
+
+  Pick one there.
+
+[2m  Worked for <1s • 21:13
+[0m
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mask-now
+
+[39m[49m
+
+  [2mQuestion 1/1 (1 unanswered)[0m
+  [38;2;99;168;248mWhich scope should I take?[39m
+
+  [1;7m› 1. Small              [0;7mOnly the fix.[1m                                       [0m
+    2. Large              [2mFix and refactor.[0m
+    3. None of the above  [2mOptionally, add details in notes (tab)[0m
+
+  [1mtab[0m to add notes[2m | [0;1menter[0m to submit answer[2m | [0;1mesc[0m to interrupt

@@ -1924,6 +1924,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-diff-bg-80x24",
+      "screenFile": "codex/dialog-quoted-diff-bg-80x24.screen.txt",
+      "metaFile": "codex/dialog-quoted-diff-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-question-80x30",
+      "screenFile": "codex/dialog-quoted-question-80x30.screen.txt",
+      "metaFile": "codex/dialog-quoted-question-80x30.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [

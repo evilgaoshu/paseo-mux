@@ -28,8 +28,14 @@ const DIALOGS = [
   // No key hints at all.
   "dialog-misalignment-80x24",
 ];
-/** A sent message, a draft, or an answer that quotes a dialog. */
-const QUOTED = ["dialog-quoted-80x24", "dialog-quoted-draft-60x24", "dialog-quoted-answer-60x30", "dialog-quoted-bg-80x24"];
+/** A sent message, a draft, or an answer that quotes a dialog, or a diff whose bold `›` lies inside a line's fill. */
+const QUOTED = [
+  "dialog-quoted-80x24",
+  "dialog-quoted-draft-60x24",
+  "dialog-quoted-answer-60x30",
+  "dialog-quoted-bg-80x24",
+  "dialog-quoted-diff-bg-80x24",
+];
 
 const agent = {
   terminal_id: "t", agent: "codex", agent_status: "idle", workspace_id: "w", tab_id: "tab", pane_id: "p", focused: false, revision: 0,
@@ -188,6 +194,12 @@ describe("Codex dialogs floating above the composer (real captures)", () => {
         expect(moved.status, scenario).toBe("idle");
       }
     }
+  });
+
+  it("does not let a dialog quoted above a question hide that question from the status", async () => {
+    const plain = stripAnsi(await screen("dialog-quoted-question-80x30"));
+    expect(detectScreenBlockedPrompt("codex", plain)).toBe("selection_menu");
+    expect(classifyTmuxScreenStatus("codex", plain).status).toBe("blocked");
   });
 
   it("goes by the highlighted row's column, weight and fill, in any colour depth", async () => {
