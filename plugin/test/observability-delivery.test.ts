@@ -501,7 +501,7 @@ describe("prompt delivery observability (#304 Area 1)", () => {
     expect(out).toContain("code=written_not_submitted reason=adapter_written_not_submitted");
     expect(logs.stderr).toEqual([]);
     expect(auditPluginLogs([{ stream: "stdout", message: "Plugin ready" }, ...logs.entries])).toEqual([]);
-  });
+  }, 10_000); // Waits out both retry windows.
 
   it("logs and counts delivery_uncertain for hc_timeout, classifyPromptDelivery mismatches, TurnTracker.failUncertainReservation, and endedTurnReplay", async () => {
     const logs = captureConsole();

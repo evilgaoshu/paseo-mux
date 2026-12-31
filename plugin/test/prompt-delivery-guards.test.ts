@@ -1403,6 +1403,104 @@ describe("tmux split paste -> verify -> guarded Enter (b)", () => {
       expect(result.type).toBe("written_not_submitted");
       expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
     });
+
+    /**
+     * On fake time: each guarded `Enter` compares the screen `compareMs` after it was asked for, about what one pass
+     * takes on Rex under load. `refusals` are refused whatever the screen shows. `occupantLater` takes over half a second
+     * after the start, and with `hang` the first read after a refusal takes 5 s.
+     */
+    async function submitOnClock(opts: {
+      line: () => string;
+      compareMs: number;
+      refusals?: number;
+      occupantLater?: Parameters<typeof occupantReply>[1];
+      hang?: boolean;
+    }) {
+      vi.useFakeTimers();
+      vi.setSystemTime(10_500);
+      try {
+        let texts = 0;
+        let enters = 0;
+        let attempts = 0;
+        let doneAt = 0;
+        let hung = false;
+        const screen = () =>
+          texts === 0 || enters > 0 ? CLAUDE_EMPTY_SCREEN : claudeScreenWith("❯ hello", [`  ? for shortcuts  ${opts.line()}`]);
+        const pending = claudeAdapter.submitPrompt(makeTarget(), "hello", {
+          signal: new AbortController().signal,
+          capabilities: tmuxCaps,
+          promptSettleMs: 0,
+          request: mockBackendRequest(async (method, params) => {
+            const occupant = occupantReply(method, Date.now() >= 11_000 ? opts.occupantLater : undefined);
+            if (occupant !== undefined) return occupant;
+            if (method === "pane.read" && opts.hang && attempts > 0 && !hung) {
+              hung = true;
+              await new Promise((resolve) => setTimeout(resolve, 5_000));
+            }
+            if (method === "pane.read") return { type: "pane_read", read: { pane_id: "tmux:%1", text: screen() } };
+            if (method === "pane.send_text") {
+              texts += 1;
+              return { type: "ok" };
+            }
+            if (method === "pane.guarded_send_keys") {
+              attempts += 1;
+              await new Promise((resolve) => setTimeout(resolve, opts.compareMs));
+              const changed = hashGuardedScreen(screen()) !== (params as { expected_screen_hash: string }).expected_screen_hash;
+              if (changed || attempts <= (opts.refusals ?? 0)) {
+                return { type: "rejected", mode: "best-effort", code: "screen_changed", message: "changed" };
+              }
+              enters += 1;
+              doneAt = Date.now();
+              return { type: "ok", mode: "best-effort" };
+            }
+            throw new Error(`unexpected call: ${method}`);
+          }),
+        });
+        await vi.advanceTimersByTimeAsync(20_000);
+        return { result: await pending, texts, enters, attempts, tookMs: doneAt - 10_500 };
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    it("gets Enter in between the ticks of a once-a-second counter, when one pass takes most of a second", async () => {
+      // Claude Code's `/goal` indicator during a goal's first minute.
+      const line = () => `◎ /goal active (${Math.floor(Date.now() / 1_000)}s)`;
+      const { result, texts, enters, attempts } = await submitOnClock({ line, compareMs: 900 });
+      expect(result).toEqual({ type: "accepted" });
+      expect({ texts, enters, attempts }).toEqual({ texts: 1, enters: 1, attempts: 2 });
+    });
+
+    it("goes on after about a second when the screen does not change again", async () => {
+      const { result, attempts, tookMs } = await submitOnClock({ line: () => "", compareMs: 0, refusals: 1 });
+      expect(result).toEqual({ type: "accepted" });
+      expect(attempts).toBe(2);
+      expect(tookMs).toBeGreaterThanOrEqual(1_200);
+      expect(tookMs).toBeLessThan(1_400);
+    });
+
+    it("does not wait longer for a read that hangs", async () => {
+      const { result, tookMs } = await submitOnClock({ line: () => "", compareMs: 0, refusals: 1, hang: true });
+      expect(result).toEqual({ type: "accepted" });
+      expect(tookMs).toBeLessThan(1_400);
+    });
+
+    it("keeps trying a refused Enter for three seconds", async () => {
+      const { result, attempts, tookMs } = await submitOnClock({ line: () => "", compareMs: 0, refusals: 3 });
+      expect(result).toEqual({ type: "accepted" });
+      expect(attempts).toBe(4);
+      expect(tookMs).toBeLessThan(3_200);
+    });
+
+    it.each([
+      ["is blocked", { agent: { agent_status: "blocked" as const } }],
+      ["is working", { agent: { agent_status: "working" as const } }],
+      ["was replaced", { pid: 9_999 }],
+    ])("checks the occupant after the wait: no Enter when the agent %s by then", async (_, occupantLater) => {
+      const { result, enters, attempts } = await submitOnClock({ line: () => "", compareMs: 0, refusals: 1, occupantLater });
+      expect(result.type).toBe("written_not_submitted");
+      expect({ enters, attempts }).toEqual({ enters: 0, attempts: 1 });
+    });
   });
 
   it("returns uncertain when pane.guarded_send_keys throws a transport error", async () => {
