@@ -200,6 +200,8 @@ export const codexAdapter: CodexAdapter = {
   interruptKeys: ["esc"],
   promptWhileWorking: "reject",
   supportsSteer: true,
+  // Esc pauses a Codex goal, so a Stop needs no notice.
+  goal: { clearCommand: "/goal clear", staysActiveAfterStop: false },
   imagePasteMode: "bracketed-each",
   pastedImageText: codexPastedImageText,
   unwrapRecordedPrompt: (recorded, { pastedImages }) => stripLeadingImageChips(recorded.trim(), pastedImages),

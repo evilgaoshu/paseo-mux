@@ -925,16 +925,19 @@ describe("codex transcript parsing", () => {
     expect(parser.toSnapshot(state, { path: "/tmp/s-325.jsonl" })).toEqual(snap);
   });
 
-  it("hides the rows of a goal; only task_started makes one a working turn", () => {
+  it("shows a goal's rows as notes only; only task_started makes one a working turn", () => {
     const { set, updated, started, objective, next, reply, complete, cleared, steered } = GOAL_ROLLOUT;
     const lines = [set, updated, started, objective, next, reply, complete, cleared].map(line);
     const parse = (rows: readonly string[]) => parseCodexSnapshot(rows, { namespace: "codex:goal" });
-    expect(parse(lines.slice(0, 1))).toMatchObject({ items: [], turnState: "idle" });
-    expect(parse(lines.slice(0, 5))).toMatchObject({ items: [], turnState: "working" });
+    const goalSet = { type: "notification", message: "Goal set: PROBE-ONE make the fake widget" };
+    expect(parse(lines.slice(0, 1))).toMatchObject({ items: [goalSet], turnState: "idle" });
+    expect(parse(lines.slice(0, 5))).toMatchObject({ items: [goalSet], turnState: "working" });
     // A goal cleared or paused between turns writes a message and no turn.
     const done = parse(lines);
     expect(done).toMatchObject({ turnState: "idle", lastTurnEnd: "completed" });
-    expect(done.items).toMatchObject([{ type: "assistant_message", text: "fake reply 3" }]);
+    expect(done.items).toMatchObject([
+      goalSet, { type: "assistant_message", text: "fake reply 3" }, { type: "notification", message: "Goal cleared" },
+    ]);
     const parser = createCodexIncrementalParser({ namespace: "codex:goal" });
     const state = parser.createState({ path: "/tmp/goal.jsonl" });
     for (const [i, row] of lines.entries()) parser.fold(state, [row], i, { path: "/tmp/goal.jsonl" });

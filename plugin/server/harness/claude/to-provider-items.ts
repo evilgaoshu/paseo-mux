@@ -1,4 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import { goalRowItem, type GoalState } from "../goal-types.js";
+import { foldClaudeGoal, foldClaudeGoalPause } from "./goal.js";
 import {
   advanceCollapsedRetry,
   canMergeCollapsedRetry,
@@ -160,6 +162,9 @@ export interface ClaudeTimelineState {
   subagentSpawns: Map<string, MutableSubagentSpawn>;
   /** Latest `<task-notification>` outcome by task id. */
   childAgentOutcomes: Map<string, ChildAgentOutcome>;
+  goal?: GoalState | null;
+  /** Whether the last entry, goal records aside, is Claude's: then a `/goal` was run while it was working. */
+  afterReply?: boolean;
   tasks: ClaudeTaskTracker;
   turnActive: boolean;
   lastEntryWasRejectedToolResult: boolean;
@@ -200,11 +205,18 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
     const emitUser = (itemId: string, messageId: string, text: string) => {
       if (text.length > USER_TEXT_LIMIT) (state.uncutUserText ??= {})[itemId] = text;
       emit({ type: "user_message", id: itemId, messageId, text: bounded(text, USER_TEXT_LIMIT)! });
+      if (state.goal?.status === "paused") state.goal = { ...state.goal, status: "active" };
     };
+
+    if (record(entry.raw.attachment)?.type !== "goal_status") state.afterReply = entry.type === "assistant";
 
     if (entry.type === "system") {
       const subtype = string(entry.raw.subtype);
-      if (subtype === "compact_boundary") {
+      const paused = foldClaudeGoalPause(state.goal, entry.raw);
+      if (paused) {
+        state.goal = paused.goal;
+        emit(goalRowItem(id("goal"), paused.row));
+      } else if (subtype === "compact_boundary") {
         state.lastApiRetry = undefined;
         const meta = record(entry.raw.compactMetadata) ?? record(entry.raw.compact_metadata);
         const preTokens = count(meta?.preTokens ?? meta?.pre_tokens);
@@ -282,6 +294,13 @@ export function foldClaudeTimeline(state: ClaudeTimelineState, entries: readonly
 
     if (entry.type === "attachment") {
       const attachment = record(entry.raw.attachment);
+      if (attachment?.type === "goal_status") {
+        // Also between a reply that ended and the check of the goal. Run while idle, `/goal` follows a system record.
+        const change = foldClaudeGoal(state.goal, attachment, state.turnActive || state.afterReply === true);
+        if (change) state.goal = change.goal;
+        if (change?.row) emit(goalRowItem(id("goal"), change.row));
+        continue;
+      }
       if (attachment?.type === "queued_command") {
         applyTaskNotificationText(state, claudePromptContent(attachment.prompt)?.text, entry.timestamp);
       }
@@ -662,5 +681,6 @@ export function mapClaudeBranchToProviderItems(
     ...(state.userCommands ? { userCommands: state.userCommands } : {}),
     ...(state.subagentSpawns.size > 0 ? { subagentSpawns: serializeSubagentSpawns(state.subagentSpawns) } : {}),
     ...(state.childAgentOutcomes.size > 0 ? { childAgentOutcomes: state.childAgentOutcomes } : {}),
+    ...(state.goal !== undefined ? { goal: state.goal } : {}),
   };
 }

@@ -20,6 +20,7 @@ import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 
 const HARNESS_CORE_FILES = [
   "types.ts",
+  "goal-types.ts",
   "subagent-types.ts",
   "past-session-types.ts",
   "user-row-types.ts",
