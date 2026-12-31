@@ -94,6 +94,12 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
       if (oldest !== undefined) lastArchivedSeq.delete(oldest);
     }
     lastArchivedSeq.set(agentId, currentArchiveSeq);
+    // An overview with a viewer's list missing keeps owners it cannot see, so an archived one has to go here.
+    for (const [terminalId, owner] of terminalIdToAgentId) {
+      if (owner !== agentId) continue;
+      terminalIdToAgentId.delete(terminalId);
+      terminalIdToChatTitle.delete(terminalId);
+    }
   });
 
   const ctx: ManagementContext = {

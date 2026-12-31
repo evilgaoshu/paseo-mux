@@ -234,7 +234,7 @@ describe("requests shared between callers", () => {
     }
   });
 
-  it("mux.overview.subscribe: a build whose lead left is redone instead of sent to the others", async () => {
+  it("mux.overview.subscribe: a viewer that leaves while its chats are read does not spoil the others' snapshot", async () => {
     const rig = rpcRig();
     try {
       const subscribe = (list: () => Promise<unknown>) => {

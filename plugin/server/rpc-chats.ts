@@ -109,9 +109,7 @@ export async function muxChats(
     if (options?.signal?.aborted) break;
     for (const { agent } of result.entries) {
       const chat = muxChatOf(agent, byProvider);
-      if (!chat) continue;
-      const seen = chats.get(chat.agentId);
-      if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
+      if (chat) keepNewest(chats, chat);
     }
     if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
     cursor = result.pageInfo.nextCursor;
@@ -120,6 +118,12 @@ export async function muxChats(
 }
 
 const timestamp = (iso: string) => Date.parse(iso) || 0;
+
+/** Adds `chat`, keeping the newest copy of one that is already there. */
+export function keepNewest(chats: Map<string, MuxChat>, chat: MuxChat): void {
+  const seen = chats.get(chat.agentId);
+  if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
+}
 const newestFirst = (a: MuxChat, b: MuxChat) => timestamp(b.lastActivityAt) - timestamp(a.lastActivityAt) || a.agentId.localeCompare(b.agentId);
 
 /** Activity includes a reply arriving after the user's last message. */
