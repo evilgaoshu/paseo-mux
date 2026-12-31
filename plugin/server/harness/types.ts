@@ -811,6 +811,11 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
    * when verifying unknown slash commands.
    */
   detectTerminalPanelMarker?(screenText: string): boolean;
+  /**
+   * Optional: true when `screenText` was read without the styling that would tell whether it shows a panel. A caller
+   * that may write then takes a styled look (`panelOpenOnScreen`).
+   */
+  panelNeedsStyledRead?(screenText: string): boolean;
   /** Optional: pure count of background shells in the composer footer; `null` = unknown, `0` only when the footer is recognised. */
   parseBackgroundShellCount?(screenText: string): number | null;
   /** Optional: the footer's total when it names more than plain shells (the shell count is `null` then); same `null` and `0`. */

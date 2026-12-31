@@ -89,6 +89,7 @@ export const DEFAULT_TIMEOUT_MS = 12_000;
  *   expectedDialog: boolean;
  *   expectedDialogKind?: "workspace_trust" | "tool_approval";
  *   expectedDialogInitialHighlight?: "allow" | "deny";
+ *   windowStyle?: string;
  *   expectedInputBox?: ExpectedInputBoxSpec;
  *   expectedVerifyPasted?: ExpectedVerifyPastedSpec;
  *   captureMode: "safe" | "prompts";
@@ -1026,8 +1027,12 @@ async function startFakeAnthropicMessagesServer(planSpec, defaultText = "done", 
 /**
  * Local loopback model for both the Anthropic Messages and the OpenAI Responses APIs (zero network, zero tokens). A
  * request that mentions `stream-now` gets `lines` text lines, one every 500 ms; any other request gets a short reply.
+ * A request whose last input mentions a key of `replies` gets that text instead, and one that mentions `misalign-now`
+ * fails with Codex's misalignment policy error. One that mentions `ask-now` has Codex ask a question (Plan mode only),
+ * and `patch-now` has it add a Markdown file; the request that reports that edit is never answered, so `Escape`
+ * interrupts the turn.
  * @param {number} lines
- * @param {{ initialDelayMs?: number }} [opts]
+ * @param {{ initialDelayMs?: number; replies?: Record<string, string> }} [opts]
  * @returns {Promise<{ baseUrl: string; done: Promise<void>; close: () => Promise<void> }>}
  */
 async function startStreamingModelServer(lines, opts = {}) {
@@ -1052,12 +1057,39 @@ async function startStreamingModelServer(lines, opts = {}) {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       const main = JSON.stringify((anthropic ? body.messages : body.input) ?? "");
       // Claude Code's side requests (titles, suggestions) carry no tools and must answer at once.
-      const stream = /stream-now/.test(main) && !/SUGGESTION MODE/.test(main) && (!anthropic || body.tools?.length > 0);
+      const last = JSON.stringify((anthropic ? body.messages : body.input)?.at(-1) ?? "");
+      const reply = Object.entries(opts.replies ?? {}).find(([key]) => last.includes(key))?.[1];
+      const stream =
+        reply === undefined && /stream-now/.test(main) && !/SUGGESTION MODE/.test(main) && (!anthropic || body.tools?.length > 0);
       /** @param {Record<string, unknown> & { type: string }} event */
       const send = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: null, output_tokens_details: null };
       const item = { type: "message", id: "item_1", role: "assistant", content: [] };
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (!anthropic && body.input?.at(-1)?.call_id === "call_patch") {
+        send({ type: "response.created", response: { id: "resp_1" } });
+        return;
+      }
+      /** @param {Record<string, unknown>} fields @param {Record<string, unknown>} args */
+      const callTool = (fields, args) => {
+        const call = { type: "function_call", id: "fc_1", ...fields, arguments: JSON.stringify(args) };
+        send({ type: "response.created", response: { id: "resp_1" } });
+        send({ type: "response.output_item.added", output_index: 0, item: call });
+        send({ type: "response.output_item.done", output_index: 0, item: call });
+        send({ type: "response.completed", response: { id: "resp_1", usage } });
+        res.end();
+      };
+      if (!anthropic && last.includes("patch-now")) {
+        const patch = "*** Begin Patch\n*** Add File: guide.md\n+Open **Settings \u203a Plugins** to install.\n*** End Patch";
+        callTool({ call_id: "call_patch", name: "exec_command" }, { cmd: `apply_patch <<'EOF'\n${patch}\nEOF` });
+        return;
+      }
+      if (!anthropic && last.includes("ask-now")) {
+        const options = [{ label: "Small", description: "Only the fix." }, { label: "Large", description: "Fix and refactor." }];
+        const question = { id: "scope", header: "Scope", question: "Which scope should I take?", options };
+        callTool({ call_id: "call_ask", namespace: "message_user", name: "request_user_input" }, { questions: [question] });
+        return;
+      }
       if (anthropic) {
         const message = { id: "msg_1", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null };
         send({ type: "message_start", message: { ...message, stop_sequence: null, usage } });
@@ -1069,9 +1101,20 @@ async function startStreamingModelServer(lines, opts = {}) {
       if (stream && opts.initialDelayMs && !res.destroyed) {
         await new Promise((r) => setTimeout(r, opts.initialDelayMs));
       }
+      if (!anthropic && last.includes("misalign-now")) {
+        const misalignment = {
+          error_type: "fixture",
+          detailed_explanation: "Fixture finding.",
+          steer: { message: "Do not transfer the files." },
+        };
+        const error = { code: "misalignment_policy_violation", message: "Fixture policy violation.", misalignment };
+        send({ type: "response.failed", response: { id: "resp_1", status: "failed", error } });
+        res.end();
+        return;
+      }
       let text = "";
       for (let i = 1; i <= (stream ? lines : 1) && !res.destroyed; i++) {
-        const delta = stream ? `streamed line ${i} of the answer\n\n` : "ok";
+        const delta = stream ? `streamed line ${i} of the answer\n\n` : (reply ?? "ok");
         text += delta;
         send(
           anthropic
@@ -1144,13 +1187,29 @@ async function writeCodexLoopbackConfig(configDir, cwd, baseUrl) {
  */
 function panelTurnScenarios(agent) {
   const apiKey = "sk-ant-api03-fixture-placeholder-not-real-000000000000";
+  const reportedColours = "bg=#000000,fg=#dddddd";
+  const emojiReply = Array.from({ length: 30 }, (_, i) => `- row ${i + 1} \u2705\u274c\u2b50\u23f3\u26a1 \u{1f321}\u{1f6e0}\u{1f5d1} done`).join("\n");
+  const quotingReply = [
+    "The pop-up looks like this:",
+    "",
+    "```",
+    "\u203a 1. Replace current goal",
+    "  2. Cancel",
+    "",
+    "  enter select \u00b7 esc back",
+    "```",
+    "",
+    "- **\u203a Replace** is highlighted",
+    "",
+    "Pick one there.",
+  ].join("\n");
   /** @type {Map<string, { close: () => Promise<void>; done: Promise<void> }>} */
   const servers = new Map();
   /**
    * @param {string} scenario
    * @param {string} description
    * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<boolean>; streamDone: () => Promise<void> }) => Promise<string | null>} run
-   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked" }} [cfg]
+   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked"; windowStyle?: string; replies?: Record<string, string> }} [cfg]
    * @returns {ScenarioSpec}
    */
   const scene = (scenario, description, run, cfg = {}) => ({
@@ -1163,6 +1222,7 @@ function panelTurnScenarios(agent) {
     isolatedConfig: true,
     cols: cfg.cols ?? 80,
     rows: cfg.rows ?? 24,
+    ...(cfg.windowStyle ? { windowStyle: cfg.windowStyle } : {}),
     // `--no-daemon`: the background app-server daemon would outlive the tmux server.
     argv: agent === "claude" ? ["claude", "--permission-mode", "default"] : ["codex", "--no-daemon"],
     extraEnv: ({ configDir }) => {
@@ -1176,7 +1236,7 @@ function panelTurnScenarios(agent) {
       return agent === "claude" ? claudeEnv : { CODEX_HOME: configDir };
     },
     setup: async ({ cwd, configDir }) => {
-      const server = await startStreamingModelServer(cfg.lines ?? 60, { initialDelayMs: cfg.initialDelayMs });
+      const server = await startStreamingModelServer(cfg.lines ?? 60, { initialDelayMs: cfg.initialDelayMs, replies: cfg.replies });
       servers.set(configDir, { close: server.close, done: server.done });
       if (agent === "claude") {
         await fsp.writeFile(
@@ -1198,7 +1258,8 @@ function panelTurnScenarios(agent) {
       if (entry) await entry.close();
     },
     interact: async (ctx) => {
-      if ((await ctx.waitFor(/\? for shortcuts/, 30_000)) === null) return null;
+      // A 30-column pane cuts the hint off after `← for agents`.
+      if ((await ctx.waitFor(/\? for shortcuts|\u2190 for agents/, 30_000)) === null) return null;
       const submit = async (/** @type {string} */ text) => {
         await ctx.sendText(text);
         await ctx.sleep(700);
@@ -1273,6 +1334,19 @@ function panelTurnScenarios(agent) {
     }
     await ctx.slash("/resume");
     return ctx.waitFor(/Resume session[\s\S]*second saved session[\s\S]*first saved session/, 15_000);
+  };
+
+  /**
+   * Set a goal, then interrupt its first turn: the thread is left with a paused (unfinished) goal. The objective says
+   * `stream-now`, so the goal's turn is still streaming when `Escape` arrives.
+   * @param {InteractContext & { slash: (c: string) => Promise<void> }} ctx
+   * @returns {Promise<boolean>}
+   */
+  const pausedGoal = async (ctx) => {
+    await ctx.slash("/goal stream-now fixture objective");
+    if ((await ctx.waitFor(/streamed line [2-9]/, 30_000)) === null) return false;
+    await ctx.sendKeys(["Escape"]);
+    return (await ctx.waitFor(/Goal paused/, 15_000)) !== null;
   };
 
   if (agent === "claude") {
@@ -1392,6 +1466,159 @@ function panelTurnScenarios(agent) {
     ),
     scene("slash-popup-midturn-a-80x24", "Codex `/` autocomplete popup over a streaming reply (hides esc to interrupt)", midTurnSlashPopup(1500, codexSlashPopup)),
     scene("slash-popup-midturn-b-80x24", "Codex `/` autocomplete popup over the same reply, later (turn running)", midTurnSlashPopup(4500, codexSlashPopup)),
+    // Centred confirmation dialogs float over an intact composer; `Enter` picks the highlighted row.
+    scene(
+      "dialog-goal-replace-120x40",
+      "Codex `Replace goal?` dialog floating above the idle composer",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 120, rows: 40 },
+    ),
+    scene(
+      "dialog-goal-replace-30x20",
+      "Codex `Replace goal?` dialog in a 30x20 pane, where its rows cover the left margin of the transcript",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 30, rows: 20 },
+    ),
+    scene(
+      "dialog-goal-replace-120x10",
+      "Codex `Replace goal?` dialog in a 10-row pane: it is painted over both borders of the composer",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 120, rows: 10 },
+    ),
+    scene("dialog-goal-resume-80x24", "Codex `Resume paused goal?` dialog after `/resume` of a session with a paused goal", async (ctx) => {
+      if (!(await pausedGoal(ctx))) return null;
+      await ctx.slash("/new");
+      await ctx.sleep(1500);
+      await ctx.slash("/resume");
+      if ((await ctx.waitFor(/Resume a previous session[\s\S]*fixture objective/, 15_000)) === null) return null;
+      await ctx.sendKeys(["Enter"]);
+      return ctx.waitFor(/Resume paused goal\?[\s\S]*esc back/, 15_000);
+    }),
+    ...[[80, 24], [120, 40]].map(([cols, rows]) =>
+      scene(
+        `dialog-goal-replace-bg-${cols}x${rows}`,
+        "Codex `Replace goal?` dialog in a terminal that reports its colours: no composer rules, a filled selection row",
+        async (ctx) => {
+          if (!(await pausedGoal(ctx))) return null;
+          await ctx.slash("/goal replacement objective");
+          return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+        },
+        { cols, rows, windowStyle: reportedColours },
+      ),
+    ),
+    scene(
+      "dialog-goal-replace-emoji-120x30",
+      "Codex `Replace goal?` dialog with emoji of every width in the transcript left of it",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        await ctx.slash("emoji-now");
+        if ((await ctx.waitFor(/row 30 /, 30_000)) === null) return null;
+        await ctx.slash("/goal replacement objective");
+        return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
+      },
+      { cols: 120, rows: 30, windowStyle: reportedColours, replies: { "emoji-now": emojiReply } },
+    ),
+    scene(
+      "dialog-misalignment-80x24",
+      "Codex misalignment confirmation: a centred dialog without key hints, where `Enter` acknowledges the findings",
+      async (ctx) => {
+        await ctx.slash("misalign-now");
+        if ((await ctx.waitFor(/Chat paused as a precaution[\s\S]*Review findings/, 30_000)) === null) return null;
+        await ctx.sendKeys(["Enter"]);
+        if ((await ctx.waitFor(/q close/, 15_000)) === null) return null;
+        await ctx.sendKeys(["q"]);
+        return ctx.waitFor(/Acknowledge findings and continue[\s\S]*Back/, 15_000);
+      },
+      { expectedStatus: "blocked" },
+    ),
+    scene(
+      "dialog-quoted-answer-60x30",
+      "No dialog: an answer quotes one in a code block and in bold, in a 60-column pane",
+      async (ctx) => {
+        await ctx.slash("quote-now");
+        return ctx.waitFor(/Pick one there[\s\S]*(\? for shortcuts|for agents)/, 30_000);
+      },
+      { cols: 60, rows: 30, replies: { "quote-now": quotingReply } },
+    ),
+    scene(
+      "dialog-quoted-bg-80x24",
+      "No dialog: a sent message quotes one and the draft its rows, in a terminal that reports its colours, on shaded rows",
+      async (ctx) => {
+        const quoted = "\u203a Resume goal\n  Leave paused\n\n  enter select \u00b7 esc back";
+        await ctx.pasteText(`why does codex show\n${quoted}`);
+        await ctx.sleep(700);
+        await ctx.sendKeys(["Enter"]);
+        if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null) return null;
+        // No footer in the draft: with no rules to mark the composer, a quoted footer reads as a panel's own.
+        await ctx.pasteText("and this one\n\u203a Resume goal\n  Leave paused");
+        return ctx.waitFor(/and this one[\s\S]*Leave paused/, 15_000);
+      },
+      { windowStyle: reportedColours },
+    ),
+    scene(
+      "dialog-quoted-diff-bg-80x24",
+      "No dialog: an interrupted turn leaves a Markdown diff open, with a bold `\u203a` inside an added line's fill",
+      async (ctx) => {
+        await ctx.slash("patch-now");
+        if ((await ctx.waitFor(/Settings \u203a Plugins[\s\S]*esc to interrupt/, 30_000)) === null) return null;
+        await ctx.sendKeys(["Escape"]);
+        return ctx.waitFor(/Settings \u203a Plugins[\s\S]*Conversation interrupted/, 15_000);
+      },
+      { windowStyle: reportedColours },
+    ),
+    scene(
+      "dialog-quoted-question-80x30",
+      "A real question below an answer that quotes a dialog: the question, not the quote, is what takes `Enter`",
+      async (ctx) => {
+        await ctx.slash("/plan");
+        await ctx.sleep(1000);
+        await ctx.slash("quote-now");
+        if ((await ctx.waitFor(/Pick one there/, 30_000)) === null) return null;
+        await ctx.slash("ask-now");
+        return ctx.waitFor(/Which scope should I take\?[\s\S]*enter to submit answer/, 15_000);
+      },
+      { rows: 30, expectedStatus: "blocked", replies: { "quote-now": quotingReply } },
+    ),
+    scene("dialog-archive-80x24", "Codex `/archive` confirmation dialog (the same centred dialog, not about goals)", async (ctx) => {
+      await ctx.slash("first saved session");
+      if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null) return null;
+      await ctx.slash("/archive");
+      return ctx.waitFor(/Archive this session\?[\s\S]*esc back/, 15_000);
+    }),
+    scene(
+      "dialog-quoted-80x24",
+      "No dialog: a sent message and the unsent draft both quote one, rows and footer included",
+      async (ctx) => {
+        const quoted = "\u203a Resume goal\n  Leave paused\n\n  enter select \u00b7 esc back";
+        await ctx.pasteText(`why does codex show\n${quoted}`);
+        await ctx.sleep(700);
+        await ctx.sendKeys(["Enter"]);
+        if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null) return null;
+        await ctx.pasteText(`and this one\n${quoted}`);
+        return ctx.waitFor(/and this one[\s\S]*esc back/, 15_000);
+      },
+    ),
+    scene(
+      "dialog-quoted-draft-60x24",
+      "No dialog: the unsent draft quotes one in a 60-column pane, where its cursor row lands in the dialog's column",
+      async (ctx) => {
+        await ctx.pasteText("and this one\n\u203a Resume goal\n  Leave paused\n\n  enter select \u00b7 esc back");
+        return ctx.waitFor(/and this one[\s\S]*esc back/, 15_000);
+      },
+      { cols: 60, rows: 24 },
+    ),
   ];
 }
 
@@ -3156,6 +3383,28 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         captureMode: "safe",
         isolatedConfig: true,
         gitInit: true,
+        argv: ["codex", "-c", 'approval_policy="on-request"'],
+        extraEnv: ({ configDir }) => ({
+          CODEX_HOME: configDir,
+          OPENAI_API_KEY: placeholderOpenAiKey,
+        }),
+        setup: async ({ configDir }) => {
+          await fsp.writeFile(path.join(configDir, "auth.json"), JSON.stringify({ OPENAI_API_KEY: placeholderOpenAiKey }));
+        },
+      });
+      specs.push({
+        agent: "codex",
+        scenario: "trust-prompt-bg",
+        description: "Workspace trust prompt in a terminal that reports its colours: its selection fill starts in the first column (isolated CODEX_HOME)",
+        expectedStatus: "blocked",
+        expectedDialog: true,
+        expectedDialogKind: "workspace_trust",
+        expectedDialogInitialHighlight: "allow",
+        expectedInputBox: { kind: "unknown" },
+        captureMode: "safe",
+        isolatedConfig: true,
+        gitInit: true,
+        windowStyle: "bg=#000000,fg=#dddddd",
         argv: ["codex", "-c", 'approval_policy="on-request"'],
         extraEnv: ({ configDir }) => ({
           CODEX_HOME: configDir,
@@ -5622,6 +5871,8 @@ async function captureScenarioInIsolatedTmux(spec, opts) {
       "remain-on-exit",
       "on",
       ";",
+      // A terminal that reports its colours, as an attached one does: Codex then shades instead of drawing rules.
+      ...(spec.windowStyle ? ["set-option", "-g", "window-style", spec.windowStyle, ";"] : []),
       "new-session",
       "-d",
       "-s",

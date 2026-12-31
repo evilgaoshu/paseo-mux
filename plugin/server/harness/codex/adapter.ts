@@ -19,7 +19,7 @@ import { foldCodexTranscriptLines } from "./activity.js";
 import { classifyCodexSlashInput, listCodexCommands, rewriteCodexSkillPrompt } from "./commands.js";
 import { createCodexConfigureSupport } from "./configure.js";
 import { createCodexModeSwitchSupport } from "./mode-switch.js";
-import { hasCodexPanelMarker } from "./panel-markers.js";
+import { codexPanelNeedsStyledRead, hasCodexPanelMarker } from "./panel-markers.js";
 import {
   codexSessionCreatedAtMs,
   codexSessionRoots,
@@ -137,6 +137,7 @@ const codexPromptSupport = createTuiPromptSupport({
   label: "Codex",
   nativeKind: "codex",
   detectPanelMarker: hasCodexPanelMarker,
+  panelNeedsStyledRead: codexPanelNeedsStyledRead,
   pasteText: true,
 });
 

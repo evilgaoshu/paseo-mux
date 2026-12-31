@@ -13,6 +13,8 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code: a `/goal` that set a goal while Claude was idle now appears in the chat as your message, once. Before, one typed in the terminal never appeared, and nothing in the chat's history showed what had started the work. Run while Claude is working, `/goal` leaves no record of the command: one typed in the terminal still does not appear, and one sent from Paseo is only the message you sent, which a chat opened later from the session does not have.
 - Claude Code: running `/goal`, once or several times, while a command or other tool is running no longer turns the chat read-only as if the conversation had branched, and the `Goal set:` line that Claude Code writes for itself no longer appears as your message.
 - Codex: the instructions Codex writes to itself for a `/goal` no longer appear as your messages or as the title of a saved session, and the goal no longer shows as a tool call. A chat no longer stays shown as running after the goal is paused or cleared between turns.
+- Codex: a message from Paseo can no longer confirm a pop-up dialog such as `Replace goal?`, `Resume paused goal?` or `Acknowledge findings and continue`. Codex draws these above its input box, which still looked ready, so sending could press Enter on the highlighted choice and replace your goal, or resume it and start Codex working on its own. Mux now writes nothing while such a dialog is open, refuses the message as it does for any open panel, and offers **Close panel**, which leaves the goal as it was.
+- Emoji such as `✅`, `⭐` and `🌡` are measured as wide as the terminal draws them when Mux checks a long message that scrolled the input box.
 
 ## 0.6.5 (2026-12-31)
 
