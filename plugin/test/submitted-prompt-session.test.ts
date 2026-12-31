@@ -212,6 +212,23 @@ describe("wrapped prompts in a session", () => {
   });
 
   it.each([
+    ["accepted", { type: "accepted" }],
+    ["uncertain", { type: "uncertain", message: "timed out" }],
+  ] as const)("links an %s prompt whose own paste tags Claude Code escaped in the record", async (_name, delivery) => {
+    const sent = `summary\n${wrap("older paste", "7e26")}now fix it`;
+    const recorded = wrap(sent.replace("<pasted", "<\\pasted").replace("</pasted", "<\\/pasted"));
+    const s = await setup();
+    s.setDelivery(delivery);
+    await s.send("p1", sent);
+    s.setStatus("working");
+    s.user("u1", recorded);
+    await s.session.live.reconcile();
+    expect(s.rows()).toEqual([[recorded, "p1"]]);
+    expect(s.session.state.tracker.isUncertain).toBe(false);
+    expect(s.turns()).toEqual(["started"]);
+  });
+
+  it.each([
     ["a different wrapped message", wrap("Please review this other log")],
     ["our text inside mismatched tags", `<pasted_content id="6d15">\n${PASTE}\n</pasted_content id="7e26">`],
     ["our text after an image we did not send", `[Image #1] ${PASTE}`],

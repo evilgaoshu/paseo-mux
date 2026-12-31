@@ -699,9 +699,10 @@ export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProb
    * Optional: undo what this CLI itself adds when it records a delivered prompt (e.g. a wrapper around a long paste, chips
    * for the `pastedImages` images pasted ahead of it). Pure, and used only to match a transcript row to a submitted prompt,
    * never for display: return the recorded text as it is (outer whitespace aside) when in doubt, since a false
-   * match hides someone else's message.
+   * match hides someone else's message. Return several readings only when the record cannot tell which one was sent; the
+   * row matches if any of them does.
    */
-  unwrapRecordedPrompt?(recorded: string, submitted: { pastedImages: number }): string;
+  unwrapRecordedPrompt?(recorded: string, submitted: { pastedImages: number }): string | readonly string[];
   readonly interruptKeys: readonly string[];
   /**
    * Optional: stop the running turn through the harness's own identity-checked channel. Replaces the interrupt keys
