@@ -7,7 +7,6 @@ import { StateStamper, TranscriptSummaryCache } from "./activity.js";
 import { FinishedUnseenStore } from "./finished-unseen.js";
 import { createMuxNotifier } from "./notifications.js";
 import { PendingSteerStore } from "./pending-steers.js";
-import { muxPendingSteersRpc, muxPendingSteersSub, type PendingSteersSnapshot } from "../shared/pending-steers.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { createAttachCommands } from "./rpc-attach.js";
 import { createActiveBackendResolver } from "./rpc-backend.js";
@@ -23,6 +22,7 @@ import { registerHooksRpc } from "./rpc-hooks.js";
 import { registerCurrentChatRpcs } from "./rpc-current-chat.js";
 import { createReconnector, registerChatClosePanelRpc, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
+import { registerPendingSteersRpcs } from "./rpc-steers.js";
 import { registerSteersSendNowRpc } from "./send-now.js";
 import { checkDirectory } from "./rpc-support.js";
 
@@ -64,7 +64,6 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
         ? { isActive: (agentId, owner) => deps.openSessions!.hasActive(agentId, owner) }
         : undefined,
     );
-  const activeSteerSubscriptions = new Set<() => void>();
   const agentIdToTerminalId = new Map<string, string>();
   const terminalIdToAgentId = new Map<string, string>();
   const terminalIdToChatTitle = new Map<string, string>();
@@ -172,38 +171,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerHooksRpc(server, ctx);
 
   registerSteersSendNowRpc(server, ctx.deps.openSessions, isStopped);
-  server.handle(muxPendingSteersRpc, async ({ agentId }) => ctx.pendingSteers.get(agentId));
-  server.handle(muxPendingSteersSub, ({ agentId }, context) => {
-    if (stopped || context.signal.aborted) return;
-    let closed = false;
-    let liveUpdateQueued = false;
-    let chain = Promise.resolve();
-    const enqueue = (snapshot: PendingSteersSnapshot) => {
-      chain = chain
-        .then(() => {
-          if (closed || stopped || context.signal.aborted) return;
-          return context.push(snapshot);
-        })
-        .catch(() => {});
-    };
-    const unsubscribe = ctx.pendingSteers.subscribe(agentId, (snapshot) => {
-      liveUpdateQueued = true;
-      enqueue(snapshot);
-    });
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      activeSteerSubscriptions.delete(cleanup);
-      unsubscribe();
-    };
-    activeSteerSubscriptions.add(cleanup);
-    context.signal.addEventListener("abort", cleanup, { once: true });
-    // Push the initial snapshot on the next microtask so the handler returns (acknowledging the subscription) first.
-    queueMicrotask(() => {
-      if (closed || stopped || context.signal.aborted || liveUpdateQueued) return;
-      enqueue(ctx.pendingSteers.get(agentId));
-    });
-  });
+  const stopSteers = registerPendingSteersRpcs(server, ctx.pendingSteers, isStopped);
 
   void ctx.statePoll.syncBackground({ baselineNow: true });
 
@@ -216,8 +184,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
     unsubscribeAgentArchived?.();
     overviewHub?.stop();
     stopPaneViewing();
-    for (const cleanup of [...activeSteerSubscriptions]) cleanup();
-    activeSteerSubscriptions.clear();
+    stopSteers();
     ctx.statePoll.stop();
     backend.reset();
     ctx.reconnects.clear();
