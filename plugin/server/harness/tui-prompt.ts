@@ -22,6 +22,7 @@ import {
   readVisibleScreen,
   refuseOccupant,
   verifyOccupantBeforeWrite,
+  waitForNextRepaint,
 } from "./tui-prompt-checks.js";
 import {
   verifyPostEnterSubmission,
@@ -37,6 +38,8 @@ const DEFAULT_PROMPT_SETTLE_MS = 120;
  * startup logo animation lasts about a second. A real mismatch is reported this much later.
  */
 const ENTER_RETRY_WINDOW_MS = 2_000;
+/** Longer for a refused Enter: each try then waits for a repaint, up to a second for a counter that ticks. */
+const REFUSED_ENTER_RETRY_WINDOW_MS = 3_000;
 const ENTER_RETRY_DELAY_MS = 100;
 const ABORTED_PRE_WRITE_MESSAGE = "Prompt delivery was aborted before input was sent";
 const SCREEN_READ_FAILED_MESSAGE = "Could not read the terminal screen; input was not sent";
@@ -115,8 +118,10 @@ function opensCompletion(text: string, ctx: { readonly mayOpenCompletion?: boole
  *     active, then submits Enter via `pane.guarded_send_keys` pinned to the post-paste screen hash and
  *     foreground PID (marking the prompt submitted on `ok`). If a read fails verification (other than bash/shell
  *     mode), or Enter is refused because the screen changed (no key was written) and the agent is still waiting for
- *     input, the re-read, verification and guarded Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`; after a
- *     failed verification the occupant is checked again before Enter. The text is never written again.
+ *     input, the re-read, verification and guarded Enter are repeated for up to `ENTER_RETRY_WINDOW_MS`
+ *     (`REFUSED_ENTER_RETRY_WINDOW_MS` after a refused Enter, where the next pass starts when the screen next changes,
+ *     see `waitForNextRepaint`); after a failed verification the occupant is checked again before Enter. The text is
+ *     never written again.
  *     When box chrome is recognised on an unstyled (`NO_COLOR`) pane, it still runs paste -> verify -> Enter so placeholders are replaced
  *     and submitted while real drafts fail with `written_not_submitted`. Any post-paste, post-attachment
  *     fallback, or guarded-Enter refusal returns `written_not_submitted` without pressing Enter. Mid-turn
@@ -580,6 +585,7 @@ export function createTuiPromptSupport(
         }
 
         const retryUntil = Date.now() + ENTER_RETRY_WINDOW_MS;
+        const refusedRetryUntil = Date.now() + REFUSED_ENTER_RETRY_WINDOW_MS;
         const abortedAfterPaste = (): PromptDelivery => ({
           type: "written_not_submitted",
           message: formatWrittenNotSubmitted("unavailable", "delivery aborted", pastedSubject),
@@ -691,9 +697,9 @@ export function createTuiPromptSupport(
             if (
               parsedWrite.data.type === "rejected" &&
               parsedWrite.data.code === "screen_changed" &&
-              Date.now() < retryUntil
+              Date.now() < refusedRetryUntil
             ) {
-              await sleep(ENTER_RETRY_DELAY_MS, ctx.signal);
+              await waitForNextRepaint(ctx.request, target.paneId, ctx.signal, options.harness, refusedRetryUntil);
               if (!(await verifyOccupantBeforeWrite(ctx.request, target, options, ctx.signal, true, true))) continue;
             }
             if (parsedWrite.data.type === "rejected") {
