@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- Codex: the instructions Codex writes to itself for a `/goal` no longer appear as your messages or as the title of a saved session, and the goal no longer shows as a tool call. A chat no longer stays shown as running after the goal is paused or cleared between turns.
+
 ## 0.6.5 (2026-12-31)
 
 ### Features

@@ -52,8 +52,13 @@ function firstPrompt(lines: readonly string[]): string | null {
     const payload = record(entry?.payload);
     if (!payload) continue;
     let text: unknown;
-    if (entry!.type === "response_item" && payload.type === "message" && payload.role === "user") text = extractCodexUserMessageText(payload.content);
+    if (entry!.type === "response_item" && payload.type === "message" && payload.role === "user") text = extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough);
     else if (entry!.type === "event_msg" && payload.type === "user_message") text = payload.message ?? payload.text;
+    else if (entry!.type === "event_msg" && payload.type === "thread_goal_updated") {
+      // A session started with `/goal` has no typed prompt: every message the model got is a hidden one.
+      const objective = record(payload.goal)?.objective;
+      if (typeof objective === "string") text = `/goal ${objective}`;
+    }
     const title = pickerTitle(text);
     if (title) return title;
   }

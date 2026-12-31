@@ -1,6 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
-import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
+import { extractCodexUserMessageText, extractMessageText, extractReasoningText, isCodexGoalContextOutput } from "./message-text.js";
 import {
   buildCodexPlanToolItem,
   codexPlanSignature,
@@ -207,7 +207,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           if (payload.role === "developer" || payload.role === "system") break;
           const nativeId = nonEmptyString(payload.id);
           if (payload.role === "user") {
-            const text = extractCodexUserMessageText(payload.content);
+            const text = extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough);
             if (!text) break;
             addSeen(state.responseUserByTurn, turnIdx, text);
             suppressMirrors("user", turnIdx, text);
@@ -307,6 +307,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
         }
         case "function_call_output":
         case "custom_tool_call_output": {
+          if (isCodexGoalContextOutput(payload)) break;
           const callId = nonEmptyString(payload.call_id);
           const stack = callId ? pendingTools.get(callId) : undefined;
           const call = stack?.pop();

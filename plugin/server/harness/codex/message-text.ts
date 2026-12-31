@@ -9,6 +9,13 @@ const TURN_ABORTED_CLOSE_RE = /^[ \t]*<\/turn_aborted>[ \t]*$/;
 const TURN_ABORTED_SINGLE_LINE_RE = /^[ \t]*<turn_aborted>.*<\/turn_aborted>[ \t]*$/;
 /** The message Codex adds after `$<name>` to hand the model that skill's file: the whole of one text, in this shape. */
 const INJECTED_SKILL_RE = /^<skill>\n<name>[^\n]*<\/name>\n<path>[^\n]*<\/path>\n[\s\S]*<\/skill>$/;
+/**
+ * Instructions Codex hands the model as the user (goal continuations and goal changes among them). Codex hides such a
+ * message itself only when the wrapper is its whole text, so the same tags quoted inside other text stay.
+ */
+const INTERNAL_CONTEXT_RE = /^<codex_internal_context source="[a-z][a-z0-9_]*">[\s\S]*<\/codex_internal_context>$/;
+/** `content_item_kinds` of the goal messages Codex writes as the user; what somebody typed is `user.text`. */
+const GOAL_ITEM_KINDS: ReadonlySet<unknown> = new Set(["user.goal", "goal.internal_context"]);
 const AGENTS_MD_HEADER_RE = /^[ \t]*# AGENTS\.md instructions for .+\S/;
 const INSTRUCTIONS_OPEN_RE = /^[ \t]*<INSTRUCTIONS>[ \t]*$/;
 const INSTRUCTIONS_CLOSE_RE = /^[ \t]*<\/INSTRUCTIONS>[ \t]*$/;
@@ -60,14 +67,17 @@ function findClosingTagLine(
  * - `# AGENTS.md instructions for <path>\n\n<INSTRUCTIONS>...</INSTRUCTIONS>`
  * - `<turn_aborted>...</turn_aborted>`
  * - an invoked skill's file (`<skill><name>…<path>…</skill>`), only when it is the whole text
+ * - `<codex_internal_context source="…">…</codex_internal_context>`, only when it is the whole text and Codex does not
+ *   mark it as `typed`
  *
  * Blocks inside markdown code fences, inline mentions/quotes, unclosed tags, and all other XML
  * tags are left untouched. Returns `""` when the entire text consists solely of injected blocks
  * and whitespace.
  */
-export function stripCodexInjectedContext(text: string): string {
+export function stripCodexInjectedContext(text: string, typed = false): string {
   const normalized = text.replace(/\r\n?/g, "\n");
-  if (INJECTED_SKILL_RE.test(normalized.trim())) return "";
+  const whole = normalized.trim();
+  if (INJECTED_SKILL_RE.test(whole) || (!typed && INTERNAL_CONTEXT_RE.test(whole))) return "";
   const lines = normalized.split("\n");
   const kept: string[] = [];
   let fenceChar: string | null = null;
@@ -175,8 +185,11 @@ function imageLabelParts(content: readonly unknown[]): Set<number> {
  * stripping confirmed Codex-injected context blocks before bounding so large injections (such as
  * `AGENTS.md`) never truncate user text and injected-only messages return `undefined`. The labels Codex puts around an
  * attached image are dropped too; its `[Image #1]` placeholder stays, being part of what was typed into the input box.
+ * `metadata` is the message's `internal_chat_message_metadata_passthrough`, which older rollouts do not have.
  */
-export function extractCodexUserMessageText(content: unknown, limit = 32_768): string | undefined {
+export function extractCodexUserMessageText(content: unknown, metadata?: unknown, limit = 32_768): string | undefined {
+  const kinds = record(metadata)?.content_item_kinds;
+  const kindOf = (index: number): unknown => (Array.isArray(kinds) ? kinds[index] : undefined);
   if (typeof content === "string") {
     const cleaned = stripCodexInjectedContext(content);
     return cleaned ? bounded(cleaned, limit) : undefined;
@@ -186,10 +199,10 @@ export function extractCodexUserMessageText(content: unknown, limit = 32_768): s
   const labels = imageLabelParts(content);
   for (const [index, block] of content.entries()) {
     const part = record(block);
-    if (!part || labels.has(index)) continue;
+    if (!part || labels.has(index) || GOAL_ITEM_KINDS.has(kindOf(index))) continue;
     const text = nonEmptyString(part.text);
     if (text && (part.type === "input_text" || part.type === "output_text" || part.type === "text" || part.type === undefined)) {
-      const cleaned = stripCodexInjectedContext(text);
+      const cleaned = stripCodexInjectedContext(text, kindOf(index) === "user.text");
       if (cleaned) parts.push(cleaned);
     }
   }
@@ -199,6 +212,13 @@ export function extractCodexUserMessageText(content: unknown, limit = 32_768): s
     return "[Image attached]";
   }
   return undefined;
+}
+
+/**
+ * A `function_call_output` that answers no call: the objective Codex hands the model when a goal starts or changes.
+ */
+export function isCodexGoalContextOutput(payload: Record<string, unknown>): boolean {
+  return !payload.call_id && payload.namespace === "agent" && payload.name === "goal_objective";
 }
 
 export function extractMessageText(content: unknown, limit = 32_768): string | undefined {

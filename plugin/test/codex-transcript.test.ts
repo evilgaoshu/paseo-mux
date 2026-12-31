@@ -11,6 +11,7 @@ import {
   parseCodexSnapshot,
 } from "../server/harness/codex/transcript.js";
 import { mapCodexToolDetail } from "../server/harness/codex/tool-detail.js";
+import { GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
 
 const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
 
@@ -922,5 +923,32 @@ describe("codex transcript parsing", () => {
       parser.fold(state, [lines[i]!], i, { path: "/tmp/s-325.jsonl" });
     }
     expect(parser.toSnapshot(state, { path: "/tmp/s-325.jsonl" })).toEqual(snap);
+  });
+
+  it("hides the rows of a goal; only task_started makes one a working turn", () => {
+    const { set, updated, started, objective, next, reply, complete, cleared, steered } = GOAL_ROLLOUT;
+    const lines = [set, updated, started, objective, next, reply, complete, cleared].map(line);
+    const parse = (rows: readonly string[]) => parseCodexSnapshot(rows, { namespace: "codex:goal" });
+    expect(parse(lines.slice(0, 1))).toMatchObject({ items: [], turnState: "idle" });
+    expect(parse(lines.slice(0, 5))).toMatchObject({ items: [], turnState: "working" });
+    // A goal cleared or paused between turns writes a message and no turn.
+    const done = parse(lines);
+    expect(done).toMatchObject({ turnState: "idle", lastTurnEnd: "completed" });
+    expect(done.items).toMatchObject([{ type: "assistant_message", text: "fake reply 3" }]);
+    const parser = createCodexIncrementalParser({ namespace: "codex:goal" });
+    const state = parser.createState({ path: "/tmp/goal.jsonl" });
+    for (const [i, row] of lines.entries()) parser.fold(state, [row], i, { path: "/tmp/goal.jsonl" });
+    expect(parser.toSnapshot(state, { path: "/tmp/goal.jsonl" })).toEqual(done);
+    expect(foldCodexTranscriptLines(EMPTY_SUMMARY, [set, objective, next, cleared].map(line)).lastUserAt).toBeNull();
+
+    // Codex says who wrote a message. Without that (an older rollout), only the whole-text wrapper counts.
+    expect(parse([line(steered)]).items).toMatchObject([{ type: "user_message", text: "STEERED message during goal turn" }]);
+    const wrapper = cleared.payload.content[0]!.text;
+    const read = (text: string, kind?: string) =>
+      extractCodexUserMessageText([{ type: "input_text", text }], kind ? { content_item_kinds: [kind] } : undefined);
+    expect(read(wrapper)).toBeUndefined();
+    expect(read("User cleared the goal.", "user.goal")).toBeUndefined();
+    expect(read(wrapper, "user.text")).toBe(wrapper);
+    for (const quoted of [`why is this shown?\n${wrapper}`, `${wrapper}\nwhy is this shown?`]) expect(read(quoted)).toBe(quoted);
   });
 });
