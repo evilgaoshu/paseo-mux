@@ -3,10 +3,14 @@ import { fileURLToPath } from "node:url";
 import type { ProviderEvent, ProviderSessionConfig, ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentInfo, PaneProcessInfo } from "../server/backend/protocol.js";
+import { BackendError } from "../server/backend/types.js";
 import { bindingOf } from "../server/binding.js";
-import { EMPTY_SUMMARY, foldTranscriptLines } from "../server/activity.js";
+import { EMPTY_SUMMARY } from "../server/activity.js";
+import { foldClaudeTranscriptLines } from "../server/harness/claude/activity.js";
 import { createClaudeIncrementalParser, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
+import { foldCodexTranscriptLines } from "../server/harness/codex/activity.js";
 import { createCodexIncrementalParser, parseCodexSnapshot } from "../server/harness/codex/transcript.js";
+import { GoalMode } from "../server/goal-mode.js";
 import type { GoalState } from "../server/harness/goal-types.js";
 import type { AgentMetadataPatch } from "../server/host.js";
 import { registerGoalRpc } from "../server/rpc-goal.js";
@@ -67,9 +71,49 @@ describe("Claude Code goal_status records", () => {
     expect(rows(paused.items).at(-1)).toBe(
       "Goal paused: goal checks kept finding it unmet this turn · send a message to continue",
     );
-    // Claude Code writes nothing but the message itself when the goal goes on.
+    // Claude Code writes nothing about going on: the goal is active again once it answers the next message.
     const message = lines.findIndex((line, i) => i > at && line.includes("after the pause"));
-    expect(readLines(lines.slice(0, message + 1)).goal).toMatchObject({ status: "active" });
+    expect(readLines(lines.slice(0, message + 1)).goal).toMatchObject({ status: "paused" });
+    expect(readLines(lines).goal).toMatchObject({ status: "active" });
+  });
+
+  it("stays paused through a ! command, a local command and Claude Code's own stand-in reply", () => {
+    const lines = claudeFixture("paused");
+    const paused = lines.slice(0, lines.findIndex((line) => line.includes("Goal paused · ")) + 2);
+    let parentUuid = (JSON.parse(paused.at(-1)!) as { uuid: string }).uuid;
+    const next = (row: Record<string, unknown>) => {
+      const uuid = `local-${paused.length}`;
+      paused.push(JSON.stringify({ uuid, parentUuid, isSidechain: false, timestamp: "2027-01-01T00:00:00.000Z", ...row }));
+      parentUuid = uuid;
+    };
+    const user = (content: string) => next({ type: "user", rowSource: "local", message: { role: "user", content } });
+    user("<bash-input>pwd</bash-input>");
+    user("<bash-stdout>/repo</bash-stdout><bash-stderr></bash-stderr>");
+    user("<command-name>/cost</command-name>\n            <command-message>cost</command-message>\n            <command-args></command-args>");
+    next({ type: "assistant", message: { role: "assistant", model: "<synthetic>", content: [{ type: "text", text: "No response requested." }] } });
+    expect(readLines(paused).goal).toMatchObject({ status: "paused" });
+  });
+
+  it("starts the count again when the same goal is set again, but not when a compaction writes it again", () => {
+    const lines: string[] = [];
+    const next = (row: Record<string, unknown>) => lines.push(JSON.stringify({
+      uuid: `c${lines.length}`, parentUuid: lines.length ? `c${lines.length - 1}` : null, isSidechain: false,
+      timestamp: "2027-01-01T00:00:00.000Z", ...row,
+    }));
+    const attach = (attachment: object) => next({ type: "attachment", attachment });
+    const reply = () => next({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn" } });
+    attach(set("PROBE-A done"));
+    attach(notMet);
+    next({ type: "system", subtype: "compact_boundary", content: "Conversation compacted" });
+    attach(set("PROBE-A done"));
+    expect(readLines(lines).goal).toMatchObject({ checks: 1, reason: "probe not done yet" });
+    // As Claude Code 2.1.353 writes a `/goal` run between a reply and the check of the goal: no command record.
+    reply();
+    attach({ type: "prompt_snapshot" });
+    attach(set("PROBE-A done"));
+    const again = readLines(lines);
+    expect(again.goal).toEqual({ status: "active", condition: "PROBE-A done", checks: 0 });
+    expect(rows(again.items).at(-1)).toBe("Goal set: PROBE-A done");
   });
 
   it("says a goal was set while Claude was working, where Claude Code records no command to show", () => {
@@ -108,8 +152,7 @@ describe("Claude Code goal_status records", () => {
   });
 
   it("follows set, not met and met, with one row per check and none for setting it", () => {
-    const active = read([set("PROBE-A done"), notMet, set("PROBE-A done"), notMet]);
-    // The sentinel written again (after a compaction) keeps the count.
+    const active = read([set("PROBE-A done"), notMet, notMet]);
     expect(active.goal).toEqual({ status: "active", condition: "PROBE-A done", reason: "probe not done yet", checks: 2 });
     expect(rows(active.items)).toEqual(["Goal not met yet: probe not done yet", "Goal not met yet: probe not done yet"]);
 
@@ -137,9 +180,13 @@ describe("Claude Code goal_status records", () => {
   });
 
   it("keeps the condition and reason out of the overview summary", () => {
-    const summary = JSON.stringify(foldTranscriptLines(EMPTY_SUMMARY, claudeLines([set("SECRET-CONDITION"), {
+    const reply = JSON.stringify({ type: "assistant", uuid: "a", timestamp: "2026-12-31T10:00:01.000Z", message: {
+      role: "assistant", content: [{ type: "text", text: "visible reply" }], stop_reason: "end_turn",
+    } });
+    const summary = JSON.stringify(foldClaudeTranscriptLines(EMPTY_SUMMARY, [...claudeLines([set("SECRET-CONDITION"), {
       type: "goal_status", met: false, condition: "SECRET-CONDITION", reason: "SECRET-REASON",
-    }])));
+    }]), reply]));
+    expect(summary).toContain("visible reply");
     expect(summary).not.toContain("SECRET");
   });
 });
@@ -171,6 +218,40 @@ describe("Codex goal records from 0.177.4 rollouts", () => {
       "Goal paused", "Goal resumed", "Goal paused", "Goal resumed", "Goal paused",
     ]);
     expect(read(lines).goal).toEqual({ status: "paused", condition: "PROBE-PAUSE pause and resume me" });
+  });
+
+  it("follows a goal the model creates itself, which no event names", () => {
+    const lines = codexFixture("model-create");
+    const created = read(lines.slice(0, lines.findIndex((line) => line.includes("goal_objective")) + 1));
+    expect(created.goal).toEqual({ status: "active", condition: "PROBE-CREATE made by the model" });
+    expect(goalRows(lines)).toEqual(["Goal set: PROBE-CREATE made by the model", "Goal complete"]);
+    expect(read(lines).goal).toBeNull();
+    // Nor may the objective reach the overview summary.
+    const summary = foldCodexTranscriptLines(EMPTY_SUMMARY, lines);
+    expect(summary.lastAssistantAt).not.toBeNull();
+    expect(JSON.stringify(summary)).not.toContain("PROBE-CREATE");
+  });
+
+  it.each(["usageLimited", "budgetLimited"])("shows %s as a limit reached, with a warning", (status) => {
+    const event = (goal: object) => JSON.stringify({ type: "event_msg", payload: { type: "thread_goal_updated", goal } });
+    const lines = [event({ objective: "ship it", status: "active" }), event({ objective: "ship it", status })];
+    expect(read(lines).goal).toEqual({ status: "limited", condition: "ship it" });
+    expect(rows(read(lines).items)).toEqual(["Goal set: ship it", "! Goal limit reached"]);
+  });
+
+  it("takes an objective that the user's record leaves out from the event that follows", () => {
+    // Codex names no objective in the message when it is too long for it.
+    const message = JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{
+      type: "input_text",
+      text: '<codex_internal_context source="user_goal">\nUser set the goal: (omitted)\nUser set goal status: "active".\n</codex_internal_context>',
+    }] } });
+    const objective = `long ${"x".repeat(9_000)}`;
+    const event = JSON.stringify({ type: "event_msg", payload: { type: "thread_goal_updated", goal: { objective, status: "active" } } });
+    expect(read([message]).goal).toBeUndefined();
+    const named = read([message, event]);
+    expect(named.goal).toMatchObject({ status: "active" });
+    expect(named.goal!.condition).toHaveLength(4_000);
+    expect(rows(named.items)).toHaveLength(1);
   });
 
   it("completes from the update_goal output, and says nothing for a clear with no goal", () => {
@@ -217,7 +298,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function rig(staysActiveAfterStop: boolean, initial: GoalState | null = null) {
+/** What the backend refuses, before writing anything. */
+interface Refusals { keys?: boolean; prompt?: Promise<never> }
+
+async function rig(staysActiveAfterStop: boolean, initial: GoalState | null = null, refusals: Refusals = {}) {
   const transcript = new FakeTranscript();
   transcript.set([{ id: "u0", kind: "user", text: "init" }, { id: "a0", kind: "assistant", text: "ready" }]);
   let goal: GoalState | null = initial;
@@ -248,7 +332,10 @@ async function rig(staysActiveAfterStop: boolean, initial: GoalState | null = nu
         };
         return { type: "pane_process_info", process_info: info };
       }
-      if (method === "agent.prompt") return { type: "agent_prompted", agent: current };
+      if (method === "pane.send_keys" && refusals.keys) {
+        throw new BackendError("process_changed", "another process", { preWrite: true });
+      }
+      if (method === "agent.prompt") return refusals.prompt ?? { type: "agent_prompted", agent: current };
       return { type: "ok" };
     }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
@@ -286,7 +373,24 @@ async function rig(staysActiveAfterStop: boolean, initial: GoalState | null = nu
     vi.useRealTimers();
   };
   const notices = () => events.flatMap((e) => (e.type === "session.notice" && e.notice.id === "goal-still-active" ? [e.notice] : []));
-  return { session, events, writes, stoppedTurn, notices, reconcile, setGoal: (next: GoalState | null) => { goal = next; } };
+  const send = (text: string) => session.prompt({
+    clientMessageId: `p-${events.length}`, delivery: "auto", input: { type: "message", content: [{ type: "text", text }] },
+  });
+  /** A turn that ends on its own while the goal is in `state`. */
+  const endedTurn = async (state: GoalState) => {
+    goal = state;
+    transcript.append({ id: `u-${events.length}`, kind: "user", text: "typed in the terminal" });
+    await reconcile("working");
+    vi.useFakeTimers();
+    transcript.append({ id: `a-${events.length}`, kind: "assistant", text: "done", end: "completed" });
+    await reconcile("idle");
+    await vi.advanceTimersByTimeAsync(4_000);
+    vi.useRealTimers();
+  };
+  return {
+    session, events, writes, stoppedTurn, endedTurn, send, notices, reconcile, transcript,
+    setGoal: (next: GoalState | null) => { goal = next; },
+  };
 }
 
 const ACTIVE: GoalState = { status: "active", condition: "SECRET-CONDITION", reason: "SECRET-REASON", checks: 2 };
@@ -324,16 +428,12 @@ describe("goal state of an open chat", () => {
     await expect(handler({ agentId: "agent-goal" }, callerPaseo(() => null))).rejects.toThrow(CHAT_ACCESS_REFUSAL);
   });
 
-  it("says after a Stop that the goal is still active, until the next turn or the end of the goal", async () => {
+  it("says after a Stop that the goal is still active", async () => {
     const r = await rig(true);
     await r.stoppedTurn(ACTIVE);
     expect(r.events.some((e) => e.type === "session.turn" && e.state === "canceled")).toBe(true);
-    expect(r.notices()).toEqual([expect.objectContaining({ severity: "info", title: "The goal is still active" })]);
+    expect(r.notices()).toEqual([expect.objectContaining({ severity: "info", title: "Stopped, but the goal is still active" })]);
     expect(JSON.stringify(r.notices())).not.toContain("SECRET");
-    r.setGoal(null);
-    await r.reconcile("idle");
-    expect(r.notices().at(-1)).toMatchObject({ dismissed: true });
-    expect(r.notices()).toHaveLength(2);
   });
 
   // herdr-core reports the idle agent before its interrupt call returns, so a stopped turn can end as completed.
@@ -348,5 +448,60 @@ describe("goal state of an open chat", () => {
     const paused = await rig(false);
     await paused.stoppedTurn(ACTIVE);
     expect(paused.notices()).toEqual([]);
+  });
+
+  it("forgets a Stop whose key was refused: the turn that ends later gets no notice", async () => {
+    const r = await rig(true, ACTIVE, { keys: true });
+    await r.send("go");
+    r.transcript.append({ id: "u-go", kind: "user", text: "go" });
+    await r.reconcile("working");
+    await r.session.interrupt("stop-1");
+    await r.endedTurn(ACTIVE);
+    expect(r.events.some((e) => e.type === "session.turn" && e.state === "completed")).toBe(true);
+    expect(r.notices()).toEqual([]);
+  });
+
+  it("forgets a Stop during a delivery that is then refused", async () => {
+    let refuse: (error: Error) => void = () => {};
+    const prompt = new Promise<never>((_resolve, reject) => { refuse = reject; });
+    const r = await rig(true, ACTIVE, { prompt });
+    const sending = r.send("go");
+    const stopping = r.session.interrupt("stop-1");
+    refuse(new BackendError("process_changed", "another process", { preWrite: true }));
+    await Promise.all([sending, stopping]);
+    await r.endedTurn(ACTIVE);
+    expect(r.notices()).toEqual([]);
+  });
+});
+
+/** `GoalMode` on a chat in the given state, for what needs no real session. */
+function goalMode(over: { paneId?: string; outcome?: string; connected?: boolean; cards?: boolean; overlay?: string } = {}) {
+  const paneId = over.paneId ?? PANE;
+  return new GoalMode({
+    adapter: { goal: { clearCommand: "/goal clear", staysActiveAfterStop: true } },
+    state: {
+      paneId, binding: { terminalId: paneId }, outcome: over.outcome ?? "active", connected: over.connected ?? true,
+      terminalOverlay: over.overlay ?? "closed", snapshot: { goal: ACTIVE },
+    },
+    approvals: { hasOpenCards: () => over.cards ?? false },
+  } as never, () => {});
+}
+
+describe("who has a goal to show and clear", () => {
+  it.each([
+    ["a remote pane", { paneId: "hc:devbox/t1" }],
+    ["a read-only chat", { outcome: "readonly" }],
+  ])("shows none for %s", (_name, over) => {
+    expect(goalMode(over).metadata).toEqual({ goalStatus: null });
+    expect(goalMode(over).detail()).toBeNull();
+  });
+
+  it.each([
+    ["a lost connection", { connected: false }, "This chat is not connected to its terminal."],
+    ["an open card", { cards: true }, "A question or approval is waiting."],
+    ["a panel", { overlay: "unknown" }, "A panel may be open in the terminal."],
+    ["nothing in the way", {}, undefined],
+  ])("says why it cannot be cleared with %s", (_name, over, unavailable) => {
+    expect(goalMode(over).detail()?.unavailable).toBe(unavailable);
   });
 });

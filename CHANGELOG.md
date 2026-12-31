@@ -6,7 +6,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Features
 
-- Claude Code and Codex chats now show the agent's `/goal`. A pill in the composer reads **Goal active**, **Goal paused**, **Goal blocked** or **Goal limit reached**; it opens to the condition, the reason the last check did not pass, the number of checks and **Clear goal**, which sends `/goal clear` like any other message. The chat history gets one line for each change, such as `Goal not met yet: …` or `Goal paused`. In Claude Code a goal stays active after **Stop**, and the chat now says so. Local panes only.
+- Claude Code and Codex chats now show the agent's `/goal`. A pill in the composer reads **Goal active**, **Goal paused**, **Goal blocked** or **Goal limit reached**; it opens to the condition, the reason the last check did not pass, the number of checks and **Clear goal**, which sends `/goal clear` like any other message. The chat history gets one line for each change, such as `Goal not met yet: …` or `Goal paused`. In Claude Code a goal stays active after **Stop**, and the chat history now says so. Local panes only.
 - Typing `/` in a Claude Code or Codex chat now lists `goal`. Claude Code's `/goal` without a condition, and Codex's `/goal edit`, open something only the terminal can answer, so Mux refuses them and points to **Open in terminal**.
 
 ### Fixes

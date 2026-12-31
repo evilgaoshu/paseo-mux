@@ -287,7 +287,7 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await sandbox.client.cancelAgent(agentId);
       await waitFor("Claude to abort the request", () => (api.abortedHolds.has("goal the tests pass") ? true : undefined));
       await waitForIdle();
-      await waitFor("the notice", async () => ((await notes()).some((n) => n.startsWith("The goal is still active")) ? true : undefined));
+      await waitFor("the notice", async () => ((await notes()).some((n) => n.startsWith("Stopped, but the goal is still active")) ? true : undefined));
       expect(await goalStatus()).toBe("active");
       await sandbox.typeLine((await overviewRow())!.terminalId!, "/goal clear");
       await gone();

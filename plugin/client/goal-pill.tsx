@@ -23,6 +23,8 @@ export const GOAL_PILL_LABELS: Readonly<Record<GoalStatus, string>> = {
 export const CLEAR_GOAL_LABEL = "Clear goal";
 /** How long after a sent clear the button stays off while the status has not changed. */
 export const CLEAR_GOAL_RETRY_MS = 15_000;
+/** How often an open popover asks again: the reason and the number of checks change without the status doing so. */
+export const GOAL_REFRESH_MS = 3_000;
 
 type GoalRpc = (input: { agentId: string }) => Promise<GoalDetail | null>;
 type Loaded =
@@ -80,17 +82,24 @@ export function GoalPopover({ agentId, theme, layout }: PluginComposerPillPopove
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of these changes means the goal or whether it can be cleared may have changed.
   useEffect(() => {
     let stale = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const load = getGoalRef.current;
     if (!load) {
       setLoaded({ state: "failed" });
       return;
     }
-    load({ agentId }).then(
-      (goal) => { if (!stale) setLoaded({ state: "ready", goal }); },
-      () => { if (!stale) setLoaded({ state: "failed" }); },
-    );
+    // The next request waits for this one, so a slow host is never asked twice at once.
+    const refresh = () => load({ agentId })
+      .then(
+        (goal) => { if (!stale) setLoaded({ state: "ready", goal }); },
+        // A failed refresh keeps what is shown.
+        () => { if (!stale) setLoaded((shown) => (shown.state === "ready" ? shown : { state: "failed" })); },
+      )
+      .finally(() => { if (!stale) timer = setTimeout(refresh, GOAL_REFRESH_MS); });
+    void refresh();
     return () => {
       stale = true;
+      clearTimeout(timer);
     };
   }, [agentId, status, overlay, meta?.outcome, activity]);
 

@@ -672,8 +672,7 @@ export class MuxHarnessSession {
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
   interrupt(requestId: string): Promise<void> {
-    this.goal.noteStop();
-    return this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId));
+    return this.goal.stop(() => this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId)));
   }
   sendQueuedNow(): Promise<SendNowResult> { return this.sendNow.run(); }
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }

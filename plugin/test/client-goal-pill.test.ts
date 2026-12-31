@@ -85,6 +85,34 @@ describe("goal pill", () => {
     expect(button().disabled).toBe(true);
   });
 
+  it("follows the reason and the checks while it stays open, and keeps them if a refresh fails", async () => {
+    vi.useFakeTimers();
+    await mount();
+    getGoal.mockResolvedValue({ ...goal, checks: 2, reason: "two left" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(text()).toContain("two left");
+    expect(text()).toContain("Checks so far: 2");
+    getGoal.mockRejectedValue(new Error("offline"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(text()).toContain("two left");
+    vi.useRealTimers();
+  });
+
+  it("drops an answer that was asked for before the status changed", async () => {
+    let answerLate: (value: unknown) => void = () => {};
+    getGoal.mockReturnValueOnce(new Promise((resolve) => { answerLate = resolve; }));
+    await mount();
+    getGoal.mockResolvedValue({ ...goal, status: "paused", condition: "the newer answer" });
+    meta = { ...meta, goalStatus: "paused" };
+    const module = (await import(modulePath)) as Record<string, (props: Record<string, unknown>) => null>;
+    await act(async () => {
+      tree!.rerender(createElement(module.GoalPopover!, { agentId: "a1", theme, layout: { compact: false }, openPopover: vi.fn() }));
+    });
+    await act(async () => { answerLate({ ...goal, condition: "the older answer" }); });
+    expect(text()).toContain("the newer answer");
+    expect(text()).not.toContain("the older answer");
+  });
+
   it("shows a refusal as an error", async () => {
     send.mockRejectedValue(new Error("Agent refused the message"));
     await mount();

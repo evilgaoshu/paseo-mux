@@ -10,7 +10,6 @@ const NOTICE_ID = "goal-still-active";
  */
 export class GoalMode {
   private stopping = false;
-  private noticed = false;
   private mirrored: GoalStatus | null = null;
 
   constructor(private readonly session: MuxHarnessSession, private readonly mirror: () => void) {}
@@ -32,36 +31,31 @@ export class GoalMode {
   /** After a new transcript snapshot, or once the chat became read-only. */
   sync(): void {
     const status = this.goal?.status ?? null;
-    if (status !== "active") this.dismiss();
     if (status === this.mirrored) return;
     this.mirrored = status;
     this.mirror();
   }
 
-  /** A Stop from Paseo, for the turn that is running or being delivered. */
-  noteStop(): void {
+  /** Runs a Stop from Paseo, remembering it for the turn that is running or being delivered. */
+  stop(interrupt: () => Promise<void>): Promise<void> {
     const { state } = this.session;
     if (state.tracker.activeTurn !== null || state.admitting) this.stopping = true;
+    return interrupt().finally(() => {
+      // A Stop that was refused, or found no turn to stop, must not speak for a later turn.
+      if (!state.tracker.isInterrupted || state.tracker.activeTurn === null) this.stopping = false;
+    });
   }
 
   onTurn(turn: "started" | "completed" | "failed" | "canceled"): void {
-    if (turn === "started") return this.dismiss();
+    if (turn === "started") return;
     // Not only "canceled": herdr-core can report the stopped agent idle before the interrupt call returns.
     const stopped = this.stopping && (turn === "canceled" || turn === "completed");
     this.stopping = false;
     if (!stopped || !this.session.adapter.goal?.staysActiveAfterStop || this.goal?.status !== "active") return;
-    this.noticed = true;
+    // Paseo keeps this line in the history and ignores a dismissal, so it is worded to stay true.
     this.session.emit({ type: "session.notice", sessionId: this.session.sessionId, notice: {
-      id: NOTICE_ID, severity: "info", title: "The goal is still active",
-      description: `The next message makes ${this.session.adapter.label} continue towards it. Clear goal, or ${this.session.adapter.goal.clearCommand}, ends it.`,
-    } });
-  }
-
-  private dismiss(): void {
-    if (!this.noticed) return;
-    this.noticed = false;
-    this.session.emit({ type: "session.notice", sessionId: this.session.sessionId, notice: {
-      id: NOTICE_ID, severity: "info", title: "The goal is still active", dismissed: true,
+      id: NOTICE_ID, severity: "info", title: "Stopped, but the goal is still active",
+      description: `While a goal is set, the next message makes ${this.session.adapter.label} continue towards it. Clear goal, or ${this.session.adapter.goal.clearCommand}, ends it.`,
     } });
   }
 

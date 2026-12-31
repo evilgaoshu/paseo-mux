@@ -6,7 +6,7 @@ import { nonEmptyString, record } from "./values.js";
 export interface CodexGoalState {
   /** `undefined`: no evidence yet. `null`: no goal. */
   goal?: GoalState | null;
-  /** `goals.update_goal` calls whose output has not been read. */
+  /** `goals.create_goal` and `goals.update_goal` calls whose output has not been read. */
   readonly calls: Set<string>;
 }
 
@@ -83,7 +83,10 @@ function applyUserGoal(state: CodexGoalState, body: string): GoalRow | undefined
   return apply(state, { objective, status: json(/^User set goal status: (".*")\.$/m.exec(body)?.[1]) });
 }
 
-/** Fold one rollout record. Completion and blocked are recorded only as the model's `goals.update_goal` call. */
+/**
+ * Fold one rollout record. What the model does itself (a goal it creates, completes or finds blocked) is recorded only as
+ * its `goals.create_goal` and `goals.update_goal` calls and their outputs.
+ */
 export function foldCodexGoal(state: CodexGoalState, rec: JsonlRecord): GoalRow | undefined {
   const entry = rec.value;
   const payload = record(entry.payload);
@@ -98,7 +101,7 @@ export function foldCodexGoal(state: CodexGoalState, rec: JsonlRecord): GoalRow 
   }
   const callId = nonEmptyString(payload.call_id);
   if (!callId) return undefined;
-  if (payload.type === "function_call" && payload.namespace === "goals" && payload.name === "update_goal") {
+  if (payload.type === "function_call" && payload.namespace === "goals" && (payload.name === "create_goal" || payload.name === "update_goal")) {
     state.calls.add(callId);
   } else if (payload.type === "function_call_output" && state.calls.delete(callId)) {
     return apply(state, record(record(json(payload.output))?.goal));
