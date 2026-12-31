@@ -1,5 +1,6 @@
 import { access, constants, stat, realpath } from "node:fs/promises";
 import { delimiter, isAbsolute, join } from "node:path";
+import type { PaseoApi } from "./rpc-context.js";
 
 /** Default TTL (ms) for caching `findOnPath` executable lookups. */
 export const DEFAULT_FIND_ON_PATH_TTL_MS = 30_000;
@@ -67,6 +68,23 @@ export async function withDeadline<T>(promise: Promise<T | null>, ms: number): P
     return await Promise.race([promise, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]);
   } finally {
     clearTimeout(timer);
+  }
+}
+
+const CHAT_ACCESS_DEADLINE_MS = 5_000;
+export const CHAT_ACCESS_REFUSAL = "Paseo did not confirm that you can open this chat.";
+
+/**
+ * Whether the caller can open chat `agentId`, asked with the CALLER's own `context.paseo`. Paseo 0.23.0 and later limit
+ * accounts to projects but never look at a plugin RPC's arguments. False also for no such chat and for a failed read.
+ */
+export async function callerCanReadChat(paseo: PaseoApi, agentId: string): Promise<boolean> {
+  try {
+    // Out of the account's projects this rejects; for an unknown id it answers null.
+    const found = await withDeadline(Promise.resolve(paseo.agents.ref(agentId).refresh()), CHAT_ACCESS_DEADLINE_MS);
+    return Boolean(found?.agent);
+  } catch {
+    return false;
   }
 }
 

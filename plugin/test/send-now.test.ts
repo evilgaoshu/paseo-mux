@@ -12,8 +12,11 @@ import { createClaudeTranscriptState, foldClaudeTranscriptLinesIncremental } fro
 import type { QueuedInputCounters, QueueSendContext, QueueSendResult } from "../server/harness/queue-types.js";
 import type { HarnessAdapter, TranscriptSnapshot } from "../server/harness/types.js";
 import { PendingSteerStore } from "../server/pending-steers.js";
+import { CHAT_ACCESS_REFUSAL } from "../server/rpc-support.js";
+import { registerSteersSendNowRpc } from "../server/send-now.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { callerPaseo, outsideScope } from "./fake-chat-access.js";
 import { FAKE_HARNESS_ID, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 
 // Layout as captured from Claude Code 2.1.353 (tmux, 100 columns) with two queued messages.
@@ -338,6 +341,59 @@ describe("send now against everything else that types", () => {
       expect((await chat.session.sendQueuedNow()).result).toBe("refused");
       expect(chat.calls).toEqual([]);
     } finally {
+      chat.session.close();
+    }
+  });
+});
+
+describe("mux.steers.send-now asks with the caller's rights", () => {
+  async function rig() {
+    const chat = await queuedChat();
+    let handler!: (input: { agentId: string }, context: unknown) => Promise<unknown>;
+    registerSteersSendNowRpc(
+      { handle: ((_contract: unknown, fn: never) => { handler = fn; }) as never },
+      { byAgentId: () => [chat.session] },
+      () => false,
+    );
+    const press = (read?: Parameters<typeof callerPaseo>[0]) => handler({ agentId: "agent-1" }, callerPaseo(read));
+    return { chat, press };
+  }
+  const refusal = { result: "refused", reason: CHAT_ACCESS_REFUSAL };
+
+  it.each<[string, (id: string) => unknown]>([
+    ["the chat is outside the account's projects", outsideScope],
+    ["there is no such chat", () => null],
+    ["Paseo cannot be asked", () => { throw new Error("Transport not connected"); }],
+  ])("sends no key when %s", async (_name, read) => {
+    const { chat, press } = await rig();
+    try {
+      // `calls` counts the adapter's key writes; this one would stay pending if it were reached.
+      expect(await Promise.race([press(read), vi.waitFor(() => expect(chat.calls).toHaveLength(1))])).toEqual(refusal);
+      expect(chat.calls).toEqual([]);
+      expect(chat.session.state.admitting).toBe(false);
+    } finally {
+      chat.session.close();
+    }
+  });
+
+  it("holds nothing while asking, gives up on a check that never answers, and sends for a caller with access", async () => {
+    const { chat, press } = await rig();
+    try {
+      vi.useFakeTimers();
+      const stuck = press(() => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(chat.session.state.admitting).toBe(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await stuck).toEqual(refusal);
+      expect(chat.calls).toEqual([]);
+      vi.useRealTimers();
+
+      const sending = press();
+      await vi.waitFor(() => expect(chat.calls).toHaveLength(1));
+      chat.finish({ type: "sent" });
+      expect(await sending).toEqual({ result: "sent" });
+    } finally {
+      vi.useRealTimers();
       chat.session.close();
     }
   });

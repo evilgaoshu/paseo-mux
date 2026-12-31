@@ -13,6 +13,7 @@ import type { AgentInfo } from "./backend/protocol.js";
 import type { ActiveBackend } from "./rpc-backend.js";
 import { liveChat, muxChats, paneProcesses, reconcileChats } from "./rpc-chats.js";
 import type { ManagementContext, ManagementDeps, PaseoApi } from "./rpc-context.js";
+import { callerCanReadChat, CHAT_ACCESS_REFUSAL } from "./rpc-support.js";
 import { createLogger } from "./log.js";
 
 const transcriptLog = createLogger("transcript");
@@ -345,10 +346,15 @@ export function registerChatClosePanelRpc(
   options?: { isStopped?: () => boolean },
 ): void {
   const { deps } = ctx;
-  server.handle(muxChatClosePanelRpc, async ({ agentId }): Promise<ChatClosePanelOutput> => {
-    const stopped = options?.isStopped ? options.isStopped() : ctx.reconnects?.skipReason(agentId) === "stopped";
-    if (stopped) {
+  server.handle(muxChatClosePanelRpc, async ({ agentId }, { paseo }): Promise<ChatClosePanelOutput> => {
+    const stopped = () => (options?.isStopped ? options.isStopped() : ctx.reconnects?.skipReason(agentId) === "stopped");
+    // Asked before the chat is held or its screen read.
+    const readable = !stopped() && (await callerCanReadChat(paseo, agentId));
+    if (stopped()) {
       return { result: "refused", reason: "Mux plugin is stopping." };
+    }
+    if (!readable) {
+      return { result: "refused", reason: CHAT_ACCESS_REFUSAL };
     }
     const sessions = deps.openSessions?.byAgentId(agentId) ?? [];
     if (sessions.length === 0) {
