@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -755,6 +755,36 @@ describe("Codex runtime model switching", () => {
     expect(model).toBeGreaterThanOrEqual(0);
     expect(model).toBeLessThan(ready);
     expect(at((event) => event.type === "session.metrics" && JSON.stringify(event.metrics).includes("gpt-6-luna"))).toBeGreaterThan(ready);
+  });
+
+  // A rollout can have records before it has any message; only what it records outranks the footer.
+  it.each([
+    ["records nothing about the model", [], "gpt-6-luna", "medium"],
+    [
+      "records the model",
+      [{ type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { model: "gpt-6-sol", reasoning_effort: "high" } } }],
+      "gpt-6-sol",
+      "high",
+    ],
+  ])("announces the model before session.ready when a message-less rollout %s", async (_name, records, model, thinkingOption) => {
+    const dir = await mkdtemp(join(tmpdir(), "codex-no-message-"));
+    tempDirs.push(dir);
+    await mkdir(join(dir, "sessions"), { recursive: true });
+    const id = "33333333-3333-3333-3333-333333333333";
+    const rollout = join(dir, "sessions", `rollout-2026-12-19T07-00-00-${id}.jsonl`);
+    const lines = [{ type: "session_meta", payload: { id } }, ...records];
+    await writeFile(rollout, lines.map((line, ordinal) => `${JSON.stringify({ ordinal, ...line })}\n`).join(""));
+    const rig = await createCodexRig({
+      codexHome: dir,
+      rolloutFile: rollout,
+      initialScreen: codexIdleScreen({ footer: "GPT-6-Luna medium · /work" }),
+    });
+    expect(rig.session.state.snapshot?.items).toEqual([]);
+    expect(rig.session.state.snapshot?.chainIds).toHaveLength(lines.length);
+    const ready = rig.events.findIndex((event) => event.type === "session.ready");
+    const opening = rig.events.slice(0, ready).flatMap((event) => (event.type === "session.config" ? [event.config] : []));
+    expect(opening.at(-1)).toMatchObject({ model, thinkingOption });
+    expect(rig.configs().at(-1)).toMatchObject({ model, thinkingOption });
   });
 
   it("handles dynamic ANSI/plain placeholders, fails closed on preScreen read error, confirms A->B->A viewport scroll-off, and switches away from ultra", async () => {
