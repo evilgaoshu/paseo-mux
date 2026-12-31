@@ -6,7 +6,7 @@ import {
   type ParsedJsonlSnapshot,
 } from "../jsonl-tail.js";
 import type { NativeTurnEnd, QuotaSnapshot, QuotaWindow, TranscriptUsage } from "../types.js";
-import { extractCodexUserMessageText } from "./message-text.js";
+import { extractCodexUserMessageText, isCodexGoalContextOutput } from "./message-text.js";
 import { resolveCodexPermissionFromRecord } from "./modes.js";
 import {
   codexTimelineSnapshot,
@@ -324,7 +324,7 @@ function observeCodexTurnState(
     if (entry.type === "response_item" && payload) {
       if (payload.type === "message") {
         if (payload.role === "user") {
-          if (extractCodexUserMessageText(payload.content)) {
+          if (extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough)) {
             turnState = "working";
           }
         } else if (payload.role === "assistant" && !sawTaskLifecycle) {
@@ -334,7 +334,10 @@ function observeCodexTurnState(
             lastTurnEndId = nonEmptyString(payload.id) ?? recId;
           }
         }
-      } else if (payload.type === "function_call" || payload.type === "custom_tool_call" || payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
+      } else if (
+        (payload.type === "function_call" || payload.type === "custom_tool_call" || payload.type === "function_call_output" || payload.type === "custom_tool_call_output") &&
+        !isCodexGoalContextOutput(payload)
+      ) {
         turnState = "working";
       }
     }
@@ -381,7 +384,7 @@ export function parseCodexSnapshot(
     }
   }
 
-  const { items, timestamps, hasPendingToolCalls } = mapCodexRecordsToProviderItems(records, options.namespace);
+  const { items, timestamps, hasPendingToolCalls, goal } = mapCodexRecordsToProviderItems(records, options.namespace);
   const chainIds = records.map(stableRecordId);
   const turn = observeCodexTurnState(records, hasPendingToolCalls);
   const { model, thinkingLevel, mode, modeRecords } = readModelAndEffort(records);
@@ -400,6 +403,7 @@ export function parseCodexSnapshot(
     ...(mode !== undefined ? { mode, modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   };
 }
 
@@ -604,7 +608,7 @@ export function foldCodexIncrementalState(
       } else if (entry.type === "response_item") {
         if (payload.type === "message") {
           if (payload.role === "user") {
-            if (extractCodexUserMessageText(payload.content)) {
+            if (extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough)) {
               state.turnState = "working";
             }
           } else if (payload.role === "assistant" && !state.sawTaskLifecycle) {
@@ -615,10 +619,11 @@ export function foldCodexIncrementalState(
             }
           }
         } else if (
-          payload.type === "function_call" ||
-          payload.type === "custom_tool_call" ||
-          payload.type === "function_call_output" ||
-          payload.type === "custom_tool_call_output"
+          (payload.type === "function_call" ||
+            payload.type === "custom_tool_call" ||
+            payload.type === "function_call_output" ||
+            payload.type === "custom_tool_call_output") &&
+          !isCodexGoalContextOutput(payload)
         ) {
           state.turnState = "working";
         }
@@ -651,7 +656,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     };
   }
 
-  const { items, timestamps, hasPendingToolCalls } = codexTimelineSnapshot(state.timeline);
+  const { items, timestamps, hasPendingToolCalls, goal } = codexTimelineSnapshot(state.timeline);
   const chainIds = [...state.chainIds];
 
   let turnState = state.turnState;
@@ -698,6 +703,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     ...(state.mode !== undefined ? { mode: state.mode, modeRecords: state.modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   };
 }
 

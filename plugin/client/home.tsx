@@ -183,7 +183,8 @@ function sameDetail(a: MuxAgentDetail | null, b: MuxAgentDetail | null): boolean
     (a.muxMeta?.canConfigureThinking ?? null) === (b.muxMeta?.canConfigureThinking ?? null) &&
     (a.muxMeta?.terminalOverlay ?? null) === (b.muxMeta?.terminalOverlay ?? null) &&
     (a.muxMeta?.backgroundShellCount ?? null) === (b.muxMeta?.backgroundShellCount ?? null) &&
-    (a.muxMeta?.backgroundTaskCount ?? null) === (b.muxMeta?.backgroundTaskCount ?? null)
+    (a.muxMeta?.backgroundTaskCount ?? null) === (b.muxMeta?.backgroundTaskCount ?? null) &&
+    (a.muxMeta?.goalStatus ?? null) === (b.muxMeta?.goalStatus ?? null)
   );
 }
 

@@ -12,6 +12,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
 import { MUX_RESUME_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc, muxSteersSendNowRpc } from "../shared/pending-steers.js";
+import { muxGoalGetRpc } from "../shared/goal.js";
 import { muxPastSessionsRpc } from "../shared/past-sessions.js";
 import { muxChatReadyRpc, muxChatResyncRpc, muxOverviewRpc } from "../shared/rpc.js";
 import { type FakeAnthropicApi, PROMPT_SUGGESTION, startFakeAnthropicApi } from "./support/fake-anthropic-api.js";
@@ -96,6 +97,10 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
           id: "send_now_waits_for_confirmation",
           pattern: /ws_slow_request .*method=mux\.steers\.send-now/,
           reason: "Send now answers only after Claude's transcript confirms it, and Rex runs one command per step.",
+        }, {
+          id: "bare_goal_is_refused",
+          pattern: /\/goal opens an interactive panel in the terminal/,
+          reason: "The /goal test expects this refusal.",
         }],
         env: (home) => ({
           CLAUDE_CONFIG_DIR: join(home, ".claude"),
@@ -220,6 +225,74 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await run("/front-name y");
       expect(await commandRows()).toHaveLength(2);
     }, 90_000);
+
+    // Claude records a `/goal` like a local command, which stays out of the chat; one that set a goal is a message.
+    it("shows a /goal that set a goal as one message, from Paseo or typed, and refuses a bare one", async () => {
+      const terminalId = (await overviewRow())!.terminalId!;
+      const achieved = async (checks: number) => {
+        await waitFor("the goal to be checked", () => (api.goalChecks() >= checks ? true : undefined));
+        await waitForIdle();
+      };
+      const goalRows = async () =>
+        (await sandbox.client.fetchAgentTimeline(agentId)).entries.flatMap(({ item }) =>
+          item.type === "user_message" && item.text.includes("goal") ? [item.text] : []);
+
+      await send("/goal finish it");
+      await achieved(1);
+      await sandbox.typeLine(terminalId, "/goal typed by hand");
+      await achieved(2);
+      const expected = ["/goal finish it", "/goal typed by hand"];
+      await waitFor("both goals in the chat", async () => ((await goalRows()).length > 1 ? true : undefined));
+      expect(await goalRows()).toEqual(expected);
+      await sandbox.client.refreshAgent(agentId);
+      await waitForIdle();
+      await waitFor("both goals after a reload", async () => ((await goalRows()).length > 1 ? true : undefined));
+      expect(await goalRows()).toEqual(expected);
+
+      await expect(send("/goal")).rejects.toThrow(/opens an interactive panel/);
+      expect(await sandbox.readScreen(terminalId)).not.toMatch(/❯\s\/goal\s*$/m);
+    }, 90_000);
+
+    // Each message here is sent while Claude has no goal or is mid-turn: between turns a goal's timer changes the screen
+    // every second, so the guarded Enter of a message sent then can be refused (seen on Rex).
+    it("clears a goal mid-turn without interrupting, and keeps it through a Stop with a notice", async () => {
+      const goalStatus = async () => ((await snapshot())?.metadata?.mux as { goalStatus?: string | null } | undefined)?.goalStatus;
+      const notes = async () => (await sandbox.client.fetchAgentTimeline(agentId)).entries.flatMap(({ item }) =>
+        item.type === "notification" ? [item.message] : []);
+      const goal = async () =>
+        muxGoalGetRpc.output.parse(await sandbox.client.invokePluginRpc("paseo-mux", muxGoalGetRpc.name, { agentId }));
+      /** A goal that is never met: the turn Claude starts by itself to go on is held. */
+      const startGoal = async (condition: string) => {
+        await send(`/goal unmet: ${condition}`);
+        await waitFor("an active goal", async () => ((await goalStatus()) === "active" ? true : undefined));
+        await waitFor("Claude to go on by itself", () => (api.startedHolds.has(`goal ${condition}`) ? true : undefined));
+        await waitFor("a not-met row", async () => ((await notes()).includes("Goal not met yet: not yet") ? true : undefined));
+      };
+      const gone = () => waitFor("no goal", async () => ((await goalStatus()) === null ? true : undefined));
+
+      await startGoal("the build passes");
+      expect(await goal()).toMatchObject({ status: "active", condition: "unmet: the build passes", reason: "not yet" });
+      // What `Clear goal` sends: the adapter's command, as a steer into the running turn.
+      await sandbox.client.sendMessage(agentId, (await goal())!.clearCommand, { messageId: "msg-clear-goal", activeTurnBehavior: "steer" });
+      await gone();
+      expect((await snapshot())?.status).toBe("running");
+      // An Esc would have made Claude abort this request.
+      expect(api.abortedHolds.has("goal the build passes")).toBe(false);
+      api.releaseHold("goal the build passes");
+      await waitForIdle();
+      expect((await notes()).filter((n) => n === "Goal cleared")).toHaveLength(1);
+      expect(await goal()).toBeNull();
+
+      await startGoal("the tests pass");
+      await sandbox.client.cancelAgent(agentId);
+      await waitFor("Claude to abort the request", () => (api.abortedHolds.has("goal the tests pass") ? true : undefined));
+      await waitForIdle();
+      await waitFor("the notice", async () => ((await notes()).some((n) => n.startsWith("Stopped, but the goal is still active")) ? true : undefined));
+      expect(await goalStatus()).toBe("active");
+      await sandbox.typeLine((await overviewRow())!.terminalId!, "/goal clear");
+      await gone();
+      await waitForIdle();
+    }, 120_000);
 
     it("Allow on a tool approval runs the command, Deny does not", async () => {
       await send("bash: touch allowed.txt");

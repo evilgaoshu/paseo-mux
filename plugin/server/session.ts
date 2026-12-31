@@ -35,6 +35,7 @@ import { setSettledWorkingHead } from "./settled-head.js";
 import { applyTerminalOverlayState, clearSoftSlashTimer } from "./slash-commands.js";
 import { closeTerminalOverlayForSession } from "./close-panel.js";
 import { SendNowController } from "./send-now.js";
+import { GoalMode } from "./goal-mode.js";
 import { ChatResume } from "./resume-chat.js";
 import { OpeningNotices } from "./opening-notices.js";
 import type { SendNowResult } from "../shared/pending-steers.js";
@@ -80,6 +81,7 @@ export class MuxHarnessSession {
   readonly config: ConfigController;
   readonly approvals: ApprovalController;
   private readonly sendNow = new SendNowController(this);
+  readonly goal = new GoalMode(this, () => this.syncAgentMetadata());
   readonly subsessions: SubsessionManager;
   /** Resumes a reopened chat's native session in a new pane (see {@link ChatResume}). */
   readonly resume: ChatResume;
@@ -194,6 +196,7 @@ export class MuxHarnessSession {
   onSnapshot(previous: TranscriptSnapshot | null, snapshot: TranscriptSnapshot): void {
     this.config.onSnapshot(previous, snapshot);
     this.publishSnapshotTelemetry(snapshot);
+    this.goal.sync();
     this.subsessions.onParentSnapshot(this.state.locator, snapshot);
     if (this.commandsCwd !== null && snapshot.commands && snapshot.commands !== this.commandsListing) {
       void this.publishCommands(this.commandsCwd);
@@ -668,7 +671,9 @@ export class MuxHarnessSession {
   /** A `session.prompt` dispatch to this session threw; its prompt controller settles the result (see `PromptController.promptFailed`). */
   promptFailed(prompt: ProviderPrompt, message: string): Promise<void> { return this.prompts.promptFailed(prompt, message); }
   waitForInFlightPrompt(): Promise<void> { return this.prompts.waitForInFlight(); }
-  interrupt(requestId: string): Promise<void> { return this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId)); }
+  interrupt(requestId: string): Promise<void> {
+    return this.goal.stop(() => this.sendNow.stop(() => this.resume.stop(requestId) ?? this.prompts.interrupt(requestId)));
+  }
   sendQueuedNow(): Promise<SendNowResult> { return this.sendNow.run(); }
   closeTerminalOverlay(): Promise<ChatClosePanelOutput> { return closeTerminalOverlayForSession(this); }
   configure(requestId: string, changes: ProviderConfigChanges): Promise<void> { return this.config.configure(requestId, changes); }
@@ -768,6 +773,7 @@ export class MuxHarnessSession {
     this.emit({ type: "session.notice", sessionId: this.sessionId, notice: {
       id: "history-or-agent-unavailable", severity: "warning", title, description,
     } });
+    this.goal.sync();
     this.syncAgentMetadata();
     this.deps.onSessionFreeze?.();
   }
@@ -862,6 +868,7 @@ export class MuxHarnessSession {
       ...(this.adapter.parseBackgroundTaskCount
         ? { backgroundTaskCount: this.state.outcome === "active" ? this.state.backgroundTaskCount : null }
         : {}),
+      ...this.goal.metadata,
     });
     if (payload) this.metadata.update(payload);
   }
@@ -872,5 +879,6 @@ export class MuxHarnessSession {
       emitPromptResult: (clientMessageId, result) => this.prompts.emitResult(clientMessageId, result),
       emitUnresolvedSessionNotice: (notice) => this.validator.emitUnresolvedSessionNotice(notice),
     });
+    if (effect.type === "turn") this.goal.onTurn(effect.state);
   }
 }

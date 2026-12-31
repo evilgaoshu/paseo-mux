@@ -140,6 +140,14 @@ export function classifyClaudeInterruptEntry(
 }
 
 /**
+ * The `Goal set: …` line that Claude Code queues for the model when `/goal` is run during a turn. Nobody typed it: it
+ * keeps the turn working but is never shown as a user message.
+ */
+function isGoalNotice(originKind: unknown, text: unknown): boolean {
+  return originKind === "auto-continuation" && typeof text === "string" && text.startsWith("Goal set: ");
+}
+
+/**
  * True when a `queued_command` attachment was queued by Claude Code itself, not typed by the user: a sub-agent's report
  * or another session's message (`<agent-message …>`) that arrived during a turn. Unlike a `user` entry, the markers sit
  * inside `attachment`. The text alone proves nothing, because a user may paste such a block.
@@ -147,7 +155,7 @@ export function classifyClaudeInterruptEntry(
 function isInjectedQueuedPrompt(attachment: Row): boolean {
   const originKind = record(attachment.origin)?.kind;
   if (originKind === "human") return false;
-  return attachment.isMeta === true || originKind === "peer";
+  return attachment.isMeta === true || originKind === "peer" || isGoalNotice(originKind, attachment.prompt);
 }
 
 /** True when an `attachment` is a prompt the user queued while a turn was running. */
@@ -158,10 +166,11 @@ export function isUserQueuedPrompt(attachment: Row | undefined): attachment is R
 }
 
 /**
- * The custom command or skill a `user` entry records, or null. Claude Code writes such a record without `promptSource`;
- * the same tags typed or pasted by a person are an ordinary prompt and carry one.
+ * The custom command, skill or goal a `user` entry records, or null. Claude Code writes such a record without
+ * `promptSource`; the same tags typed or pasted by a person are an ordinary prompt and carry one.
  */
 export function claudeRecordedCommand(entry: ClaudeEntry): { name: string; text: string } | null {
+  if (entry.goalPrompt !== undefined) return { name: "goal", text: entry.goalPrompt };
   if (entry.type !== "user" || entry.raw.promptSource !== undefined) return null;
   const content = record(entry.raw.message)?.content;
   return typeof content === "string" ? parseClaudeCommandRecord(content) : null;
@@ -201,8 +210,12 @@ export function extractUserPromptText(entry: ClaudeEntry): string | undefined {
   const message = record(entry.raw.message);
   if (!message) return undefined;
   const content = message.content;
+  if (isGoalNotice(record(entry.raw.origin)?.kind, content)) return undefined;
   if (typeof content === "string") {
-    return isSyntheticUserEntryText(entry.raw, content) ? undefined : (claudeRecordedCommand(entry)?.text ?? content);
+    // Before the synthetic check: a goal's record reads like that of a local command.
+    const command = claudeRecordedCommand(entry);
+    if (command) return command.text;
+    return isSyntheticUserEntryText(entry.raw, content) ? undefined : content;
   }
   const blocks = claudePromptContent(content);
   if (blocks?.text) return isSyntheticUserEntryText(entry.raw, blocks.text) ? undefined : blocks.text;
@@ -230,6 +243,7 @@ export function isClaudeSystemTurnEntry(entry: ClaudeEntry): boolean {
   const turnOrigin = string(entry.raw.turnOrigin);
   if (hasHumanOrigin(entry.raw)) return false;
   if (originKind === "task-notification" || turnOrigin === "task_notification") return true;
+  if (isGoalNotice(originKind, record(entry.raw.message)?.content)) return true;
   const content = claudePromptContent(record(entry.raw.message)?.content);
   return content !== undefined && TASK_NOTIFICATION_PREFIX_RE.test(content.text.trimStart());
 }

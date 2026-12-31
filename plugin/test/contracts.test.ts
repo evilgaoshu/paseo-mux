@@ -32,6 +32,7 @@ describe("external plugin contracts", () => {
       "terminalOverlay",
       "backgroundShellCount",
       "backgroundTaskCount",
+      "goalStatus",
     ]);
     expect(muxAgentMetadataSchema.shape.version.value).toBe(1);
     expect(muxAgentMetadataSchema.shape.backend.options).toEqual(["herdr-core", "rex", "tmux"]);

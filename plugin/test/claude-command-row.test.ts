@@ -1,6 +1,7 @@
 /**
  * A custom command or skill that Claude Code records as tags is one user row, `/name args`, linked to the Paseo message
- * that sent it (#692). The transcript lines here are synthetic, in the shape Claude Code 2.1.353 writes them.
+ * that sent it (#692), and so is a `/goal` that set a goal. The command lines here are synthetic, in the shape Claude
+ * Code 2.1.353 writes them; the goal lines are trimmed from a real 2.1.353 transcript.
  */
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +13,7 @@ import { bindingOf, type Binding } from "../server/binding.js";
 import { claudeAdapter, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
 import { claudePastSessions } from "../server/harness/claude/past-sessions.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import { claudeGoalPrompt } from "../server/harness/claude/recorded-prompt.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -243,5 +245,167 @@ describe("a command sent from Paseo", () => {
     await s.flush();
     await s.session.live.reconcile();
     expect(s.rows()).toEqual([["start", "p1"], ["/dir-name queued", "steer-1"]]);
+  });
+});
+
+/** The records of `/goal PROBE-A done`, each the child of the one before. */
+const goalRecord = (name: string, args: string) =>
+  `<command-name>/${name}</command-name>\n            <command-message>${name}</command-message>\n            <command-args>${args}</command-args>`;
+const GOAL = {
+  set: { type: "attachment", attachment: { type: "goal_status", met: false, sentinel: true, condition: "PROBE-A done" } },
+  command: { type: "user", rowSource: "local", message: { role: "user", content: goalRecord("goal", "PROBE-A done") } },
+  receipt: { type: "user", rowSource: "local", turnOrigin: "human", message: { role: "user", content: "<local-command-stdout>Goal set: PROBE-A done</local-command-stdout>" } },
+  meta: { type: "user", isMeta: true, rowSource: "local", message: { role: "user", content: 'A session-scoped Stop hook is now active with condition: "PROBE-A done".' } },
+};
+type Transcript = ReturnType<typeof transcript>;
+const setGoal = (t: Transcript) => { for (const row of Object.values(GOAL)) t.add(row); };
+
+describe("a /goal that set a goal", () => {
+  it("is one user row that starts the turn, also with a condition of several lines and tags", () => {
+    const t = transcript();
+    setGoal(t);
+    expect(parseClaudeSnapshot(t.lines, "claude:s").turnState).toBe("working");
+    t.answer();
+    expect(userTexts(t.lines)).toEqual(["/goal PROBE-A done"]);
+    expect(parseClaudeSnapshot(t.lines, "claude:s")).toMatchObject({ turnState: "idle", lastTurnEnd: "completed" });
+
+    const condition = "line one\nline <b>two</b>\n</command-args>";
+    const multi = transcript();
+    multi.add({ ...GOAL.set, attachment: { ...GOAL.set.attachment, condition } });
+    multi.add({ ...GOAL.command, message: { role: "user", content: goalRecord("goal", condition) } });
+    expect(userTexts(multi.lines)).toEqual([`/goal ${condition}`]);
+  });
+
+  it("shows nothing for a /goal that set none, or for another command", () => {
+    const status = (extra: Record<string, unknown>) => ({ ...GOAL.set, attachment: { ...GOAL.set.attachment, ...extra } });
+    for (const before of [null, status({ condition: "another" }), status({ met: true }), status({ sentinel: undefined })]) {
+      const t = transcript();
+      if (before) t.add(before);
+      t.add(GOAL.command);
+      expect(userTexts(t.lines)).toEqual([]);
+      expect(parseClaudeSnapshot(t.lines, "claude:s").turnState).toBe("idle");
+    }
+    const other = transcript();
+    other.add(GOAL.set);
+    other.add({ ...GOAL.command, message: { role: "user", content: goalRecord("cost", "PROBE-A done") } });
+    expect(userTexts(other.lines)).toEqual([]);
+  });
+
+  it("takes the set record as proof only for its own child, which nobody typed", () => {
+    const set = { ...GOAL.set, uuid: "g" };
+    const command = { ...GOAL.command, uuid: "c", parentUuid: "g" };
+    const cases: Array<[Record<string, unknown>, string | undefined]> = [
+      [{}, "/goal PROBE-A done"],
+      // Only a past-session scan passes the row before in the file, which need not be the parent.
+      [{ parentUuid: "other" }, undefined],
+      [{ promptSource: "typed" }, undefined],
+    ];
+    for (const [change, expected] of cases) expect(claudeGoalPrompt({ ...command, ...change }, set)).toBe(expected);
+  });
+
+  it("stays one row linked to its message, live and after reopening, and titles a past session", async () => {
+    const s = await setup();
+    await s.send("p1", "/goal PROBE-A done");
+    s.setStatus("working");
+    // The set record arrives in an earlier read than the command.
+    s.t.add(GOAL.set);
+    await s.flush();
+    await s.session.live.reconcile();
+    for (const row of [GOAL.command, GOAL.receipt, GOAL.meta]) s.t.add(row);
+    await s.flush();
+    await s.session.live.reconcile();
+    expect(s.rows()).toEqual([["/goal PROBE-A done", "p1"]]);
+    s.t.answer();
+    await s.flush();
+    s.setStatus("idle");
+    await s.session.live.reconcile();
+    const reopened = await chat(s.file, structuredClone(s.session.state.binding));
+    expect(reopened.rows().at(-1)).toEqual(["/goal PROBE-A done", "p1"]);
+
+    const root = await mkdtemp(join(tmpdir(), "pmx-goal-row-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const dir = join(root, ".claude", "projects", encodeClaudeCwd("/work"));
+    await mkdir(dir, { recursive: true });
+    const t = transcript();
+    setGoal(t);
+    t.answer();
+    await writeFile(join(dir, "11111111-2222-3333-4444-555555555555.jsonl"), `${t.lines.join("\n")}\n`);
+    const { sessions } = await claudePastSessions.list({ cwd: "/work", host: { home: root, env: {} }, limit: 5 });
+    expect(sessions.map((session) => session.title)).toEqual(["/goal PROBE-A done"]);
+  });
+});
+
+describe("/goal during a turn", () => {
+  /**
+   * The rows of `/goal` run while a tool runs: the records and the tool's result are both children of the call. Every
+   * further `/goal` during that tool is a child of the record before it.
+   */
+  function duringTool(records: readonly Record<string, unknown>[] = [GOAL.set]) {
+    const lines: string[] = [];
+    const add = (uuid: string, parentUuid: string | null, value: Record<string, unknown>) =>
+      lines.push(JSON.stringify({ uuid, parentUuid, timestamp: "2026-10-01T10:00:00.000Z", ...value }));
+    add("u", null, { type: "user", promptSource: "typed", message: { role: "user", content: "run it" } });
+    add("a", "u", { type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "tool_use", id: "t", name: "Bash", input: {} }], stop_reason: "tool_use" } });
+    let last = "a";
+    for (const [i, record] of records.entries()) {
+      add(`g${i}`, last, record);
+      last = `g${i}`;
+    }
+    const before = lines.length;
+    add("r", "a", { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] } });
+    add("q", "r", { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: "Goal set: PROBE-A done", origin: { kind: "auto-continuation" } } });
+    add("d", "q", { type: "user", origin: { kind: "auto-continuation" }, promptSource: "system", turnOrigin: "auto_continuation", message: { role: "user", content: "Goal set: PROBE-A done" } });
+    return { lines, before };
+  }
+
+  /** Whether the file, once the tool's result follows the first `before` lines, still extends what was read. */
+  async function extendsAfter({ lines, before }: { lines: string[]; before: number }) {
+    const root = await mkdtemp(join(tmpdir(), "pmx-goal-row-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const file = join(root, "s.jsonl");
+    await writeFile(file, lines.slice(0, before).join("\n") + "\n");
+    const reader = claudeAdapter.openTranscript({ path: file, nativeSessionKey: "s" });
+    cleanups.push(() => reader.close());
+    const previous = await reader.snapshot();
+    await appendFile(file, lines.slice(before).join("\n") + "\n");
+    return (await reader.snapshot()).extendsPrevious(previous);
+  }
+
+  const cleared = { ...GOAL.set, attachment: { ...GOAL.set.attachment, met: true } };
+  const typed = { type: "user", promptSource: "typed", message: { role: "user", content: "something else" } };
+  const said = { type: "assistant", message: { id: "n", role: "assistant", content: [{ type: "text", text: "other" }] } };
+  it.each([
+    ["one /goal", [GOAL.set], true],
+    ["two", [GOAL.set, GOAL.set], true],
+    ["a /goal and its clear", [GOAL.set, cleared], true],
+    ["a user record among them", [GOAL.set, typed, GOAL.set], false],
+    ["an assistant record among them", [GOAL.set, said, GOAL.set], false],
+  ])("does not read as a rewritten history unless a real record is left behind: %s", async (_, records, kept) => {
+    expect(await extendsAfter(duringTool(records))).toBe(kept);
+  });
+
+  it("keeps a run only while each record is the one child of the one before", async () => {
+    const { lines, before } = duringTool([GOAL.set, GOAL.set]);
+    // A second child of the first record: what hangs off it is a branch.
+    const sibling = JSON.stringify({ uuid: "x", parentUuid: "g0", timestamp: "2026-10-01T10:00:00.000Z", ...typed });
+    expect(await extendsAfter({ lines: [...lines.slice(0, before - 1), sibling, ...lines.slice(before - 1)], before: before + 1 })).toBe(false);
+  });
+
+  it("shows nothing for the Goal set line Claude Code queues for the model", () => {
+    const { lines } = duringTool();
+    expect(userTexts(lines)).toEqual(["run it"]);
+    expect(parseClaudeSnapshot(lines, "claude:s").turnState).toBe("working");
+  });
+
+  it("counts that line as a turn when Claude Code hands it over after the turn", () => {
+    const lines = [
+      { uuid: "u", type: "user", promptSource: "typed", message: { role: "user", content: "run it" } },
+      { uuid: "a", parentUuid: "u", type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "text", text: "done" }], stop_reason: "end_turn" } },
+      { uuid: "s", parentUuid: "a", type: "system", subtype: "turn_duration" },
+      { uuid: "d", parentUuid: "s", type: "user", origin: { kind: "auto-continuation" }, promptSource: "system", turnOrigin: "auto_continuation", message: { role: "user", content: "Goal set: PROBE-A done" } },
+    ].map((row) => JSON.stringify({ timestamp: "2026-10-01T10:00:00.000Z", ...row }));
+    expect(parseClaudeSnapshot(lines.slice(0, 3), "claude:s").turnState).toBe("idle");
+    expect(parseClaudeSnapshot(lines, "claude:s").turnState).toBe("working");
+    expect(userTexts(lines)).toEqual(["run it"]);
   });
 });

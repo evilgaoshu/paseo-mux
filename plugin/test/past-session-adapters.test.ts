@@ -15,6 +15,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { createPiPastSessions } from "../server/harness/pi/past-sessions.js";
 import { isSessionFree } from "../server/past-sessions.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { codexUserMessage, GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
 
 let root: string;
 let home: string;
@@ -128,6 +129,15 @@ describe("Codex", () => {
   const path = (n: number, day = "05") => join(home, ".codex", "sessions", "2026", "12", day, `rollout-2026-12-${day}T10-00-00-${uuid(n)}.jsonl`);
   const meta = (n: number, over: object = {}) => ({ type: "session_meta", payload: { id: uuid(n), cwd, source: "cli", thread_source: "user", ...over } });
   const prompt = (text: string) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+
+  it("titles a session that only ever had a goal with the goal, not with Codex's hidden messages", async () => {
+    const { set, updated, started, objective, next } = GOAL_ROLLOUT;
+    await put(path(1), [meta(1), set, updated, started, objective, next]);
+    expect((await list(codexPastSessions)).sessions).toMatchObject([{ title: "/goal PROBE-ONE make the fake widget" }]);
+    // Codex says who wrote a message, also one without the wrapper.
+    await put(path(1), [meta(1), codexUserMessage("2026-12-31T15:00:00.000Z", 1, "msg_1", "user.goal", "User cleared the goal."), prompt("fix the bug")]);
+    expect((await list(codexPastSessions)).sessions).toMatchObject([{ title: "fix the bug" }]);
+  });
 
   it("lists interactive sessions of the folder, not sub-agents, exec runs, other folders or mismatched files", async () => {
     await put(path(1), [meta(1), prompt("<environment_context>\n<cwd>/x</cwd>\n</environment_context>"), prompt("fix the bug")], 1);

@@ -122,6 +122,19 @@ describe("per-adapter slash command classification", () => {
       expect(classify("/tmp/file.txt"), `${adapter.id} tmp path`).toBeNull();
     }
 
+    // Only the `/goal` that opens something in the terminal is refused; others may or may not start a turn.
+    expect(claudeAdapter.classifySlashInput!("/goal")).toBe("panel");
+    for (const args of ["tests pass", "clear", "edit"]) expect(claudeAdapter.classifySlashInput!(`/goal ${args}`)).toBe("unknown");
+    for (const args of [" edit", " EDIT"]) expect(codexAdapter.classifySlashInput!(`/goal${args}`)).toBe("panel");
+    for (const args of ["", " ship it", " edit the docs", " clear", " pause", " resume"]) {
+      expect(codexAdapter.classifySlashInput!(`/goal${args}`)).toBe("unknown");
+    }
+    expect(agyAdapter.classifySlashInput!("/goal")).toBe("turn");
+    for (const builtins of [CLAUDE_BUILTIN_COMMANDS, CODEX_BUILTIN_COMMANDS]) expect(builtins.map((c) => c.name)).toContain("goal");
+    // A skill of that name is not sent as `$goal`.
+    const goalSkill: HarnessCommand = { name: "goal", description: "Skill", kind: "skill" };
+    expect(codexAdapter.rewritePrompt!("/goal ship it", [goalSkill])).toBeNull();
+
     // Per-CLI /clear, /new, and /resume <arg> differences verified in observed.json
     expect(claudeAdapter.classifySlashInput!("/clear")).toBe("session");
     expect(claudeAdapter.classifySlashInput!("/new")).toBe("session");

@@ -78,6 +78,8 @@ export interface RealCliSandbox {
   readScreen(terminalId: string): Promise<string>;
   /** Press Enter as a person at the terminal would, past Mux. */
   pressEnter(terminalId: string): Promise<void>;
+  /** Type one line into the pane and press Enter, as a person at the terminal would. */
+  typeLine(terminalId: string, text: string): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -273,7 +275,22 @@ export async function startRealCliSandbox(options: {
         throw new Error("Rex block not found");
       }
     };
-    return { root, home, client, readScreen, pressEnter, stop };
+    const typeLine = async (terminalId: string, text: string): Promise<void> => {
+      const id = terminalId.slice(terminalId.indexOf(":") + 1);
+      if (backend === "tmux") await run("tmux", ["send-keys", "-t", id, "-l", text]);
+      // herdr-core's `send` presses Enter itself.
+      else if (backend === "herdr-core") await run("herdr-core", ["send", id, text]);
+      else {
+        for (const { session_id } of await rexSessions()) {
+          const args = ["--autostart=false", "send", "-s", session_id, "-b", id, text];
+          if (await run("rex", args).catch(() => null)) break;
+        }
+      }
+      if (backend === "herdr-core") return;
+      await new Promise((r) => setTimeout(r, 500));
+      await pressEnter(terminalId);
+    };
+    return { root, home, client, readScreen, pressEnter, typeLine, stop };
   } catch (error) {
     await stop().catch(() => {});
     throw error;

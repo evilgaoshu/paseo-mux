@@ -4,8 +4,16 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ## Unreleased
 
+### Features
+
+- Claude Code and Codex chats now show the agent's `/goal`. A pill in the composer reads **Goal active**, **Goal paused**, **Goal blocked** or **Goal limit reached**; it opens to the condition, the reason the last check did not pass, the number of checks and **Clear goal**, which sends `/goal clear` like any other message. The chat history gets one line for each change, such as `Goal not met yet: …` or `Goal paused`. In Claude Code a goal stays active after **Stop**, and the chat history now says so. Local panes only.
+- Typing `/` in a Claude Code or Codex chat now lists `goal`. Claude Code's `/goal` without a condition, and Codex's `/goal edit`, open something only the terminal can answer, so Mux refuses them and points to **Open in terminal**.
+
 ### Fixes
 
+- Claude Code: a `/goal` that set a goal while Claude was idle now appears in the chat as your message, once. Before, one typed in the terminal never appeared, and nothing in the chat's history showed what had started the work. Run while Claude is working, `/goal` leaves no record of the command, so the history has a `Goal set: …` line instead, also in a chat opened later from the session.
+- Claude Code: running `/goal`, once or several times, while a command or other tool is running no longer turns the chat read-only as if the conversation had branched, and the `Goal set:` line that Claude Code writes for itself no longer appears as your message.
+- Codex: the instructions Codex writes to itself for a `/goal` no longer appear as your messages or as the title of a saved session, and the goal no longer shows as a tool call. A chat no longer stays shown as running after the goal is paused or cleared between turns.
 - Codex: a message from Paseo can no longer confirm a pop-up dialog such as `Replace goal?`, `Resume paused goal?` or `Acknowledge findings and continue`. Codex draws these above its input box, which still looked ready, so sending could press Enter on the highlighted choice and replace your goal, or resume it and start Codex working on its own. Mux now writes nothing while such a dialog is open, refuses the message as it does for any open panel, and offers **Close panel**, which leaves the goal as it was.
 - Emoji such as `✅`, `⭐` and `🌡` are measured as wide as the terminal draws them when Mux checks a long message that scrolled the input box.
 - Codex in a terminal that reports its colours, and on `herdr-core`: messages are delivered again while a goal is shown under the input box (active, paused, stalled or achieved), with a model whose name does not start with `gpt-`, `o1`, `o3`, `o4` or `codex`, and under a long status line that wraps. Before, Mux could not tell where the input box ended: a send stopped with the text typed but not submitted or was refused with `A panel is open`, and **Close panel** reported that the panel was still open.

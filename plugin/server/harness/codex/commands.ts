@@ -16,6 +16,7 @@ export const CODEX_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
   { name: "plan", description: "Toggle plan mode or plan an approach before making edits", argumentHint: "[task]", kind: "command", effect: "local" },
   { name: "status", description: "Show session status, active model, and workspace details", kind: "command", effect: "panel" },
   { name: "init", description: "Create an AGENTS.md guide for this repository", kind: "command", effect: "turn" },
+  { name: "goal", description: "Set, pause, resume or clear the goal Codex keeps working on", argumentHint: "[objective|edit|clear|pause|resume]", kind: "command", effect: "unknown" },
   { name: "mention", description: "Attach a file or directory reference to your prompt", argumentHint: "<path>", kind: "command", effect: "panel" },
 ];
 
@@ -55,6 +56,9 @@ const CODEX_SLASH_RULES: SlashClassifyTable = {
   warnings: "panel",
   worktree: "panel",
   // Argument-dependent commands
+  // Only `edit` opens an editor. Anything else stays unknown on purpose: it may start a turn (a new objective,
+  // `resume`) or only print into the history (bare, `pause`, `clear`), and unlike `local` it may be sent mid-turn.
+  goal: (args) => (/^edit$/i.test(args) ? "panel" : "unknown"),
   mention: { noArgs: "panel", withArgs: "turn" },
   model: { noArgs: "panel", withArgs: "local" },
   plan: { noArgs: "local", withArgs: "turn" },
@@ -81,8 +85,8 @@ const CODEX_SLASH_RULES: SlashClassifyTable = {
 
 /** Codex CLI commands that neither the list nor the table above names (0.172 to 0.177). They win over a skill too. */
 const OTHER_CODEX_COMMANDS: ReadonlySet<string> = new Set([
-  "agent", "app", "apps", "approvals", "daemon", "daybreak", "exit", "feedback", "goal", "help", "ide", "import",
-  "logout", "personality", "quit", "rc", "voice",
+  "agent", "app", "apps", "approvals", "daemon", "daybreak", "exit", "feedback", "help", "ide", "import", "logout",
+  "personality", "quit", "rc", "voice",
 ]);
 
 /** A skill that is sent as `$<name>`: not one that shares its name with a Codex command. */

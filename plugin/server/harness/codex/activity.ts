@@ -1,6 +1,6 @@
 import { cleanIso, cleanModel, cleanSummaryText, laterIso } from "../../activity.js";
 import type { TranscriptSummary } from "../types.js";
-import { extractCodexUserMessageText } from "./message-text.js";
+import { extractCodexUserMessageText, isCodexGoalContextOutput } from "./message-text.js";
 import { stripCodexProposedPlanForSummary } from "./plan.js";
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -75,12 +75,12 @@ export function foldCodexTranscriptLines(previous: TranscriptSummary, lines: Ite
             next.lastAssistantExcerpt = excerpt;
             next.lastAssistantExcerptAt = at;
           }
-        } else if (payload.role === "user" && extractCodexUserMessageText(payload.content)) {
+        } else if (payload.role === "user" && extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough)) {
           next.lastUserAt = laterIso(next.lastUserAt, at);
         }
       } else if (itemType === "function_call" || itemType === "custom_tool_call" || itemType === "local_shell_call" || itemType === "reasoning") {
         next.lastAssistantAt = laterIso(next.lastAssistantAt, at);
-      } else if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
+      } else if ((itemType === "function_call_output" || itemType === "custom_tool_call_output") && !isCodexGoalContextOutput(payload)) {
         next.lastUserAt = laterIso(next.lastUserAt, at);
       }
       continue;

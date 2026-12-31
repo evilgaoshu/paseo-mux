@@ -23,6 +23,7 @@ import { registerCurrentChatRpcs } from "./rpc-current-chat.js";
 import { createReconnector, registerChatClosePanelRpc, registerChatReadyRpc, registerChatReconnectRpc, registerChatResyncRpc } from "./rpc-reconnect.js";
 import { createStatePoller } from "./rpc-state-poll.js";
 import { registerPendingSteersRpcs } from "./rpc-steers.js";
+import { registerGoalRpc } from "./rpc-goal.js";
 import { registerSteersSendNowRpc } from "./send-now.js";
 import { checkDirectory } from "./rpc-support.js";
 
@@ -171,6 +172,7 @@ export function registerManagementRpcs(server: Pick<PluginServerContext, "handle
   registerHooksRpc(server, ctx);
 
   registerSteersSendNowRpc(server, ctx.deps.openSessions, isStopped);
+  registerGoalRpc(server, ctx.deps.openSessions, isStopped);
   const stopSteers = registerPendingSteersRpcs(server, ctx.pendingSteers, isStopped);
 
   void ctx.statePoll.syncBackground({ baselineNow: true });

@@ -1,6 +1,8 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import { goalRowItem, type GoalState } from "../goal-types.js";
+import { createCodexGoalState, foldCodexGoal, type CodexGoalState } from "./goal.js";
 import type { JsonlRecord } from "../jsonl-tail.js";
-import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
+import { extractCodexUserMessageText, extractMessageText, extractReasoningText, isCodexGoalContextOutput } from "./message-text.js";
 import {
   buildCodexPlanToolItem,
   codexPlanSignature,
@@ -33,6 +35,7 @@ export interface MappedCodexTimeline {
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   hasPendingToolCalls: boolean;
+  goal?: GoalState | null;
 }
 
 type EmittedMirrorKind = "user" | "assistant" | "reasoning" | "plan" | "proposed_plan";
@@ -87,6 +90,7 @@ export interface CodexTimelineState {
   emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
   emittedTurnErrors: Set<string>;
   emittedEventProposedPlans: Set<string>;
+  goal: CodexGoalState;
 }
 
 export function createCodexTimelineState(namespace: string): CodexTimelineState {
@@ -105,6 +109,7 @@ export function createCodexTimelineState(namespace: string): CodexTimelineState 
     emittedMirrorsByTurn: new Map(),
     emittedTurnErrors: new Set(),
     emittedEventProposedPlans: new Set(),
+    goal: createCodexGoalState(),
   };
 }
 
@@ -198,6 +203,9 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
       continue;
     }
 
+    const goalChange = foldCodexGoal(state.goal, rec);
+    if (goalChange) emit(goalRowItem(makeId("goal"), goalChange));
+
     const payload = record(entry.payload);
     if (!payload) continue;
 
@@ -207,7 +215,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
           if (payload.role === "developer" || payload.role === "system") break;
           const nativeId = nonEmptyString(payload.id);
           if (payload.role === "user") {
-            const text = extractCodexUserMessageText(payload.content);
+            const text = extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough);
             if (!text) break;
             addSeen(state.responseUserByTurn, turnIdx, text);
             suppressMirrors("user", turnIdx, text);
@@ -307,6 +315,7 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
         }
         case "function_call_output":
         case "custom_tool_call_output": {
+          if (isCodexGoalContextOutput(payload)) break;
           const callId = nonEmptyString(payload.call_id);
           const stack = callId ? pendingTools.get(callId) : undefined;
           const call = stack?.pop();
@@ -528,5 +537,6 @@ export function codexTimelineSnapshot(state: CodexTimelineState): MappedCodexTim
     items,
     timestamps: { ...state.timestamps },
     hasPendingToolCalls: state.pendingTools.size > 0,
+    ...(state.goal.goal !== undefined ? { goal: state.goal.goal } : {}),
   };
 }
