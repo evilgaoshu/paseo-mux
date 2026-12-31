@@ -915,11 +915,14 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
 
       // Scroll to Close pane inside PaneSheet, tap it, verify inline Close confirmation fits & Cancel is clickable.
+      // The sheet is still sliding up when its content first shows; measure once the button has stopped moving.
+      const closePaneBtn = page.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).last();
+      await (await closePaneBtn.elementHandle())!.waitForElementState("stable");
       const closePaneBtnBox = await scrollAndMeasureButton(page, "Close pane");
       expect(closePaneBtnBox, `${profile.name} PaneSheet Close pane button`).not.toBeNull();
       expect(closePaneBtnBox!.bottom).toBeLessThanOrEqual(height);
       expect(closePaneBtnBox!.hittable).toBe(true);
-      await page.locator("button, [role='button']").filter({ hasText: /^Close pane$/ }).last().tap();
+      await closePaneBtn.tap();
       await page.getByText("This terminates the terminal process", { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
       const confirmCloseBox = await scrollAndMeasureButton(page, "Cancel");
       expect(confirmCloseBox, `${profile.name} PaneSheet inline Close confirmation Cancel button`).not.toBeNull();

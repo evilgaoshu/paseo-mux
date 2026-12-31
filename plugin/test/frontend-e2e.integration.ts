@@ -47,6 +47,7 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
+import { chatComposer } from "./e2e-frontend/composer.js";
 import { TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 
 const execFileAsync = promisify(execFile);
@@ -572,6 +573,14 @@ describe.skipIf(!runnable)("real Paseo frontend Playwright E2E (test:e2e:fronten
       "utf8",
     );
 
+    // A user skill, so the composer's `/` menu has a Claude entry to pick (composer text case).
+    await mkdir(join(root, "h", ".claude", "skills", "e2e-notes"), { recursive: true });
+    await writeFile(
+      join(root, "h", ".claude", "skills", "e2e-notes", "SKILL.md"),
+      "---\nname: e2e-notes\ndescription: E2E notes skill\n---\nTake notes.\n",
+      "utf8",
+    );
+
     // Sanitized Codex model cache so Codex (Mux) exposes models + thinking levels in sandbox HOME (zero tokens).
     await writeFile(
       join(root, "h", ".codex", "models_cache.json"),
@@ -989,7 +998,7 @@ esac
     expect((await agyHomePill.innerText()).trim()).toBe("Mux");
     expect(await desktopPage.getByTestId("plugin-composer-pill-paseo-mux-mux-model").count()).toBe(0);
 
-    const composer = desktopPage.locator("textarea").first();
+    const composer = chatComposer(desktopPage);
     await composer.waitFor({ state: "visible", timeout: 15_000 });
     await composer.click();
 
@@ -1511,7 +1520,7 @@ esac
       );
 
       // Type follow-up into the desktop composer and click the real Paseo `Send and steer` button.
-      const composer = desktopPage.locator("textarea:visible").first();
+      const composer = chatComposer(desktopPage);
       await composer.waitFor({ state: "visible", timeout: 15_000 });
       await composer.click();
       await composer.fill(steerPrompt);
@@ -1675,7 +1684,7 @@ esac
 
     // Send a follow-up message through the active chat composer and confirm the NEW process handles it.
     const followUp = "after-restart-followup";
-    const composer = desktopPage.locator("textarea:visible").first();
+    const composer = chatComposer(desktopPage);
     await composer.waitFor({ state: "visible", timeout: 15_000 });
     await composer.click();
     await composer.fill(followUp);
@@ -1762,7 +1771,7 @@ esac
     });
 
     // 3. Trigger real Paseo `/clear` in the Web UI composer.
-    const composer = desktopPage.locator("textarea:visible").first();
+    const composer = chatComposer(desktopPage);
     await composer.waitFor({ state: "visible", timeout: 15_000 });
     await composer.click();
     await composer.fill("/clear");
@@ -1926,6 +1935,32 @@ esac
         return text.includes("claude-sonnet-4-5") ? text : undefined;
       },
       15_000,
+    );
+  }, 90_000);
+
+  it("sends composer text, with a skill picked from the `/` menu, to the pane unchanged", async () => {
+    const composer = chatComposer(desktopPage);
+    await composer.click();
+    await composer.pressSequentially("/e2e-not");
+    await desktopPage.getByText("E2E notes skill", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+    await composer.press("Enter"); // picks the highlighted skill; it does not send
+    const typed = 'two  spaces "quoted" back\\slash <b>&amp;</b> é中';
+    await composer.pressSequentially(typed);
+    await composer.press("Shift+Enter");
+    await composer.pressSequentially("second line");
+    await desktopPage.getByRole("button", { name: "Send message", exact: true }).first().click();
+
+    const received = await waitFor(
+      "fake-claude received the composer prompt",
+      async () => (await readFakeClaudeEvents(eventLogPath)).find((e) => e.event === "prompt_received" && e.text?.includes("second line")),
+      25_000,
+    );
+    // The pane receives a pasted line break as CR.
+    expect(received.text?.replace(/\r/g, "\n")).toBe(`/e2e-notes ${typed}\nsecond line`);
+    await waitFor(
+      "composer prompt turn finished",
+      async () => (extractAgentStatus(await client.fetchAgent(fakeClaudeAgentId)) === "idle" ? true : undefined),
+      25_000,
     );
   }, 90_000);
 
