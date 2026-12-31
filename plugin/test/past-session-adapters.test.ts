@@ -15,7 +15,7 @@ import { piAdapter } from "../server/harness/pi/adapter.js";
 import { createPiPastSessions } from "../server/harness/pi/past-sessions.js";
 import { isSessionFree } from "../server/past-sessions.js";
 import { mockBackendRequest } from "./fake-backend.js";
-import { GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
+import { codexUserMessage, GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
 
 let root: string;
 let home: string;
@@ -134,6 +134,9 @@ describe("Codex", () => {
     const { set, updated, started, objective, next } = GOAL_ROLLOUT;
     await put(path(1), [meta(1), set, updated, started, objective, next]);
     expect((await list(codexPastSessions)).sessions).toMatchObject([{ title: "/goal PROBE-ONE make the fake widget" }]);
+    // Codex says who wrote a message, also one without the wrapper.
+    await put(path(1), [meta(1), codexUserMessage("2026-12-31T15:00:00.000Z", 1, "msg_1", "user.goal", "User cleared the goal."), prompt("fix the bug")]);
+    expect((await list(codexPastSessions)).sessions).toMatchObject([{ title: "fix the bug" }]);
   });
 
   it("lists interactive sessions of the folder, not sub-agents, exec runs, other folders or mismatched files", async () => {

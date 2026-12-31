@@ -10,10 +10,11 @@ const TURN_ABORTED_SINGLE_LINE_RE = /^[ \t]*<turn_aborted>.*<\/turn_aborted>[ \t
 /** The message Codex adds after `$<name>` to hand the model that skill's file: the whole of one text, in this shape. */
 const INJECTED_SKILL_RE = /^<skill>\n<name>[^\n]*<\/name>\n<path>[^\n]*<\/path>\n[\s\S]*<\/skill>$/;
 /**
- * Instructions Codex hands the model as the user (goal continuations and goal changes among them). Codex hides such a
- * message itself only when the wrapper is its whole text, so the same tags quoted inside other text stay.
+ * Instructions Codex hands the model as the user (goal continuations and goal changes among them; older releases used
+ * `<goal_context>`). Codex hides such a message itself only when the wrapper is its whole text, so the same tags quoted
+ * inside other text stay.
  */
-const INTERNAL_CONTEXT_RE = /^<codex_internal_context source="[a-z][a-z0-9_]*">[\s\S]*<\/codex_internal_context>$/;
+const INTERNAL_CONTEXT_RE = /^(?:<codex_internal_context source="[a-z][a-z0-9_]*">[\s\S]*<\/codex_internal_context>|<goal_context>[\s\S]*<\/goal_context>)$/;
 /** `content_item_kinds` of the goal messages Codex writes as the user; what somebody typed is `user.text`. */
 const GOAL_ITEM_KINDS: ReadonlySet<unknown> = new Set(["user.goal", "goal.internal_context"]);
 const AGENTS_MD_HEADER_RE = /^[ \t]*# AGENTS\.md instructions for .+\S/;
@@ -67,8 +68,8 @@ function findClosingTagLine(
  * - `# AGENTS.md instructions for <path>\n\n<INSTRUCTIONS>...</INSTRUCTIONS>`
  * - `<turn_aborted>...</turn_aborted>`
  * - an invoked skill's file (`<skill><name>…<path>…</skill>`), only when it is the whole text
- * - `<codex_internal_context source="…">…</codex_internal_context>`, only when it is the whole text and Codex does not
- *   mark it as `typed`
+ * - `<codex_internal_context source="…">…</codex_internal_context>` and the older `<goal_context>…</goal_context>`, only
+ *   when it is the whole text and Codex does not mark it as `typed`
  *
  * Blocks inside markdown code fences, inline mentions/quotes, unclosed tags, and all other XML
  * tags are left untouched. Returns `""` when the entire text consists solely of injected blocks

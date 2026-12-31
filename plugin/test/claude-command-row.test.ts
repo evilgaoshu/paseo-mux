@@ -13,6 +13,7 @@ import { bindingOf, type Binding } from "../server/binding.js";
 import { claudeAdapter, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
 import { claudePastSessions } from "../server/harness/claude/past-sessions.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
+import { claudeGoalPrompt } from "../server/harness/claude/recorded-prompt.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mockBackendRequest } from "./fake-backend.js";
@@ -290,6 +291,18 @@ describe("a /goal that set a goal", () => {
     expect(userTexts(other.lines)).toEqual([]);
   });
 
+  it("takes the set record as proof only for its own child, which nobody typed", () => {
+    const set = { ...GOAL.set, uuid: "g" };
+    const command = { ...GOAL.command, uuid: "c", parentUuid: "g" };
+    const cases: Array<[Record<string, unknown>, string | undefined]> = [
+      [{}, "/goal PROBE-A done"],
+      // Only a past-session scan passes the row before in the file, which need not be the parent.
+      [{ parentUuid: "other" }, undefined],
+      [{ promptSource: "typed" }, undefined],
+    ];
+    for (const [change, expected] of cases) expect(claudeGoalPrompt({ ...command, ...change }, set)).toBe(expected);
+  });
+
   it("stays one row linked to its message, live and after reopening, and titles a past session", async () => {
     const s = await setup();
     await s.send("p1", "/goal PROBE-A done");
@@ -323,14 +336,21 @@ describe("a /goal that set a goal", () => {
 });
 
 describe("/goal during a turn", () => {
-  /** The rows a `/goal` run while a tool runs writes: its record and the tool's result are both children of the call. */
-  function duringTool() {
+  /**
+   * The rows of `/goal` run while a tool runs: the records and the tool's result are both children of the call. Every
+   * further `/goal` during that tool is a child of the record before it.
+   */
+  function duringTool(records: readonly Record<string, unknown>[] = [GOAL.set]) {
     const lines: string[] = [];
     const add = (uuid: string, parentUuid: string | null, value: Record<string, unknown>) =>
       lines.push(JSON.stringify({ uuid, parentUuid, timestamp: "2026-10-01T10:00:00.000Z", ...value }));
     add("u", null, { type: "user", promptSource: "typed", message: { role: "user", content: "run it" } });
     add("a", "u", { type: "assistant", message: { id: "m", role: "assistant", content: [{ type: "tool_use", id: "t", name: "Bash", input: {} }], stop_reason: "tool_use" } });
-    add("g", "a", GOAL.set);
+    let last = "a";
+    for (const [i, record] of records.entries()) {
+      add(`g${i}`, last, record);
+      last = `g${i}`;
+    }
     const before = lines.length;
     add("r", "a", { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] } });
     add("q", "r", { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: "Goal set: PROBE-A done", origin: { kind: "auto-continuation" } } });
@@ -338,8 +358,8 @@ describe("/goal during a turn", () => {
     return { lines, before };
   }
 
-  it("does not read as a rewritten history", async () => {
-    const { lines, before } = duringTool();
+  /** Whether the file, once the tool's result follows the first `before` lines, still extends what was read. */
+  async function extendsAfter({ lines, before }: { lines: string[]; before: number }) {
     const root = await mkdtemp(join(tmpdir(), "pmx-goal-row-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const file = join(root, "s.jsonl");
@@ -348,7 +368,27 @@ describe("/goal during a turn", () => {
     cleanups.push(() => reader.close());
     const previous = await reader.snapshot();
     await appendFile(file, lines.slice(before).join("\n") + "\n");
-    expect((await reader.snapshot()).extendsPrevious(previous)).toBe(true);
+    return (await reader.snapshot()).extendsPrevious(previous);
+  }
+
+  const cleared = { ...GOAL.set, attachment: { ...GOAL.set.attachment, met: true } };
+  const typed = { type: "user", promptSource: "typed", message: { role: "user", content: "something else" } };
+  const said = { type: "assistant", message: { id: "n", role: "assistant", content: [{ type: "text", text: "other" }] } };
+  it.each([
+    ["one /goal", [GOAL.set], true],
+    ["two", [GOAL.set, GOAL.set], true],
+    ["a /goal and its clear", [GOAL.set, cleared], true],
+    ["a user record among them", [GOAL.set, typed, GOAL.set], false],
+    ["an assistant record among them", [GOAL.set, said, GOAL.set], false],
+  ])("does not read as a rewritten history unless a real record is left behind: %s", async (_, records, kept) => {
+    expect(await extendsAfter(duringTool(records))).toBe(kept);
+  });
+
+  it("keeps a run only while each record is the one child of the one before", async () => {
+    const { lines, before } = duringTool([GOAL.set, GOAL.set]);
+    // A second child of the first record: what hangs off it is a branch.
+    const sibling = JSON.stringify({ uuid: "x", parentUuid: "g0", timestamp: "2026-10-01T10:00:00.000Z", ...typed });
+    expect(await extendsAfter({ lines: [...lines.slice(0, before - 1), sibling, ...lines.slice(before - 1)], before: before + 1 })).toBe(false);
   });
 
   it("shows nothing for the Goal set line Claude Code queues for the model", () => {

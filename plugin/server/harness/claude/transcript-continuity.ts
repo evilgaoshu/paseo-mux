@@ -412,19 +412,28 @@ export function collectBypassedAwaySummaryUuids(
 
 /**
  * `/goal` run while a tool is running (Claude Code 2.1.353) writes its `goal_status` record as a child of the tool's
- * call, then the tool's result as another child of that call. Nothing continues the record, so it falls off the active
- * chain, which would read as a rewritten history. Such a record is kept while its parent is on the chain.
+ * call, then the tool's result as another child of that call. A further `/goal` during the same tool writes its record
+ * as a child of the one before. Nothing continues the last of them, so they fall off the active chain, which would read
+ * as a rewritten history. Such a run is kept: `goal_status` records only, each the one child of the one before, the
+ * first of them a child of a record on the chain.
  */
 export function collectBypassedGoalStatusUuids(
   allNodes: readonly ClaudeEntry[],
   activeUuids: ReadonlySet<string>,
 ): string[] {
-  const parents = new Set(allNodes.map((entry) => entry.parentUuid));
-  return allNodes.flatMap((entry) =>
-    entry.uuid && !activeUuids.has(entry.uuid) && !parents.has(entry.uuid) &&
-    asRecord(entry.raw.attachment)?.type === "goal_status" &&
-    typeof entry.parentUuid === "string" && activeUuids.has(entry.parentUuid)
-      ? [entry.uuid]
-      : [],
-  );
+  const byUuid = new Map(allNodes.map((entry) => [entry.uuid, entry]));
+  const children = new Map<unknown, number>();
+  for (const { parentUuid } of allNodes) children.set(parentUuid, (children.get(parentUuid) ?? 0) + 1);
+  return allNodes.flatMap((leaf) => {
+    if (!leaf.uuid || children.has(leaf.uuid)) return [];
+    const run: string[] = [];
+    // The walk cannot loop: a cycle entered from a leaf has a record with two children.
+    for (let entry: ClaudeEntry | undefined = leaf; entry?.uuid; entry = byUuid.get(entry.parentUuid ?? undefined)) {
+      if (activeUuids.has(entry.uuid) || asRecord(entry.raw.attachment)?.type !== "goal_status") break;
+      if (run.length > 0 && children.get(entry.uuid) !== 1) break;
+      run.push(entry.uuid);
+      if (typeof entry.parentUuid === "string" && activeUuids.has(entry.parentUuid)) return run;
+    }
+    return [];
+  });
 }

@@ -10,8 +10,8 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
-- Claude Code: a `/goal` that set a goal now appears in the chat as your message, once. Before, one typed in the terminal never appeared, and nothing in the chat's history showed what had started the work.
-- Claude Code: running `/goal` while a command or other tool is running no longer turns the chat read-only as if the conversation had branched, and the `Goal set:` line that Claude Code writes for itself no longer appears as your message.
+- Claude Code: a `/goal` that set a goal while Claude was idle now appears in the chat as your message, once. Before, one typed in the terminal never appeared, and nothing in the chat's history showed what had started the work. Run while Claude is working, `/goal` leaves no record of the command: one typed in the terminal still does not appear, and one sent from Paseo is only the message you sent, which a chat opened later from the session does not have.
+- Claude Code: running `/goal`, once or several times, while a command or other tool is running no longer turns the chat read-only as if the conversation had branched, and the `Goal set:` line that Claude Code writes for itself no longer appears as your message.
 - Codex: the instructions Codex writes to itself for a `/goal` no longer appear as your messages or as the title of a saved session, and the goal no longer shows as a tool call. A chat no longer stays shown as running after the goal is paused or cleared between turns.
 
 ## 0.6.5 (2026-12-31)

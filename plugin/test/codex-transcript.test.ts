@@ -11,7 +11,7 @@ import {
   parseCodexSnapshot,
 } from "../server/harness/codex/transcript.js";
 import { mapCodexToolDetail } from "../server/harness/codex/tool-detail.js";
-import { GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
+import { codexUserMessage, GOAL_ROLLOUT } from "./support/codex-goal-rollout.js";
 
 const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
 
@@ -950,5 +950,40 @@ describe("codex transcript parsing", () => {
     expect(read("User cleared the goal.", "user.goal")).toBeUndefined();
     expect(read(wrapper, "user.text")).toBe(wrapper);
     for (const quoted of [`why is this shown?\n${wrapper}`, `${wrapper}\nwhy is this shown?`]) expect(read(quoted)).toBe(quoted);
+    // The wrapper of older Codex releases.
+    const legacy = "<goal_context>\nContinue working toward the active thread goal.\n</goal_context>";
+    expect(read(legacy)).toBeUndefined();
+    expect(read(`why is this shown?\n${legacy}`)).toBe(`why is this shown?\n${legacy}`);
+  });
+
+  const parseBothWays = (lines: readonly string[]) => {
+    const parser = createCodexIncrementalParser({ namespace: "codex:goal" });
+    const state = parser.createState({ path: "/tmp/goal.jsonl" });
+    for (const [i, row] of lines.entries()) parser.fold(state, [row], i, { path: "/tmp/goal.jsonl" });
+    return [parseCodexSnapshot(lines, { namespace: "codex:goal" }), parser.toSnapshot(state, { path: "/tmp/goal.jsonl" })];
+  };
+
+  it("does not let the objective Codex hands the model start a turn", () => {
+    const { started, complete, objective } = GOAL_ROLLOUT;
+    for (const snapshot of parseBothWays([started, complete, objective].map(line))) expect(snapshot.turnState).toBe("idle");
+  });
+
+  it("reads who wrote a message wherever it reads one", () => {
+    const wrapper = GOAL_ROLLOUT.cleared.payload.content[0]!.text;
+    // Each text alone would be read the other way.
+    const cases = [["user.text", wrapper, true], ["user.goal", "User cleared the goal.", false]] as const;
+    for (const [kind, text, typed] of cases) {
+      const rows = [line(codexUserMessage("2026-12-31T15:00:00.000Z", 1, "msg_1", kind, text))];
+      // Older rollouts repeat a typed message as an event, which is not a second row.
+      const mirrored = typed ? [...rows, line({ ordinal: 2, type: "event_msg", payload: { type: "user_message", message: text } })] : rows;
+      const shown = typed ? [text] : [];
+      for (const snapshot of parseBothWays(rows)) {
+        expect(snapshot.turnState).toBe(typed ? "working" : "idle");
+      }
+      for (const snapshot of parseBothWays(mirrored)) {
+        expect(snapshot.items.flatMap((item) => (item.type === "user_message" ? [item.text] : []))).toEqual(shown);
+      }
+      expect(foldCodexTranscriptLines(EMPTY_SUMMARY, rows).lastUserAt !== null).toBe(typed);
+    }
   });
 });
