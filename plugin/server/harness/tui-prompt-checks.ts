@@ -4,6 +4,7 @@ import {
   PaneProcessInfoResultSchema,
   PaneReadResultSchema,
 } from "../backend/protocol.js";
+import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { formatWrittenNotSubmitted, type GuardedPromptHarnessId } from "./prompt-guards.js";
 import type { InputTarget, PromptDelivery } from "./types.js";
@@ -16,13 +17,13 @@ export async function readVisibleScreen(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
-  stripAnsi: boolean,
+  plain: boolean,
   meta: { phase: ScreenReadPhase; adapter: string },
 ): Promise<string | null> {
   try {
     const raw = await request(
       "pane.read",
-      { pane_id: paneId, source: "visible", strip_ansi: stripAnsi },
+      { pane_id: paneId, source: "visible", strip_ansi: plain },
       { signal },
     );
     const parsed = PaneReadResultSchema.safeParse(raw);
@@ -45,6 +46,12 @@ export async function readVisibleScreen(
     });
     return null;
   }
+}
+
+/** True when a styled read and a plain one show the same text, row for row. */
+export function sameRows(styled: string, plain: string): boolean {
+  const rows = (text: string) => text.split(/\r\n?|\n/).map((row) => row.trimEnd()).join("\n").trimEnd();
+  return rows(stripAnsi(styled)) === rows(plain);
 }
 
 function errorText(error: unknown): string {

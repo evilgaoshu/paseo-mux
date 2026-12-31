@@ -1942,6 +1942,51 @@
       "expectedStatus": "blocked",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-goal-paused-bg-60x24",
+      "screenFile": "codex/footer-goal-paused-bg-60x24.screen.txt",
+      "metaFile": "codex/footer-goal-paused-bg-60x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-goal-active-bg-120x40",
+      "screenFile": "codex/footer-goal-active-bg-120x40.screen.txt",
+      "metaFile": "codex/footer-goal-active-bg-120x40.meta.json",
+      "expectedStatus": "working",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-custom-model-bg-80x24",
+      "screenFile": "codex/footer-custom-model-bg-80x24.screen.txt",
+      "metaFile": "codex/footer-custom-model-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-quoted-draft-bg-80x24",
+      "screenFile": "codex/footer-quoted-draft-bg-80x24.screen.txt",
+      "metaFile": "codex/footer-quoted-draft-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-wrapped-draft-bg-60x24",
+      "screenFile": "codex/footer-wrapped-draft-bg-60x24.screen.txt",
+      "metaFile": "codex/footer-wrapped-draft-bg-60x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [

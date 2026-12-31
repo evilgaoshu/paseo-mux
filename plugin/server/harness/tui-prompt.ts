@@ -21,6 +21,7 @@ import {
 import {
   readVisibleScreen,
   refuseOccupant,
+  sameRows,
   verifyOccupantBeforeWrite,
 } from "./tui-prompt-checks.js";
 import {
@@ -608,13 +609,23 @@ export function createTuiPromptSupport(
           // A panel that opened after the paste takes `Enter`, even when the input box under it still holds the text.
           const panelOpen = await panelOpenOn(postScreen, target.paneId, ctx);
           if (ctx.signal.aborted) return abortedAfterPaste();
-          const check = panelOpen
-            ? ({ ok: false, reason: "unrecognised", detail: undefined } as const)
-            : verifyPastedInput(options.harness, postScreen, text, {
-                allowLeadingAttachments: hasAttachments,
-                ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
-                ...(preBoxText !== undefined ? { preBoxText } : {}),
-              });
+          const verify = (screen: string) =>
+            verifyPastedInput(options.harness, screen, text, {
+              allowLeadingAttachments: hasAttachments,
+              ...(ctx.expectedAttachmentPaths ? { expectedAttachmentPaths: ctx.expectedAttachmentPaths } : {}),
+              ...(preBoxText !== undefined ? { preBoxText } : {}),
+            });
+          let check = panelOpen ? ({ ok: false, reason: "unrecognised", detail: undefined } as const) : verify(postScreen);
+          // Only its colours may tell where Codex's input box ends. The styled look must show the very same text, which
+          // is what the guarded `Enter` below is held to.
+          if (options.harness === "codex" && !panelOpen && !check.ok && check.reason === "unrecognised" && caps?.ansiScreenRead) {
+            const styled = await readVisibleScreen(ctx.request, target.paneId, ctx.signal, false, {
+              phase: "post_paste",
+              adapter: options.harness,
+            });
+            if (ctx.signal.aborted) return abortedAfterPaste();
+            if (styled !== null && sameRows(styled, postScreen)) check = verify(styled);
+          }
           if (!check.ok) {
             // The box may not show the whole text yet, or a menu opened by its first characters is still up: look again.
             // Shell mode is not something a later frame of our own text undoes.

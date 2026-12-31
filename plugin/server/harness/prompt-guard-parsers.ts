@@ -19,6 +19,7 @@ import {
   stripPromptLineCursors,
   type ExtractedPrompt,
 } from "./prompt-guard-box.js";
+import { codexFooterStart } from "./prompt-guard-codex-footer.js";
 import {
   COMPLETION_CURSOR_ROW_RE,
   COMPLETION_HINT_RE,
@@ -227,9 +228,12 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     return { kind: "unknown" };
   }
 
+  // Rows proven to be Codex's footer are neither the composer nor its text, whatever they hold.
+  const footerAt = codexFooterStart(screen);
+
   // Locate the bottommost `›` or column-0/1 `!` prompt line in the tail window.
   let promptIdx = -1;
-  for (let i = lines.length - 1; i >= tailStart; i--) {
+  for (let i = footerAt - 1; i >= tailStart; i--) {
     const line = lines[i]!;
     if (CODEX_UNBORDERED_PROMPT_RE.test(line)) {
       promptIdx = i;
@@ -307,7 +311,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     !hasAnsiSgr && isCodexPromptGlyph(glyph) && CODEX_PLACEHOLDER_RE.test(stripBraille(rawFirstText).trim());
   const firstTextForScan = firstLineIsDimPlaceholder || firstLineMatchesStaticPlaceholder ? "" : firstNonDim;
 
-  const afterLines = lines.slice(promptIdx + 1);
+  const afterLines = lines.slice(promptIdx + 1, footerAt);
   const afterRawLines = rawLines.slice(promptIdx + 1);
 
   // Separate trailing Codex footer lines from intermediate lines between composer and footer.
@@ -320,7 +324,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
       break;
     }
   }
-  const hasFooter = afterLines.slice(footerStart).some((l) => isCodexFooterLine(l));
+  const hasFooter = footerAt < lines.length || afterLines.slice(footerStart).some((l) => isCodexFooterLine(l));
   const middleLines = afterLines.slice(0, footerStart);
 
   // Check whether middle lines contain a completion popup.

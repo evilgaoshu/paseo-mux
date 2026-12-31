@@ -16,10 +16,12 @@ export interface SgrState {
   /** The SGR parameters of an explicit 256-colour or truecolor foreground (`38;2;r;g;b`), else empty. */
   foreground: string;
   inverse: boolean;
+  /** A background colour is set. */
+  background: boolean;
 }
 
 export function initialSgrState(): SgrState {
-  return { dim: false, mutedGray: false, colored: false, foreground: "", inverse: false };
+  return { dim: false, mutedGray: false, colored: false, foreground: "", inverse: false, background: false };
 }
 
 export interface ParsedAnsiLine {
@@ -53,6 +55,8 @@ function applySgrCodes(codes: readonly number[], state: SgrState): void {
     const code = codes[i]!;
     if ((code >= 30 && code <= 38) || (code >= 90 && code <= 97)) state.colored = true;
     if ((code >= 30 && code <= 39) || (code >= 90 && code <= 97)) state.foreground = "";
+    if ((code >= 40 && code <= 48) || (code >= 100 && code <= 107)) state.background = true;
+    else if (code === 49) state.background = false;
     if (code === 0) {
       Object.assign(state, initialSgrState());
     } else if (code === 7 || code === 27) {
