@@ -1,0 +1,24 @@
+     [2m/tmp/pmx-workspace[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mwhy does codex show
+  › Resume goal
+    Leave paused
+
+    enter select · esc back
+
+[39m[49m
+[2m• [0mok
+
+[2m  Worked for <1s • 15:55
+[0m
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m and this one
+  › Resume goal
+    Leave paused
+
+    enter select · esc back
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m · [38;2;242;205;205mwhy does codex show › Resume goal[39m
+  [38;2;242;205;205mLeave paused enter select…[39m
+                                                       ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view

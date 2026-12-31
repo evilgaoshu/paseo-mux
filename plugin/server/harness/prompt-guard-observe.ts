@@ -118,7 +118,7 @@ async function observeDraftStyle(
   }
   if (screen === null || ctx.signal.aborted) return "unknown";
   const plain = stripAnsi(screen);
-  if (ctx.detectPanelMarker?.(plain)) return "unknown";
+  if (ctx.detectPanelMarker?.(screen)) return "unknown";
   const strict = { allowUnstyledSingleLineDraft: true };
   const observed = parseInputBox(ctx.harness, plain, strict);
   if (observed.kind !== "draft" || observed.text !== text) return "unknown";

@@ -1,0 +1,10 @@
+  streamed line 4 of the
+                          [1mReplace goal?[0m
+[2m• [0mGoal paused [38;5;8mObjective:[39m  [2mNew objective: replacement objective[0m
+
+■ Conversation interrupt
+                        [1;7m› 1. Replace current goal  [0;7mSet the new objective and start it now[1m       [0m
+[38;2;128;128;128m────────────────────────[39m  2. Cancel                [2mKeep the current goal[0m                        [38;2;128;128;128m────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anythi[0m
+[38;2;128;128;128m────────────────────────[39m  [1menter[0;2m select · [0;1mesc[0;2m back                                               [0m[38;2;128;128;128m────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m

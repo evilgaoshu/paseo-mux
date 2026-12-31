@@ -73,6 +73,17 @@ const SLASH_PANEL_FIXTURES: Record<AgentId, ReadonlySet<string>> = {
     "slash-status-80x24",
   ]),
   codex: new Set([
+    "dialog-archive-80x24",
+    "dialog-goal-replace-120x10",
+    "dialog-goal-replace-120x40",
+    "dialog-goal-replace-30x20",
+    "dialog-goal-replace-bg-120x40",
+    "dialog-goal-replace-bg-80x24",
+    "dialog-goal-replace-emoji-120x30",
+    "dialog-goal-resume-80x24",
+    "dialog-misalignment-80x24",
+    // A real question overlay under a quoted dialog: its highlighted row is indented too, and it takes `Enter`.
+    "dialog-quoted-question-80x30",
     "slash-btw-1.5s",
     "slash-diff-1.5s",
     "slash-diff-midturn-a",
@@ -182,7 +193,9 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
 
       if (isSlashPanel && !isExternalEditor) {
         expect(adapter.detectTerminalPanelMarker!(screen), `${entry.screenFile} (raw)`).toBe(true);
-        expect(adapter.detectTerminalPanelMarker!(plain), `${entry.screenFile} (plain)`).toBe(true);
+        // A dialog without key hints shows on a plain screen only as one to look at again, styled.
+        const seen = adapter.detectTerminalPanelMarker!(plain) || adapter.panelNeedsStyledRead?.(plain) === true;
+        expect(seen, `${entry.screenFile} (plain)`).toBe(true);
       } else {
         // Covers every working*, idle*, draft*, approval*, trust-prompt*, login-prompt,
         // slash-popup*, slash-filtered*, slash-bare*, slash-cmd-args*, mention-popup*,
@@ -225,7 +238,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
     }
   });
 
-  it("inspectTerminalOverlay returns open on all 46 slash panel fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
+  it("inspectTerminalOverlay returns open on all 56 slash panel and dialog fixtures and Codex open picker steps (both raw ANSI and plain text)", async () => {
     const manifest = await loadManifest();
     let checkedSlashPanels = 0;
 
@@ -237,7 +250,7 @@ describe("per-agent panel markers (real #417 fixtures)", () => {
       expect(await inspectOverlayOnScreen(adapter, screen), `${entry.screenFile} (raw)`).toBe("open");
       expect(await inspectOverlayOnScreen(adapter, stripAnsi(screen)), `${entry.screenFile} (plain)`).toBe("open");
     }
-    expect(checkedSlashPanels).toBe(46);
+    expect(checkedSlashPanels).toBe(56);
 
     for (const stepFile of OPEN_PANEL_STEPS) {
       const screen = await readFixtureScreen(stepFile);

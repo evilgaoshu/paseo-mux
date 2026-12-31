@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getDefaultAgentProbes, type AgentProbeTable } from "../backend/agent-probes.js";
+import { hasCodexFloatingDialog } from "../backend/codex-floating-dialog.js";
 import { TOP_OVERFLOW_RULE_RE } from "../backend/composer-overflow.js";
 import type { AgentStatus, PaneProcessInfo } from "../backend/protocol.js";
 import { detectScreenBlockedPrompt, isInteractiveModelPickerScreen, looksLikeSelectionMenu } from "../backend/screen-blocked.js";
@@ -363,7 +364,7 @@ export function classifyTmuxScreenStatus(
     // `idle_default` (never positive `idle_prompt`) so Close panel is not refused as `working`. A panel also hides
     // the spinner of a running turn, so this needs a change proven to be inside the panel of an idle pane.
     const probes = options.probes ?? getDefaultAgentProbes();
-    if (panelChange === "inside" && probes.detectTerminalPanelMarker?.(kind, clean) === true) {
+    if (panelChange === "inside" && isRecognisedPanel(kind, clean, probes)) {
       return { status: "idle", rule: "idle_default" };
     }
     return { status: "working", rule: "screen_changed" };
@@ -380,8 +381,14 @@ export function detectTmuxScreenStatus(
   return classifyTmuxScreenStatus(kind, screenText, options).status;
 }
 
+/** A panel the adapter knows, or a Codex dialog as far as a plain screen shows one. */
+function isRecognisedPanel(kind: string, cleanScreen: string, probes: AgentProbeTable): boolean {
+  if (kind === "codex" && hasCodexFloatingDialog(cleanScreen)) return true;
+  return probes.detectTerminalPanelMarker?.(kind, cleanScreen) === true;
+}
+
 function isRecognisedPassivePanel(kind: string, cleanScreen: string, probes: AgentProbeTable): boolean {
-  return isInteractiveModelPickerScreen(kind, cleanScreen) || probes.detectTerminalPanelMarker?.(kind, cleanScreen) === true;
+  return isInteractiveModelPickerScreen(kind, cleanScreen) || isRecognisedPanel(kind, cleanScreen, probes);
 }
 
 export interface TrackedPaneState {

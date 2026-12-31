@@ -1,0 +1,24 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.4)[0m
+     [2m/tmp/pmx-workspace[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mfirst saved session
+
+[39m[49m
+[2m• [0mok  [1mArchive this session?[0m
+      [2mAre you sure? This will archive the current session[0m
+[2m  Wo[0m                                                                        [2m
+[0m
+    [1;7m› 1. No, don't archive  [0;7mReturn to the current session[1m                   [0m
+      2. Yes, archive       [2mArchive this session now[0m
+
+      [1menter[0;2m select · [0;1mesc[0;2m back                                               [0m
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anything[0m
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m · [38;2;242;205;205mfirst saved session[39m

@@ -6,6 +6,7 @@ import {
   type AgentInfo,
 } from "./backend/protocol.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, InputValidationFreezeError, isPreWriteBackendError } from "./backend/types.js";
+import { panelOpenOnScreen } from "./harness/panel-look.js";
 import type { InputTarget, PromptDelivery, PromptDeliveryContext, PromptErrorCode } from "./harness/types.js";
 import { createLogger, extractErrorCode } from "./log.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -202,6 +203,17 @@ export async function deliverBracketedImagePrompt(
           if (!parsedRead.success) {
             log.warn("image_paste_pre_enter_read_failed", { ...logCtx, reason: "schema_invalid", pastedCount });
             screenReadError = "Could not verify the terminal screen before submitting images; Enter was not sent";
+          } else if (
+            await panelOpenOnScreen(parsedRead.data.read.text, session.adapter, {
+              request: session.deps.request,
+              paneId: activeAgent.pane_id,
+              signal: session.signal,
+              capabilities: session.deps.capabilities?.(activeAgent.pane_id),
+            })
+          ) {
+            // A panel that opened over the input box takes `Enter`.
+            log.warn("image_paste_pre_enter_read_failed", { ...logCtx, reason: "panel_marker", pastedCount });
+            screenReadError = "A panel is open in the terminal after images were pasted; Enter was not sent";
           } else {
             expectedScreenHash = hashGuardedScreen(parsedRead.data.read.text);
           }

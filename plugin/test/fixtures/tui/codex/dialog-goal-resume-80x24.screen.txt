@@ -1,0 +1,24 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.4)[0m
+     [2m/tmp/pmx-workspace[0m
+
+■ Conversation interrupted - use /feedback if something went wrong
+
+
+
+      [1mResume paused goal?[0m
+      [2mGoal: stream-now fixture objective[0m
+
+
+    [1;7m› 1. Resume goal   [0;7mMark it active and continue when idle[1m                [0m
+      2. Leave paused  [2mKeep it paused; use /goal resume later[0m
+
+      [1menter[0;2m select · [0;1mesc[0;2m back                                               [0m
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anything[0m
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m

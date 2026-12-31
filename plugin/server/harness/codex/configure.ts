@@ -6,7 +6,7 @@ import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 import { createTuiConfigureSupport } from "../tui-configure.js";
 import type { HarnessAdapter, HarnessModel } from "../types.js";
 import { isSafeCodexModelId } from "./models.js";
-import { hasCodexPanelMarker } from "./panel-markers.js";
+import { codexPanelNeedsStyledRead, hasCodexPanelMarker } from "./panel-markers.js";
 import { resolveCodexSessionFile } from "./paths.js";
 
 const SAFE_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
@@ -195,6 +195,7 @@ export function createCodexConfigureSupport(
       capabilities: { model: true, thinking: false },
       submitPrompt,
       detectPanelMarker: hasCodexPanelMarker,
+      panelNeedsStyledRead: codexPanelNeedsStyledRead,
 
       validateAndBuild(changes, ctx) {
         if (changes.thinkingLevel !== undefined) {

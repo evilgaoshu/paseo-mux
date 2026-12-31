@@ -1,0 +1,40 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.4)[0m
+     [2m/tmp/pmx-workspace[0m
+
+[2m• [0mGoal active [38;5;8mObjective: stream-now fixture objective[39m
+
+[2m• [0mstreamed line 1 of the answer
+
+  streamed line 2 of the answer
+
+  streamed line 3 of the answer
+
+  streamed line 4 of the answer
+
+[2m• [0mGoal paused [38;5;8mObjective: stream-now fixture objective Time: 1s.[39m
+                        [48;2;30;30;30m                                                                        [49m
+[38;2;132;132;132m■ Conversation interrupt[39m[48;2;30;30;30m  [1mReplace goal?[0m[48;2;30;30;30m                                                         [49m
+                        [48;2;30;30;30m  [2mNew objective: replacement objective[0m[48;2;30;30;30m                                  [49m
+                        [48;2;30;30;30m                                                                        [49m
+                        [48;2;30;30;30m                                                                        [49m
+                        [1m[38;2;0;0;46m[48;2;99;168;248m› 1. Replace current goal  [0m[38;2;0;0;46m[48;2;99;168;248mSet the new objective and start it now[1m       [0m
+                        [48;2;30;30;30m  2. Cancel                [2mKeep the current goal[0m[48;2;30;30;30m                        [49m
+                        [48;2;30;30;30m                                                                        [49m
+                          [1m[38;2;221;221;221menter[0;2m select · [0;1m[38;2;221;221;221mesc[0;2m back                                               [0m
+
+
+
+
+
+
+
+
+
+
+
+
+[48;2;30;30;30m
+[1m›[0m[48;2;30;30;30m [2mAsk Codex to do anything[0m[48;2;30;30;30m
+
+[49m  [38;2;246;226;183mgpt-fixture default[38;2;132;132;132m · [38;2;171;223;167m/tmp/pmx-workspace[39m
