@@ -188,9 +188,9 @@ export class World {
     };
   }
 
-  /** Reopen the chat from persistence, as `handleReopenSession` does. */
-  async reopen(options: { config?: Partial<ProviderSessionConfig>; binding?: Partial<Binding> } = {}): Promise<MuxHarnessSession> {
-    const session = new MuxHarnessSession("s", this.binding(options.binding), this.deps());
+  /** Reopen the chat from persistence, as `handleReopenSession` does. `saved` replaces the whole binding. */
+  async reopen(options: { config?: Partial<ProviderSessionConfig>; binding?: Partial<Binding>; saved?: Binding } = {}): Promise<MuxHarnessSession> {
+    const session = new MuxHarnessSession("s", options.saved ?? this.binding(options.binding), this.deps());
     sessions.push(session);
     const config: ProviderSessionConfig = { cwd: CWD, env: { PASEO_AGENT_ID: "agent-1" }, mcpServers: {}, settings: {}, persist: true, ...options.config };
     session.resume.allow(config);

@@ -94,7 +94,7 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 | The bound agent was replaced | Another process took over the pane, or the agent was restarted, `/reload`ed or replaced | **Open current chat** above the chat input, or open the current agent from the Mux screen |
 | The native session changed | You ran `/new`, `/resume`, `/fork` or similar in the terminal | To continue the old conversation, **+ New** → **Resume session** on the Mux screen; a chat you reopen later may be able to [resume by itself](#resume-a-chat-whose-agent-is-gone). **Open current chat** above the chat input, or the Mux screen, opens the conversation the pane runs now |
 | … agent unavailable | The agent exited, the pane closed or the backend restarted while the chat was open | Start a new agent, or **+ New** → **Resume session** on the Mux screen; if it runs in the same pane, **Open current chat** above the chat input. A chat you reopen later can [resume by itself](#resume-a-chat-whose-agent-is-gone) |
-| … is not running | You reopened a chat (for example an archived one) whose agent is gone | Send a message; see [below](#resume-a-chat-whose-agent-is-gone) |
+| … is not running | You reopened a chat (for example an archived one) whose agent is gone, or imported a session nothing runs | Send a message; see [below](#resume-a-chat-whose-agent-is-gone) |
 | … moved to another conversation | You reopened a chat (for example one archived by `/clear`) whose terminal now runs another conversation | Send a message; see [below](#resume-a-chat-whose-agent-is-gone) |
 | … already open in another conversation | Another live chat owns this agent | **Open current chat** above the chat input to use that chat, or close or archive it |
 | This chat is read-only | It was a **Generic** chat (`omp`, `opencode`, `gemini`, `aider`), which Mux no longer supports | Open the pane from the Mux screen with **Terminal** |
@@ -115,6 +115,8 @@ The same works when the chat's terminal now runs another conversation of the sam
 - If an attempt has no clear result, Mux starts nothing more while the pane it made still exists: check that pane, or close it and send again.
 - Messages sent while the session is still starting are refused; send them again. Stop keeps the message from being sent; an agent that is already starting still starts.
 - History is what the chat already had. What you added to the session in a terminal while the chat was closed is in the agent's own transcript, but does not appear here.
+
+Paseo's **Import session**, when it lists one folder, also offers that folder's saved sessions that nothing is seen to run, marked **not running**, after the running agents. Importing one shows its history and starts nothing; the chat then works as above, so sending a message resumes it. A session marked **may be running** could not be checked: the message is refused if it is open somewhere. If a pane on this machine runs the session by the time you import it, the chat attaches to that pane. Up to the 30 newest saved sessions are considered, without those nothing was said in. When the dialog shows all folders, only running agents are listed.
 
 **Restart to enable input** (a row's **⋯**, idle agents only) sends SIGTERM, waits up to 5 s, starts the agent again in the same pane resuming the same session, opens a fresh chat and archives the old one. Archived chats can be restored from Paseo's archive.
 

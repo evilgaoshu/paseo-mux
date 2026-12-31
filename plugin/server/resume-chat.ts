@@ -104,7 +104,7 @@ export class ChatResume {
     state.connected = false;
     log.info("session_resumable", { terminalId: state.binding.terminalId, adapter: adapter.id, reason });
     if (reason === "agent_gone") {
-      this.notice(`${adapter.label} is not running`, "Its terminal pane is gone. Sending a message resumes this session in a new pane.");
+      this.notice(`${adapter.label} is not running`, "No terminal pane is running it. Sending a message resumes this session in a new pane.");
     } else {
       this.notice(`${adapter.label} moved to another conversation`, "Its terminal pane now runs another conversation. Sending a message resumes this one in a new pane.");
     }

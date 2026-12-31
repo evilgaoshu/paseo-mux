@@ -437,17 +437,18 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       endMs: number;
       allowSuspended?: boolean;
     }> = [];
-    let resumeSendWindow: { startMs: number; endMs: number } | null = null;
+    /** The sends that return only after a new pane runs the resumed agent (tests 10 and 12). */
+    const resumeSendWindows: Array<{ startMs: number; endMs: number }> = [];
     const daemonLogGateOptions: DaemonLogGateOptions = {
       allowlist: [
         {
           id: "send_waits_for_resume",
           pattern: /ws_slow_request .*requestType=send_agent_message_request/,
-          // Scoped to the one send of test 10, which returns only after a new pane runs the resumed agent.
+          // Scoped to the one send of tests 10 and 12 each.
           match: ({ parsed, timestampMs }) =>
-            resumeSendWindow !== null && timestampMs !== null && timestampMs >= resumeSendWindow.startMs &&
-            timestampMs <= resumeSendWindow.endMs && Number(parsed?.durationMs) <= 30_000,
-          reason: "Test 10: sending to a chat whose agent is gone includes starting it in a new pane.",
+            timestampMs !== null && Number(parsed?.durationMs) <= 30_000 &&
+            resumeSendWindows.some((window) => timestampMs >= window.startMs && timestampMs <= window.endMs),
+          reason: "Tests 10 and 12: sending to a chat whose agent is gone includes starting it in a new pane.",
         },
         createScopedAgentWriteRefusalAllowlistEntry({
           id: "intentional_frozen_chat_write",
@@ -756,6 +757,20 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
         throw new Error(problems.join("; "));
       }
     }, 60_000);
+
+    /** A finished one-turn Claude Code session saved for `workDir`. */
+    const seedSavedSession = async (sessionId: string) => {
+      const projectDir = join(ctx.root, "h", ".claude", "projects", ctx.workDir.replace(/[^A-Za-z0-9]/g, "-"));
+      await mkdir(projectDir, { recursive: true });
+      const entry = (uuid: string, parentUuid: string | null, rest: object) =>
+        JSON.stringify({ uuid, parentUuid, sessionId, cwd: ctx.workDir, timestamp: new Date().toISOString(), ...rest });
+      await writeFile(join(projectDir, `${sessionId}.jsonl`), `${[
+        entry("seed-1", null, { type: "user", message: { role: "user", content: "seeded question" } }),
+        entry("seed-2", "seed-1", { type: "assistant", message: { id: "seed-msg", role: "assistant", model: "claude-sonnet-4-5",
+          stop_reason: "end_turn", content: [{ type: "text", text: "seeded answer" }] } }),
+        entry("seed-3", "seed-2", { type: "system", subtype: "turn_duration", durationMs: 1 }),
+      ].join("\n")}\n`, "utf8");
+    };
 
     it("1. starts deterministic fake-claude, binds via createAgent(muxBind), and completes a sendMessage turn", async () => {
       const ws = await ctx.call(muxWorkspaceCreateRpc, {
@@ -1509,16 +1524,7 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       }
       // A saved session with a real id: only those can be resumed, and fake-claude's own ids are not UUIDs.
       const sessionId = randomUUID();
-      const projectDir = join(ctx.root, "h", ".claude", "projects", ctx.workDir.replace(/[^A-Za-z0-9]/g, "-"));
-      await mkdir(projectDir, { recursive: true });
-      const entry = (uuid: string, parentUuid: string | null, rest: object) =>
-        JSON.stringify({ uuid, parentUuid, sessionId, cwd: ctx.workDir, timestamp: new Date().toISOString(), ...rest });
-      await writeFile(join(projectDir, `${sessionId}.jsonl`), `${[
-        entry("seed-1", null, { type: "user", message: { role: "user", content: "seeded question" } }),
-        entry("seed-2", "seed-1", { type: "assistant", message: { id: "seed-msg", role: "assistant", model: "claude-sonnet-4-5",
-          stop_reason: "end_turn", content: [{ type: "text", text: "seeded answer" }] } }),
-        entry("seed-3", "seed-2", { type: "system", subtype: "turn_duration", durationMs: 1 }),
-      ].join("\n")}\n`, "utf8");
+      await seedSavedSession(sessionId);
 
       const starts = async () => (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "session_init" && e.sessionId === sessionId);
       const created = await ctx.client.createAgent({ provider: "mux-claude", cwd: ctx.workDir, providerOptions: { [MUX_RESUME_OPTION]: sessionId } });
@@ -1536,10 +1542,11 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       await waitFor("no claude agent left in the old pane", async () =>
         findOverviewAgent(await ctx.call(muxOverviewRpc, {}), oldTerminal!)?.kind === "claude" ? undefined : true);
 
-      resumeSendWindow = { startMs: Date.now(), endMs: Number.MAX_SAFE_INTEGER };
+      const window = { startMs: Date.now(), endMs: Number.MAX_SAFE_INTEGER };
+      resumeSendWindows.push(window);
       await ctx.client.sendMessage(created.id, "after-archive", { messageId: "lc-after-archive" });
       await waitForReply(ctx, created.id, "after-archive");
-      resumeSendWindow.endMs = Date.now();
+      window.endMs = Date.now();
 
       const [, resumed, ...more] = await starts();
       expect(more).toEqual([]);
@@ -1574,6 +1581,34 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       await ctx.client.refreshAgent(chat);
       await waitFor("offer to resume in the timeline", async () => ((await resumeOffers()).length > 0 ? true : undefined), 15_000);
       expect(await resumeOffers()).toHaveLength(1);
+    }, 120_000);
+
+    it("12. a saved session nothing runs is offered by Import, starts nothing when imported, and resumes on the first message", async () => {
+      const sessionId = randomUUID();
+      await seedSavedSession(sessionId);
+      const starts = async () => (await readEvents(ctx.eventLogPath)).filter((e) => e.event === "session_init" && e.sessionId === sessionId);
+
+      const listing = await ctx.client.fetchRecentProviderSessions({ cwd: ctx.workDir, providers: ["mux-claude"], limit: 50 });
+      const entry = listing.entries.find((candidate) => candidate.providerHandleId.includes(sessionId));
+      expect(entry).toMatchObject({ providerId: "mux-claude", lastPromptPreview: expect.stringContaining("not running") });
+      const imported = await ctx.client.importAgent({ providerId: "mux-claude", providerHandleId: entry!.providerHandleId, cwd: entry!.cwd });
+      const texts = async () => extractTimelineTexts(await ctx.client.fetchAgentTimeline(imported.id)).map((item) => item.text);
+      expect(await texts()).toEqual(expect.arrayContaining(["seeded question", "seeded answer"]));
+      expect(await starts()).toEqual([]);
+
+      const window = { startMs: Date.now(), endMs: Number.MAX_SAFE_INTEGER };
+      resumeSendWindows.push(window);
+      await ctx.client.sendMessage(imported.id, "after-import", { messageId: "lc-after-import" });
+      await waitForReply(ctx, imported.id, "after-import");
+      window.endMs = Date.now();
+
+      const [resumed, ...more] = await starts();
+      expect(more).toEqual([]);
+      expect(resumed!.argv).toEqual(expect.arrayContaining(["--resume", sessionId]));
+      for (const text of ["seeded question", "seeded answer", "after-import", "echo: after-import"]) {
+        expect((await texts()).filter((candidate) => candidate === text), text).toHaveLength(1);
+      }
+      expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(imported.id))).toBe("active");
     }, 120_000);
 
     it("8. logged no uncaught errors, slow-request stalls, or runtime log gate violations (#192)", async () => {

@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## 0.6.5 (unreleased)
+
+### Features
+
+- Paseo's **Import session** now also lists, for one folder, the saved sessions that are not running, such as the one before `/clear` or one whose pane you closed, as Mux rows. Before, they appeared only under Paseo's own providers. Importing one shows its history and starts nothing; the first message resumes it in a new pane, with the same checks as **+ New** → **Resume session**. A session that runs in a pane by then is attached there.
+
 ## 0.6.4 (2026-12-30)
 
 ### Features

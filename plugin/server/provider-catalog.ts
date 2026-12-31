@@ -15,6 +15,7 @@ import { checkBackendStatus } from "./backend/status.js";
 import type { PaneBackendClient } from "./backend/composite.js";
 import { listPaneTargets } from "./backend/targets.js";
 import { discoverSessions } from "./discovery.js";
+import { discoverEndedSessions, type EndedSessionDeps } from "./ended-sessions.js";
 import type { MuxHarnessSession } from "./session.js";
 import type { ModelCache } from "./config.js";
 
@@ -219,6 +220,8 @@ export interface SessionsDiscoveryContext {
   isEnabled?: () => Promise<boolean>;
   isClosed: () => boolean;
   emit: (event: ProviderEvent) => void;
+  /** Tests: replaces the host and process table that saved sessions are read and judged with. */
+  endedSessions?: EndedSessionDeps;
 }
 
 export async function handleSessionsDiscovery(
@@ -244,5 +247,10 @@ export async function handleSessionsDiscovery(
     signal: reqSignal,
   });
   if (ctx.isClosed() || reqSignal.aborted) return;
-  ctx.emit({ type: "sessions", requestId: input.requestId, sessions: summaries });
+  const ended = await discoverEndedSessions(ctx.adapter, agents, input, summaries.length, {
+    ...ctx.endedSessions,
+    signal: reqSignal,
+  });
+  if (ctx.isClosed() || reqSignal.aborted) return;
+  ctx.emit({ type: "sessions", requestId: input.requestId, sessions: [...summaries, ...ended] });
 }
