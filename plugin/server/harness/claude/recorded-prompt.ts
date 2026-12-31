@@ -43,3 +43,27 @@ export function parseClaudeCommandRecord(recorded: string): { name: string; text
   const args = match[2]?.trim();
   return { name, text: args ? `/${name} ${args}` : `/${name}` };
 }
+
+/**
+ * What Claude Code 2.1.353 records when `/goal <condition>` is run: unlike a custom command, the name comes first, the
+ * same shape as a local command. Greedy to the closing tag that ends the message, like `COMMAND_RECORD_RE`.
+ */
+const GOAL_RECORD_RE =
+  /^<command-name>\/goal<\/command-name>\n\s*<command-message>goal<\/command-message>\n\s*<command-args>([\s\S]*)<\/command-args>$/;
+
+type Fields = Record<string, unknown>;
+
+/**
+ * `/goal <condition>` when `value` records a command that set that goal, else undefined. The proof is the record before
+ * it: its parent is the `goal_status` attachment that sets this very condition. Without it (hooks turned off, `clear`, a
+ * refused condition) the command started nothing. A person who types or pastes the tags leaves a `promptSource`.
+ */
+export function claudeGoalPrompt(value: Fields, previous: Fields | undefined): string | undefined {
+  if (value.type !== "user" || value.promptSource !== undefined || value.isMeta === true) return undefined;
+  if (!previous || previous.uuid !== value.parentUuid) return undefined;
+  const set = previous.attachment as Fields | undefined;
+  if (set?.type !== "goal_status" || set.sentinel !== true || set.met !== false) return undefined;
+  const content = (value.message as Fields | undefined)?.content;
+  const args = typeof content === "string" ? GOAL_RECORD_RE.exec(content.trim())?.[1]?.trim() : undefined;
+  return args && typeof set.condition === "string" && set.condition.trim() === args ? `/goal ${args}` : undefined;
+}

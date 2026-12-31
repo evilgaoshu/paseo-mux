@@ -1,6 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
 import type { JsonlRecord } from "../jsonl-tail.js";
-import { extractCodexUserMessageText, extractMessageText, extractReasoningText } from "./message-text.js";
+import { extractCodexUserMessageText, extractMessageText, extractReasoningText, isCodexGoalContextOutput } from "./message-text.js";
 import {
   buildCodexPlanToolItem,
   codexPlanSignature,
@@ -55,7 +55,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
     if (!payload) continue;
     if (payload.type === "message") {
       if (payload.role === "user") {
-        const text = extractCodexUserMessageText(payload.content);
+        const text = extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough);
         if (text) addSeen(responseUserByTurn, scanTurn, text);
       } else if (payload.role === "assistant") {
         const rawText = extractMessageText(payload.content, Number.MAX_SAFE_INTEGER);
@@ -132,7 +132,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
           if (payload.role === "developer" || payload.role === "system") break;
           const nativeId = nonEmptyString(payload.id);
           if (payload.role === "user") {
-            const text = extractCodexUserMessageText(payload.content);
+            const text = extractCodexUserMessageText(payload.content, payload.internal_chat_message_metadata_passthrough);
             if (!text) break;
             const id = makeId("user", nativeId);
             emit({ type: "user_message", id, messageId: nativeId ?? id, text });
@@ -213,6 +213,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
         }
         case "function_call_output":
         case "custom_tool_call_output": {
+          if (isCodexGoalContextOutput(payload)) break;
           const callId = nonEmptyString(payload.call_id);
           const stack = callId ? pendingTools.get(callId) : undefined;
           const call = stack?.pop();

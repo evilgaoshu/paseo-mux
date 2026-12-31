@@ -50,6 +50,7 @@ export const CLAUDE_BUILTIN_COMMANDS: readonly ClaudeCommand[] = [
   { name: "memory", description: "Inspect or edit CLAUDE.md memory files", kind: "command", effect: "panel" },
   { name: "doctor", description: "Check Claude Code installation and configuration health", kind: "command", effect: "turn" },
   { name: "init", description: "Initialize a CLAUDE.md project guide", kind: "command", effect: "turn" },
+  { name: "goal", description: "Keep Claude working until a condition is met", argumentHint: "[condition|clear]", kind: "command", effect: "panel" },
   { name: "pr-comments", description: "Fetch and review GitHub pull request comments", argumentHint: "[PR number]", kind: "command", effect: "turn" },
   { name: "security-review", description: "Run a security review of pending changes", kind: "command", effect: "turn" },
 ];
@@ -89,6 +90,9 @@ const CLAUDE_SLASH_RULES: SlashClassifyTable = {
   usage: "panel",
   workflows: "panel",
   // Argument-dependent commands
+  // `/goal <text>` stays unknown on purpose: it may start a turn (a new goal) or only print a line (`clear`, or hooks
+  // turned off), and unlike `local` it may be sent while a turn is running.
+  goal: { noArgs: "panel", withArgs: "unknown" },
   btw: { noArgs: "local", withArgs: "panel" },
   export: { noArgs: "panel", withArgs: "local" },
   model: { noArgs: "panel", withArgs: "local" },
