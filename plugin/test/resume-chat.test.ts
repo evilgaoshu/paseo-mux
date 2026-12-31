@@ -4,9 +4,12 @@ import type { ProviderEvent, ProviderSessionConfig } from "@getpaseo/plugin/serv
 import type { AgentInfo } from "../server/backend/protocol.js";
 import { BackendError } from "../server/backend/types.js";
 import { persistenceOf, type Binding } from "../server/binding.js";
+import { createResolver } from "../server/harness/resolve.js";
 import type { SubagentSupport } from "../server/harness/subagent-types.js";
+import { holdSession } from "../server/past-sessions.js";
+import { createConsumedOriginTracker, resolveEligibleOrigin } from "../server/provider-origin.js";
 import type { MuxHarnessSession } from "../server/session.js";
-import { MUX_BACKEND_OPTION, MUX_RESUME_OPTION } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, MUX_RESUME_OPTION } from "../shared/model.js";
 import { FakeBackend } from "./fake-backend.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { closeResumeSessions, gate, OLD, prompt, World, CWD } from "./support/resume-world.js";
@@ -119,6 +122,116 @@ describe("reopening a chat whose agent is gone", () => {
   });
 });
 
+/** After `/clear`: the bound process carries on in its pane with another session, and still names the old one in its argv. */
+function movedOn() {
+  const world = new World();
+  const next = randomUUID();
+  world.processId = async (pid) => `instance-${pid}`;
+  world.agents = [world.agent(OLD, "old-pane", next, "cleared")];
+  world.processes = [{ pid: 100, ppid: 1, name: "fake", argv: ["fake", "--resume", world.ref] }];
+  world.open = { 100: [next] };
+  return { world, next };
+}
+
+const otherProcess = (world: World, open: string[] | null) => {
+  world.processes = [...world.processes, { pid: 7, ppid: 1, name: "fake", argv: ["fake"] }];
+  world.open = { ...world.open, 7: open };
+};
+
+const READS = new Set(["agent.list", "pane.list", "pane.process_info", "pane.process_identity"]);
+
+describe("reopening a chat whose pane moved on to another conversation", () => {
+  it("waits for a message: the open and Stop start and type nothing", async () => {
+    const { world } = movedOn();
+    const session = await world.reopen();
+    expect(session.resume.parked).toBe(true);
+    expect(session.state.outcome).toBe("readonly");
+    expect(world.notices()).toEqual([expect.objectContaining({
+      title: "Fake moved to another conversation",
+      description: "Its terminal pane now runs another conversation. Sending a message resumes this one in a new pane.",
+    })]);
+    await session.interrupt("stop");
+    expect(world.calls.filter((call) => !READS.has(call.method))).toEqual([]);
+    expect(world.subscriptions).toBe(0);
+    expect(world.persisted()).toBeNull();
+    // The pane may belong to another open chat by now.
+    expect(world.claimed).toEqual([]);
+  });
+
+  it("resumes the old session in one new pane, delivers once there and leaves the old pane alone", async () => {
+    const { world } = movedOn();
+    const cleared = vi.fn(() => false);
+    world.finishedUnseen = { clearTerminal: cleared, observePane: () => false, markTurnCompleted: () => false, isViewing: () => false } as never;
+    const session = await world.reopen();
+    await session.prompt(prompt("m1"));
+    expect(world.refused()).toEqual([]);
+    expect(world.count("workspace.create") + world.count("tab.create")).toBe(1);
+    expect(world.paramsOf("agent.start")).toEqual([expect.objectContaining({ args: ["--resume", world.ref] })]);
+    expect(world.paramsOf("agent.prompt")).toEqual([expect.objectContaining({ target: "new-pane-1", text: "hello" })]);
+    const old = world.calls.filter((call) => !READS.has(call.method) && Object.values(call.params).some((value) => value === OLD || value === "old-pane"));
+    expect(old).toEqual([]);
+    // Neither is the other conversation's finished mark on that pane.
+    expect(cleared).not.toHaveBeenCalledWith(OLD);
+    expect(new Set(world.claimed)).toEqual(new Set(["new-term-1"]));
+    expect(session.state.outcome).toBe("active");
+    expect(world.persisted()).toMatchObject({ terminalId: "new-term-1", sessionRef: { kind: "id", value: world.ref }, occupant: { pid: 200 } });
+  });
+
+  it.each<[string, (world: World) => () => void, RegExp]>([
+    ["a process opened it", (world) => {
+      const { processes, open } = world;
+      otherProcess(world, [world.ref]);
+      return () => Object.assign(world, { processes, open });
+    }, /already open .*PID 7/],
+    ["a process can't be read", (world) => {
+      const { processes, open } = world;
+      otherProcess(world, null);
+      return () => Object.assign(world, { processes, open });
+    }, /couldn't tell which session/],
+    ["another pane reports it", (world) => {
+      const { agents } = world;
+      world.agents = [...agents, world.agent("x", "px", world.ref, "x")];
+      return () => { world.agents = agents; };
+    }, /already open/],
+  ])("refuses the message when %s after the reopen, and stays parked", async (_name, take, message) => {
+    const { world } = movedOn();
+    const session = await world.reopen();
+    const free = take(world);
+    await session.prompt(prompt("m1"));
+    expect(world.refused()).toEqual([expect.objectContaining({ code: "not_written", message: expect.stringMatching(message) })]);
+    expect(world.writes()).toBe(0);
+    expect(session.resume.parked).toBe(true);
+    free();
+    await session.prompt(prompt("m1"));
+    expect(world.count("agent.start")).toBe(1);
+    expect(world.count("agent.prompt")).toBe(1);
+  });
+
+  it("does not let /clear on the parked chat reset that pane", async () => {
+    const { world } = movedOn();
+    (await world.reopen()).close();
+    const origin = { terminalId: OLD, paneId: "old-pane", agentId: "agent-1" };
+    const eligible = (agentId: string) => resolveEligibleOrigin({
+      adapter: world.adapter,
+      resolver: createResolver([world.adapter]),
+      deps: { listAgents: async () => world.agents, request: world.deps().request },
+      inputConfig: { cwd: CWD, env: { PASEO_AGENT_ID: "new-chat" }, mcpServers: {}, settings: {}, persist: true,
+        providerOptions: { [MUX_ORIGIN_OPTION]: { ...origin, agentId } } },
+      hasWorkspaceOption: false,
+      resetInPane: async () => null,
+      consumedOrigins: createConsumedOriginTracker(),
+      hooks: {
+        getPaseo: () => ({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } }) as never,
+        isAgentArchived: () => true,
+      },
+      isClosed: () => false,
+      reqSignal: new AbortController().signal,
+    });
+    await expect(eligible("agent-1")).resolves.toBeNull();
+    await expect(eligible("some-other-chat")).resolves.toMatchObject({ terminalId: OLD });
+  });
+});
+
 describe("what still freezes or stays disconnected", () => {
   const frozen = async (world: World, session: MuxHarnessSession, title: string) => {
     expect(session.resume.parked).toBe(false);
@@ -131,10 +244,66 @@ describe("what still freezes or stays disconnected", () => {
     expect(world.writes()).toBe(0);
   };
 
-  it("another session in the bound pane", async () => {
-    const world = new World();
-    world.agents = [world.agent(OLD, "old-pane", randomUUID())];
+  it.each<[string, (world: World, next: string) => void, Partial<Binding>?]>([
+    ["another pane reports the old one", (world) => world.agents.push(world.agent("x", "px", world.ref, "x"))],
+    ["another process has the old one open", (world) => otherProcess(world, [world.ref])],
+    ["the pane's process still has the old one open", (world, next) => { world.open = { 100: [next, world.ref] }; }],
+    ["a process can't be read", (world) => otherProcess(world, null)],
+    ["the process list can't be read", (world) => { world.processesDown = true; }],
+    ["the old session is not saved", (world) => {
+      world.adapter = { ...world.adapter, pastSessions: { ...world.adapter.pastSessions!, list: async () => ({ sessions: [], truncated: false }) } };
+    }],
+    ["the old session is being started", (world) => { holdSession(world.adapter, { kind: "id", value: world.ref }); }],
+    ["the backend's data is stale", (world) => { world.agents[0]!.stale = true; }],
+    ["the backend reports the process remote", (world) => { world.remoteCapable = true; world.remoteProcess = true; }],
+    ["the process has another start time", (world) => { world.processId = async () => "instance-later"; }],
+    ["another process is in the pane", () => {}, { occupant: { pid: 99, tty: "/dev/pts/1", instanceId: "instance-99" } }],
+    ["no process was ever bound", () => {}, { occupant: undefined }],
+  ])("another session in the bound pane while %s", async (_name, arrange, binding) => {
+    const { world, next } = movedOn();
+    arrange(world, next);
+    await frozen(world, await world.reopen(binding ? { binding } : {}), "The native session changed");
+  });
+
+  it("another session in a remote pane", async () => {
+    const { world, next } = movedOn();
+    world.remoteCapable = true;
+    world.agents = [world.agent("hc:box/t1", "hc:box/p1", next, "cleared")];
+    await frozen(world, await world.reopen({ binding: { terminalId: "hc:box/t1" } }), "The native session changed");
+  });
+
+  it("a session the pane's agent does not name", async () => {
+    const { world } = movedOn();
+    world.agents = [world.agent(OLD, "old-pane", null, "cleared")];
     await frozen(world, await world.reopen(), "The native session changed");
+  });
+
+  it("another kind of agent in the bound pane", async () => {
+    const { world } = movedOn();
+    world.agents[0]!.agent = "other";
+    await frozen(world, await world.reopen(), "The bound agent was replaced");
+  });
+
+  it("a session ref that can't be read: disconnected", async () => {
+    const { world } = movedOn();
+    world.agents[0]!.agent_session_unreadable = true;
+    const session = await world.reopen();
+    expect(session.resume.parked).toBe(false);
+    expect(session.state.outcome).toBe("active");
+    await session.prompt(prompt("m1"));
+    expect(world.writes()).toBe(0);
+  });
+
+  it("another session that appears while the chat is open", async () => {
+    const { world, next } = movedOn();
+    world.agents = [world.agent(OLD, "old-pane", world.ref, "cleared")];
+    world.open = { 100: [world.ref] };
+    const session = await world.reopen();
+    expect(session.state.connected).toBe(true);
+    world.agents = [world.agent(OLD, "old-pane", next, "cleared")];
+    world.open = { 100: [next] };
+    await session.live.reconcile();
+    await frozen(world, session, "The native session changed");
   });
 
   it("two panes that both report the session", async () => {

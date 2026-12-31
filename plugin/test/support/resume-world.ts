@@ -37,8 +37,14 @@ export class World {
   agents: AgentInfo[] = [];
   panes: ReturnType<typeof paneOf>[] = [];
   processes: LocalProcess[] = [];
-  /** Session ids each pid of `processes` has open. */
-  open: Record<number, string[]> = {};
+  /** Session ids each pid of `processes` has open; null = it can't be told. */
+  open: Record<number, string[] | null> = {};
+  processesDown = false;
+  /** The backend reports the bound pane's process as running on another host. */
+  remoteProcess = false;
+  finishedUnseen: SessionDeps["finishedUnseen"];
+  /** Terminals a session took ownership of. */
+  readonly claimed: string[] = [];
   down: Error | null = null;
   disabledBackend = false;
   /** "ok" starts the agent; "lost" never answers and nothing appears; "silent" starts one that names no session; "asks" one that opens with a question. */
@@ -66,7 +72,7 @@ export class World {
         processNames: ["fake"],
         isSessionId: isUuidSessionId,
         list: async () => ({ sessions: [{ id: this.ref, ref: { kind: "id", value: this.ref }, title: "t", updatedAtMs: 1 }], truncated: false }),
-        openSessions: async ({ pid }) => this.open[pid] ?? [],
+        openSessions: async ({ pid }) => (pid in this.open ? this.open[pid]! : []),
       },
       inspectInput: async ({ pid }) => ({ pid, instanceId: `instance-${pid}` }),
     };
@@ -121,6 +127,8 @@ export class World {
         return { type: "pane_process_info", process_info: {
           pane_id: params.pane_id, shell_pid: 1, foreground_process_group_id: pid, tty: pid === 200 ? "/dev/pts/9" : "/dev/pts/1", foreground_processes: [{ pid, name: "fake" }] } };
       }
+      case "pane.process_identity":
+        return { type: "pane_process_identity", supported: true, remote: this.remoteProcess, host: this.remoteProcess ? "box" : null, pid: 100, instanceId: "instance-100", tty: "/dev/pts/1" };
       case "agent.prompt":
         return { type: "agent_prompted", agent: this.agents.find((candidate) => candidate.pane_id === params.target) };
       case "workspace.close":
@@ -131,6 +139,11 @@ export class World {
         throw new BackendError("unknown_method", method);
     }
   });
+
+  private listProcesses = async () => {
+    if (this.processesDown) throw new Error("ps timed out");
+    return this.processes;
+  };
 
   deps(): SessionDeps {
     let t = 0;
@@ -149,6 +162,9 @@ export class World {
       },
       emit: (event) => this.events.push(event),
       isEnabled: async () => this.enabled,
+      claimPane: (terminalId) => this.claimed.push(terminalId) > 0,
+      resumeCheck: { host: { home: "/h", env: {} }, listProcesses: this.listProcesses, processAlive: () => true },
+      ...(this.finishedUnseen ? { finishedUnseen: this.finishedUnseen } : {}),
       ...(this.processId ? { readProcessInstanceId: this.processId } : {}),
       ...(this.remoteCapable ? { capabilities: () => ({ processIdentity: { remote: true } }) as BackendCapabilities } : {}),
       bindHistoryDelayMs: 60_000,
@@ -160,7 +176,7 @@ export class World {
         makeName: () => "paseo-a",
         checkDirectory: async () => { if (this.directoryMissing) throw new Error("ENOENT"); },
         realpath: async (path) => path,
-        resume: { host: { home: "/h", env: {} }, listProcesses: async () => this.processes, processAlive: () => true },
+        resume: { host: { home: "/h", env: {} }, listProcesses: this.listProcesses, processAlive: () => true },
       }, this.adapter, config, signal),
     };
   }

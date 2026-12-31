@@ -7,6 +7,7 @@ import { isUnrequestableModel } from "./config-capabilities.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import { LaunchError, type LaunchResult } from "./launch.js";
 import { createLogger } from "./log.js";
+import { isSessionFree } from "./past-sessions.js";
 import { setSettledWorkingHead } from "./settled-head.js";
 import { messageOf } from "./session-types.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -14,9 +15,9 @@ import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_RESUME_OPTI
 import { remoteHostOf } from "../shared/remote.js";
 
 /**
- * A reopened chat whose agent is confirmed gone waits read-only ("parked": no process, no polling, no writes), and the
- * next prompt resumes the same native session in a new pane and rebinds the chat to it. This is the only way a
- * read-only chat becomes writable again.
+ * A reopened chat whose agent is confirmed gone, or whose pane provably moved on to another session while its own is
+ * open nowhere, waits read-only ("parked": no process, no polling, no writes), and the next prompt resumes the same
+ * native session in a new pane and rebinds the chat to it. This is the only way a read-only chat becomes writable again.
  */
 
 const log = createLogger("session");
@@ -31,6 +32,13 @@ type Pane = NonNullable<LaunchError["resources"]>;
  * typed command may still run, so nothing more is started while such a pane exists. Outlives the chat that made it.
  */
 const unsettled = new Map<string, Pane>();
+
+/**
+ * Chats parked while their pane runs another conversation, by Paseo agent and pane. Paseo copies the chat's `muxOrigin`
+ * into a `/clear` draft, which must not reset that pane (see `resolveEligibleOrigin`).
+ */
+const movedOn = new Set<string>();
+export const paneMovedOn = (agentId: string, terminalId: string): boolean => movedOn.has(`${agentId}\0${terminalId}`);
 
 export interface ResumeHooks {
   validate(): Promise<{ validated: boolean; disconnectReason?: string; disconnectReasonCode?: string }>;
@@ -75,19 +83,39 @@ export class ChatResume {
   /** The open-time validation is over; an agent that disappears from now on freezes the chat as usual. */
   seal(): void { this.opening = false; }
 
-  /** A successful live read found no agent in the bound pane or anywhere with its session. False: freeze as usual. */
-  park(): boolean {
+  /** The check made now may park the chat: it is being reopened, and its session could be resumed. */
+  get canPark(): boolean {
+    const { adapter, state, deps } = this.session;
+    return Boolean(
+      this.opening && state.outcome === "active" && state.binding.sessionRef && remoteHostOf(state.binding.terminalId) === null &&
+      adapter.launch && adapter.resumeArgs && adapter.pastSessions && deps.launch,
+    );
+  }
+
+  /** The chat's saved session is open nowhere (see `isSessionFree`). */
+  sessionIsFree(): Promise<boolean> {
+    const { adapter, state, deps, signal } = this.session;
+    return isSessionFree(adapter, state.binding.sessionRef!, state.binding.cwd || this.config!.cwd, { ...deps.resumeCheck, request: deps.request, signal });
+  }
+
+  /**
+   * A successful live read found no agent in the bound pane or anywhere with its session ("agent_gone"), or the same
+   * process there on another session while the chat's own is free ("session_moved"). False: freeze as usual.
+   */
+  park(reason: "agent_gone" | "session_moved"): boolean {
+    if (!this.canPark) return false;
     const { session } = this;
     const { adapter, state } = session;
-    if (
-      !this.opening || !state.binding.sessionRef || remoteHostOf(state.binding.terminalId) !== null ||
-      !adapter.launch || !adapter.resumeArgs || !adapter.pastSessions || !session.deps.launch
-    ) return false;
     this.waiting = true;
     state.outcome = "readonly";
     state.connected = false;
-    log.info("session_resumable", { terminalId: state.binding.terminalId, adapter: adapter.id });
-    this.notice(`${adapter.label} is not running`, "Its terminal pane is gone. Sending a message resumes this session in a new pane.");
+    log.info("session_resumable", { terminalId: state.binding.terminalId, adapter: adapter.id, reason });
+    if (reason === "agent_gone") {
+      this.notice(`${adapter.label} is not running`, "Its terminal pane is gone. Sending a message resumes this session in a new pane.");
+    } else {
+      if (session.paseoAgentId) movedOn.add(`${session.paseoAgentId}\0${state.binding.terminalId}`);
+      this.notice(`${adapter.label} moved to another conversation`, "Its terminal pane now runs another conversation. Sending a message resumes this one in a new pane.");
+    }
     this.hooks.syncAgentMetadata();
     return true;
   }

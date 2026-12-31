@@ -132,6 +132,13 @@ export class SessionValidator {
     if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown && !deferredSwitch))) {
       if (stale()) return this.committed;
       const changedSession = adapterAcceptsKind(session.adapter, agent.agent);
+      // A reopened chat whose pane has provably moved on waits to be resumed elsewhere instead. Nothing is sent here.
+      if (changedSession && session.resume.canPark) {
+        const movedOn = await this.hasMovedOn(agent, reportedRef, binding.occupant);
+        if (!session.current(generation) || session.state.outcome !== "active") return null;
+        if (stale()) return this.committed;
+        if (movedOn && session.resume.park("session_moved")) return null;
+      }
       session.freeze(
         changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession
@@ -159,7 +166,7 @@ export class SessionValidator {
       if (matches.length !== 1 || !binding.occupant) {
         if (stale()) return this.committed;
         // Gone, not ambiguous: a chat that is being reopened can resume its session on the next prompt instead.
-        if (matches.length === 0 && session.resume.park()) return null;
+        if (matches.length === 0 && session.resume.park("agent_gone")) return null;
         session.freeze(
           `${session.adapter.label} agent unavailable`,
           "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.",
@@ -454,6 +461,15 @@ export class SessionValidator {
       }
     }
     return committed;
+  }
+
+  /**
+   * Whether the bound local process provably runs another, known session now while the chat's own is open nowhere.
+   * A replaced process, a stale or missing ref and anything unreadable are no.
+   */
+  private async hasMovedOn(agent: AgentInfo, reportedRef: Binding["sessionRef"], occupant: Binding["occupant"]): Promise<boolean> {
+    return reportedRef !== null && !agent.stale &&
+      (await this.runsBoundProcess(agent, occupant)) && (await this.session.resume.sessionIsFree());
   }
 
   /**

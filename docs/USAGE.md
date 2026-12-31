@@ -91,9 +91,10 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 | Notice | Cause | What to do |
 |---|---|---|
 | The bound agent was replaced | Another process took over the pane, or the agent was restarted, `/reload`ed or replaced | **Open current chat** above the chat input, or open the current agent from the Mux screen |
-| The native session changed | You ran `/new`, `/resume`, `/fork` or similar in the terminal | **Open current chat** above the chat input, or open the current conversation from the Mux screen |
+| The native session changed | You ran `/new`, `/resume`, `/fork` or similar in the terminal | **Open current chat** above the chat input, or open the current conversation from the Mux screen. A chat you reopen later may be able to [resume](#resume-a-chat-whose-agent-is-gone) instead |
 | … agent unavailable | The agent exited, the pane closed or the backend restarted while the chat was open | Start a new agent, or **+ New** → **Resume session** on the Mux screen; if it runs in the same pane, **Open current chat** above the chat input. A chat you reopen later can [resume by itself](#resume-a-chat-whose-agent-is-gone) |
 | … is not running | You reopened a chat (for example an archived one) whose agent is gone | Send a message; see [below](#resume-a-chat-whose-agent-is-gone) |
+| … moved to another conversation | You reopened a chat (for example one archived by `/clear`) whose terminal now runs another conversation | Send a message; see [below](#resume-a-chat-whose-agent-is-gone) |
 | … already open in another conversation | Another live chat owns this agent | **Open current chat** above the chat input to use that chat, or close or archive it |
 | This chat is read-only | It was a **Generic** chat (`omp`, `opencode`, `gemini`, `aider`), which Mux no longer supports | Open the pane from the Mux screen with **Terminal** |
 | Input companion unavailable (Pi) | A loaded companion failed handshake with a non-recoverable error (for example outdated, insecure socket, or non-interactive session). *(When no companion is loaded on `herdr-core`, `Rex`, or `tmux`, Pi runs in **degraded** backend fallback rather than freezing read-only; transient companion or backend timeouts pause input temporarily without freezing.)* | See [Pi is degraded or read-only](TROUBLESHOOTING.md#agent-is-read-only) |
@@ -103,6 +104,8 @@ A chat goes read-only when Mux can no longer be sure who it would be typing to. 
 ### Resume a chat whose agent is gone
 
 When you reopen a chat (for example from Paseo's archive) and its agent no longer runs, the chat says that **sending a message resumes this session in a new pane**. Nothing starts until you send one. Then Mux resumes the same session in a new pane in the same folder (on the same terminal backend when it answers), moves this chat to that pane and delivers your message. The chat keeps its history; no second chat is created.
+
+The same works when the chat's terminal now runs another conversation of the same agent, for example after `/clear` archived the chat: the chat says that the agent **moved to another conversation**, and sending a message resumes this one in a new pane. The other conversation and its terminal are left alone, and `/clear` in this chat does not reuse that terminal. Mux offers this only when the same agent process still runs there and the old session is saved and open nowhere. Otherwise the chat stays read-only (**The native session changed**). An agent that keeps the old session open after switching counts as having it open.
 
 - Local panes and chats with a known session only, for Claude Code, Codex, Antigravity (`agy`) and Pi (Pi needs the current input companion). Other read-only chats stay read-only.
 - A chat that was in a mode that skips approvals (Bypass, Full access) is resumed in the agent's default mode, and says so.

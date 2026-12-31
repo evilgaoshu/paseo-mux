@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { agyPastSessions } from "../server/harness/agy/past-sessions.js";
 import { readAgyPidSessionIds } from "../server/harness/agy/paths.js";
+import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { claudePastSessions } from "../server/harness/claude/past-sessions.js";
 import { encodeClaudeCwd } from "../server/harness/claude/paths.js";
 import { codexPastSessions } from "../server/harness/codex/past-sessions.js";
@@ -12,6 +13,8 @@ import { newestFiles, readFileEdges, ScanBudget } from "../server/harness/kit/pa
 import type { PastSessionSupport, SessionProcess } from "../server/harness/past-session-types.js";
 import { piAdapter } from "../server/harness/pi/adapter.js";
 import { createPiPastSessions } from "../server/harness/pi/past-sessions.js";
+import { isSessionFree } from "../server/past-sessions.js";
+import { mockBackendRequest } from "./fake-backend.js";
 
 let root: string;
 let home: string;
@@ -102,6 +105,22 @@ describe("Claude Code", () => {
     // Other folder, or another configuration directory: none of this folder's sessions.
     expect(await claudePastSessions.openSessions(proc({ cwd: async () => "/elsewhere" }), ctx)).toEqual([]);
     expect(await claudePastSessions.openSessions(proc({ env: async () => ({ HOME: join(root, "other") }) }), ctx)).toEqual([]);
+  });
+
+  it("counts a session as free once the process that names it on its command line has moved on", async () => {
+    await put(join(dir(), `${uuid(1)}.jsonl`), [user("first prompt"), reply()]);
+    const pid = 4_194_301;
+    const record = (sessionId: string) => put(join(home, ".claude", "sessions", `${pid}.json`), [{ pid, sessionId }]);
+    const free = () => isSessionFree(claudeAdapter, { kind: "id", value: uuid(1) }, cwd, {
+      host: { home, env: {} },
+      request: mockBackendRequest(async () => ({ type: "agent_list", agents: [] })),
+      listProcesses: async () => [{ pid, ppid: 1, name: "claude", argv: ["claude", "--resume", uuid(1)] }],
+      processAlive: () => true,
+    });
+    await record(uuid(2));
+    expect(await free()).toBe(true);
+    await record(uuid(1));
+    expect(await free()).toBe(false);
   });
 });
 

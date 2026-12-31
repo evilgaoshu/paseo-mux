@@ -19,6 +19,7 @@ import type { LaunchResult } from "./launch.js";
 import { configureCapabilitiesOf, supportsConfigure, type ModelCache } from "./config.js";
 import { supportsApprovals } from "./approvals.js";
 import type { PaseoSessionApi } from "./host.js";
+import type { PastSessionDeps } from "./past-sessions.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -97,6 +98,8 @@ export interface SessionDeps {
   now?: () => number;
   /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
   host?: HarnessHostContext;
+  /** Tests: host paths and process table for the check that a parked chat's session is free (as `LaunchDeps.resume`). */
+  resumeCheck?: PastSessionDeps & { host?: HarnessHostContext };
   /** Tests: override idle settle delay for unknown slash commands before treating them as local (default 1500ms). */
   softSlashSettleMs?: number;
   /** Tests: override pulse-coalescing delay for transient `working` status events (default 100ms). */
