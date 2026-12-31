@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { stripAnsi } from "../server/backend/shell-quote.js";
 import { parseInputBox } from "../server/harness/prompt-guard-parsers.js";
+import { stringDisplayWidth } from "../server/harness/prompt-guard-scrolled.js";
 import { verifyPastedInput } from "../server/harness/prompt-guard-verify.js";
 import {
   checkLexicalPromptHazard,
@@ -2881,6 +2882,16 @@ describe("prompt guard message formatters", () => {
     expect(formatWrittenNotSubmitted("unavailable", "delivery aborted", "images_and_text")).toBe(
       "Attached images and prompt text are sitting in the terminal input, unsent — Paseo could not verify the terminal before pressing Enter: delivery aborted. Submit or clear them in the terminal.",
     );
+  });
+});
+
+// The columns tmux 3.6 gives them, which the wrap of a scrolled draft is compared with.
+describe("stringDisplayWidth", () => {
+  it.each([
+    ["✅", 2], ["❌", 2], ["⭐", 2], ["⏳", 2], ["⚡", 2], ["🚀", 2], ["⚠️", 2], ["❤️", 2], ["👩‍💻", 2], ["界", 2],
+    ["✔", 1], ["⚠", 1], ["🌡", 1], ["🛠", 1], ["🗑", 1], ["🖥", 1], ["a", 1], ["é", 1],
+  ])("%s takes %i", (text, width) => {
+    expect(stringDisplayWidth(text)).toBe(width);
   });
 });
 

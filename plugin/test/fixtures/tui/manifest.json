@@ -1861,6 +1861,69 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "trust-prompt-bg",
+      "screenFile": "codex/trust-prompt-bg.screen.txt",
+      "metaFile": "codex/trust-prompt-bg.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": true,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-bg-80x24",
+      "screenFile": "codex/dialog-goal-replace-bg-80x24.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-bg-120x40",
+      "screenFile": "codex/dialog-goal-replace-bg-120x40.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-bg-120x40.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-misalignment-80x24",
+      "screenFile": "codex/dialog-misalignment-80x24.screen.txt",
+      "metaFile": "codex/dialog-misalignment-80x24.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-answer-60x30",
+      "screenFile": "codex/dialog-quoted-answer-60x30.screen.txt",
+      "metaFile": "codex/dialog-quoted-answer-60x30.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-quoted-bg-80x24",
+      "screenFile": "codex/dialog-quoted-bg-80x24.screen.txt",
+      "metaFile": "codex/dialog-quoted-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "dialog-goal-replace-emoji-120x30",
+      "screenFile": "codex/dialog-goal-replace-emoji-120x30.screen.txt",
+      "metaFile": "codex/dialog-goal-replace-emoji-120x30.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [
@@ -2052,5 +2115,6 @@
     "codex": "codex-cli 0.180.0",
     "agy": "1.6.4",
     "pi": "1.10.0"
-  }
+  },
+  "errors": []
 }

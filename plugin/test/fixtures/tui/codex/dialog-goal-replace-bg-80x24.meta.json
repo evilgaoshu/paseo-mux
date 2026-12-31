@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "dialog-goal-replace-bg-80x24",
+  "description": "Codex `Replace goal?` dialog in a terminal that reports its colours: no composer rules, a filled selection row (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T17:21:01.002Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "0760c4036131f7de48538138f63dca43c928ca801b7d14b437425c2cac81381f"
+}

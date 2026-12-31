@@ -6,6 +6,7 @@ import { PaneProcessIdentityResultSchema, PaneProcessInfoResultSchema, PaneReadR
 import { sameSession, sessionRefOf } from "./binding.js";
 import { observeBackgroundShells } from "./background-shells.js";
 import { tryArmDeferredLazyReset } from "./deferred-session-rebind.js";
+import { panelOpenOnScreen } from "./harness/panel-look.js";
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type {
   InputTarget,
@@ -310,9 +311,8 @@ export async function reconcileTerminalOverlay(
     // Backends without `requireRecognisedInputBox` (e.g. tmux, Rex) cannot treat arbitrary
     // unrecognised screens as open panels, so run a marker-only passive check when idle and
     // transition `"closed" -> "open"` only on an explicit panel marker (never `"unknown"`).
-    const detectMarker = session.adapter.detectTerminalPanelMarker;
     if (
-      typeof detectMarker !== "function" ||
+      typeof session.adapter.detectTerminalPanelMarker !== "function" ||
       state.tracker.isActive ||
       state.tracker.isUncertain ||
       state.admitting ||
@@ -336,7 +336,13 @@ export async function reconcileTerminalOverlay(
     const parsed = PaneReadResultSchema.safeParse(raw);
     observeBackgroundShells(session, parsed.success ? parsed.data.read.text : null);
     if (!parsed.success) return;
-    if (detectMarker(parsed.data.read.text)) {
+    const open = await panelOpenOnScreen(parsed.data.read.text, session.adapter, {
+      request: session.deps.request,
+      paneId: agent.pane_id,
+      signal: session.signal,
+      capabilities: session.deps.capabilities?.(agent.pane_id),
+    });
+    if (open && session.current(generation) && state.outcome === "active" && state.terminalOverlay === "closed") {
       applyTerminalOverlayState(session, "open");
     }
     return;

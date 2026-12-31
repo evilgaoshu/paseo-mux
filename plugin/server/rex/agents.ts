@@ -25,6 +25,7 @@ import type {
   TabCreatedResult,
   WorkspaceCreatedResult,
 } from "../backend/protocol.js";
+import { sightCodexDialog } from "../backend/codex-floating-dialog.js";
 import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
@@ -849,7 +850,12 @@ export class RexAgents {
       if (blockReason) {
         throw new Error(blockReason);
       }
-      if (detectBlockedPromptBeforeEnter(expectedKind, postScreen, text) !== null) {
+      // What may be a Codex dialog needs the styled screen to tell.
+      const screen =
+        expectedKind === "codex" && sightCodexDialog(postScreen) === "unstyled"
+          ? (await this.readPane(nsPaneId, { source: "visible", stripAnsi: false }, options)).read.text
+          : postScreen;
+      if (detectBlockedPromptBeforeEnter(expectedKind, screen, text) !== null) {
         throw new Error(`Rex agent ${target} is now showing a blocking dialog`);
       }
     } catch (error) {

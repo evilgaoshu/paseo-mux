@@ -1,4 +1,5 @@
-import { hasCodexFloatingDialog } from "./codex-floating-dialog.js";
+import { hasCodexFloatingDialog, sightCodexDialog } from "./codex-floating-dialog.js";
+import { stripAnsi } from "./shell-quote.js";
 import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
 import { withoutTypedDraft } from "./typed-draft.js";
 
@@ -303,17 +304,19 @@ export function detectScreenBlockedPrompt(kind: string, plainScreen: string): Sc
 }
 
 /**
- * {@link detectScreenBlockedPrompt} for the screen read between typing `typedText` and pressing Enter. The user's own
+ * {@link detectScreenBlockedPrompt} for the screen (plain, or styled) read between typing `typedText` and pressing Enter. The user's own
  * text in the input box is not a dialog: when the screen only trips detection with that text in the box, detection
  * runs again without it. Nothing outside the box is set aside.
  */
 export function detectBlockedPromptBeforeEnter(
   kind: string,
-  plainScreen: string,
+  screen: string,
   typedText: string,
 ): ScreenBlockedRule | null {
   // A dialog floating above the composer takes `Enter`, but is no blocked state: the composer under it looks idle.
-  if (kind === "codex" && hasCodexFloatingDialog(plainScreen)) return "selection_menu";
+  // What may be one and was read without the styling to tell counts too.
+  if (kind === "codex" && sightCodexDialog(screen) !== "none") return "selection_menu";
+  const plainScreen = stripAnsi(screen);
   const rule = detectScreenBlockedPrompt(kind, plainScreen);
   if (rule === null) return null;
   const rest = withoutTypedDraft(plainScreen, typedText, COMPOSER_PROMPT_RE[kind]);

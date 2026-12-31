@@ -1,5 +1,4 @@
-import { hasCodexFloatingDialog } from "../../backend/codex-floating-dialog.js";
-import { stripAnsi } from "../../backend/shell-quote.js";
+import { sightCodexDialog } from "../../backend/codex-floating-dialog.js";
 import { createPanelMarkerDetector } from "../kit/panel-markers.js";
 import { hasApprovalDialogOnScreen } from "../tui-approval-dialog.js";
 
@@ -41,5 +40,13 @@ const hasCodexPanelChrome = createPanelMarkerDetector(
  * dialogs drawn above it (such as `Replace goal?`).
  */
 export function hasCodexPanelMarker(screenText: string): boolean {
-  return hasCodexPanelChrome(screenText) || hasCodexFloatingDialog(stripAnsi(screenText));
+  return hasCodexPanelChrome(screenText) || sightCodexDialog(screenText) === "dialog";
+}
+
+/**
+ * True when only a styled read can tell whether `screenText` shows a floating dialog: {@link hasCodexPanelMarker} says
+ * nothing about a dialog on a plain screen, so a caller that may write asks this first.
+ */
+export function codexPanelNeedsStyledRead(screenText: string): boolean {
+  return sightCodexDialog(screenText) === "unstyled";
 }

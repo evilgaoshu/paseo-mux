@@ -1,73 +1,89 @@
 /**
- * Codex draws its confirmation dialogs (`Replace goal?`, `Resume paused goal?`, `Archive this session?`, …) over the
- * screen and leaves the composer under them as it was. Pasted text is ignored there, and `Enter` picks the highlighted
- * row, so such a screen must never count as an input box that is ready.
+ * Codex draws its confirmation dialogs (`Replace goal?`, `Resume paused goal?`, `Acknowledge findings and continue`, …)
+ * centred over the screen and leaves the composer under them as it was. Pasted text is ignored there, and `Enter` picks
+ * the highlighted row, so such a screen must never count as an input box that is ready.
+ *
+ * What gives such a dialog away is its highlighted row, `› …` drawn bold in the selection fill, or bold in reverse
+ * video when the terminal reports no background colour (Codex 0.177.4). The composer and the menus that take its place
+ * start that row in the first column; a centred dialog never does. Nothing here measures the screen: what stands left of
+ * the dialog can be any text.
  */
-import { graphemes, graphemeWidth, stringDisplayWidth } from "./display-width.js";
 
-/** The dialog column of Codex's `view_stack.rs` (0.177.4): `cols - 4` wide, at most 72, centred. */
-const MAX_DIALOG_WIDTH = 72;
-const DIALOG_MARGIN = 4;
-const MIN_SCREEN_WIDTH = 12;
-const MAX_ROWS_TO_FOOTER = 40;
+/** `unstyled`: the screen may show such a dialog, and was read without the styling that would tell. */
+export type CodexDialogSight = "dialog" | "none" | "unstyled";
 
-const CURSOR_ROW_RE = /^› \S/;
-/**
- * Key hints two columns into the dialog, `enter select · esc back`. Only `back` and `close` dismiss a dialog the user
- * opened: a request from the agent says `esc to cancel`, and `enter continue` is the workspace-trust prompt.
- */
-const FOOTER_RE = /^ {2}(?:\S+ +(?!continue\b)\S+(?: +\S+)? *· *){0,3}esc +(?:back|close)\b/i;
+const SGR_RE = /\x1b\[[0-9;:]*m/;
+const ESCAPE_RE = /\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+/** A cursor row that does not start in the first column, in plain text. */
+const INDENTED_CURSOR_RE = /^.+?›[ \u00a0]/;
+/** The key hints of a dialog the user opened, two columns into it or after another hint. */
+const FOOTER_RE = /(?: {2}|· ?)esc +(?:back|close)\b/i;
 
-const RULE_RE = /^─{8,}$/;
-/** A full-width line, also one the dialog is painted over: `──   enter select · esc back   ──`. */
-const FRAME_LINE_RE = /^──.*──$/;
-const COMPOSER_PROMPT_RE = /^[›!](?: |$)/;
-
-/** The part of `line` between two terminal columns; a wide character cut by the left edge reads as a space. */
-function columns(line: string, from: number, to: number): string {
-  let column = 0;
-  let out = "";
-  for (const { segment } of graphemes.segment(line)) {
-    const next = column + graphemeWidth(segment);
-    if (column >= to) break;
-    if (column >= from) out += segment;
-    else if (next > from) out += " ".repeat(next - from);
-    column = next;
-  }
-  return out.trimEnd();
+interface Style {
+  bold: boolean;
+  reverse: boolean;
+  background: boolean;
 }
 
-/** The rows inside an intact composer box, where a draft may quote a whole dialog. */
-function composerRows(lines: readonly string[]): { readonly from: number; readonly to: number } {
-  const rules = lines.flatMap((line, i) => (RULE_RE.test(line) ? [i] : []));
-  const [top, bottom] = rules.slice(-2);
-  if (top === undefined || bottom === undefined || !COMPOSER_PROMPT_RE.test(lines[top + 1]!)) return { from: 0, to: 0 };
-  return { from: top + 1, to: bottom };
-}
-
-/**
- * True when a plain-text (ANSI-stripped) Codex screen shows a cursor row and, below it, a dialog's key hints, both in
- * the column a centred dialog of this screen's width is drawn in. A quoted copy of a dialog in the conversation is
- * indented by the message it is part of, so it lands elsewhere (except in panes under 78 columns, when its own indent
- * was stripped).
- */
-export function hasCodexFloatingDialog(plainScreen: string): boolean {
-  const lines = plainScreen.split(/\r?\n/).map((line) => line.replace(/\u00a0/g, " ").trimEnd());
-  const composer = composerRows(lines);
-  const widths = lines.map(stringDisplayWidth);
-  const candidates = new Set([Math.max(0, ...widths), ...widths.filter((_, i) => FRAME_LINE_RE.test(lines[i]!))]);
-
-  for (const screenWidth of candidates) {
-    if (screenWidth < MIN_SCREEN_WIDTH) continue;
-    const width = Math.min(screenWidth - DIALOG_MARGIN, MAX_DIALOG_WIDTH);
-    const left = Math.floor((screenWidth - width) / 2);
-    const rows = lines.map((line, i) => (i >= composer.from && i < composer.to ? "" : columns(line, left, left + width)));
-    let cursorRow = -Infinity;
-    for (const [i, row] of rows.entries()) {
-      if (CURSOR_ROW_RE.test(row)) cursorRow = i;
-      // A narrow pane wraps the hints onto a second row.
-      else if (i - cursorRow <= MAX_ROWS_TO_FOOTER && FOOTER_RE.test(`${row} ${rows[i + 1]?.trim() ?? ""}`)) return true;
+function applySgr(style: Style, params: string): void {
+  const codes = params.split(";");
+  for (let i = 0; i < codes.length; i++) {
+    const raw = codes[i]!;
+    const code = Number.parseInt(raw || "0", 10);
+    if (code === 0) Object.assign(style, { bold: false, reverse: false, background: false });
+    else if (code === 1) style.bold = true;
+    else if (code === 22) style.bold = false;
+    else if (code === 7) style.reverse = true;
+    else if (code === 27) style.reverse = false;
+    else if (code === 49) style.background = false;
+    else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) style.background = true;
+    else if (code === 38 || code === 48 || code === 58) {
+      if (code === 48) style.background = true;
+      // `38;5;n` and `38;2;r;g;b` spread over further codes; the colon form is one code.
+      if (!raw.includes(":")) i += codes[i + 1] === "5" ? 2 : 4;
     }
   }
+}
+
+/** True when a highlighted cursor row starts past the first column of a styled screen. */
+function hasHighlightedIndentedCursor(screen: string): boolean {
+  const style: Style = { bold: false, reverse: false, background: false };
+  for (const line of screen.split("\n")) {
+    let column = 0;
+    let cursor = false;
+    let end = 0;
+    const take = (text: string): boolean => {
+      for (const ch of text) {
+        if (cursor && (ch === " " || ch === "\u00a0")) return true;
+        cursor = ch === "›" && column > 0 && style.bold && (style.reverse || style.background);
+        column++;
+      }
+      return false;
+    };
+    for (const match of line.matchAll(ESCAPE_RE)) {
+      if (take(line.slice(end, match.index))) return true;
+      if (match[1] !== undefined) applySgr(style, match[1]);
+      end = match.index + match[0].length;
+    }
+    if (take(line.slice(end))) return true;
+  }
   return false;
+}
+
+export function sightCodexDialog(screen: string): CodexDialogSight {
+  if (SGR_RE.test(screen)) return hasHighlightedIndentedCursor(screen) ? "dialog" : "none";
+  return screen.split("\n").some((line) => INDENTED_CURSOR_RE.test(line)) ? "unstyled" : "none";
+}
+
+/**
+ * For telling the agent's status, which goes by the plain screen and writes nothing: the highlighted row when the screen
+ * has styling, else an indented cursor row with the dialog's key hints below it. Quoted text can look like that, and a
+ * dialog without hints is missed, so no write is decided by this.
+ */
+export function hasCodexFloatingDialog(screen: string): boolean {
+  const sight = sightCodexDialog(screen);
+  if (sight !== "unstyled") return sight === "dialog";
+  const lines = screen.split("\n");
+  const cursor = lines.findIndex((line) => INDENTED_CURSOR_RE.test(line));
+  return lines.slice(cursor + 1).some((line) => FOOTER_RE.test(line));
 }

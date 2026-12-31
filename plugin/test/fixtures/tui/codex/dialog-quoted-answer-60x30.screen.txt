@@ -1,0 +1,30 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.4)[0m
+     [2m/tmp/pmx-workspace[0m
+
+[38;2;238;238;238m[48;2;68;68;68m
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mquote-now
+
+[39m[49m
+[2m• [0mThe pop-up looks like this:
+
+  › 1. Replace current goal
+    2. Cancel
+
+    enter select · esc back
+
+  [38;2;148;226;213m• [1m[38;2;243;139;168m› Replace[0m is highlighted
+
+  Pick one there.
+
+[2m  Worked for <1s • 17:20
+[0m
+
+
+
+
+[38;2;128;128;128m────────────────────────────────────────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anything[0m
+[38;2;128;128;128m────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-fixture default[39m · [38;2;171;223;167m/tmp/pmx-workspace[39m · [38;2;137;180;250mquote-now[39m
+  [1m←[0m for agents · [1m?[0m for shortcuts   ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view

@@ -3,6 +3,7 @@ import type { BackendRequestFn } from "../backend/pane-backend.js";
 import { PaneReadResultSchema } from "../backend/protocol.js";
 import { findDisallowedControlChar, stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
+import { type PanelDetectors, panelOpenOnScreen } from "./panel-look.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import type { GuardedPromptHarnessId } from "./prompt-guards.js";
 import { hasApprovalDialogOnScreen } from "./tui-approval-dialog.js";
@@ -26,6 +27,7 @@ export interface TuiConfigureOptions<TBaseline> {
   readonly capabilities: Pick<ConfigureCapabilities, "model" | "thinking" | "syncAfterReset">;
   readonly submitPrompt: HarnessAdapter["submitPrompt"];
   readonly detectPanelMarker?: (screenText: string) => boolean;
+  readonly panelNeedsStyledRead?: (screenText: string) => boolean;
   validateAndBuild(
     changes: { model?: string; thinkingLevel?: string },
     ctx: ConfigureContext,
@@ -83,6 +85,10 @@ function isPostConfigureBoxIdle(harness: GuardedPromptHarnessId, rawScreen: stri
 export function createTuiConfigureSupport<TBaseline>(
   options: TuiConfigureOptions<TBaseline>,
 ): Pick<HarnessAdapter, "configureCapabilities" | "configure"> {
+  const detectors: PanelDetectors = {
+    ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
+    ...(options.panelNeedsStyledRead ? { panelNeedsStyledRead: options.panelNeedsStyledRead } : {}),
+  };
   return {
     configureCapabilities: {
       model: Boolean(options.capabilities.model),
@@ -115,7 +121,8 @@ export function createTuiConfigureSupport<TBaseline>(
         };
       }
       const preScreen = stripAnsi(preRaw);
-      if (options.detectPanelMarker?.(preScreen)) {
+      const look = { request: ctx.request, paneId: ctx.paneId, signal: effectiveSignal, capabilities: ctx.capabilities?.(ctx.paneId) };
+      if (await panelOpenOnScreen(preRaw, detectors, look)) {
         return {
           type: "rejected",
           code: "not_written",
@@ -190,7 +197,7 @@ export function createTuiConfigureSupport<TBaseline>(
           const screen = rawScreen !== null ? stripAnsi(rawScreen) : null;
           if (rawScreen !== null && screen !== null) {
             lastRawScreen = rawScreen;
-            if (options.detectPanelMarker?.(screen) || hasApprovalDialogOnScreen(screen)) {
+            if ((await panelOpenOnScreen(rawScreen, detectors, look)) || hasApprovalDialogOnScreen(screen)) {
               log.warn("tui_configure_panel_opened", { paneId: ctx.paneId, terminalId: ctx.terminalId, adapter: options.harness });
               return {
                 type: "uncertain",

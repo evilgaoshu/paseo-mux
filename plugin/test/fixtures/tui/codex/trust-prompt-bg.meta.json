@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "trust-prompt-bg",
+  "description": "Workspace trust prompt in a terminal that reports its colours: its selection fill starts in the first column (isolated CODEX_HOME)",
+  "expectedStatus": "blocked",
+  "expectedDialog": true,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "-c",
+    "approval_policy=\"on-request\""
+  ],
+  "capturedAt": "2026-12-31T17:20:51.232Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "a7cce919bc4e676809152debf6ad85c2686ed5fcc90c5f7a635e538730471d3f"
+}

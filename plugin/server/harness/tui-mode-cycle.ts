@@ -5,6 +5,7 @@ import {
 } from "../backend/protocol.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger, extractErrorCode } from "../log.js";
+import { panelOpenOnScreen } from "./panel-look.js";
 import { parsePreSendInput } from "./prompt-guard-observe.js";
 import type { GuardedPromptHarnessId } from "./prompt-guards.js";
 import { hasApprovalDialogOnScreen } from "./tui-approval-dialog.js";
@@ -30,6 +31,7 @@ export interface ModeKeyGuardOptions {
   /** Pure parser of the visible screen without styling. */
   readonly readScreenMode: (plainScreen: string) => ScreenMode;
   readonly detectPanelMarker: (screenText: string) => boolean;
+  readonly panelNeedsStyledRead?: (screenText: string) => boolean;
   readonly drawnCursor?: boolean;
   /**
    * Proof, from the live process, that its cycle contains no mode that skips approvals. `null` = proven; otherwise the
@@ -67,7 +69,12 @@ export function createModeKeyGuard(options: ModeKeyGuardOptions) {
     if (hasApprovalDialogOnScreen(plain)) {
       return { ok: false, settling: false, code: "busy", message: `${options.label} is waiting for an answer in the terminal` };
     }
-    if (options.detectPanelMarker(plain)) {
+    const detectors = {
+      detectTerminalPanelMarker: options.detectPanelMarker,
+      ...(options.panelNeedsStyledRead ? { panelNeedsStyledRead: options.panelNeedsStyledRead } : {}),
+    };
+    const paneLook = { request: ctx.request, paneId: ctx.paneId, signal, capabilities: ctx.capabilities?.(ctx.paneId) };
+    if (await panelOpenOnScreen(screen, detectors, paneLook)) {
       return { ok: false, settling: false, code: "not_written", message: "A panel is open in the terminal", overlayReason: "terminal_panel_open" };
     }
     const box = await parsePreSendInput(screen, {

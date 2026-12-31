@@ -1,10 +1,12 @@
 import { sleep } from "../backend/async.js";
 import { hashGuardedScreen } from "../backend/guarded-write.js";
+import type { BackendCapabilities, BackendRequestFn } from "../backend/pane-backend.js";
 import { GuardedSendKeysResultSchema } from "../backend/protocol.js";
 import { findDisallowedControlChar } from "../backend/shell-quote.js";
 import { BackendError, DEFINITE_PRE_WRITE_ERRORS, isPreWriteBackendError } from "../backend/types.js";
 import { createLogger, extractErrorCode } from "../log.js";
 import { classifyPromptDelivery } from "../prompt.js";
+import { type PanelDetectors, panelOpenOnScreen } from "./panel-look.js";
 import { parsePreSendInput } from "./prompt-guard-observe.js";
 import { parseInputBox } from "./prompt-guard-parsers.js";
 import { isOnlyAttachmentPrefix, verifyPastedInput } from "./prompt-guard-verify.js";
@@ -60,6 +62,8 @@ export interface TuiPromptOptions {
   readonly drawnCursor?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
+  /** See `HarnessAdapter.panelNeedsStyledRead`. */
+  readonly panelNeedsStyledRead?: (screenText: string) => boolean;
   /** Optional timing overrides for the read-only post-Enter submission check (primarily for tests). */
   readonly postEnterCheck?: PostEnterTimingOptions;
 }
@@ -123,16 +127,26 @@ function opensCompletion(text: string, ctx: { readonly mayOpenCompletion?: boole
  */
 export function createTuiPromptSupport(
   options: TuiPromptOptions,
-): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"> {
+): Pick<HarnessAdapter, "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker" | "panelNeedsStyledRead"> {
   const defaultSettleMs = options.defaultSettleMs ?? DEFAULT_PROMPT_SETTLE_MS;
   const pastesText = (text: string): boolean =>
     !isSlashInput(text) && (options.pasteText === true || text.length > (options.pasteTextOver ?? Infinity));
+  const detectors: PanelDetectors = {
+    ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
+    ...(options.panelNeedsStyledRead ? { panelNeedsStyledRead: options.panelNeedsStyledRead } : {}),
+  };
+  const panelOpenOn = (
+    screen: string,
+    paneId: string,
+    ctx: { request: BackendRequestFn; signal: AbortSignal; capabilities?: (paneId?: string) => BackendCapabilities },
+  ): Promise<boolean> =>
+    panelOpenOnScreen(screen, detectors, { request: ctx.request, paneId, signal: ctx.signal, capabilities: ctx.capabilities?.(paneId) });
 
   const support: Pick<
     HarnessAdapter,
-    "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"
+    "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker" | "panelNeedsStyledRead"
   > = {
-    ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
+    ...detectors,
 
     async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
       if (ctx.signal.aborted) return "unknown";
@@ -142,7 +156,7 @@ export function createTuiPromptSupport(
       });
       ctx.onScreen?.(screen);
       if (screen === null || ctx.signal.aborted) return "unknown";
-      if (options.detectPanelMarker?.(screen)) return "open";
+      if (await panelOpenOn(screen, target.paneId, ctx)) return "open";
       const parsed = parseInputBox(options.harness, screen);
       if (parsed.kind === "unknown" && !parsed.boxRecognised) return "open";
       return "closed";
@@ -182,7 +196,7 @@ export function createTuiPromptSupport(
         });
         return { type: "rejected", message: SCREEN_READ_FAILED_MESSAGE };
       }
-      if (screen !== null && options.detectPanelMarker?.(screen)) {
+      if (screen !== null && (await panelOpenOn(screen, target.paneId, ctx))) {
         log.warn("pre_send_guard_rejected", {
           paneId: target.paneId,
           adapter: options.harness,
@@ -329,7 +343,7 @@ export function createTuiPromptSupport(
               message: formatWrittenNotSubmitted("unrecognised", undefined, "images"),
             };
           }
-          if (options.detectPanelMarker?.(preScreen)) {
+          if (await panelOpenOn(preScreen, target.paneId, ctx)) {
             log.warn("pre_send_guard_rejected", {
               paneId: target.paneId,
               adapter: options.harness,
@@ -393,7 +407,7 @@ export function createTuiPromptSupport(
           });
           return { type: "rejected", message: SCREEN_READ_FAILED_MESSAGE };
         }
-        if (preScreen !== null && options.detectPanelMarker?.(preScreen)) {
+        if (preScreen !== null && (await panelOpenOn(preScreen, target.paneId, ctx))) {
           log.warn("pre_send_guard_rejected", {
             paneId: target.paneId,
             adapter: options.harness,
@@ -592,7 +606,8 @@ export function createTuiPromptSupport(
           }
 
           // A panel that opened after the paste takes `Enter`, even when the input box under it still holds the text.
-          const panelOpen = options.detectPanelMarker?.(postScreen) === true;
+          const panelOpen = await panelOpenOn(postScreen, target.paneId, ctx);
+          if (ctx.signal.aborted) return abortedAfterPaste();
           const check = panelOpen
             ? ({ ok: false, reason: "unrecognised", detail: undefined } as const)
             : verifyPastedInput(options.harness, postScreen, text, {

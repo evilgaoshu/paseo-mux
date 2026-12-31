@@ -6,7 +6,7 @@ import { createModeKeyGuard, DEFAULT_MODE_POLL_MS, DEFAULT_MODE_TIMEOUT_MS, MODE
 import type {
   ConfigureContext, HarnessAdapter, ModeSwitchResult, PromptRejectionReason, TranscriptSnapshot,
 } from "../types.js";
-import { hasCodexPanelMarker } from "./panel-markers.js";
+import { codexPanelNeedsStyledRead, hasCodexPanelMarker } from "./panel-markers.js";
 
 const log = createLogger("session");
 const COMMAND = "/permissions";
@@ -86,6 +86,7 @@ export function createCodexModeSwitchSupport(
     label: "Codex",
     readScreenMode: (plain) => (/\besc to interrupt\b/i.test(plain) ? { kind: "working" } : { kind: "mode", mode: "" }),
     detectPanelMarker: hasCodexPanelMarker,
+    panelNeedsStyledRead: codexPanelNeedsStyledRead,
     refuseCycle: () => null,
   });
 
@@ -133,7 +134,7 @@ export function createCodexModeSwitchSupport(
         log.warn("codex_mode_uncertain", { paneId: ctx.paneId, terminalId: ctx.terminalId, reason });
         const last: TranscriptSnapshot | null = signal.aborted ? null : await readTranscript();
         const open = signal.aborted ? null : await readMenu(ctx, signal);
-        const panel = overlayReason ?? (open && hasCodexPanelMarker(stripAnsi(open.screen)) ? ("terminal_panel_open" as const) : undefined);
+        const panel = overlayReason ?? (open && hasCodexPanelMarker(open.screen) ? ("terminal_panel_open" as const) : undefined);
         return { type: "uncertain", message: `Stopped while changing the permission mode: ${message}.`, mode: last?.mode ?? null, ...(panel ? { overlayReason: panel } : {}) };
       };
 

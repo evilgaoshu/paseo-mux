@@ -1053,6 +1053,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         throwOnNextProcessInfo: () => void;
       }) => void;
       detectTerminalPanelMarker?: (screen: string) => boolean;
+      panelNeedsStyledRead?: (screen: string) => boolean;
     }) {
       const transcript = new FakeTranscript();
       const base = makeFakeAdapter(transcript);
@@ -1061,6 +1062,7 @@ describe("native two-step bracketed-paste image delivery", () => {
         imagePasteMode: "bracketed-line" as const,
         submitPrompt: vi.fn(async () => ({ type: "accepted" as const })),
         ...(opts.detectTerminalPanelMarker ? { detectTerminalPanelMarker: opts.detectTerminalPanelMarker } : {}),
+        ...(opts.panelNeedsStyledRead ? { panelNeedsStyledRead: opts.panelNeedsStyledRead } : {}),
       };
       let currentAgent = fakeAgent();
       let currentProc = { pid: 100, name: "fake" };
@@ -1143,6 +1145,15 @@ describe("native two-step bracketed-paste image delivery", () => {
         result: { type: "failed", error: { message: expect.stringMatching(/panel is open.*Enter was not sent/i), code: "written_not_submitted" } },
       }),
     );
+
+    // What may be a dialog, on a screen no styled look can settle, stops Enter as well.
+    let unsettled = false;
+    const unknown = await runPureImageScenario({
+      onPaste: () => { unsettled = true; },
+      detectTerminalPanelMarker: () => false,
+      panelNeedsStyledRead: () => unsettled,
+    });
+    expect(unknown.reqs.filter((r) => r.method === "pane.send_keys" || r.method === "pane.guarded_send_keys")).toEqual([]);
 
     // 2. Occupant exits to shell after paste -> Enter MUST NOT be sent and session freezes.
     const exited = await runPureImageScenario({
