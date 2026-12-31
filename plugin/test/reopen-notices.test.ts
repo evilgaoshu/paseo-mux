@@ -24,10 +24,18 @@ const otherSession = () => {
   return world;
 };
 
+/** As `otherSession`, but provably the same process, with the chat's own session open nowhere: the chat can be resumed. */
+const movedOn = () => {
+  const world = otherSession();
+  world.processId = async (pid) => `instance-${pid}`;
+  return world;
+};
+
 describe("the reason a reopened chat is read-only", () => {
   it.each([
     ["frozen", otherSession, "The native session changed"],
     ["waiting to be resumed", () => new World(), "Fake is not running"],
+    ["waiting to be resumed while its pane runs another conversation", movedOn, "Fake moved to another conversation"],
   ])("is sent again once Paseo listens to a chat that is %s", async (_name, make, title) => {
     const world = make();
     await world.reopen();

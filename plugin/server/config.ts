@@ -20,6 +20,7 @@ import {
   isIdleAgentStatus,
   readIdleScreenConfig,
   readIdleScreenMode,
+  screenStandIns,
   supportsConfigure,
   supportsConfigureModel,
   supportsConfigureThinking,
@@ -579,29 +580,28 @@ export class ConfigController {
   async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean; opening?: boolean }): Promise<void> {
     const { session } = this;
     const { state } = session;
+    const wanted = () => screenStandIns(state.snapshot); // asked again after every await
     if (
       (!this.adapter.parseScreenConfig && !this.adapter.parseScreenMode) || supportsLiveReadConfig(this.adapter) ||
       state.outcome !== "active" || state.terminalOverlay !== "closed" || state.admitting || state.configuring ||
-      state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) ||
-      (state.snapshot?.chainIds.length ?? 0) > 0 || !state.paneId ||
+      state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) || !state.paneId ||
+      (!wanted().mode && !wanted().model) ||
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
     if (!options?.opening) this.lastScreenConfigAt = session.now();
-    // Only a stand-in until the transcript has a mode record; from then on the transcript decides.
-    const recorded = () => state.snapshot?.mode !== undefined;
-    const mode = recorded()
-      ? null
-      : await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal });
+    const mode = wanted().mode
+      ? await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal })
+      : null;
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring || state.tracker.activeTurn !== null) return;
-    if (mode !== null && !recorded()) this.adoptIdleScreenMode(mode);
-    if (!this.adapter.parseScreenConfig) return;
+    if (mode !== null && wanted().mode) this.adoptIdleScreenMode(mode);
+    if (!this.adapter.parseScreenConfig || !wanted().model) return;
     await this.ensureCatalogLoaded();
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
     const observed = await readIdleScreenConfig({
       adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal, models: this.models(),
     });
     if (
-      !observed?.model || !session.current(generation) || state.outcome !== "active" ||
+      !observed?.model || !wanted().model || !session.current(generation) || state.outcome !== "active" ||
       state.admitting || state.configuring || state.tracker.activeTurn !== null
     ) return;
     const normalized = this.normalizeSelection({

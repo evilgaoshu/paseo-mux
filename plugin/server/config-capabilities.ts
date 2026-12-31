@@ -3,7 +3,7 @@ import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { PaneReadResultSchema, type AgentInfo } from "./backend/protocol.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { validateModeChange } from "./config-mode.js";
-import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec } from "./harness/types.js";
+import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
 
 /**
  * Paseo keeps the model the replies name as the chat's model. A gateway can answer under a name it refuses as a
@@ -110,6 +110,18 @@ export function validateConfigureChanges(
     };
   }
   return null;
+}
+
+/**
+ * What the idle screen may still stand in for: nothing once the chat has messages, and never what the transcript records.
+ * Records alone are not messages: the transcript a `/clear` starts already has some.
+ */
+export function screenStandIns(snapshot: TranscriptSnapshot | null): { mode: boolean; model: boolean } {
+  const empty = (snapshot?.items.length ?? 0) === 0;
+  return {
+    mode: empty && snapshot?.mode === undefined,
+    model: empty && snapshot?.model === undefined && snapshot?.thinkingLevel === undefined,
+  };
 }
 
 /** Read visible idle pane screen and parse active model/effort via `adapter.parseScreenConfig`, returning `null` on unknown/error. */

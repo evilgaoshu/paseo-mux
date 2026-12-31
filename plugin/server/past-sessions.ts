@@ -142,14 +142,17 @@ export function resumeRefusal(adapter: HarnessAdapter, use: SessionUse): string 
 /** Sessions being started, by adapter and native session: between typing the command and the agent showing up as a process. */
 const holds = new Map<string, { adapterId: string; ref: AgentSessionRef; until: number }>();
 const holdKey = (adapter: HarnessAdapter, ref: AgentSessionRef) => `${adapter.id}\0${adapter.nativeSessionKey(ref)}`;
+/** By key, or as one session written another way (a restart holds what the backend reports, a resume what is listed). */
+const isHeld = (adapter: HarnessAdapter, ref: AgentSessionRef, now: () => number = Date.now): boolean => {
+  const key = holdKey(adapter, ref);
+  return [...holds].some(([held, hold]) =>
+    hold.until > now() && (held === key || (hold.adapterId === adapter.id && sameSession(adapter, hold.ref, ref))));
+};
 
 /** Reserve a session for one start. Null when another start holds it. `release(true)` keeps it for a while longer. */
 export function holdSession(adapter: HarnessAdapter, ref: AgentSessionRef, now: () => number = Date.now): ((uncertain?: boolean) => void) | null {
   const key = holdKey(adapter, ref);
-  // By key, or as one session written another way (a restart holds what the backend reports, a resume what is listed).
-  const taken = [...holds].some(([held, hold]) =>
-    hold.until > now() && (held === key || (hold.adapterId === adapter.id && sameSession(adapter, hold.ref, ref))));
-  if (taken) return null;
+  if (isHeld(adapter, ref, now)) return null;
   const holdUntil = (until: number) => holds.set(key, { adapterId: adapter.id, ref: { kind: ref.kind, value: ref.value }, until });
   holdUntil(Number.POSITIVE_INFINITY);
   let released = false;
@@ -190,13 +193,10 @@ const asSessionRef = (value: unknown): AgentSessionRef | null => {
   return (kind === "id" || kind === "path") && typeof name === "string" && name ? { kind, value: name } : null;
 };
 
-/** Look the requested session (an id, or a chat's own native ref) up in a fresh listing for this agent and folder. Throws {@link ResumeError} before anything is started. */
-export async function resolveResumeTarget(
-  adapter: HarnessAdapter,
-  requested: unknown,
-  cwd: string,
-  options: { request: BackendRequestFn; host?: HarnessHostContext; signal?: AbortSignal; realpath?: (path: string) => Promise<string> } & PastSessionDeps,
-): Promise<ResumeTarget> {
+type ResumeOptions = { request: BackendRequestFn; host?: HarnessHostContext; signal?: AbortSignal; realpath?: (path: string) => Promise<string> } & PastSessionDeps;
+
+/** The saved session `requested` (an id, or a chat's own native ref) in a fresh listing for this agent and folder. Throws {@link ResumeError}. */
+async function findSession(adapter: HarnessAdapter, requested: unknown, cwd: string, options: ResumeOptions): Promise<{ session: PastSession; ctx: PastSessionContext }> {
   const support = adapter.pastSessions;
   if (!support || !adapter.resumeArgs) throw new ResumeError(`${adapter.label} sessions can't be resumed from Paseo.`);
   const ref = asSessionRef(requested);
@@ -212,12 +212,36 @@ export async function resolveResumeTarget(
   const { sessions } = await support.list({ ...ctx, limit: ref ? REF_LIMIT : RESOLVE_LIMIT });
   const session = sessions.find((candidate) => (ref ? isSessionRef(adapter, candidate, ref) : candidate.id === requested));
   if (!session) throw new ResumeError(`${adapter.label} has no saved session with that id in this folder any more. Nothing was started.`);
-  const args = adapter.resumeArgs(session.ref);
+  return { session, ctx };
+}
+
+/** Why `session` can't be resumed now, from a fresh read of the panes and the live processes, or null. */
+async function refusalNow(adapter: HarnessAdapter, session: PastSession, ctx: PastSessionContext, options: ResumeOptions): Promise<string | null> {
+  const pane = paneOfSession(adapter, session, await listPaneTargets(options.request, options.signal ? { signal: options.signal } : {}));
+  return resumeRefusal(adapter, pane ? { state: "running", pid: null } : (await sessionUse(adapter, [session], ctx, options)).get(session.id)!);
+}
+
+/**
+ * Whether a chat's saved session is positively not in use: it is listed, no pane reports it, no process has it open and
+ * nothing is starting it. Starts and reserves nothing; anything that can't be read is no.
+ */
+export async function isSessionFree(adapter: HarnessAdapter, ref: AgentSessionRef, cwd: string, options: ResumeOptions): Promise<boolean> {
+  try {
+    const { session, ctx } = await findSession(adapter, ref, cwd, options);
+    return (await refusalNow(adapter, session, ctx, options)) === null && !isHeld(adapter, session.ref);
+  } catch {
+    return false;
+  }
+}
+
+/** Look the requested session up (see `findSession`) and reserve it. Throws {@link ResumeError} before anything is started. */
+export async function resolveResumeTarget(adapter: HarnessAdapter, requested: unknown, cwd: string, options: ResumeOptions): Promise<ResumeTarget> {
+  const { session, ctx } = await findSession(adapter, requested, cwd, options);
+  const args = adapter.resumeArgs!(session.ref);
   const release = holdSession(adapter, session.ref);
   if (!release) throw new ResumeError("This session is already being started, or an earlier start had no clear result. Nothing was started; try again in a minute.");
   const verify = async (): Promise<void> => {
-    const pane = paneOfSession(adapter, session, await listPaneTargets(options.request, options.signal ? { signal: options.signal } : {}));
-    const refusal = resumeRefusal(adapter, pane ? { state: "running", pid: null } : (await sessionUse(adapter, [session], ctx, options)).get(session.id)!);
+    const refusal = await refusalNow(adapter, session, ctx, options);
     if (refusal) throw new ResumeError(refusal);
   };
   try {

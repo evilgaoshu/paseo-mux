@@ -649,7 +649,8 @@ export class MuxHarnessSession {
   }
 
   prompt(prompt: ProviderPrompt): Promise<void> {
-    if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    // A parked chat still names its old pane, which may be another conversation's now.
+    if (this.state.binding.terminalId && !this.resume.parked) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
     this.announceConfig();
     // A message resumes a parked chat or says why not, so "sending a message resumes it" is not news any more.
     this.openingNotices.forget("resume-chat");

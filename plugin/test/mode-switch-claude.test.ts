@@ -500,6 +500,27 @@ describe("mode of a chat without messages", () => {
     expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
   });
 
+  // What `/clear` leaves in the new transcript: chained records, but no message and no mode record.
+  const CLEARED = [
+    { type: "user", uuid: "c1", parentUuid: null, isMeta: true, message: { role: "user", content: "<local-command-caveat>x</local-command-caveat>" } },
+    { type: "user", uuid: "c2", parentUuid: "c1", message: { role: "user", content: "<command-name>/clear</command-name>" } },
+    { type: "system", subtype: "local_command", uuid: "c3", parentUuid: "c2", content: "<local-command-stdout></local-command-stdout>" },
+  ];
+
+  it("reads the mode after /clear and announces it with the launch model before session.ready", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3, transcript: CLEARED, launched: { model: "opus" } });
+    expect(rig.session.state.snapshot).toMatchObject({ chainIds: ["c1", "c2", "c3"], items: [] });
+    const ready = rig.events.findIndex((event) => event.type === "session.ready");
+    const opening = rig.events.slice(0, ready).flatMap((event) => (event.type === "session.config" ? [event.config] : []));
+    expect(opening.at(-1)).toMatchObject({ model: "opus", mode: "auto" });
+  });
+
+  it("shows the mode a transcript records after /clear, not the one on the screen", async () => {
+    const rig = await openRig({ ...NEW_CLAUDE, at: 3, transcript: [...CLEARED, { type: "permission-mode", permissionMode: "plan" }] });
+    expect(rig.configs().flatMap((config) => (config.mode === undefined ? [] : [config.mode]))).not.toContain("auto");
+    expect(rig.configs().at(-1)).toMatchObject({ mode: "plan" });
+  });
+
   it("says nothing when the screen cannot be read or shows no known mode, and keeps the last mode seen", async () => {
     const blind = await openRig({ ...NEW_CLAUDE, at: 3, beforeRead: (_reads, rig) => { rig.readFails = true; } });
     expect(blind.configs().filter((config) => config.mode !== undefined)).toEqual([]);

@@ -70,10 +70,13 @@ export function matchSubmittedText(
   const pastedImages = submitted.pastedImages ?? 0;
   const unwrapped = adapter.unwrapRecordedPrompt?.(recorded, { pastedImages });
   if (unwrapped === undefined) return null;
-  const typed = comparable(unwrapped);
-  // An image-only prompt is recorded as nothing but its images' chips.
-  if (!typed) return pastedImages > 0 && submitted.text === imageOnlyLabel(pastedImages) ? "equivalent" : null;
-  return typed === wanted ? "equivalent" : null;
+  const matches = [unwrapped].flat().some((reading) => {
+    const typed = comparable(reading);
+    // An image-only prompt is recorded as nothing but its images' chips.
+    if (!typed) return pastedImages > 0 && submitted.text === imageOnlyLabel(pastedImages);
+    return typed === wanted;
+  });
+  return matches ? "equivalent" : null;
 }
 
 /** User rows that appeared after `prompt` was submitted. */
