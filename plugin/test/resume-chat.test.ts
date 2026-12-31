@@ -126,7 +126,7 @@ describe("what still freezes or stays disconnected", () => {
     expect(world.notices().map((notice) => notice.title)).toEqual([title]);
     await session.prompt(prompt("m1"));
     expect(world.refused()).toEqual([expect.objectContaining({
-      code: "not_written", message: expect.stringMatching(/^This conversation is read-only\. Tap Open current chat.*Resume session/),
+      code: "not_written", message: expect.stringMatching(/^This conversation is read-only\. Open current chat opens what the terminal runs now\..*continue it with \+ New → Resume session/),
     })]);
     expect(world.writes()).toBe(0);
   };
@@ -135,6 +135,7 @@ describe("what still freezes or stays disconnected", () => {
     const world = new World();
     world.agents = [world.agent(OLD, "old-pane", randomUUID())];
     await frozen(world, await world.reopen(), "The native session changed");
+    expect(world.notices()[0]!.description).toMatch(/To continue this conversation instead, use \+ New → Resume session/);
   });
 
   it("two panes that both report the session", async () => {

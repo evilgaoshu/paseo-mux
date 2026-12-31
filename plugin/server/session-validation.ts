@@ -25,7 +25,7 @@ import { createLogger, extractErrorCode } from "./log.js";
 
 /** Remote panes have no **Open current chat** button, so the Mux screen is always named too. */
 const SESSION_CHANGED_NOTICE =
-  "The old conversation is frozen. To continue in the current one, tap Open current chat above the chat input, or open the agent from the Mux screen. Do not import it through the native provider: that creates a second process.";
+  "This conversation is frozen. For what the terminal runs now, tap Open current chat above the chat input, or open the agent from the Mux screen. To continue this conversation instead, use + New → Resume session on the Mux screen. Do not import through the native provider: that creates a second process.";
 
 const log = createLogger("session");
 
