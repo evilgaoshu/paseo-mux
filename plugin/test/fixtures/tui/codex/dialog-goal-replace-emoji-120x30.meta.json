@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "dialog-goal-replace-emoji-120x30",
+  "description": "Codex `Replace goal?` dialog with emoji of every width in the transcript left of it (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 30
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T17:22:16.333Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "ca033cef7c2cde9a287f0eb8ed54f1902845f2a103a87da642e236246f669fed"
+}

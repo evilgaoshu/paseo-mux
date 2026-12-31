@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "dialog-quoted-question-80x30",
+  "description": "A real question below an answer that quotes a dialog: the question, not the quote, is what takes `Enter` (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 30
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T21:13:20.697Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "a1fced8eea862bb4a963bc485f9e92db769a4229309404ec981098dd32752a08"
+}

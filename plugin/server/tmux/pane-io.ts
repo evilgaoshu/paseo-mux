@@ -10,6 +10,7 @@ import {
 import type { AgentInfo, AgentInfoResult, AgentPromptedResult, PaneReadResult } from "../backend/protocol.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
 import { assertAgentStillRunsUnderScript, type LaunchScriptDeps } from "../backend/launch-script.js";
+import { sightCodexDialog } from "../backend/codex-floating-dialog.js";
 import { detectBlockedPromptBeforeEnter } from "../backend/screen-blocked.js";
 import {
   DISALLOWED_CONTROL_CHAR_RE,
@@ -692,7 +693,12 @@ export class TmuxPaneIo {
       }
       await assertAgentStillRunsUnderScript(proc, probes, this.launchScript);
       const postWriteScreen = await this.readPane(paneId, { source: "visible", stripAnsi: true }, options);
-      if (detectBlockedPromptBeforeEnter(expectedKind, stripAnsi(postWriteScreen.read.text), text) !== null) {
+      let screen = stripAnsi(postWriteScreen.read.text);
+      // What may be a Codex dialog needs the styled screen to tell.
+      if (expectedKind === "codex" && sightCodexDialog(screen) === "unstyled") {
+        screen = (await this.readPane(paneId, { source: "visible", stripAnsi: false }, options)).read.text;
+      }
+      if (detectBlockedPromptBeforeEnter(expectedKind, screen, text) !== null) {
         throw new Error(`agent ${target} is now showing a blocking dialog`);
       }
     } catch (error) {

@@ -7,7 +7,7 @@ import { harnesses } from "../server/harness/registry.js";
 /** Maximum allowed size in bytes for any checked-in fixture file under `test/fixtures/`. */
 const MAX_FIXTURE_FILE_BYTES = 32 * 1024;
 /** Aggregate TUI fixture index (`tui/manifest.json`) tracks all static screens and interactive sequences. */
-const MAX_TUI_MANIFEST_BYTES = 64 * 1024;
+const MAX_TUI_MANIFEST_BYTES = 80 * 1024;
 /** Multi-agent empirical slash-command catalog (`slash-effects/observed.json`) aggregates ~288 command rows across 4 CLIs. */
 const MAX_OBSERVED_CATALOG_BYTES = 256 * 1024;
 /** Maximum allowed non-empty JSONL lines per fixture file (prevents raw multi-turn transcript dumps). */
