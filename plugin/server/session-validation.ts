@@ -12,7 +12,7 @@ import {
 } from "./backend/protocol.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
-import { sameSession, sessionRefOf, type Binding } from "./binding.js";
+import { isEndedTerminalId, sameSession, sessionRefOf, type Binding } from "./binding.js";
 import {
   applyDeferredSessionRebind,
   canConsumeDeferredSessionSwitch,
@@ -162,8 +162,9 @@ export class SessionValidator {
           adapterAcceptsKind(session.adapter, candidate.agent) &&
           sameSession(session.adapter, sessionRefOf(candidate), binding.sessionRef))
         : [];
-      // Recovery never trusts a native path alone; require retained process evidence below.
-      if (matches.length !== 1 || !binding.occupant) {
+      // Recovery never trusts a native path alone; require retained process evidence below. An imported ended session
+      // never had a process: it was picked by its ref, so the one pane that reports it now is validated like any other.
+      if (matches.length !== 1 || (!binding.occupant && !isEndedTerminalId(binding.terminalId))) {
         if (stale()) return this.committed;
         // Gone, not ambiguous: a chat that is being reopened can resume its session on the next prompt instead.
         if (matches.length === 0 && session.resume.park("agent_gone")) return null;
@@ -175,6 +176,10 @@ export class SessionValidator {
         return null;
       }
       agent = matches[0];
+      // With no process to check the match against, a ref kept from an earlier read proves nothing.
+      if (agent!.stale && isEndedTerminalId(binding.terminalId)) {
+        throw new BackendError("unavailable", `Could not read which session ${session.adapter.label} is running`);
+      }
     }
     if (!binding.sessionRef && !session.lazySessionRef) {
       if (stale()) return this.committed;

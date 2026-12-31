@@ -788,7 +788,13 @@ describe("RexClient live validation reads", () => {
     const cached = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: PANE, cached: true })).process_info;
     expect(cached.foreground_process_group_id).toBe(7777);
 
+    // An id no backend has, such as an imported ended session's, finds every block, read live.
+    state.status = "idle";
+    const foreign = AgentListResultSchema.parse(await client.request("agent.list", { terminal_id: "ended:claude:x" }));
+    expect(foreign.agents.map((a) => [a.terminal_id, a.agent_status])).toEqual([[PANE, "idle"]]);
+
     state.healthy = false;
+    await expect(client.request("agent.list", { terminal_id: "ended:claude:x" })).rejects.toThrow(/timed out/);
     await expect(client.request("agent.list", { terminal_id: PANE })).rejects.toThrow(/timed out/);
     await expect(client.request("pane.process_info", { pane_id: PANE })).rejects.toThrow(/timed out/);
     // The overview keeps serving the warm snapshot.

@@ -394,7 +394,7 @@ Overview pane list is wrong
 │
 └─ Panes are missing from Overview (or Import picker)
    ├─ Missing from **Import picker** only, still visible in Overview?
-   │  └─ `plugin/server/discovery.ts` intentionally excludes plain panes, all remote panes, other adapters (`resolver.select(agent.agent) !== adapter`), and mismatched `cwd`.
+   │  └─ `plugin/server/discovery.ts` intentionally excludes plain panes, all remote panes, other adapters (`resolver.select(agent.agent) !== adapter`), and mismatched `cwd`. Saved sessions that are not running come from `plugin/server/ended-sessions.ts`, only for a request with a `cwd`; a failed listing logs `saved_sessions_list_failed`.
    ├─ Missing in UI, present in backend CLI (`tmux ls` / `hc` / `rex`)?
    │  ├─ Check active client filters persisted in `OverviewPersistedState` (`filter`, `hostFilter`, `backendFilter`, `search` in `plugin/client/overview-state.ts`).
    │  ├─ Check `diagnostics.backends.*`:
