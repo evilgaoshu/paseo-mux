@@ -384,7 +384,7 @@ export function parseCodexSnapshot(
     }
   }
 
-  const { items, timestamps, hasPendingToolCalls } = mapCodexRecordsToProviderItems(records, options.namespace);
+  const { items, timestamps, hasPendingToolCalls, goal } = mapCodexRecordsToProviderItems(records, options.namespace);
   const chainIds = records.map(stableRecordId);
   const turn = observeCodexTurnState(records, hasPendingToolCalls);
   const { model, thinkingLevel, mode, modeRecords } = readModelAndEffort(records);
@@ -403,6 +403,7 @@ export function parseCodexSnapshot(
     ...(mode !== undefined ? { mode, modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   };
 }
 
@@ -655,7 +656,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     };
   }
 
-  const { items, timestamps, hasPendingToolCalls } = codexTimelineSnapshot(state.timeline);
+  const { items, timestamps, hasPendingToolCalls, goal } = codexTimelineSnapshot(state.timeline);
   const chainIds = [...state.chainIds];
 
   let turnState = state.turnState;
@@ -702,6 +703,7 @@ export function codexStateToSnapshot(state: CodexIncrementalState, updatedAt?: s
     ...(state.mode !== undefined ? { mode: state.mode, modeRecords: state.modeRecords } : {}),
     ...(usage ? { usage } : {}),
     ...(quota ? { quota } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   };
 }
 

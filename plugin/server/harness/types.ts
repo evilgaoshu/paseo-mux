@@ -175,7 +175,7 @@ export interface HarnessCommand {
  */
 export type TranscriptUnreadableReason = "oversized" | "unsafe";
 
-export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot, TranscriptSubagentFields {
+export interface TranscriptSnapshot extends QueuedInputSnapshot, UserRowSnapshot, TranscriptSubagentFields, GoalSnapshot {
   items: ProviderTimelineItem[];
   timestamps: Readonly<Record<string, string>>;
   title?: string;
@@ -252,6 +252,7 @@ export type {
 } from "./config-types.js";
 import type { ConfigureCapabilities, ConfigureContext, ConfigureResult, ConfigureTarget, ModeSwitchSupport } from "./config-types.js";
 import type { QueuedInputSnapshot, QueueSendSupport } from "./queue-types.js";
+import type { GoalSnapshot, GoalSupport } from "./goal-types.js";
 import type { UserRowSnapshot } from "./user-row-types.js";
 export interface ConfigTarget { pid: number; ref: AgentSessionRef; instanceId: string; }
 
@@ -577,7 +578,7 @@ export interface CliVersionProbeSpec {
   readonly verifiedBaseline?: string;
 }
 
-export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable, QueueSendSupport, SessionRefIdentity {
+export interface HarnessAdapter extends ModeSwitchSupport, Pick<AgentProcessProbe, "classifyBlockedScreen">, PastSessionCapable, QueueSendSupport, SessionRefIdentity, GoalSupport {
   /** Persistence owner and `mux-<id>` provider id suffix. */
   readonly id: string;
   readonly label: string;

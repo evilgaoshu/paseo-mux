@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { goalStatusSchema } from "./goal.js";
 
 /**
  * External contracts this plugin exposes to Paseo orchestrators and other plugins:
@@ -56,6 +57,11 @@ export const muxAgentMetadataSchema = z.object({
   backgroundShellCount: z.number().int().min(0).nullable().optional(),
   /** Optional: total of mixed background tasks when the footer names only that; same `null` and omission rules. */
   backgroundTaskCount: z.number().int().min(0).nullable().optional(),
+  /**
+   * Optional: the status of the agent's goal (`/goal`), `null` when none is known; omitted for agents without goal
+   * support and by older servers. The status only, never the condition or the reason.
+   */
+  goalStatus: goalStatusSchema.nullable().optional(),
 });
 
 export type MuxAgentMetadata = z.infer<typeof muxAgentMetadataSchema>;

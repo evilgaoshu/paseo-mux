@@ -7,7 +7,8 @@
 // - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
-// Claude Code's check of a `/goal` condition (its Stop hook) is answered as met.
+// Claude Code's check of a `/goal` condition (its Stop hook) is answered as met, or as not met when the condition
+// starts with `unmet: `; the turn Claude then starts to go on is held as `goal <rest of the condition>`.
 // Claude Code's own "prompt suggestion" request (a grey hint in its input box) is answered with `PROMPT_SUGGESTION`.
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -83,6 +84,9 @@ function answerFor(messages: ApiMessage[]): Answer {
     const output = blocksOf(result.content).map((b) => b.text ?? "").join("").trim();
     return { text: `${result.is_error ? "tool refused" : "tool done"}: ${output.slice(0, 200)}` };
   }
+  // The turn Claude starts by itself to work on an `unmet: ` goal keeps running until it is stopped.
+  const unmet = typed ? null : /Stop hook feedback:\\n\[unmet: ([^\]]*)\]/.exec(JSON.stringify(last?.content ?? ""));
+  if (unmet) return { text: "still working", hold: `goal ${unmet[1]}` };
   const text = typed ?? "";
   if (text.startsWith("bash: ")) return bash(text.slice("bash: ".length));
   if (text.startsWith("bg: ")) return bash(text.slice("bg: ".length), { run_in_background: true });
@@ -139,8 +143,9 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
         lastModel = body.model;
       }
       if (goalCheck) goalChecks++;
+      const unmet = goalCheck && JSON.stringify(body.messages.at(-1)).includes("Condition: unmet: ");
       const answer: Answer = goalCheck
-        ? { text: JSON.stringify({ ok: true, reason: "done" }) }
+        ? { text: JSON.stringify(unmet ? { ok: false, reason: "not yet" } : { ok: true, reason: "done" }) }
         : suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
       if ("tool" in answer && answer.tool === "Agent") agentPrompts.add(String(answer.input.prompt));
       const id = `${++counter}`;

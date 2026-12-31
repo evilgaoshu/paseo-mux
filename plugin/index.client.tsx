@@ -8,6 +8,7 @@ import { MuxPendingSteersPill } from "./client/pending-steers-pill";
 import { OVERVIEW_SCREEN_ID } from "./client/helpers";
 import { MuxHomePill, MuxReconnectPill, MuxTerminalPill } from "./client/home";
 import { MuxClosePanelPill } from "./client/close-panel-pill";
+import { MuxGoalPill } from "./client/goal-pill";
 import { MuxCurrentChatPill } from "./client/current-chat-pill";
 import { MuxBackendLabel } from "./client/backend-label";
 import { handleNotificationOpen } from "./client/notifications";
@@ -74,6 +75,7 @@ export default function contribute(client: PluginClientContext) {
     cleanups.push(client.addComposerPillItem({ id: "mux-reconnect", title: "Reconnect", Component: MuxReconnectPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-current-chat", title: "Open current chat", Component: MuxCurrentChatPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-close-panel", title: "Close panel", Component: MuxClosePanelPill }));
+    cleanups.push(client.addComposerPillItem({ id: "mux-goal", title: "Goal", Component: MuxGoalPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-pending-steers", title: "Queued", Component: MuxPendingSteersPill }));
     cleanups.push(client.addComposerPillItem({ id: "mux-chat-viewer", title: "Mux", Component: MuxChatViewer }));
   }

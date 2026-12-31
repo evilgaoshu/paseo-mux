@@ -24,6 +24,7 @@ import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
+import type { GoalStatus } from "../shared/goal.js";
 import type { FinishedUnseenStore } from "./finished-unseen.js";
 import type { SettledHeadStore } from "./settled-head-store.js";
 import type { PendingSteerStore } from "./pending-steers.js";
@@ -275,6 +276,7 @@ export function buildMuxAgentMetadata(
     terminalOverlay?: TerminalOverlayState;
     backgroundShellCount?: number | null;
     backgroundTaskCount?: number | null;
+    goalStatus?: GoalStatus | null;
   },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
@@ -295,6 +297,7 @@ export function buildMuxAgentMetadata(
     ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
     ...(options?.backgroundShellCount !== undefined ? { backgroundShellCount: options.backgroundShellCount } : {}),
     ...(options?.backgroundTaskCount !== undefined ? { backgroundTaskCount: options.backgroundTaskCount } : {}),
+    ...(options?.goalStatus !== undefined ? { goalStatus: options.goalStatus } : {}),
   };
 }
 

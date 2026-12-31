@@ -1,4 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import { goalRowItem, type GoalState } from "../goal-types.js";
+import { createCodexGoalState, foldCodexGoal, type CodexGoalState } from "./goal.js";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText, isCodexGoalContextOutput } from "./message-text.js";
 import {
@@ -33,6 +35,7 @@ export interface MappedCodexTimeline {
   items: ProviderTimelineItem[];
   timestamps: Record<string, string>;
   hasPendingToolCalls: boolean;
+  goal?: GoalState | null;
 }
 
 type EmittedMirrorKind = "user" | "assistant" | "reasoning" | "plan" | "proposed_plan";
@@ -87,6 +90,7 @@ export interface CodexTimelineState {
   emittedMirrorsByTurn: Map<number, EmittedMirrorEvent[]>;
   emittedTurnErrors: Set<string>;
   emittedEventProposedPlans: Set<string>;
+  goal: CodexGoalState;
 }
 
 export function createCodexTimelineState(namespace: string): CodexTimelineState {
@@ -105,6 +109,7 @@ export function createCodexTimelineState(namespace: string): CodexTimelineState 
     emittedMirrorsByTurn: new Map(),
     emittedTurnErrors: new Set(),
     emittedEventProposedPlans: new Set(),
+    goal: createCodexGoalState(),
   };
 }
 
@@ -197,6 +202,9 @@ export function foldCodexTimeline(state: CodexTimelineState, records: readonly J
       emit({ type: "compaction", id: makeId("compaction"), status: "completed" });
       continue;
     }
+
+    const goalChange = foldCodexGoal(state.goal, rec);
+    if (goalChange) emit(goalRowItem(makeId("goal"), goalChange));
 
     const payload = record(entry.payload);
     if (!payload) continue;
@@ -529,5 +537,6 @@ export function codexTimelineSnapshot(state: CodexTimelineState): MappedCodexTim
     items,
     timestamps: { ...state.timestamps },
     hasPendingToolCalls: state.pendingTools.size > 0,
+    ...(state.goal.goal !== undefined ? { goal: state.goal.goal } : {}),
   };
 }

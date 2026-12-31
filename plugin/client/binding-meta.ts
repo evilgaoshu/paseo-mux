@@ -1,4 +1,5 @@
 import { backendKindSchema, TerminalOverlayStateSchema, type BackendKind, type TerminalOverlayStateWire } from "../shared/rpc.js";
+import { goalStatusSchema, type GoalStatus } from "../shared/goal.js";
 import { parseBackgroundCount } from "./background-shells.js";
 import { localTerminalIdOnRemote, remoteHostOf } from "./helpers.js";
 
@@ -17,6 +18,8 @@ export interface MuxBindingMeta {
   readonly backgroundShellCount: number | null;
   /** Total of mixed background tasks from the same footer; `null` = unknown. */
   readonly backgroundTaskCount: number | null;
+  /** The status of the agent's goal; `null` = no goal known. */
+  readonly goalStatus: GoalStatus | null;
 }
 
 /** Decodes `agent.metadata.mux`, or null when it is absent or names no known backend and terminal. */
@@ -35,10 +38,12 @@ export function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     terminalOverlay?: unknown;
     backgroundShellCount?: unknown;
     backgroundTaskCount?: unknown;
+    goalStatus?: unknown;
   };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
   if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
   const parsedOverlay = TerminalOverlayStateSchema.safeParse(record.terminalOverlay);
+  const parsedGoal = goalStatusSchema.safeParse(record.goalStatus);
   return {
     backend: parsedBackend.data,
     terminalId: record.terminalId.trim(),
@@ -50,6 +55,7 @@ export function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
     backgroundShellCount: parseBackgroundCount(record.backgroundShellCount),
     backgroundTaskCount: parseBackgroundCount(record.backgroundTaskCount),
+    goalStatus: parsedGoal.success ? parsedGoal.data : null,
   };
 }
 

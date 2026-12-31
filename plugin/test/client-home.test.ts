@@ -842,6 +842,29 @@ describe("Declarative Mux composer pills", () => {
     });
   });
 
+  it("passes on a change of the goal status alone", async () => {
+    const { useMuxAgentDetail } = (await loadHomeModule()) as unknown as {
+      useMuxAgentDetail: (agentId: string) => { muxMeta?: { goalStatus?: string | null } | null } | null;
+    };
+    mockPaseoInstance = makeMockPaseo() as never;
+    // A snapshot without metadata, as Paseo 0.20 gives pills: the status comes from the subscribed detail.
+    mockAgentSnapshots.set("goal-1", { id: "goal-1", provider: "mux-claude", status: "idle", workspaceId: "ws-1" });
+    const read = () => useMuxAgentDetail("goal-1")?.muxMeta?.goalStatus ?? "none";
+    const probe = createInstance(read, {});
+    renderInstance(probe);
+    const shownWith = (goalStatus: string | null) => {
+      const agent = {
+        id: "goal-1", provider: "mux-claude", status: "idle", workspaceId: "ws-1",
+        metadata: { mux: { backend: "tmux", terminalId: "tmux:%0", paneId: "tmux:%0", workspaceId: "tmux:ws:$0", goalStatus } },
+      };
+      for (const update of mockAgentUpdateHandlers.get("goal-1")!) update({ kind: "upsert", agent } as never);
+      return renderInstance(probe);
+    };
+    expect(shownWith(null)).toBe("none");
+    expect(shownWith("active")).toBe("active");
+    expect(shownWith("paused")).toBe("paused");
+  });
+
   it("appends the background shell count to the Terminal pill label only when at least one shell runs (#543)", async () => {
     const { MuxTerminalPill } = await loadHomeModule();
     mockPaseoInstance = makeMockPaseo() as never;

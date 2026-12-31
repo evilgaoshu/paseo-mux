@@ -1,4 +1,6 @@
 import type { ProviderTimelineItem } from "@getpaseo/plugin/server/provider";
+import { goalRowItem } from "../goal-types.js";
+import { createCodexGoalState, foldCodexGoal } from "./goal.js";
 import type { JsonlRecord } from "../jsonl-tail.js";
 import { extractCodexUserMessageText, extractMessageText, extractReasoningText, isCodexGoalContextOutput } from "./message-text.js";
 import {
@@ -102,6 +104,7 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
   };
 
   let turnIdx = 0;
+  const goal = createCodexGoalState();
   for (const rec of records) {
     if (turnBoundary(rec)) {
       turnIdx++;
@@ -122,6 +125,9 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
       emit({ type: "compaction", id: makeId("compaction"), status: "completed" });
       continue;
     }
+
+    const goalChange = foldCodexGoal(goal, rec);
+    if (goalChange) emit(goalRowItem(makeId("goal"), goalChange));
 
     const payload = record(entry.payload);
     if (!payload) continue;
@@ -410,5 +416,5 @@ export function mapCodexRecordsToProviderItems(records: readonly JsonlRecord[], 
     }
   }
 
-  return { items, timestamps, hasPendingToolCalls: pendingTools.size > 0 };
+  return { items, timestamps, hasPendingToolCalls: pendingTools.size > 0, ...(goal.goal !== undefined ? { goal: goal.goal } : {}) };
 }
