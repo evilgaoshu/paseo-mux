@@ -55,8 +55,8 @@ const NEXT_REPAINT_POLL_MS = 50;
 /**
  * After guarded `Enter` was refused because the screen changed (no key written): wait for its next change, so that the
  * pass started then has as long as possible before the one after. A pass that takes much of a second would otherwise
- * keep straddling the ticks of a counter on screen (Claude Code's `◎ /goal active (Ns)`). Reads only, never past
- * `until`; a screen that does not change, or cannot be read, ends the wait.
+ * keep straddling the ticks of a counter on screen (Claude Code's `◎ /goal active (Ns)`). Reads only, and never past
+ * `until`, not even for a read that hangs; a screen that does not change, or cannot be read, ends the wait.
  */
 export async function waitForNextRepaint(
   request: BackendRequestFn,
@@ -67,11 +67,14 @@ export async function waitForNextRepaint(
 ): Promise<void> {
   const end = Math.min(until, Date.now() + NEXT_REPAINT_WAIT_MS);
   const read = () => readVisibleScreen(request, paneId, signal, true, { phase: "post_paste", adapter });
-  const refused = await read();
-  while (refused !== null && !signal.aborted && Date.now() < end) {
-    await sleep(NEXT_REPAINT_POLL_MS, signal);
-    if ((await read()) !== refused) return;
-  }
+  const watch = async () => {
+    const refused = await read();
+    while (refused !== null && !signal.aborted && Date.now() < end) {
+      await sleep(NEXT_REPAINT_POLL_MS, signal);
+      if ((await read()) !== refused) return;
+    }
+  };
+  await Promise.race([watch(), sleep(end - Date.now(), signal)]);
 }
 
 function errorText(error: unknown): string {
