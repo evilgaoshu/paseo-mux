@@ -8,10 +8,13 @@ import { createResolver } from "../server/harness/resolve.js";
 import type { SubagentSupport } from "../server/harness/subagent-types.js";
 import { holdSession } from "../server/past-sessions.js";
 import { createConsumedOriginTracker, resolveEligibleOrigin } from "../server/provider-origin.js";
+import { resetAgentInPane } from "../server/reset.js";
 import type { MuxHarnessSession } from "../server/session.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, MUX_RESUME_OPTION } from "../shared/model.js";
 import { FakeBackend } from "./fake-backend.js";
 import { FakeApprovals, FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
+import { savedChat } from "./support/origin-owner.js";
+import { noChats } from "./support/paseo-handles.js";
 import { closeResumeSessions, gate, OLD, prompt, World, CWD } from "./support/resume-world.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 
@@ -210,25 +213,30 @@ describe("reopening a chat whose pane moved on to another conversation", () => {
   it("does not let /clear on the parked chat reset that pane", async () => {
     const { world } = movedOn();
     (await world.reopen()).close();
-    const origin = { terminalId: OLD, paneId: "old-pane", agentId: "agent-1" };
-    const eligible = (agentId: string) => resolveEligibleOrigin({
+    const eligible = await resolveEligibleOrigin({
       adapter: world.adapter,
       resolver: createResolver([world.adapter]),
       deps: { listAgents: async () => world.agents, request: world.deps().request },
       inputConfig: { cwd: CWD, env: { PASEO_AGENT_ID: "new-chat" }, mcpServers: {}, settings: {}, persist: true,
-        providerOptions: { [MUX_ORIGIN_OPTION]: { ...origin, agentId } } },
+        providerOptions: { [MUX_ORIGIN_OPTION]: { terminalId: OLD, paneId: "old-pane", agentId: "agent-1" } } },
       hasWorkspaceOption: false,
       resetInPane: async () => null,
       consumedOrigins: createConsumedOriginTracker(),
       hooks: {
-        getPaseo: () => ({ agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) } }) as never,
+        getPaseo: () => ({ agents: {
+          ref: () => ({ refresh: async () => ({ agent: { id: "agent-1", persistence: savedChat("fake", OLD, { kind: "id", value: world.ref }, { pid: 100, instanceId: "instance-100" }) } }) }),
+          list: noChats,
+        } }) as never,
         isAgentArchived: () => true,
       },
       isClosed: () => false,
       reqSignal: new AbortController().signal,
     });
-    await expect(eligible("agent-1")).resolves.toBeNull();
-    await expect(eligible("some-other-chat")).resolves.toMatchObject({ terminalId: OLD });
+    const adapter = { ...world.adapter, launch: { kind: "fake", args: () => [] }, isOccupant: () => true };
+    world.calls.length = 0;
+    await expect(resetAgentInPane({ request: world.deps().request, checkDirectory: async () => {}, readProcessInstanceId: async (pid) => `instance-${pid}` },
+      adapter, { cwd: CWD, env: {}, mcpServers: {}, settings: {}, persist: true }, eligible!, new AbortController().signal)).resolves.toBeNull();
+    expect(world.calls.filter((call) => !READS.has(call.method))).toEqual([]);
   });
 });
 

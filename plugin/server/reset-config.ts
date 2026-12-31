@@ -1,13 +1,50 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import type { BackendCapabilities } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import type { LiveLocalProcess, ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import { sameSession } from "./binding.js";
 import { isUnrequestableModel, type ResolvedConfigureCapabilities } from "./config-capabilities.js";
-import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
+import type { HarnessAdapter, HarnessHostContext, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
+import type { OriginOwner } from "./origin-owner.js";
 import type { EagerFreshProcess } from "./origin-pre-reset.js";
+
+export interface ResetInPaneDeps {
+  request: BackendRequestFn;
+  /** Backend capabilities for the target pane(s). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
+  /** Default: `process.kill`. */
+  signal?(pid: number, sig: NodeJS.Signals): void;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  makeName?: () => string;
+  checkDirectory?: (path: string) => Promise<void>;
+  realpath?: (path: string) => Promise<string>;
+  /** Override Stage-1 in-process session-switch wait window (default 2500ms). */
+  inProcessTimeoutMs?: number;
+  /** Override pre-reset idle-settle grace window after Paseo's archive interrupt (default 1500ms). */
+  idleSettleMs?: number;
+  /** Live local process identity reader (default: `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
+  inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
+  /** Whether `NATIVE_DEFAULT_MODEL` is a real selectable model in the provider catalog (default `true`). */
+  nativeDefaultSelectable?: boolean;
+  /** Optional catalog models used to normalize legacy/suffixed origin or config model IDs before planning. */
+  catalogModels?: readonly HarnessModel[] | null;
+  /** Optional daemon host paths/env forwarded to local adapter helpers during post-reset sync. */
+  host?: HarnessHostContext;
+  /** Tests: override settle delay between pasting text and verifying screen before Enter. */
+  promptSettleMs?: number;
+  /** Tests: override timeout when waiting for a post-reset TUI slash configure command to confirm. */
+  configureTimeoutMs?: number;
+  /** Tests: override poll cadence when waiting for post-reset screen settle or configure confirmation. */
+  configurePollMs?: number;
+  /** Tests: override settle window waiting for the post-`/new` footer to finish rendering (default 2500ms). */
+  postResetSettleMs?: number;
+}
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -18,6 +55,8 @@ export interface ResetOrigin {
   readonly thinkingOption?: string;
   /** Previous Paseo session's effective permission mode, used to detect whether `/clear` / `/new` changed it. */
   readonly mode?: string;
+  /** What the origin chat owned (`origin-owner.ts`). Without it no running agent in the pane is cleared or stopped. */
+  readonly owner?: OriginOwner;
   /**
    * The conversation an eager `/clear` already left in the pane (`origin-pre-reset.ts`). While the pane still runs it
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
@@ -118,6 +157,7 @@ export function normalizeResetInputs(
     ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
     ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
     ...(origin.mode ? { mode: origin.mode } : {}),
+    ...(origin.owner ? { owner: origin.owner } : {}),
     ...(origin.freshSessionRef ? { freshSessionRef: origin.freshSessionRef } : {}),
     ...(origin.freshProcess ? { freshProcess: origin.freshProcess } : {}),
     ...(origin.freshResolvedConfig ? { freshResolvedConfig: origin.freshResolvedConfig } : {}),

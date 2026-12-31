@@ -29,6 +29,7 @@ import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 import { noChats, paseoWithoutChats } from "./support/paseo-handles.js";
 import { closeResumeSessions, OLD, paneOf, prompt, World } from "./support/resume-world.js";
+import { owning } from "./support/origin-owner.js";
 
 const UUID = "01a2c45a-5736-739f-9dc9-b91b79665733";
 const OTHER = "01a2c45a-9999-7000-9dc9-b91b79660000";
@@ -283,7 +284,7 @@ describe("resetAgentInPane when /new leaves only the old session's id", () => {
       { request, now: () => clock, sleep: async (ms) => { clock += ms; }, signal: (pid) => { signals.push(pid); phase = "shell"; },
         checkDirectory: async () => {}, inProcessTimeoutMs: 450, readProcessInstanceId: async (pid) => `${pid}@1`,
         inspectLocalProcess: async (pid) => ({ pid, name: "zsh", argv: ["-zsh"], cmdline: "-zsh", instanceId: `${pid}@1` }) },
-      adapter, { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, { terminalId: "hc:p1", paneId: "hc:p1" }, new AbortController().signal,
+      adapter, { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true }, { terminalId: "hc:p1", paneId: "hc:p1", owner: owning(PATH.value, "path") }, new AbortController().signal,
     ).catch(() => "failed" as const);
     expect(signals).toEqual([210]);
     expect(result === "failed" ? null : result?.sessionRef ?? null).toBeNull();

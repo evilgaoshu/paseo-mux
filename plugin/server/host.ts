@@ -1,5 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { ProviderPermissionResponse } from "@getpaseo/plugin/server/provider";
+import type { OriginRecord } from "./origin-owner.js";
 
 export type AgentMetadataPatch = Parameters<ReturnType<PluginHandlerContext["paseo"]["agents"]["ref"]>["setMetadata"]>[0];
 
@@ -10,7 +11,7 @@ export type AgentMetadataPatch = Parameters<ReturnType<PluginHandlerContext["pas
 export interface PaseoAgentHandle {
   respondToPermission(options: { requestId: string; response: ProviderPermissionResponse }): Promise<void>;
   setMetadata?(patch: AgentMetadataPatch): Promise<void>;
-  refresh?(requestId?: string): Promise<{ agent: { id: string; archivedAt?: string | null } } | null>;
+  refresh?(requestId?: string): Promise<{ agent: { id: string; archivedAt?: string | null } & OriginRecord } | null>;
 }
 
 /**

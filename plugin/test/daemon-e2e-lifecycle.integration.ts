@@ -376,6 +376,11 @@ function extractAgentNotices(snapshot: unknown): Array<{ id?: string; title?: st
   return rec?.agent?.notices ?? rec?.notices ?? [];
 }
 
+interface ArchivedRecord {
+  persistence?: { metadata?: { pluginProviderPersistence?: { data: { sessionRef?: { value: string } | null } } } } | null;
+  metadata?: { mux?: { sessionRef?: unknown } };
+}
+
 interface BackendDriver {
   readonly backend: "tmux" | "herdr-core" | "rex";
   readonly suiteName: string;
@@ -1034,6 +1039,12 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
 
       // Step 5a: `/clear` flow (archive old chat + create replacement cloning model/thinking and muxOrigin).
       await ctx.client.archiveAgent(agentId);
+      // The pane is reused only on what Paseo still answers for the archived chat: the session it was bound to.
+      const archived = (await ctx.client.fetchAgent(agentId)) as { agent?: ArchivedRecord } & ArchivedRecord;
+      const { persistence, metadata } = archived.agent ?? archived;
+      const boundRef = persistence?.metadata?.pluginProviderPersistence?.data.sessionRef;
+      expect(boundRef?.value).toBeTruthy();
+      expect(metadata?.mux?.sessionRef).toEqual(boundRef);
       const cleared = await ctx.client.createAgent({
         provider: "mux-claude",
         cwd: ctx.workDir,
@@ -1295,6 +1306,28 @@ function registerBackendLifecycleSuite(driver: BackendDriver): void {
       expect(await ctx.call(muxChatCurrentOpenRpc, { agentId: newAgentId })).toEqual({ agentId: currentAgentId, reason: null });
       expect(extractMuxMetadataOutcome(await ctx.client.fetchAgent(newAgentId))).toBe("readonly");
       expect((await readEvents(ctx.eventLogPath)).filter((e) => e.pid === replacementPid && e.event === "prompt_received")).toEqual([]);
+
+      // `/clear` in the read-only chat, with no other chat left on the pane: its draft still names the pane, but the
+      // reset the draft probe starts must not clear or stop the replacement, which is not that chat's conversation.
+      const staleOrigin = extractProviderOptions(await ctx.client.fetchAgent(newAgentId))?.[MUX_ORIGIN_OPTION];
+      expect(staleOrigin).toMatchObject({ terminalId, agentId: newAgentId });
+      await ctx.client.archiveAgent(currentAgentId!);
+      await ctx.client.archiveAgent(newAgentId);
+      const probe = await ctx.client.listProviderControls({
+        provider: "mux-claude",
+        cwd: ctx.workDir,
+        model: (staleOrigin as PublishedMuxOrigin).model,
+        providerOptions: { [MUX_ORIGIN_OPTION]: staleOrigin as PublishedMuxOrigin },
+      });
+      expect(probe.error ?? null).toBeNull();
+      expect(probe.options?.[MUX_ORIGIN_OPTION]).toEqual(staleOrigin);
+      // Nothing is reported when the reset leaves the pane alone: give it the time a reset takes.
+      await new Promise((r) => setTimeout(r, 3_000));
+      const touched = (await readEvents(ctx.eventLogPath)).filter(
+        (e) => e.pid === replacementPid && (e.event === "reset_completed" || e.event === "prompt_received"),
+      );
+      expect(touched).toEqual([]);
+      expect(pidAlive(replacementPid)).toBe(true);
     }, 60_000);
 
     it("7b. launches mux-claude with selected permission mode, refreshes live mode from transcript, and switches or refuses runtime setAgentMode (#589)", async () => {
