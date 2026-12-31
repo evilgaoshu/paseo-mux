@@ -30,6 +30,7 @@ import { RestartError, restartAgent } from "../server/restart.js";
 import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
 import { expectNothingTypedOnceOnlyTheScriptIsLeft } from "./support/launch-script-smoke.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
+import { owning } from "./support/origin-owner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1159,7 +1160,7 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
         { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
         stage2Adapter,
         { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
-        { terminalId: paneId, paneId },
+        { terminalId: paneId, paneId, owner: owning(sessionUuid) },
         new AbortController().signal,
       );
       expect(resetRes).not.toBeNull();

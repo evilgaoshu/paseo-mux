@@ -10,6 +10,7 @@ import { confirmCodexNewConversation, parseCodexNewConversationPicker } from "..
 import { LaunchError } from "../server/launch.js";
 import { resetAgentInPane } from "../server/reset.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { owning } from "./support/origin-owner.js";
 
 const FIXTURES = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "tui", "codex");
 const screen = (name: string) => readFileSync(join(FIXTURES, `${name}.screen.txt`), "utf8");
@@ -218,7 +219,7 @@ describe("resetAgentInPane answers the Codex /new worktree picker", () => {
         },
         { ...codexAdapter, inspectInput: async ({ pid }: { pid: number }) => ({ pid, instanceId: `inst-${pid}` }) },
         BASE_CONFIG,
-        { terminalId: "hc:c1", paneId: "hc:c1" },
+        { terminalId: "hc:c1", paneId: "hc:c1", owner: owning("codex-old-1") },
         new AbortController().signal,
       );
     return { reset, signals, guarded };

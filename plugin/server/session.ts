@@ -107,6 +107,8 @@ export class MuxHarnessSession {
   private metadataArmed = false;
   /** True once post-validation initial setup (`config.initialRead` + validated `muxOrigin`) has run. */
   private initialValidated = false;
+  /** The bound session and process {@link persist} last saw. */
+  private savedIdentity = "";
   /** Live view of this session's pane; it follows terminal and pane moves. */
   readonly observation: PaneObservation;
 
@@ -287,6 +289,13 @@ export class MuxHarnessSession {
       this.state.binding.submittedMessages = capSubmittedMessages(this.state.binding.submittedMessages);
     }
     this.emit({ type: "session.persistence", sessionId: this.sessionId, persistence: persistenceOf(this.state.binding) });
+    // Paseo saves persistence to its record of the chat only on some events, a config event among them. `/clear` reads
+    // that record to learn which conversation the chat owns (`origin-owner.ts`), so a new identity is saved at once.
+    const identity = JSON.stringify([this.state.binding.sessionRef, this.state.binding.occupant]);
+    if (identity === this.savedIdentity) return;
+    this.savedIdentity = identity;
+    const origin = this.initialValidated ? this.originOptionValue() : null;
+    if (origin) this.config.publishProviderOptions({ [MUX_ORIGIN_OPTION]: origin });
   }
 
   /**
