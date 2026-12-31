@@ -143,7 +143,7 @@ Prompt failed
 
 ## 2. Chat unexpectedly frozen read-only (`freeze`)
 
-A read-only chat is not always a freeze: a chat reopened after its agent is gone logs `[paseo-mux:session] level=info event=session_resumable` instead of `session_frozen`, and the next prompt resumes it in a new pane (`plugin/server/resume-chat.ts`). A refused resume fails that prompt with `not_written` and a `resume_*` reason.
+A read-only chat is not always a freeze: a chat reopened after its agent is gone (`reason=agent_gone`), or after its pane moved on to another session while its own is open nowhere (`reason=session_moved`), logs `[paseo-mux:session] level=info event=session_resumable` instead of `session_frozen`, and the next prompt resumes it in a new pane (`plugin/server/resume-chat.ts`). A refused resume fails that prompt with `not_written` and a `resume_*` reason.
 
 `MuxHarnessSession.freeze(title, description, meta?)` (`plugin/server/session.ts`) is **irreversible**: it logs `[paseo-mux:session] level=warn event=session_frozen`, records the freeze in `observability.sessions`, sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
 
@@ -181,6 +181,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 │
 ├─ "The native session changed"
 │  └─ Same agent kind, different `sessionRef` (e.g. user ran `/new`, `/clear`, or `/resume` in the terminal) (`plugin/server/session.ts`)
+│     └─ On a reopen, expected `session_resumable reason=session_moved` instead: the pane must be local and run the bound PID and start time with a ref that is not stale, and `isSessionFree` must pass (saved session listed, no pane reports it, every process of the agent read and none has it open, no start in progress; Pi needs the current companion) (`plugin/server/session-validation.ts`, `plugin/server/past-sessions.ts`)
 │
 ├─ "The bound agent was restarted"
 │  └─ In-place restart replaced the PID via `pane-claims` (`plugin/server/pane-claims.ts`, `plugin/server/rpc-panes.ts`)
@@ -214,7 +215,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 
 ### How to reproduce
 
-- **Expected freeze:** exit the agent to a bare shell (`"The bound agent was replaced"`), run `/new` in the terminal (`"The native session changed"`), or branch a Pi session (`"The native conversation branched"`).
+- **Expected freeze:** exit the agent to a bare shell (`"The bound agent was replaced"`), run `/new` in the terminal while the chat is open (`"The native session changed"`), or branch a Pi session (`"The native conversation branched"`).
 - **Regression check (must NOT freeze):** pause or stop `tmux`/`herdr-core`/`Rex` briefly and verify `Disconnected from <backend>` appears and recovers without freezing.
 
 ### Existing tests to consult

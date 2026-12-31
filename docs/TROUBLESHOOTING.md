@@ -18,7 +18,7 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked); if the agent is gone, use **+ New** → **Resume session** there. A chat you reopen after its agent is gone says that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked); if the agent is gone, use **+ New** → **Resume session** there. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 

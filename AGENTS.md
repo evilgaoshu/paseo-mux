@@ -115,7 +115,11 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - herdr-core ids for remote panes, workspaces and tabs include the machine. Dropping it merges hosts and opens panes on the wrong one.
 - Session refs match only when `kind` and `value` are equal. The one exception is Pi: a path and a full session UUID match when the file is named exactly `<timestamp>_<id>.jsonl`. Do not widen this.
 - `freeze` makes the open chat read-only with no way back. Call it on evidence of a mismatch, not because a check timed out or was superseded.
-- **One exception, for reopened chats (`server/resume-chat.ts`):** when the check made while a chat is **reopened** succeeds and finds no agent at all for its binding, the pane is local, the session ref is known and the adapter can launch and resume, the chat is not frozen but waits read-only (no process, polling or writes). Only a user prompt may resume it, through the `+ New` resume checks and launch; it never resumes into an `isUnattended` mode, and a start with no clear result is never followed by a second one while its pane exists. Every other case above still freezes, including an agent that disappears from an open chat. Do not widen this.
+- **One exception, for reopened chats (`server/resume-chat.ts`).** It applies only to the check made while a chat is **reopened**, to a local pane, a known session ref and an adapter that can launch, resume and list past sessions, and only in these two cases:
+  1. The check succeeds and finds no agent at all for the chat's binding.
+  2. The bound pane runs an agent of the same adapter on a **different, known** session (null, unreadable and stale refs do not count), and both are proven: it is the very process the chat was bound to (local, same PID and start time), and the chat's own session is free (saved, reported by no pane, open in no live process, not being started).
+
+  The chat is then not frozen but waits read-only (no process, polling or writes). Only a user prompt may resume it, through the `+ New` resume checks and launch, which run again right before starting; it never resumes into an `isUnattended` mode, and a start with no clear result is never followed by a second one while its pane exists. In the second case nothing is ever sent to the old pane, and `/clear` on the waiting chat never reuses it. Every other case above still freezes, including an agent that disappears from, or changes session in, an open chat. Do not widen this.
 
 ## Working rules
 

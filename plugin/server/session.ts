@@ -643,7 +643,8 @@ export class MuxHarnessSession {
   }
 
   prompt(prompt: ProviderPrompt): Promise<void> {
-    if (this.state.binding.terminalId) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
+    // A parked chat still names its old pane, which may be another conversation's now.
+    if (this.state.binding.terminalId && !this.resume.parked) this.deps.finishedUnseen?.clearTerminal(this.state.binding.terminalId);
     this.announceConfig();
     return this.prompts.prompt(prompt);
   }

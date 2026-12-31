@@ -15,6 +15,7 @@ import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import { takePreResetOutcome, type PreResetStore } from "./origin-pre-reset.js";
+import { paneMovedOn } from "./resume-chat.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -237,6 +238,7 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
     resetInPane === null ||
     parsedOrigin.agentId === currentAgentId ||
     consumedOrigins.has(parsedOrigin.agentId) ||
+    paneMovedOn(parsedOrigin.agentId, parsedOrigin.terminalId) ||
     remoteHostOf(parsedOrigin.terminalId) !== null ||
     (parsedOrigin.paneId && remoteHostOf(parsedOrigin.paneId) !== null) ||
     (hooks.openSessions?.byAgentId(parsedOrigin.agentId).length ?? 0) !== 0
