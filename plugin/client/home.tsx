@@ -562,7 +562,8 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
     });
   }, [foreground, paseo, provider, rawModel, rawThinking]);
 
-  const shouldShow = needsReconnect(detail);
+  // A read-only chat cannot be helped: without an open session `mux.chat.reconnect` refuses it, with one so does resync.
+  const shouldShow = needsReconnect(detail) && detail?.muxMeta?.outcome !== "readonly";
   const [uiState, setUiState] = useState<ReconnectUiState>({
     agentId,
     mode: "reconnect",
@@ -833,7 +834,7 @@ function MuxReconnectPillActive({ agentId }: { agentId: string }) {
 }
 
 /**
- * Composer pill shown when a live Mux chat is in `error` or `closed`-with-`lastError` state.
+ * Composer pill shown when a live Mux chat that is not read-only is in `error` or `closed`-with-`lastError` state.
  * Auto-triggers a targeted reconnect on entry and allows manual forced retry on press.
  * Exported as a plain function component (never `React.memo`).
  */
