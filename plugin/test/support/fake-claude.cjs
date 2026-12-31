@@ -1119,7 +1119,11 @@ function cleanupAndExit(code) {
   }
   runningHookProcs.clear();
   try {
-    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(false);
+      // Left on, the shell would take the next command sent to this pane as a paste and never run it.
+      process.stdout.write("\x1b[?2004l");
+    }
   } catch {
     // ignore
   }
