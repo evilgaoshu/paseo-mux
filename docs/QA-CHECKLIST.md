@@ -249,12 +249,14 @@ Do **not** run the full Cartesian product (`3 backends × 6 agent/pane types × 
 2. In the live terminal pane (outside Paseo or via **Terminal**), exit the agent back to the bare shell (e.g. `/exit` or `Ctrl-D`), or exit and start a different program in the same pane (e.g. `cat` or a fresh second agent instance with a new PID).
 3. Wait one reconcile cycle (~2 s) or attempt to interact with the previously bound Paseo chat.
 4. *(Contrast check — native session change)* In a second agent pane, run `/new` or `/resume` in the terminal while its Paseo chat is open.
+5. *(Reopen after the pane moved on)* In a third agent pane whose session already has a message, `/clear` it from its Paseo chat (which archives that chat), then unarchive the old chat. Send nothing.
 
 **Expected results:**
 - [ ] When the agent exits to a bare shell or is replaced by another process/PID, the Paseo chat permanently freezes **read-only** and shows the warning notice `The bound agent was replaced` (`The foreground process is not the bound harness; input is disabled.` or `The foreground process identity changed; no input will be sent to the replacement.`).
 - [ ] Zero bytes can be sent from the frozen chat to the bare shell or replacement process; prior chat history remains readable.
 - [ ] A new agent in that pane needs a new chat: tap **Open current chat** in the frozen chat, or open it from the **Mux** screen (the old chat stays frozen). While the pane runs a bare shell or is closed, **Open current chat** is not shown.
 - [ ] When `/new` or `/resume` changes the native session (step 4), the chat freezes read-only with `The native session changed`.
+- [ ] The unarchived chat (step 5) says the agent moved to another conversation and that sending a message resumes this one in a new pane. Nothing starts and nothing is typed into the pane. An agent that still holds the old session open shows `The native session changed` instead.
 - [ ] *(Negative check)* Transient backend hiccups must **not** freeze the chat — they show `Disconnected from …`, pause input with zero bytes written, and resume automatically when the backend responds.
 
 ---

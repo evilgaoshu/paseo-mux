@@ -38,7 +38,7 @@ import { assertAgentStillRunsUnderScript } from "../backend/launch-script.js";
 import { isPlainShellForeground } from "../shell.js";
 import { captureRexViaFormat } from "./capture.js";
 import { clearRexSessionHook } from "./hooks.js";
-import { parseRexPaneId, parseRexTabId, parseRexWorkspaceId, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
+import { parseRexPaneId, parseRexTabId, parseRexWorkspaceId, REX_ID_PREFIX, toRexPaneId, toRexTabId, toRexWorkspaceId } from "./ids.js";
 import {
   CAPTURE_MAX_BUFFER_BYTES,
   DEFAULT_CAPTURE_MAX_LINES,
@@ -448,12 +448,15 @@ export class RexAgents {
 
   /**
    * With `terminalId` (a session validating its bound pane) the list is read live, bypassing the overview cache. A
-   * Rex id this version cannot route (a remote `rex:<host>/…` id from an older version) yields no agents.
+   * Rex id this version cannot route (a remote `rex:<host>/…` id from an older version) yields no agents. An id that is
+   * not Rex's names no block, so every block is listed, as on the other backends (a chat may find its session here).
    */
   async agentList(options: RequestOptions = {}, terminalId?: string, paneOnly = false): Promise<AgentListResult> {
     if (terminalId) {
       const blockId = parseRexPaneId(terminalId);
-      return { type: "agent_list", agents: blockId ? await this.liveAgentsFor(blockId, options, paneOnly) : [] };
+      if (blockId) return { type: "agent_list", agents: await this.liveAgentsFor(blockId, options, paneOnly) };
+      if (paneOnly || terminalId.startsWith(REX_ID_PREFIX)) return { type: "agent_list", agents: [] };
+      return { type: "agent_list", agents: (await this.snapshots.fetchSnapshot(options, { live: true })).agents };
     }
     const { agents } = await this.snapshots.snapshotState(options);
     return { type: "agent_list", agents };

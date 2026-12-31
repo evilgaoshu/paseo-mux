@@ -34,6 +34,7 @@ import { stripAnsi } from "../server/backend/shell-quote.js";
 import { parseRexModesPayload, parseRexVersionJson } from "../server/rex/parse.js";
 import { REX_BLOCK_EVENT_ARGV_MAX_BYTES } from "../server/rex/transport.js";
 import { parseRexPaneId, parseRexWorkspaceId, toRexPaneId } from "../server/rex/ids.js";
+import { owning } from "./support/origin-owner.js";
 
 /**
  * Real Superlogical `rex` integration smoke (`npm run test:rex-smoke`).
@@ -791,7 +792,7 @@ describe.skipIf(!hasRex)("RexClient real rex integration smoke", () => {
         { request: codexClient.request.bind(codexClient), capabilities: codexClient.capabilities.bind(codexClient) },
         stage2Adapter,
         { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
-        { terminalId: paneId, paneId },
+        { terminalId: paneId, paneId, owner: owning(sessionUuid) },
         new AbortController().signal,
       );
       expect(resetRes).not.toBeNull();

@@ -74,6 +74,11 @@ export const CHAT_CURRENT_OPEN_RPC_NAME = "mux.chat.current.open";
 export const PASEO_CONFIG_BACKUP_PREFIX = "config.json.paseo-mux-backup-";
 /** Host-scoped settings id registered with Paseo (`settings.mux-connection.*`). Changing it orphans saved user settings. */
 export const MUX_SETTINGS_ID = "mux-connection";
+/**
+ * Start of the terminal id an imported ended session is saved with (`<prefix><adapter>:<session id>`). It is no backend's
+ * id: no pane ever has it. Saved chats keep it until their session is resumed or found in a pane.
+ */
+export const ENDED_TERMINAL_ID_PREFIX = "ended:";
 /** Provider id of the removed screen-sample chats. Kept registered (`server/retired-provider.ts`) so Paseo can still open them, read-only. */
 export const RETIRED_PROVIDER_ID = "mux-generic";
 /**

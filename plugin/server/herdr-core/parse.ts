@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import { isShellPs1Title } from "../../shared/labels.js";
 import type { AgentProbeTable } from "../backend/agent-probes.js";
-import { isShellsOnlyWorkingMsg, titleMsgOfReport } from "../backend/osc-status.js";
+import { isBackgroundOnlyWorkingMsg, titleMsgOfReport } from "../backend/osc-status.js";
 import type { AgentInfo, AgentStatus, PaneInfo, PaneProcessInfo } from "../backend/protocol.js";
 import { resolveLocalProcessTty, type ResolveLocalTtyDeps } from "../backend/ps-table-cache.js";
 import { isPlainShellForeground } from "../shell.js";
@@ -130,7 +130,7 @@ export interface HcStatusClassification {
   rule:
     | "osc_idle"
     | "osc_working"
-    | "osc_working_shells_only"
+    | "osc_working_background_only"
     | "osc_blocked"
     | "osc_done"
     | "osc_error_unknown"
@@ -146,8 +146,8 @@ export function classifyHcStatusState(status: HcStatus | null | undefined): HcSt
     case "idle":
       return { status: "idle", rule: "osc_idle" };
     case "working":
-      return isShellsOnlyWorkingMsg(status?.msg)
-        ? { status: "idle", rule: "osc_working_shells_only" }
+      return isBackgroundOnlyWorkingMsg(status?.msg)
+        ? { status: "idle", rule: "osc_working_background_only" }
         : { status: "working", rule: "osc_working" };
     case "blocked":
       return { status: "blocked", rule: "osc_blocked" };

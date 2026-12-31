@@ -1,5 +1,5 @@
 import { backendKindSchema, TerminalOverlayStateSchema, type BackendKind, type TerminalOverlayStateWire } from "../shared/rpc.js";
-import { parseBackgroundShellCount } from "./background-shells.js";
+import { parseBackgroundCount } from "./background-shells.js";
 import { localTerminalIdOnRemote, remoteHostOf } from "./helpers.js";
 
 /** The part of a chat's mirrored binding metadata (`agent.metadata.mux`) the composer pills read. */
@@ -15,6 +15,8 @@ export interface MuxBindingMeta {
   readonly terminalOverlay: TerminalOverlayStateWire | null;
   /** Background shells read from the live terminal footer; `null` = unknown (never treated as 0). */
   readonly backgroundShellCount: number | null;
+  /** Total of mixed background tasks from the same footer; `null` = unknown. */
+  readonly backgroundTaskCount: number | null;
 }
 
 /** Decodes `agent.metadata.mux`, or null when it is absent or names no known backend and terminal. */
@@ -32,6 +34,7 @@ export function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     canConfigureThinking?: unknown;
     terminalOverlay?: unknown;
     backgroundShellCount?: unknown;
+    backgroundTaskCount?: unknown;
   };
   const parsedBackend = backendKindSchema.safeParse(record.backend);
   if (!parsedBackend.success || typeof record.terminalId !== "string" || !record.terminalId.trim()) return null;
@@ -45,7 +48,8 @@ export function parseMuxBindingMeta(metadata: unknown): MuxBindingMeta | null {
     canConfigureModel: typeof record.canConfigureModel === "boolean" ? record.canConfigureModel : null,
     canConfigureThinking: typeof record.canConfigureThinking === "boolean" ? record.canConfigureThinking : null,
     terminalOverlay: parsedOverlay.success ? parsedOverlay.data : null,
-    backgroundShellCount: parseBackgroundShellCount(record.backgroundShellCount),
+    backgroundShellCount: parseBackgroundCount(record.backgroundShellCount),
+    backgroundTaskCount: parseBackgroundCount(record.backgroundTaskCount),
   };
 }
 

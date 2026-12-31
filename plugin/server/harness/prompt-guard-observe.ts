@@ -11,7 +11,7 @@ import { stripAnsi } from "../backend/shell-quote.js";
 import { createLogger } from "../log.js";
 import { initialSgrState, normalizeScreen, walkAnsiLine } from "./prompt-guard-ansi.js";
 import { BOX_BOTTOM_RE, HORIZONTAL_RULE_RE } from "./prompt-guard-box.js";
-import { parseInputBox } from "./prompt-guard-parsers.js";
+import { normalizeComposerColor, parseInputBox } from "./prompt-guard-parsers.js";
 import type { GuardedPromptHarnessId, ParsedInputBox } from "./prompt-guards.js";
 
 const log = createLogger("prompt");
@@ -61,12 +61,15 @@ interface StyledCell {
  * colour (`NO_COLOR`) draws its placeholder like typed text, and some Antigravity colour schemes draw it in a colour that
  * is not grey. Measured on Claude Code 2.1.358, Codex 0.177.4 and `agy` 1.6.4 in every built-in theme (#587):
  * - typed text has the terminal's default foreground; a placeholder is dim or has an explicit colour;
+ * - except in Codex 0.180.0, which paints typed text and its dim placeholder in one explicit colour when the terminal
+ *   reports its colours (`normalizeComposerColor`). A composer painted that way uses colour, so non-dim text is typed;
  * - with colour switched off the input box's frame loses its colour too, so an uncoloured frame proves nothing. (`agy`
  *   keeps a dim footer then, so dim text elsewhere does not count.) A composer without a frame is Codex's, whose
  *   placeholder stays dim even then; there any styling below the input row is enough.
  */
-export function isProvenDraft(screen: string, text: string): boolean {
-  const { rawLines } = normalizeScreen(screen);
+export function isProvenDraft(screen: string, text: string, harness: GuardedPromptHarnessId): boolean {
+  const own = normalizeComposerColor(harness, screen);
+  const { rawLines } = normalizeScreen(own);
   const state = initialSgrState();
   const rows = rawLines.map((line) => {
     const cells: StyledCell[] = [];
@@ -87,6 +90,7 @@ export function isProvenDraft(screen: string, text: string): boolean {
   if (typed.some((cell) => cell.dim || cell.colored)) return false;
   // One inverse cell is a cursor. If it is all there is, the text could still be a one-letter suggestion under it.
   if (typed.filter((cell) => cell.inverse).length > 1 || typed.every((cell) => cell.inverse)) return false;
+  if (own !== screen) return true;
 
   const below = rows.slice(rowIdx + 1);
   const frame = below.find((cells) => {
@@ -121,7 +125,7 @@ async function observeDraftStyle(
   const styled = parseInputBox(ctx.harness, ctx.drawnCursor ? normalizeDrawnCursor(screen) : screen, strict);
   if (styled.kind === "empty") return "suggestion";
   if (styled.kind !== "draft" || styled.text !== text) return "unknown";
-  return isProvenDraft(screen, text) ? "draft" : "not_dim";
+  return isProvenDraft(screen, text, ctx.harness) ? "draft" : "not_dim";
 }
 
 /**

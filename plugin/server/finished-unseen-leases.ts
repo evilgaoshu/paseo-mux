@@ -7,6 +7,7 @@ import {
   type AcquireViewingLeaseInput,
   type LivePaneIdentity,
   type PaneBaseline,
+  type SameSession,
   type SetViewingInput,
   type ViewingLeaseHandle,
 } from "./finished-unseen-identity.js";
@@ -34,6 +35,8 @@ export interface ViewerLeaseTrackerOptions {
   plainSince?: Map<string, PlainPaneRecord>;
   detachedAgents?: Map<string, Set<string>>;
   viewerSeqs?: Map<string, ViewerSeqRecord>;
+  /** Literal equality by default. */
+  sameSession?: SameSession;
 }
 
 export interface PruneViewersInput {
@@ -70,6 +73,7 @@ export class ViewerLeaseTracker {
   private readonly detachedAgents: Map<string, Set<string>>;
   /** viewerId -> the last applied `seq` and when it was applied (see {@link SetViewingInput.seq}). */
   private readonly viewerSeqs: Map<string, ViewerSeqRecord>;
+  private readonly sameSession: SameSession;
 
   constructor(options: ViewerLeaseTrackerOptions) {
     this.now = options.now;
@@ -84,6 +88,7 @@ export class ViewerLeaseTracker {
     this.plainSince = options.plainSince ?? new Map();
     this.detachedAgents = options.detachedAgents ?? new Map();
     this.viewerSeqs = options.viewerSeqs ?? new Map();
+    this.sameSession = options.sameSession ?? sameRef;
   }
 
   /**
@@ -323,7 +328,7 @@ export class ViewerLeaseTracker {
     const plain = this.plainSince.get(terminalId);
     if (!plain) return false;
     this.plainSince.delete(terminalId);
-    const newSession = plain.sessionRef !== null && sessionRef !== null && !sameRef(plain.sessionRef, sessionRef);
+    const newSession = plain.sessionRef !== null && sessionRef !== null && !this.sameSession(plain.sessionRef, sessionRef);
     const stale = this.now() - plain.since >= PLAIN_PANE_VIEWER_GRACE_MS;
     if (newSession || stale) {
       this.forgetTerminalViewers(terminalId, ownerAgentId);

@@ -11,7 +11,7 @@ import { LaunchError, launchAgent, type LaunchDeps } from "../server/launch.js";
 import { createMuxProvider } from "../server/provider.js";
 import { registerManagementRpcs } from "../server/rpc.js";
 import type { HarnessAdapter } from "../server/harness/types.js";
-import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
+import { MUX_BACKEND_OPTION, MUX_BIND_OPTION, MUX_ORIGIN_OPTION, MUX_WORKSPACE_OPTION } from "../shared/model.js";
 import {
   availableLaunchBackends,
   muxOverviewRpc,
@@ -783,6 +783,54 @@ describe("Issue #163 Paseo Composer listDraftControls, session.open & session.co
         ],
       },
     ]);
+  });
+
+  it("offers no backend in the draft of `/clear` while the old chat's pane can be reused, and offers it when it cannot", async () => {
+    const hc = makeMockBackend({ idPrefix: "hc" });
+    const tmux = makeMockBackend({ idPrefix: "tmux" });
+    const composite = createCompositeBackend({ mode: "auto", herdrCore: hc.client, tmux: tmux.client });
+    let panes: "listed" | "gone" | "unreadable" = "listed";
+    const request = composite.request.bind(composite);
+    composite.request = (async (method: string, params: Record<string, unknown>, options?: { signal?: AbortSignal }) => {
+      if (method !== "agent.list") return request(method as never, params as never, options);
+      if (panes === "unreadable") throw new Error("timed out");
+      return {
+        type: "agent_list",
+        agents: panes === "gone" ? [] : [{
+          terminal_id: "tmux:%1", pane_id: "tmux:%1", tab_id: "tmux:tab:@0", workspace_id: "tmux:ws:$0", agent: KIND,
+          name: null, agent_status: "idle", focused: true, revision: 1,
+        }],
+      };
+    }) as typeof composite.request;
+    const { connection, events } = await connectProvider({ composite, defaultLaunchBackend: "herdr-core" });
+
+    let seq = 0;
+    const probe = async (providerOptions: Record<string, unknown>) => {
+      const id = `origin-probe-${++seq}`;
+      await connection.send({
+        type: "session.open", requestId: id, sessionId: id, history: "skip",
+        config: { cwd: CWD, env: {}, mcpServers: {}, settings: {}, persist: false, providerOptions } as ProviderSessionConfig,
+      });
+      await vi.waitFor(() => expect(events.some((e) => e.type === "session.ready" && e.requestId === id)).toBe(true));
+      const cfg = events.find((e) => e.type === "session.config" && e.sessionId === id);
+      const state = cfg?.type === "session.config" ? cfg.config : undefined;
+      return {
+        offersBackend: (state?.controls ?? []).some((control) => control.key === MUX_BACKEND_OPTION),
+        dropsOrigin: state?.providerOptions?.[MUX_ORIGIN_OPTION] === null,
+      };
+    };
+    const origin = { [MUX_ORIGIN_OPTION]: { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "old-chat" } };
+    const reused = { offersBackend: false, dropsOrigin: false };
+    const newPane = { offersBackend: true, dropsOrigin: true };
+
+    expect(await probe(origin)).toEqual(reused);
+    expect(await probe({ ...origin, [MUX_BACKEND_OPTION]: "auto" })).toEqual(reused);
+    expect(await probe({ ...origin, [MUX_BACKEND_OPTION]: "herdr-core" })).toEqual(newPane);
+    expect(await probe({ ...origin, [MUX_WORKSPACE_OPTION]: "tmux:ws:$1" })).toEqual(newPane);
+    panes = "unreadable";
+    expect(await probe(origin)).toEqual(reused);
+    panes = "gone";
+    expect(await probe(origin)).toEqual(newPane);
   });
 
   it("omits muxBackend control when < 2 backends are available, when backendMode !== auto, or for import-only adapters", async () => {

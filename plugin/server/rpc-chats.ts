@@ -1,7 +1,7 @@
 import { MUX_METADATA_KEY, MUX_METADATA_VERSION } from "../shared/contracts.js";
 import type { InputMode } from "../shared/rpc.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
-import { parseBinding, sameRef, sessionRefOf, type Binding } from "./binding.js";
+import { parseBinding, sameSession, sessionRefOf, type Binding } from "./binding.js";
 import { type AgentInfo, type PaneProcessInfo, PaneProcessInfoResultSchema } from "./backend/protocol.js";
 import type { OpenSessions } from "./bound-sessions.js";
 import type { HarnessAdapter } from "./harness/types.js";
@@ -109,9 +109,7 @@ export async function muxChats(
     if (options?.signal?.aborted) break;
     for (const { agent } of result.entries) {
       const chat = muxChatOf(agent, byProvider);
-      if (!chat) continue;
-      const seen = chats.get(chat.agentId);
-      if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
+      if (chat) keepNewest(chats, chat);
     }
     if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) break;
     cursor = result.pageInfo.nextCursor;
@@ -120,6 +118,12 @@ export async function muxChats(
 }
 
 const timestamp = (iso: string) => Date.parse(iso) || 0;
+
+/** Adds `chat`, keeping the newest copy of one that is already there. */
+export function keepNewest(chats: Map<string, MuxChat>, chat: MuxChat): void {
+  const seen = chats.get(chat.agentId);
+  if (!seen || timestamp(chat.lastActivityAt) > timestamp(seen.lastActivityAt)) chats.set(chat.agentId, chat);
+}
 const newestFirst = (a: MuxChat, b: MuxChat) => timestamp(b.lastActivityAt) - timestamp(a.lastActivityAt) || a.agentId.localeCompare(b.agentId);
 
 /** Activity includes a reply arriving after the user's last message. */
@@ -206,7 +210,7 @@ export function liveChat(
   if (!adapter || !adapterAcceptsKind(adapter, agent.agent)) return undefined;
   const awaitingLazyRef =
     adapter.sessionRefTiming === "lazy" && chat.sessionRef === null;
-  if (!awaitingLazyRef && (!chat.sessionRef || !sameRef(chat.sessionRef, sessionRefOf(agent)))) return undefined;
+  if (!awaitingLazyRef && (!chat.sessionRef || !sameSession(adapter, chat.sessionRef, sessionRefOf(agent)))) return undefined;
   // When no open active session holds the pane claim, drop bindings whose foreground process was replaced
   // or whose recorded input identity cannot match the live input mode. (An active open session is reconciled
   // with uncached validation before releasing `paneClaims`, so a stale cached snapshot never drops a live owner.)

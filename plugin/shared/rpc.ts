@@ -255,6 +255,8 @@ export const overviewAgentSchema = z.object({
   terminalOverlay: TerminalOverlayStateSchema.optional(),
   /** Display-only background shell count read from the live footer of an active connected session; omitted when unknown or unsupported. */
   backgroundShellCount: z.number().int().min(0).optional(),
+  /** Display-only total of mixed background tasks from the same footer; omitted when unknown or unsupported. */
+  backgroundTaskCount: z.number().int().min(0).optional(),
 });
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 

@@ -4,6 +4,7 @@ import {
   normalizeScreen,
   parseAfterPromptGlyphAnsi,
   parseAnsiStyledLine,
+  readPromptForegroundAsDefault,
   type NormalizedScreen,
 } from "./prompt-guard-ansi.js";
 import {
@@ -544,12 +545,21 @@ function parseAgyInputBox(screen: NormalizedScreen, options: ParseInputBoxOption
 // Public API
 // ---------------------------------------------------------------------------
 
+/**
+ * When the terminal reports its colours, Codex 0.180.0 paints its composer, typed text included, in an explicit one: the
+ * terminal's foreground, adjusted for contrast (measured on herdr-core, tmux and Rex; 0.177.4 left typed text at the
+ * default). A grey one would read as a placeholder, which Codex always draws dim, so it is read as the default colour.
+ */
+export function normalizeComposerColor(harness: GuardedPromptHarnessId, screenText: string): string {
+  return harness === "codex" ? readPromptForegroundAsDefault(screenText, CODEX_PROMPT_LINE_RE) : screenText;
+}
+
 export function parseInputBox(
   harness: GuardedPromptHarnessId,
   screenText: string,
   options: ParseInputBoxOptions = {},
 ): ParsedInputBox {
-  const screen = normalizeScreen(screenText);
+  const screen = normalizeScreen(normalizeComposerColor(harness, screenText));
   if (screen.lines.length === 0) return { kind: "unknown" };
 
   switch (harness) {

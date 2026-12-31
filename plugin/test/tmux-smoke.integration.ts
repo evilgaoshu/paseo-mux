@@ -29,7 +29,7 @@ import { createTmuxClient, parseTmuxPaneId, parseTmuxWorkspaceId } from "../serv
 import { createTmuxProcessInspector } from "../server/tmux/process.js";
 import { expectNothingTypedOnceOnlyTheScriptIsLeft } from "./support/launch-script-smoke.js";
 import { readTtyInputMode } from "../server/tmux/launch-settle.js";
-import { createDirtyModeFakeCodex } from "./support/dirty-mode-fake-agent.js";
+import { createDirtyModeFakeCodex, DIRTY_FAKE_CODEX_READY } from "./support/dirty-mode-fake-agent.js";
 import { expectGuardedShiftTab } from "./support/shift-tab-smoke.js";
 import {
   launchTmuxReplayPane,
@@ -37,6 +37,7 @@ import {
   loadStaticTuiFixture,
   sequenceToReplayScript,
 } from "./support/tui-replay.js";
+import { owning } from "./support/origin-owner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1303,6 +1304,9 @@ describe("TmuxClient real tmux integration smoke", () => {
         let lastAgent: unknown = null;
         let lastProc: unknown = null;
         while (Date.now() < deadline) {
+          // Read the screen before the status. Until the TUI has drawn, the pane still shows the shell, which reads as
+          // idle; the empty alternate screen that follows then reads as `working`, and the restart refuses.
+          const visible = PaneReadResultSchema.parse(await client.readPane(paneId, { source: "visible", stripAnsi: true })).read.text;
           const listed = await client.agentList({}, paneId, true);
           const agent = listed.agents.find((a) => a.pane_id === paneId);
           const proc = PaneProcessInfoResultSchema.parse(await client.paneProcessInfo(paneId)).process_info;
@@ -1310,6 +1314,7 @@ describe("TmuxClient real tmux integration smoke", () => {
           lastProc = proc;
           const pid = proc.foreground_process_group_id ?? 0;
           if (
+            visible.includes(DIRTY_FAKE_CODEX_READY) &&
             agent?.agent === "codex" &&
             agent.agent_status === "idle" &&
             !agent.launch_pending &&
@@ -1344,7 +1349,7 @@ describe("TmuxClient real tmux integration smoke", () => {
         { request: client.request.bind(client), capabilities: client.capabilities.bind(client) },
         stage2Adapter,
         { cwd: workDir, env: {}, mcpServers: {}, settings: {}, persist: true },
-        { terminalId: paneId, paneId },
+        { terminalId: paneId, paneId, owner: owning(sessionUuid) },
         new AbortController().signal,
       );
       expect(resetRes).not.toBeNull();

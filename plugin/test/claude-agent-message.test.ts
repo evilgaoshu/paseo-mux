@@ -8,7 +8,7 @@ const j = (obj: Record<string, unknown>) => JSON.stringify(obj);
 const REPORT = '<agent-message from="ac4e">\n[Subagent hand-back] The report follows:\n  Done.\n</agent-message>';
 
 /** Same shape as Claude Code 2.1.332-2.1.358 writes when a message is delivered during a turn. */
-function queued(prompt: string, extra: Record<string, unknown>) {
+function queued(prompt: unknown, extra: Record<string, unknown>) {
   return j({
     type: "attachment",
     uuid: "q1",
@@ -41,6 +41,24 @@ describe("Claude messages from other agents delivered during a turn", () => {
     expect(snapshot.turnState).toBe("working");
     expect(snapshot.lastSystemTurnStartId).toBe("q1");
     expect(lastUserAt(lines)).toBe("2026-12-27T10:01:00.000Z");
+  });
+
+  /** With an image, Claude Code writes `prompt` as content blocks instead of a string. */
+  const blocks = (text: string) => [
+    { type: "text", text },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "" } },
+  ];
+
+  it.each([
+    ["a peer's report", blocks(REPORT), { isMeta: true, origin: { kind: "peer", from: "ac4e" } }],
+    ["a peer's image without text", blocks("").slice(1), { origin: { kind: "peer", from: "ac4e" } }],
+    ["a task notification", blocks("<task-notification><status>completed</status></task-notification>"), {}],
+  ])("does not show %s recorded as content blocks as a user message and keeps the turn working", (_name, prompt, extra) => {
+    const lines = [...turn, queued(prompt, extra)];
+    expect(userTexts(lines)).toEqual(["Start"]);
+    const snapshot = parseClaudeSnapshot(lines, "claude:agent-message");
+    expect(snapshot.turnState).toBe("working");
+    expect(snapshot.lastSystemTurnStartId).toBe("q1");
   });
 
   it.each([

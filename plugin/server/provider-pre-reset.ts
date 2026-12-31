@@ -1,5 +1,5 @@
 import type { AgentSessionRef } from "./backend/protocol.js";
-import { sameRef } from "./binding.js";
+import { sameSession } from "./binding.js";
 import type { PinnedSessionDeps, ProviderOpenContext, SessionOpenInput } from "./provider-open.js";
 import {
   buildResetInPane,
@@ -141,7 +141,7 @@ async function runPreReset(
     const launched = await resetInPane(input.config, eligible, signal);
     if (!launched) return null;
     let freshRef: AgentSessionRef | null =
-      launched.sessionRef && !sameRef(launched.sessionRef, previous) ? launched.sessionRef : null;
+      launched.sessionRef && !sameSession(ctx.adapter, launched.sessionRef, previous) ? launched.sessionRef : null;
     if (
       !freshRef &&
       launched.freshProcess &&
@@ -151,7 +151,7 @@ async function runPreReset(
       // the verified process and what its pane shows instead of waiting for one. A ref that arrives later is accepted
       // by the first message only while that baseline still holds (`matchesEagerFreshOrigin`).
       const settled = await settleFreshPane(deps, launched, signal);
-      if (settled?.ref && !sameRef(settled.ref, previous)) {
+      if (settled?.ref && !sameSession(ctx.adapter, settled.ref, previous)) {
         freshRef = settled.ref;
       } else if (settled) {
         return {
@@ -159,17 +159,19 @@ async function runPreReset(
           freshProcess: { ...launched.freshProcess, activity: settled.activity, previousRef: previous },
           ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
           ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+          ...(launched.omittedModel ? { omittedModel: launched.omittedModel } : {}),
         };
       }
     }
     if (!freshRef) {
-      freshRef = await waitForFreshRef(deps.listAgents, launched, previous, signal);
+      freshRef = await waitForFreshRef(deps.listAgents, launched, previous, signal, Date.now, ctx.adapter);
     }
     if (!freshRef) return null;
     return {
       ref: freshRef,
       ...(launched.resolvedConfig ? { resolvedConfig: launched.resolvedConfig } : {}),
       ...(launched.configureAttempted ? { configureAttempted: true } : {}),
+      ...(launched.omittedModel ? { omittedModel: launched.omittedModel } : {}),
     };
   } catch {
     return null;

@@ -166,6 +166,55 @@ describe("Claude <task-notification> background task turn lifecycle (P1-1)", () 
     }
   });
 
+  it("does not open or hold a turn for a <task-notification> that is only recorded (queueTranscriptOnly)", async () => {
+    const sid = "sess-tn-recorded";
+    const recorded = (uuid: string, parentUuid: string) =>
+      j({ type: "user", uuid, parentUuid, isSidechain: false, origin: { kind: "task-notification" }, promptSource: "system", queueTranscriptOnly: true, message: { role: "user", content: "<task-notification><task-id>bg1</task-id><status>completed</status></task-notification>" } });
+    const env = await makeTempSession(sid, [
+      j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Launch bg task" } }),
+      j({ type: "assistant", uuid: "a1", parentUuid: "u1", isSidechain: false, message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Launched." }], stop_reason: "end_turn" } }),
+      j({ type: "system", subtype: "turn_duration", uuid: "td1", parentUuid: "a1" }),
+    ]);
+    const { session, events, agent } = await openLiveClaudeSession({ sessionId: sid, cwd: env.cwd, configDir: env.configDir });
+    const turnsSince = (from: number) => events.slice(from).flatMap((e) => (e.type === "session.turn" ? [e.state] : []));
+    try {
+      // Idle: the recorded row alone starts nothing.
+      const beforeIdle = events.length;
+      await appendFile(env.sessionPath, `${recorded("tn1", "td1")}\n`);
+      await session.live.reconcile();
+      expect(turnsSince(beforeIdle)).toEqual([]);
+      expect(session.state.snapshot?.turnState).toBe("idle");
+
+      // A running turn ends although the recorded row lands right behind its end.
+      const beforeTurn = events.length;
+      agent.agent_status = "working";
+      await session.live.reconcile();
+      expect(turnsSince(beforeTurn)).toEqual(["started"]);
+      await appendFile(
+        env.sessionPath,
+        `${[
+          j({ type: "assistant", uuid: "a2", parentUuid: "tn1", isSidechain: false, message: { id: "m2", role: "assistant", content: [{ type: "text", text: "The sub-agent is done." }], stop_reason: "end_turn" } }),
+          j({ type: "system", subtype: "turn_duration", uuid: "td2", parentUuid: "a2" }),
+          recorded("tn2", "td2"),
+          j({ type: "system", subtype: "away_summary", uuid: "aw1", parentUuid: "tn2", content: "Recap" }),
+        ].join("\n")}\n`,
+      );
+      agent.agent_status = "idle";
+      await session.live.reconcile();
+      expect(turnsSince(beforeTurn)).toEqual(["started", "completed"]);
+      expect(events.some((e) => e.type === "timeline.item" && e.item.type === "user_message" && e.item.text.includes("task-notification"))).toBe(false);
+    } finally {
+      session.close();
+    }
+
+    // During a turn it does not end the turn either.
+    const midTurn = parseClaudeSnapshot(
+      [j({ type: "user", uuid: "u1", parentUuid: null, isSidechain: false, message: { role: "user", content: "Go on" } }), recorded("tn1", "u1")],
+      "claude:recorded",
+    );
+    expect(midTurn.turnState).toBe("working");
+  });
+
   it("Scenario B: rejects Paseo prompt with not_written and zero terminal writes when <task-notification> arrives while backend is still idle", async () => {
     const sid = "sess-tn-b";
     const env = await makeTempSession(sid, [

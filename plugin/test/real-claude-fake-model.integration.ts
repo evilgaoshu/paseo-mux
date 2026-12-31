@@ -31,7 +31,7 @@ async function seedClaudeConfig(home: string): Promise<void> {
   const statusLine = { type: "command", command: "printf 'model | ctx 10%% | 5h 20%%\\nproject main'" };
   await writeFile(
     join(home, ".claude", "settings.json"),
-    JSON.stringify({ model: "sonnet", statusLine, permissions: { allow: ["Bash(sleep:*)"] } }),
+    JSON.stringify({ model: "sonnet", statusLine, permissions: { allow: ["Bash(sleep:*)", "Monitor"] } }),
   );
 }
 
@@ -411,6 +411,35 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitForReply("reply: with a shell running");
       expect(api.userTexts().filter((text) => text === "with a shell running")).toHaveLength(1);
       expect((await overviewRow())?.backgroundShellCount).toBe(1);
+    }, 90_000);
+
+    // With an agent beside the shell, Claude's report names no shells and its footer only a total (#709).
+    it("a background agent beside the shell is counted from the footer's total", async () => {
+      await send("agent: hold: helper");
+      await waitFor("the agent to run", async () => (api.startedHolds.has("helper") ? true : undefined));
+      await waitFor("the task total", async () => {
+        const row = await overviewRow();
+        return row?.backgroundTaskCount === 2 && row.backgroundShellCount === undefined ? true : undefined;
+      });
+      api.releaseHold("helper");
+      await waitFor("the shell count again", async () => ((await overviewRow())?.backgroundShellCount === 1 ? true : undefined));
+      // Claude answers the agent's completion notice in a turn of its own.
+      await waitForReply("reply:");
+    }, 90_000);
+
+    // The shell of the tests above still runs, so Claude's report names both.
+    it("a monitor is counted, and does not keep the chat running", async () => {
+      await send("monitor: sleep 300");
+      await waitFor("the task total", async () => ((await overviewRow())?.backgroundTaskCount === 2 ? true : undefined));
+      await waitForIdle();
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 1_000));
+        expect([(await snapshot())?.status, (await overviewRow())?.status]).toEqual(["idle", expect.stringMatching(/^(idle|done)$/)]);
+      }
+
+      await send("with a monitor running");
+      await waitForReply("reply: with a monitor running");
+      expect(api.userTexts().filter((text) => text === "with a monitor running")).toHaveLength(1);
     }, 90_000);
 
     it("+ New resumes the conversation from before /clear with its history, once, and never the one that is open", async () => {

@@ -1468,4 +1468,19 @@ describe("Background low-frequency sampling and notification dedup", () => {
     expect(notifier.observePane({ ...base, status: "blocked", stateChangeSeq: 2 })).toBe(false);
     expect(sent).toHaveLength(0);
   });
+
+  it("sends the finished notification when a Pi session is then reported as its id", async () => {
+    const id = "01a2c45a-5736-739f-9dc9-b91b79665733";
+    const pi = (kind: string, value: string, over: Partial<AgentInfo>) =>
+      makeAgent({ agent: "pi", agent_session: { source: "hc:pi", agent: "pi", kind, value } as AgentInfo["agent_session"], ...over });
+    vi.useFakeTimers();
+    const h = createTestHarness({ initialAgents: [pi("path", `/s/2026-12-30T00-29-44-631Z_${id}.jsonl`, { agent_status: "working" })] });
+    await h.overview();
+    h.setAgents([pi("id", id, { agent_status: "idle", state_change_seq: 2, completion_seq: 1 })]);
+    await h.advance(1_000);
+    await h.overview();
+    await flushMicrotasks();
+    expect(h.sent).toHaveLength(1);
+    h.stop();
+  });
 });

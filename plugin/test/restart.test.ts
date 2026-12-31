@@ -573,3 +573,10 @@ it("succeeds for interactive parent shells (-zsh, bash -l, fish -i) and always r
     }
   }
 });
+
+it("takes a restarted agent that names the same session another way, as the adapter compares them", async () => {
+  const restartedRef = { ...SESSION, kind: "id", value: "the-same" };
+  const sameSessionRef = (a: { value: string }, b: { value: string }) => a.value === "the-same" || b.value === "the-same";
+  await expect(restartAgent(rig({ restartedRef }).deps, { ...piAdapter, sameSessionRef }, { terminalId: "t1", paneId: "w1:p1" })).resolves.toEqual({ pid: 20 });
+  await expect(restartAgent(rig({ restartedRef }).deps, piAdapter, { terminalId: "t1", paneId: "w1:p1" })).rejects.toThrow(/input couldn't be verified/);
+});

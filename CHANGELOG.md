@@ -2,21 +2,43 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## 0.6.4 (unreleased)
+## 0.6.5 (unreleased)
 
 ### Features
 
-- Claude Code: the **Queued** popover has a **Send now** button that makes Claude take all queued messages at once, interrupting the current reply. Local panes only; Mux presses the keys only when the terminal offers them above an empty input box.
-- Claude Code: typing `/` now also lists the skills Claude Code itself reports, such as the bundled `/code-review` and `/simplify`, skills synced with your account and plugin skills. Mux reads them from Claude Code's local session transcripts, so a new chat shows the list of the last session in the same folder; a folder without one shows the same list as before. Once Claude Code writes the chat's own list, Mux updates it, but Paseo may keep showing the earlier one for up to 10 minutes or until the app is reloaded. Panes on another host are unchanged.
+- Paseo's **Import session** now also lists, for one folder, the saved sessions that are not running, such as the one before `/clear` or one whose pane you closed, as Mux rows. Before, they appeared only under Paseo's own providers. Importing one shows its history and starts nothing; the first message resumes it in a new pane, with the same checks as **+ New** → **Resume session**. A session that runs in a pane by then is attached there.
 
 ### Fixes
 
+- Paseo 0.23.0 and later: the Mux screen's live updates no longer show one account's chats to another. All open screens were built from one viewer's chat list, so an account limited to some projects could receive the titles and ids of chats in projects it cannot open, and an account with more access could miss chats. Each screen is now built from the chats its own account can list. The terminal panes themselves, with their last replies, are still listed for every account as before.
+- Claude Code chats on `herdr-core` and Rex no longer stay shown as running after the turn has ended while only a monitor, alone or beside background shells, is left (messages were refused too). The **Terminal** button and Details now count monitors too, such as `Terminal · 1 background task`; before, they showed nothing, on tmux as well.
+- Claude Code: a chat no longer stays shown as running after a background sub-agent has reported back. Claude Code then records one more notification that starts no turn, and Mux waited for its end, so the next message was refused with `Stop is still finishing for the current turn; nothing was sent. Try again in a moment.`
+
+## 0.6.4 (2026-12-30)
+
+### Features
+
+- Reopening a chat whose agent is gone, such as an archived one, no longer leaves it read-only: sending a message resumes the same session in a new pane and the same chat continues there. Nothing starts before you send, a session that is open elsewhere is refused, and a chat that was in Bypass or Full access resumes in the default mode. Local panes only. Messages you added to the session in a terminal in the meantime do not appear in the chat. Chats that stay read-only now point to **Open current chat** or **+ New** → **Resume session**.
+- Claude Code: the **Queued** popover has a **Send now** button that makes Claude take all queued messages at once, interrupting the current reply. Local panes only; Mux presses the keys only when the terminal offers them above an empty input box.
+- Claude Code: typing `/` now also lists the skills Claude Code itself reports, such as the bundled `/code-review` and `/simplify`, skills synced with your account and plugin skills. Mux reads them from Claude Code's local session transcripts, so a new chat shows the list of the last session in the same folder; a folder without one shows the same list as before. Once Claude Code writes the chat's own list, Mux updates it, but Paseo may keep showing the earlier one for up to 10 minutes or until the app is reloaded. Panes on another host are unchanged.
+- A running Mux chat now names its terminal backend (herdr-core, tmux or Rex) next to the permission mode under the message box. On a phone or in a narrow window it is a **Backend** row in the settings sheet. It is a label only: a chat cannot change its backend.
+- Claude Code: in the Mux list, an idle or finished agent with an open chat now says what it left running, such as `Idle · 2 shells`. The chat itself still counts as finished, so sending messages, **Stop** and notifications work as before.
+
+### Fixes
+
+- Claude Code behind a gateway: after `/clear` or `/new`, a chat no longer fails every message because of its model name. The new draft copies the name the gateway's replies use, which the gateway may refuse as a request, and Mux passed it when it had to start Claude Code (the old terminal was closed, or had to be restarted). Mux now leaves such a copied name out and says so in the chat: a restarted terminal keeps its own `--model` setting, and a new one uses the default model. The draft still shows the copied name. A different model you pick is passed as before, and so is any model on **+ New**.
+- Pi: resuming a chat, from an archived chat or with **+ New** → **Resume session**, no longer leaves it read-only as if the session had changed. An open chat is also no longer taken for another session only because Pi's session is reported by its id instead of its file. If nothing reports the session while the same Pi process runs, sending is paused instead of the chat going read-only. A chat can still go read-only when the input companion itself stops answering, is reloaded or is another version.
+- `herdr-core`: a message sent to a terminal that has only just started is no longer reported as possibly delivered when nothing was typed. herdr-core refuses such a terminal until its output settles; Mux now checks everything again and sends once more, and if that is refused too, the message is marked as not sent so you can send it again. With pasted images it is not resent.
+- `/clear` and `/new`: the new draft keeps showing the chat's model, thinking level and backend. For a chat opened from a running terminal the draft showed `native-default` and no thinking level. Keeping the model and thinking level of such a chat needs Paseo 0.22.0 or later. The draft no longer has a **Backend** select while it goes on in the same terminal; to use another backend, start the agent with **+ New**. The select stays when that terminal is gone.
+- Claude Code: the **Terminal** button and Details now also show background work when agents run beside shells, as the total the terminal gives, such as `Terminal · 4 background tasks`. Before, they showed nothing (#709).
 - Claude Code: running a custom command or skill, such as `/simplify`, from Paseo no longer adds a second message of raw `<command-message>` tags. The chat shows one message, `/name args`, also for a skill the `/` menu lists under another name and for a command typed in the terminal (#692).
 - Pi without the input companion: a mistyped command no longer runs a different one (`/ne` used to run `/new`, `/compac` the compaction). A `/word` with nothing after it is now sent only when it is a Pi built-in Mux knows or a skill or prompt template listed under `/`; otherwise nothing is sent. Run extension commands, `/quit`, `/bug` and unlisted skills in the terminal (#693).
 - Claude Code and Antigravity (`agy`) on tmux: an agent started by a shell script with the agent's name that does not `exec` it (`#!/bin/sh` or bash) no longer refuses some messages, such as one sent while it is working (#657).
 - Claude Code on `tmux` and `herdr-core`: if such a script keeps running after the agent has exited (for example it waits for input, or sleeps before ending), Mux no longer types your message or a key into it. Before, the script's `read` could take the text, or the shell could run it as a command once the script ended. Checked on Linux; panes on a remote `herdr-core` host are unchanged (#657).
+- Codex 0.180.0: a message sent from Paseo is no longer submitted joined to an unsent one-line draft in the terminal. This version draws typed text in an explicit colour, taken from your terminal's text colour, which Mux did not count as typed on `herdr-core`. With a grey text colour Mux took the draft for a hint, also on tmux and Rex, and on `herdr-core` could paste `/clear` onto it (#587).
 - Claude Code on tmux: sending a second message while one is already queued in the terminal is no longer refused as if the input box held a draft.
-- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546).
+- Claude Code: a message with an image, sent while Claude is working, now appears in the chat and leaves the **Queued** list once Claude takes it. Before, it stayed listed as queued and was missing from the chat.
+- Claude Code on tmux: the dots and stars that decorate the welcome page no longer make an idle session look busy, which could get a new session's first message refused (#546, thanks @spellyaohui).
 - Claude Code: sub-agents started without an `Agent` tool call, such as a skill that runs forked in the background (`/code-review`), now appear in Paseo's subagents track, both live and in history. Stopping the parent does not cancel them. Local panes only. One started on a branch you later rewound may still be listed.
 - Claude Code: skills marked `user-invocable: false` are no longer listed when you type `/`; Claude Code refuses to run them for you.
 - Claude Code: a sub-agent's report, or a message from another session, that arrives while Claude is working no longer appears in the chat as a message you sent.
@@ -28,6 +50,14 @@ All notable changes to `paseo-mux` are documented in this file.
 - Claude Code, Codex and Antigravity (`agy`): when the input box does not yet show a typed message, Mux now keeps reading it for up to 2 seconds and presses `Enter` once it does, instead of giving up after the first look. This covers messages starting with `/` on herdr-core, and messages on tmux and Rex. A message that never shows up as typed is still left unsent, as before (#660).
 - Paseo 0.23.0: Mux no longer keeps using the connection Paseo gives it for a single request after that request has ended. That broke work done later, such as updating the chat details Mux shares with Paseo (the log repeated `Caller-scoped context.paseo cannot be used after its handler returned`). Earlier Paseo versions behave as before (#703).
 - `/clear` and `/new`: Mux now reuses the chat's terminal only when Paseo confirms that the old chat is archived or gone, and the check for another chat using that terminal succeeds. When either cannot be read, the new chat opens in a new pane. Before, the terminal could be reset while another chat was using it; with Paseo 0.23.0 this check failed once a request had ended (#703).
+- After the Paseo daemon restarted, an open app could stop showing the thinking level next to the model, and show the wrong model name, until the app was reloaded. Mux now asks Paseo to reload its model list again. This could happen with any agent when its model is not in the agent's built-in list, such as `claude-opus-5-6` in Claude Code.
+
+### Known issues
+
+- Pi on herdr-core: after a run ends with an API error, such as a rate limit, the chat can refuse new messages because the agent's state is unknown. Send a message in the terminal, or run `/new` there (#691).
+- Pi with the input companion: `/compact`, with or without instructions, and custom prompt templates sent from Paseo are not run. Their text goes to the model as an ordinary message, although Mux reports it as sent. Commands registered by Pi extensions behave the same. Run these in the terminal (#693).
+- Pi with the input companion: `/reload` reloads Pi but leaves the chat read-only, whether you send it from Paseo or run it in the terminal. **Open current chat** above the chat input starts a new chat (#693).
+- Paseo 0.23.0 or later with accounts limited to some projects: live updates of the Mux overview are built with one viewer's access and sent to everyone who has it open. A limited account can therefore see the titles and ids of chats in other projects, and another account can miss chats it may open. If all your devices use an account with full access, you are not affected.
 
 ## 0.6.3 (2026-12-27)
 

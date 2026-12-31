@@ -22,6 +22,7 @@ vi.mock("../client/home", () => ({
   MuxReconnectPill: () => null,
 }));
 vi.mock("../client/current-chat-pill", () => ({ MuxCurrentChatPill: () => null }));
+vi.mock("../client/backend-label", () => ({ MuxBackendLabel: () => null }));
 vi.mock("../client/close-panel-pill", () => ({
   MuxClosePanelPill: () => null,
 }));
@@ -36,6 +37,7 @@ describe("client contributions", () => {
     const callOrder: string[] = [];
     const actions: Array<{ id?: string; title?: string; context?: string; run?: (ctx: { rpc: (contract: unknown, input: unknown) => Promise<unknown> }) => Promise<void> | void }> = [];
     const keybindings: Array<{ action?: string; combo?: string; id?: string; when?: { scope?: string } }> = [];
+    const composerItems: Array<{ id?: string; Component?: unknown }> = [];
     const pillItems: Array<{ id?: string; title?: string; Component?: unknown }> = [];
     const workspaceBadges: Array<{ id?: string; title?: string; icon?: string; Component?: unknown }> = [];
     const notificationHandlers: unknown[] = [];
@@ -80,6 +82,7 @@ describe("client contributions", () => {
         if (method === "addAction") actions.push(entry as (typeof actions)[number]);
         if (method === "addCommandCenterItem") commands.push(entry as (typeof commands)[number]);
         if (method === "addSlashCommand") slashCommands.push(entry as (typeof slashCommands)[number]);
+        if (method === "addComposerItem") composerItems.push(entry);
         if (method === "addComposerPillItem") pillItems.push(entry);
         if (method === "addWorkspaceRowBadgeItem") workspaceBadges.push(entry);
         return () => {};
@@ -125,6 +128,7 @@ describe("client contributions", () => {
     expect(notificationHandlers).toHaveLength(1);
     expect(typeof notificationHandlers[0]).toBe("function");
 
+    expect(composerItems).toEqual([{ id: "mux-backend", Component: expect.any(Function) }]);
     expect(pillItems).toEqual([
       { id: "mux-home", title: "Mux", Component: expect.any(Function) },
       { id: "mux-terminal", title: "Terminal", Component: expect.any(Function) },

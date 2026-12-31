@@ -4,6 +4,7 @@ import type { AgentInfo, AgentStatus } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { claudeAdapter, openClaudeTranscript, parseClaudeSnapshot } from "../server/harness/claude/adapter.js";
 import type { HarnessAdapter, PromptDelivery } from "../server/harness/types.js";
+import { PendingSteerStore } from "../server/pending-steers.js";
 import { MuxHarnessSession } from "../server/session.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -38,7 +39,8 @@ async function setup() {
     last = uuid;
   };
   const user = (uuid: string, content: unknown) => row(uuid, { type: "user", message: { role: "user", content } });
-  const queued = (uuid: string, text: string) => row(uuid, { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt: text } });
+  /** `prompt` is a string, or content blocks when the message carries images. */
+  const queued = (uuid: string, prompt: unknown) => row(uuid, { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", prompt } });
   const answer = (uuid: string, text: string) => row(uuid, { type: "assistant", message: { id: `m-${uuid}`, role: "assistant", content: [{ type: "text", text }], stop_reason: "end_turn" } });
   user("u0", "earlier");
   answer("a0", "ready");
@@ -55,19 +57,23 @@ async function setup() {
     submitPrompt: async () => delivery,
   };
   const events: ProviderEvent[] = [];
+  const pendingSteers = new PendingSteerStore();
   const session = new MuxHarnessSession("s", bindingOf(agent, adapter), {
-    adapter, listAgents: async () => [structuredClone(agent)], imagePasteSettleMs: 0,
+    adapter, listAgents: async () => [structuredClone(agent)], imagePasteSettleMs: 0, pendingSteers,
     request: mockBackendRequest(async (method) => method === "pane.process_info"
       ? { type: "pane_process_info", process_info: { pane_id: "pane", foreground_process_group_id: 100, tty: "/dev/pts/fake", foreground_processes: [{ pid: 100, name: "fake" }] } }
-      : { type: "ok" }),
+      // An image-only prompt is submitted with a screen read and a guarded Enter.
+      : method === "pane.read" ? { type: "pane_read", read: { pane_id: "pane", text: "" } } : { type: "ok", mode: "atomic" }),
     subscribe: async () => ({ [Symbol.asyncIterator]: async function* () {}, close() {} }),
     emit: (event) => events.push(event),
   });
   cleanups.push(() => session.close());
-  await session.open(config, "skip");
+  await session.open({ ...config, env: { PASEO_AGENT_ID: "agent" } }, "skip");
   await session.live.reconcile();
   return {
     session, user, queued, answer,
+    /** What the **Queued** pill lists. */
+    queuedTexts: () => pendingSteers.get("agent").items.map((item) => item.text),
     setStatus: (status: AgentStatus) => { agent.agent_status = status; agent.state_change_seq++; },
     setDelivery: (next: PromptDelivery) => { delivery = next; },
     send: (id: string, text: string, options: { delivery?: "auto" | "steer"; images?: number } = {}) => {
@@ -82,6 +88,20 @@ async function setup() {
     turns: () => events.flatMap((e) => e.type === "session.turn" ? [e.state] : []),
   };
 }
+
+/** Images pasted by a test are saved under a temporary state directory. */
+async function useTempStateDir() {
+  const stateDir = await mkdtemp(join(tmpdir(), "paseo-submitted-"));
+  const previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = stateDir;
+  cleanups.push(async () => {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+    await rm(stateDir, { recursive: true, force: true });
+  });
+}
+
+const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "" } };
 
 describe("wrapped prompts in a session", () => {
   it("links a prompt recorded inside a paste wrapper to its clientMessageId, and shows the row as recorded", async () => {
@@ -137,19 +157,32 @@ describe("wrapped prompts in a session", () => {
     expect(s.rows()).toEqual([["go on", "p1"], ["go on", "steer-1"]]);
   });
 
+  it.each([
+    ["a message with an image", "look at this", 1, "[Image #1] look at this"],
+    ["a message with several images", "compare these", 2, "[Image #1] [Image #2] compare these"],
+    ["an image without text", "", 1, "[Image #1]"],
+  ])("takes %s off the queue once Claude Code absorbs it into the running turn", async (_name, text, images, recorded) => {
+    await useTempStateDir();
+    const s = await setup();
+    await s.send("p1", "start");
+    s.setStatus("working");
+    s.user("u1", "start");
+    await s.session.live.reconcile();
+    await s.send("steer-1", text, { delivery: "steer", images });
+    expect(s.queuedTexts()).toHaveLength(1);
+    s.queued("q1", [{ type: "text", text: recorded }, ...Array.from({ length: images }, () => image)]);
+    await s.session.live.reconcile();
+    expect(s.session.state.pendingSteers).toEqual([]);
+    expect(s.queuedTexts()).toEqual([]);
+    expect(s.rows()).toEqual([["start", "p1"], [recorded, "steer-1"]]);
+    expect(s.turns()).toEqual(["started"]);
+  });
+
   it("links a prompt recorded after the chips of the images pasted with it", async () => {
-    const stateDir = await mkdtemp(join(tmpdir(), "paseo-submitted-"));
-    const previous = process.env.XDG_STATE_HOME;
-    process.env.XDG_STATE_HOME = stateDir;
-    cleanups.push(async () => {
-      if (previous === undefined) delete process.env.XDG_STATE_HOME;
-      else process.env.XDG_STATE_HOME = previous;
-      await rm(stateDir, { recursive: true, force: true });
-    });
+    await useTempStateDir();
     const s = await setup();
     await s.send("p1", "compare these", { images: 2 });
     s.setStatus("working");
-    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "" } };
     s.user("u1", [{ type: "text", text: "[Image #1] compare these" }, image]);
     s.user("u2", [{ type: "text", text: "[Image #1] [Image #2] compare these" }, image, image]);
     await s.session.live.reconcile();
@@ -176,6 +209,23 @@ describe("wrapped prompts in a session", () => {
     s.setStatus("idle");
     await s.session.live.reconcile();
     expect(s.turns()).toEqual(["started", "completed"]);
+  });
+
+  it.each([
+    ["accepted", { type: "accepted" }],
+    ["uncertain", { type: "uncertain", message: "timed out" }],
+  ] as const)("links an %s prompt whose own paste tags Claude Code escaped in the record", async (_name, delivery) => {
+    const sent = `summary\n${wrap("older paste", "7e26")}now fix it`;
+    const recorded = wrap(sent.replace("<pasted", "<\\pasted").replace("</pasted", "<\\/pasted"));
+    const s = await setup();
+    s.setDelivery(delivery);
+    await s.send("p1", sent);
+    s.setStatus("working");
+    s.user("u1", recorded);
+    await s.session.live.reconcile();
+    expect(s.rows()).toEqual([[recorded, "p1"]]);
+    expect(s.session.state.tracker.isUncertain).toBe(false);
+    expect(s.turns()).toEqual(["started"]);
   });
 
   it.each([

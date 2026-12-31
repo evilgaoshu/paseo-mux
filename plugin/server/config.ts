@@ -20,6 +20,7 @@ import {
   isIdleAgentStatus,
   readIdleScreenConfig,
   readIdleScreenMode,
+  screenStandIns,
   supportsConfigure,
   supportsConfigureModel,
   supportsConfigureThinking,
@@ -27,7 +28,7 @@ import {
   validateConfigureChanges,
   withTimeout,
 } from "./config-capabilities.js";
-import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
+import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, PARKED_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -474,6 +475,13 @@ export class ConfigController {
     });
   }
 
+  /** Send the known selection again when it is not what Paseo has on record for the chat (see `MuxHarnessSession.announceConfig`). */
+  reannounce(recorded: { model?: string; thinkingOption?: string }): void {
+    const { model, thinkingOption } = this.publishedConfig();
+    if (!model || (model === recorded.model && (!thinkingOption || thinkingOption === recorded.thinkingOption))) return;
+    this.publish(true, undefined, { authoritative: this.publishedAuthoritative });
+  }
+
   /** Read live config through the adapter. Returns null (never throws) when unavailable. */
   private async read(timeoutMs: number, signal?: AbortSignal): Promise<HarnessConfig | null> {
     const target = this.target();
@@ -504,17 +512,8 @@ export class ConfigController {
   }
 
   /** After a successful open validation: read once and announce the selection. Optional UX, so failures are silent. */
-  async initialRead(options?: {
-    clearOptions?: readonly string[];
-    providerOptions?: NonNullable<ProviderConfigState["providerOptions"]>;
-  }): Promise<boolean> {
-    const clearPatch = options?.clearOptions?.length
-      ? Object.fromEntries(options.clearOptions.map((key) => [key, null] as const))
-      : undefined;
-    const mergedPatch =
-      clearPatch || options?.providerOptions
-        ? { ...clearPatch, ...options?.providerOptions }
-        : undefined;
+  async initialRead(options?: { providerOptions?: NonNullable<ProviderConfigState["providerOptions"]> }): Promise<boolean> {
+    const mergedPatch = options?.providerOptions;
     if (supportsLiveReadConfig(this.adapter) && !this.isBackendFallback()) {
       const config = await this.read(READ_TIMEOUT_MS);
       if (config) {
@@ -581,29 +580,28 @@ export class ConfigController {
   async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean; opening?: boolean }): Promise<void> {
     const { session } = this;
     const { state } = session;
+    const wanted = () => screenStandIns(state.snapshot); // asked again after every await
     if (
       (!this.adapter.parseScreenConfig && !this.adapter.parseScreenMode) || supportsLiveReadConfig(this.adapter) ||
       state.outcome !== "active" || state.terminalOverlay !== "closed" || state.admitting || state.configuring ||
-      state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) ||
-      (state.snapshot?.chainIds.length ?? 0) > 0 || !state.paneId ||
+      state.tracker.activeTurn !== null || !isIdleAgentStatus(agent.agent_status) || !state.paneId ||
+      (!wanted().mode && !wanted().model) ||
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
     if (!options?.opening) this.lastScreenConfigAt = session.now();
-    // Only a stand-in until the transcript has a mode record; from then on the transcript decides.
-    const recorded = () => state.snapshot?.mode !== undefined;
-    const mode = recorded()
-      ? null
-      : await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal });
+    const mode = wanted().mode
+      ? await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal })
+      : null;
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring || state.tracker.activeTurn !== null) return;
-    if (mode !== null && !recorded()) this.adoptIdleScreenMode(mode);
-    if (!this.adapter.parseScreenConfig) return;
+    if (mode !== null && wanted().mode) this.adoptIdleScreenMode(mode);
+    if (!this.adapter.parseScreenConfig || !wanted().model) return;
     await this.ensureCatalogLoaded();
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
     const observed = await readIdleScreenConfig({
       adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal, models: this.models(),
     });
     if (
-      !observed?.model || !session.current(generation) || state.outcome !== "active" ||
+      !observed?.model || !wanted().model || !session.current(generation) || state.outcome !== "active" ||
       state.admitting || state.configuring || state.tracker.activeTurn !== null
     ) return;
     const normalized = this.normalizeSelection({
@@ -698,8 +696,8 @@ export class ConfigController {
     this.publish(true);
   }
 
-  /** Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
-  private adoptIdleScreenMode(mode: string): void {
+  /** Also what a resume launched in place of a skipped mode. Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
+  adoptIdleScreenMode(mode: string): void {
     this.screenMode.record(mode, this.session.state.snapshot);
     this.selection = { ...(this.selection ?? { model: this.initialModel ?? null, thinkingLevel: this.initialThinkingOption ?? null }), mode };
     this.publish(false, undefined, { authoritative: this.publishedAuthoritative });
@@ -731,7 +729,7 @@ export class ConfigController {
       const mode = changes.mode ?? undefined;
       const text = mode === undefined ? MODEL_CHANGE_TEXT : MODE_CHANGE_TEXT;
       const throughTui = caps.transport === "tui-slash" || mode !== undefined;
-      if (state.outcome !== "active") return fail(text.readOnly, "read_only");
+      if (state.outcome !== "active") return fail(session.resume.parked ? PARKED_CHANGE_TEXT : text.readOnly, "read_only");
       if (!state.connected) return fail("The terminal backend and the bound native session are not reconciled; try again shortly", "disconnected");
       if (throughTui) {
         if (

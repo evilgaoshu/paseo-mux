@@ -25,7 +25,7 @@ import {
   verifyPostEnterSubmission,
   type PostEnterTimingOptions,
 } from "./tui-prompt-post-enter.js";
-import type { HarnessAdapter, PromptDelivery, TerminalOverlayState } from "./types.js";
+import type { HarnessAdapter, PromptDelivery, PromptRejection, TerminalOverlayState } from "./types.js";
 
 const log = createLogger("prompt");
 const DEFAULT_PROMPT_SETTLE_MS = 120;
@@ -128,7 +128,10 @@ export function createTuiPromptSupport(
   const pastesText = (text: string): boolean =>
     !isSlashInput(text) && (options.pasteText === true || text.length > (options.pasteTextOver ?? Infinity));
 
-  return {
+  const support: Pick<
+    HarnessAdapter,
+    "checkPromptInput" | "submitPrompt" | "inspectTerminalOverlay" | "detectTerminalPanelMarker"
+  > = {
     ...(options.detectPanelMarker ? { detectTerminalPanelMarker: options.detectPanelMarker } : {}),
 
     async inspectTerminalOverlay(target, ctx): Promise<TerminalOverlayState> {
@@ -737,6 +740,14 @@ export function createTuiPromptSupport(
               message: formatWrittenNotSubmitted("unavailable", delivery.message, "images"),
             }
           : delivery;
+      // A backend may send again after a refusal that typed nothing: repeat the screen check first. Never with
+      // pasted images in the input box, which that check cannot tell from a draft.
+      let recheck: PromptRejection | null = null;
+      const confirmBeforeResend = async (): Promise<boolean> => {
+        if (hasAttachments) return false;
+        recheck = await support.checkPromptInput!(target, text, ctx);
+        return recheck === null;
+      };
       try {
         return wrapFallbackDelivery(
           classifyPromptDelivery(
@@ -749,7 +760,7 @@ export function createTuiPromptSupport(
                 ...(pastesText(text) ? { bracketed: true } : {}),
                 ...(typeof target.pid === "number" && Number.isFinite(target.pid) ? { expected_pid: target.pid } : {}),
               },
-              { signal: ctx.signal },
+              { signal: ctx.signal, confirmBeforeResend },
             ),
             undefined,
             expectation,
@@ -763,7 +774,10 @@ export function createTuiPromptSupport(
           delivery: isSteer ? "steer" : "auto",
           backendErrorCode: extractErrorCode(error),
           hasAttachments,
+          ...(error instanceof BackendError && error.reason ? { backendReason: error.reason } : {}),
         });
+        // The second look at the screen stopped the resend: report what it saw.
+        if (recheck) return recheck;
         // Backend refused `expected_pid` before writing anything: same outcome as the occupant check above.
         if (error instanceof BackendError && error.code === "process_changed") {
           return refuseOccupant({ code: "process_changed", message: error.message }, hasAttachments);
@@ -772,4 +786,5 @@ export function createTuiPromptSupport(
       }
     },
   };
+  return support;
 }

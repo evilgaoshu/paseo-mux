@@ -18,11 +18,11 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: tap **Open current chat** above the chat input, or open the agent again from the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked). Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: **Open current chat** above the chat input, or the agent on the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked), opens what the terminal is running now. If that is not this conversation, continue it with **+ New** → **Resume session** on the Mux screen. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 
-When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). If the daemon still holds an active session for that chat (for example after a failed or stuck turn), the pill switches to **Sync status** to re-read live backend and transcript state without reloading the chat, while **Reconnect** remains for disconnected chats. Tapping **Reconnect** or **Sync status** shows the reason in a toast and pill tooltip if it fails:
+When a Mux chat enters an error or closed-with-error state, the composer shows a **Reconnect** pill (auto-retrying once silently). If the daemon still holds an active session for that chat (for example after a failed or stuck turn), the pill switches to **Sync status** to re-read live backend and transcript state without reloading the chat, while **Reconnect** remains for disconnected chats. A [read-only](#a-chat-went-read-only) chat shows neither, because neither can change it. Tapping **Reconnect** or **Sync status** shows the reason in a toast and pill tooltip if it fails:
 
 | Message | Fix |
 |---|---|
@@ -33,13 +33,14 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | `Reconnect failed: failed to reload the chat` | Reload the chat or open it again from the Mux screen. |
 | `Reconnect failed: Mux plugin is stopping` | Wait for the plugin reload/restart to finish, then try again. |
 | `Sync status failed: turn state is still unknown; check the terminal.` | Live backend or transcript inspection could not confirm whether the agent is idle or working; inspect the terminal, then tap **Sync status** again. |
-| `Sync status failed: chat is read-only.` | The session is frozen and read-only ([above](#a-chat-went-read-only)); tap **Open current chat** or open the running agent again from the Mux screen. |
+| `Sync status failed: chat is read-only.` | The session is read-only but Paseo does not show that yet, so the pill was still there; see [above](#a-chat-went-read-only) for how to continue. |
 | `Sync status failed: Mux plugin is stopping.` | Wait for the plugin reload/restart to finish, then try again. |
 
 ## Messages from Paseo are refused
 
 | Message | Fix |
 |---|---|
+| The terminal is still starting, so the message was not typed | Nothing was written. `herdr-core` only: it does not type into a young terminal whose output has not settled, and Mux already tried twice. Wait a few seconds and send again. |
 | Agent is already working | Wait, steer, or press **Stop**. If you already pressed **Stop** and saw **Interrupt has not ended the turn**, the turn is still running: check the terminal and stop it there. |
 | Stop is still finishing for the current turn; nothing was sent. Try again in a moment. | Nothing was written. Wait a moment for the previous **Stop** to finish settling, then send again. If **Stop** does not end the turn, Mux warns **Interrupt has not ended the turn** and later messages get **Agent is already working** until the turn ends. |
 | A panel is open in the terminal; click Close panel or close it in the terminal, then send again. | Nothing was written. An interactive panel (such as `/config`, `/settings`, `/model`, or `/diff`) is open in the terminal. Click **Close panel** above the chat input to send one guarded `Esc`; if the toast reports `Sent Esc, but the panel is still open. Click Close panel again if it needs another Esc, or close it in the terminal.`, click **Close panel** once more for two-`Esc` panels or close external editors (such as `vi`) directly in the terminal. |
@@ -48,6 +49,7 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 | Waiting for approval — tap Allow or Deny … | Answer the card, or the dialog in the terminal |
 | Input is suspended until the terminal backend and the bound native session are reconciled | Wait a few seconds |
 | Pi has a terminal draft. … / Pi is showing a dialog; … | Send, clear or answer it in the terminal. Mux never overwrites a draft. |
+| Could not read which session Pi is running | Nothing was written. The same Pi process still runs in the pane, but neither its input companion nor the backend says which session it has. Check that the [companion is current](#pi-input-companion); if this stays, open the agent again from the Mux screen. |
 | Mux could not load this skill the way Pi would (…), so nothing was sent. Run it in the terminal instead. | Nothing was written. With the Pi input companion, Mux expands `/skill:name` itself and only from a file it is sure Pi would load; the reason in brackets says what stopped it (see [Chatting](USAGE.md#chatting)). Type the same command in Pi's terminal. |
 | The message is too large for the Pi input companion, so nothing was sent. | The companion takes up to 1 MiB. Shorten the message, or type it in Pi's terminal. |
 | Pi appears to have an unsent draft in its terminal editor (degraded backend fallback without the Pi input companion). … | Nothing was written. Clear or send the draft in the terminal, or install/reload the Pi input companion for exact draft and dialog protection. |

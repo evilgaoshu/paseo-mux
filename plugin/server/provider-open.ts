@@ -7,7 +7,8 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import type { AdapterResolver } from "./harness/resolve.js";
-import { isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
+import { backendKindOfBackendId, isCompositeBackendClient, type PaneBackendClient } from "./backend/composite.js";
+import { listPaneTargets } from "./backend/targets.js";
 import { bindingOf, parseBinding, type Binding } from "./binding.js";
 import type { ModelCache } from "./config.js";
 import type { MuxHarnessSession } from "./session.js";
@@ -17,11 +18,13 @@ import type { PendingSteerStore } from "./pending-steers.js";
 import type { PaseoSessionApi } from "./host.js";
 import {
   buildResetInPane,
+  carriedModelOf,
   parseOriginOption,
   resolveEligibleOrigin,
   resolveNativeDefaultSelectable,
   wrapLaunchWithOriginReuse,
   type ConsumedOriginTracker,
+  type ParsedOrigin,
   type ResetInPaneFn,
 } from "./provider-origin.js";
 import type { PreResetStore } from "./origin-pre-reset.js";
@@ -97,6 +100,29 @@ export interface ProviderOpenContext {
   register: (sessionId: string, binding: Binding, deps: PinnedSessionDeps, claimOnRegister?: boolean) => MuxHarnessSession | null;
 }
 
+/**
+ * Whether the first message of a `/clear` or `/new` draft goes to the old chat's pane, so there is no backend to choose.
+ * A pane is gone only when its backend answers without it; a failed read keeps it.
+ */
+async function draftReusesOrigin(
+  backend: PaneBackendClient,
+  config: SessionOpenInput["config"],
+  origin: ParsedOrigin,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const chosen = config.providerOptions?.[MUX_BACKEND_OPTION];
+  if (typeof chosen === "string" && chosen !== "auto" && chosen !== backendKindOfBackendId(origin.terminalId)) return false;
+  try {
+    const panes = await listPaneTargets(
+      (method, params, options) => backend.request(method, params, options),
+      { signal, terminalId: origin.terminalId },
+    );
+    return panes.some((pane) => pane.terminal_id === origin.terminalId);
+  } catch {
+    return true;
+  }
+}
+
 async function handleDraftControlsProbe(
   ctx: ProviderOpenContext,
   input: SessionOpenInput,
@@ -114,10 +140,24 @@ async function handleDraftControlsProbe(
   });
   // The same probe answers Paseo's draft command list, so a `/clear`, `/new` or `+ New` draft can complete `/` too.
   const commandsRead = discoverProviderCommands(ctx.adapter, input.config.cwd);
+  const parsedOrigin = parseOriginOption(
+    input.config.providerOptions?.[MUX_ORIGIN_OPTION],
+    ctx.adapter,
+    ctx.modelCache?.models,
+  );
+  const origin =
+    parsedOrigin && !remoteHostOf(parsedOrigin.terminalId) && !(parsedOrigin.paneId && remoteHostOf(parsedOrigin.paneId))
+      ? parsedOrigin
+      : null;
+  const usableOrigin =
+    origin && !ctx.consumedOrigins.has(origin.agentId) && !flags.hasWorkspaceOption && !flags.hasResumeOption ? origin : null;
+  let reusesOrigin = usableOrigin !== null;
   const controls: ProviderOptionControl[] = [];
   if (ctx.adapter.launch && ctx.hooks.createClient) {
     try {
       const backend = await ctx.client();
+      if (ctx.isClosed() || reqSignal.aborted) return;
+      if (usableOrigin) reusesOrigin = await draftReusesOrigin(backend, input.config, usableOrigin, reqSignal);
       if (ctx.isClosed() || reqSignal.aborted) return;
       const launchSettings = ctx.hooks.readLaunchSettings
         ? await ctx.hooks.readLaunchSettings()
@@ -126,7 +166,7 @@ async function handleDraftControlsProbe(
             defaultLaunchBackend: "auto" as LaunchBackend,
           };
       if (ctx.isClosed() || reqSignal.aborted) return;
-      if (launchSettings.backendMode === "auto" && isCompositeBackendClient(backend)) {
+      if (!reusesOrigin && launchSettings.backendMode === "auto" && isCompositeBackendClient(backend)) {
         const health = await backend.checkHealth({ signal: reqSignal });
         if (ctx.isClosed() || reqSignal.aborted) return;
         const available = availableLaunchBackends(health);
@@ -139,25 +179,21 @@ async function handleDraftControlsProbe(
     }
   }
   if (ctx.isClosed() || reqSignal.aborted) return;
-  const clearOptions: Record<string, null> = {};
+  const clearOptions: Record<string, { model: string } | null> = {};
   if (flags.hasBindOption) clearOptions[MUX_BIND_OPTION] = null;
   if (flags.hasWorkspaceOption) clearOptions[MUX_WORKSPACE_OPTION] = null;
   if (flags.hasResumeOption) clearOptions[MUX_RESUME_OPTION] = null;
+  // Only what the draft shows: the composer names the origin pane's backend while this option names a pane. A model
+  // that may not be one to ask for stays in it, so the create can tell it from a model the user picks.
+  if (parsedOrigin && !reusesOrigin) {
+    const { model } = parsedOrigin;
+    clearOptions[MUX_ORIGIN_OPTION] = model && ctx.adapter.canRequestModel?.(model) === false ? { model } : null;
+  }
 
   let probeModel: string | undefined;
   let probeThinkingOption: string | undefined;
   let probeMode: string | undefined;
-  const origin = parseOriginOption(
-    input.config.providerOptions?.[MUX_ORIGIN_OPTION],
-    ctx.adapter,
-    ctx.modelCache?.models,
-  );
-  if (
-    origin &&
-    !ctx.consumedOrigins.has(origin.agentId) &&
-    remoteHostOf(origin.terminalId) === null &&
-    (!origin.paneId || remoteHostOf(origin.paneId) === null)
-  ) {
+  if (origin && !ctx.consumedOrigins.has(origin.agentId)) {
     if (origin.mode) {
       const rawDraftMode = typeof input.config.mode === "string" ? input.config.mode.trim() : "";
       if (!rawDraftMode) probeMode = origin.mode;
@@ -236,13 +272,7 @@ async function handleDraftControlsProbe(
     ctx.emit({ type: "session.commands", sessionId: input.sessionId, commands: found.commands });
   }
   ctx.emit({ type: "session.ready", requestId: input.requestId, sessionId: input.sessionId });
-  if (
-    origin &&
-    remoteHostOf(origin.terminalId) === null &&
-    (!origin.paneId || remoteHostOf(origin.paneId) === null)
-  ) {
-    startOriginPreReset(ctx, input, origin, flags.hasWorkspaceOption || flags.hasResumeOption);
-  }
+  if (origin) startOriginPreReset(ctx, input, origin, flags.hasWorkspaceOption || flags.hasResumeOption);
 }
 
 async function handleBindSessionOpen(
@@ -368,6 +398,7 @@ async function handleCreateSessionOpen(
       getNativeDefaultSelectable: () => nativeDefaultSelectable,
       modelCache: ctx.modelCache,
     });
+    const carriedModel = carriedModelOf(input.config.providerOptions);
     // A resumed session always gets its own pane; an origin pane belongs to another session.
     const eligibleOrigin = hasResumeOption ? null : await resolveEligibleOrigin({
       adapter: ctx.adapter,
@@ -383,7 +414,8 @@ async function handleCreateSessionOpen(
       reqSignal,
     });
     if (ctx.isClosed() || reqSignal.aborted) return;
-    if (eligibleOrigin) {
+    // Both need the catalog: a carried-over model is kept when it lists it.
+    if (eligibleOrigin || carriedModel) {
       nativeDefaultSelectable = await resolveNativeDefaultSelectable(ctx.adapter, ctx.modelCache, {
         allowFastRead: true,
         cwd: input.config.cwd,
@@ -412,6 +444,7 @@ async function handleCreateSessionOpen(
       requestedNativeDefaultModel,
       nativeDefaultSelectable,
       modelCache: ctx.modelCache,
+      ...(carriedModel ? { carriedModel } : {}),
       isClosed: ctx.isClosed,
     });
     const onCancel = () => session.close();
@@ -461,6 +494,7 @@ async function handleReopenSession(
         session.close();
         return;
       }
+      session.resume.allow(input.config);
       await session.open(input.config, input.history, input.requestId);
       if (ctx.isClosed() || reqSignal.aborted) session.close();
     } catch (error) {

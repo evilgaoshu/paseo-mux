@@ -62,11 +62,17 @@ export interface BuildOverviewSnapshotOptions {
   lastRequiresAttention: Map<string, boolean>;
   /** Optional wrapper around the synchronous unseen/prune observation block (used by the subscription hub to avoid self-retriggering). */
   runUnseenSync?: (fn: () => void) => void;
+  /** Chats already read with this viewer's own handle, and `ctx.archiveSeq()` from before that read. */
+  listing?: { result: PromiseSettledResult<MuxChat[]>; archiveSeq: number };
+  /** `false`: leave the server-wide state alone, another build of the same flush covers it. */
+  observe?: boolean;
+  /** Some viewer's list is missing, so a chat that is not listed here may still exist: nothing is dropped for that. */
+  partial?: boolean;
 }
 
 export async function buildOverviewSnapshot(
   ctx: ManagementContext,
-  { paseo, mayReload, noAutoStart, renewPollLease, lastRequiresAttention, runUnseenSync }: BuildOverviewSnapshotOptions,
+  { paseo, mayReload, noAutoStart, renewPollLease, lastRequiresAttention, runUnseenSync, listing, observe = true, partial = false }: BuildOverviewSnapshotOptions,
 ): Promise<MuxOverview> {
   const {
     deps, resolver, now, enabledMap, stamper, finishedUnseen, notifier, agentIdToTerminalId, terminalIdToAgentId, terminalIdToChatTitle,
@@ -78,9 +84,9 @@ export async function buildOverviewSnapshot(
   const notificationsEnabled = notificationsSetting ?? true;
   if (renewPollLease) await statePoll.ensure();
   const enabled = (adapterId: string) => enabledFor?.(adapterId) ?? true;
-  const archiveSeqBeforeChats = ctx.archiveSeq();
+  const archiveSeqBeforeChats = listing?.archiveSeq ?? ctx.archiveSeq();
   const [chatResult, backendResult, { companion, companions }, paseoUsageGuard] = await Promise.all([
-    muxChats(paseo, deps.harnesses).then(
+    listing?.result ?? muxChats(paseo, deps.harnesses).then(
       (value) => ({ status: "fulfilled" as const, value }),
       (reason: unknown) => ({ status: "rejected" as const, reason }),
     ),
@@ -93,10 +99,8 @@ export async function buildOverviewSnapshot(
   ]);
   const chats = chatResult.status === "fulfilled" ? chatResult.value : [];
   const freshChats = () => chats.filter((chat) => !ctx.wasArchivedSince(chat.agentId, archiveSeqBeforeChats));
-  if (chatResult.status === "fulfilled") {
-    reconnects.prune(new Set(freshChats().map((chat) => chat.agentId)));
-  } else {
-    reconnects.prune();
+  if (observe) {
+    reconnects.prune(chatResult.status === "fulfilled" && !partial ? new Set(freshChats().map((chat) => chat.agentId)) : undefined);
   }
   const chatError = chatResult.status === "rejected" ? errorMessage(chatResult.reason) : null;
   const enabledHarnesses = enabledMap(enabled);
@@ -268,21 +272,27 @@ export async function buildOverviewSnapshot(
       // A one-off sight (noAutoStart while the loop is idle) doesn't make sampling continuous again.
       if (!statePoll.isPolling()) stamper.markGap();
     }
-    if (chatResult.status === "fulfilled") {
-      agentIdToTerminalId.clear();
+    if (observe && chatResult.status === "fulfilled") {
+      if (!partial) {
+        agentIdToTerminalId.clear();
+        terminalIdToAgentId.clear();
+        terminalIdToChatTitle.clear();
+      }
       for (const chat of liveChats) {
         agentIdToTerminalId.set(chat.agentId, chat.terminalId);
         paneSeenCache.delete(chat.agentId);
       }
-      terminalIdToAgentId.clear();
-      terminalIdToChatTitle.clear();
       for (const [terminalId, entry] of reconciled) {
+        // With a partial list, an owner that is not in it may just be a chat of the viewer whose list is missing.
+        const previous = terminalIdToAgentId.get(terminalId);
+        if (previous !== undefined && !liveChats.some((chat) => chat.agentId === previous)) continue;
         terminalIdToAgentId.set(terminalId, entry.owner.agentId);
         const ownerTitle = entry.owner.title?.trim();
         if (ownerTitle) terminalIdToChatTitle.set(terminalId, ownerTitle);
+        else terminalIdToChatTitle.delete(terminalId);
       }
     }
-    if (!noAutoStart) {
+    if (observe && !noAutoStart) {
       const observeAndPrune = () => {
         for (const agent of agents) {
           if (isPlain(agent)) continue;
@@ -291,7 +301,7 @@ export async function buildOverviewSnapshot(
           const resolved = ownerAdapter(reconciled, agent, resolver);
           const adapter = resolved && enabled(resolved.id) ? resolved : undefined;
           const sessionRef = sessionRefOf(agent);
-          const paseoAgentId = bound?.owner.agentId ?? null;
+          const paseoAgentId = partial ? terminalIdToAgentId.get(agent.terminal_id) : (bound?.owner.agentId ?? null);
           const newlyFinishedUnseen = finishedUnseen.observePane({
             terminalId: agent.terminal_id,
             sessionRef,
@@ -313,7 +323,7 @@ export async function buildOverviewSnapshot(
             blockedOn: agent.blocked_on ?? null,
             agentKind: agent.agent ?? null,
             harness: adapter?.label ?? agent.display_agent ?? null,
-            title: displayTitle(agent, bound?.owner.title),
+            title: displayTitle(agent, partial ? terminalIdToChatTitle.get(agent.terminal_id) : bound?.owner.title),
             name: agent.name ?? null,
             cwd: agent.cwd ?? agent.foreground_cwd ?? null,
             paseoAgentId,
@@ -338,7 +348,7 @@ export async function buildOverviewSnapshot(
             }
           }
           for (const id of lastRequiresAttention.keys()) {
-            if (!activeChatIds.has(id)) lastRequiresAttention.delete(id);
+            if (!partial && !activeChatIds.has(id)) lastRequiresAttention.delete(id);
           }
         }
         // Only a pane gone from both listings, on a backend that answered both, is pruned.
@@ -397,6 +407,7 @@ export async function buildOverviewSnapshot(
             let pendingDecision: OverviewAgent["pendingDecision"] = null;
             let terminalOverlay: OverviewAgent["terminalOverlay"];
             let backgroundShellCount: number | undefined;
+            let backgroundTaskCount: number | undefined;
             if (!plain && bound && deps.openSessions) {
               const matching = deps.openSessions
                 .byAgentId(bound.owner.agentId)
@@ -418,6 +429,7 @@ export async function buildOverviewSnapshot(
                   terminalOverlay = overlay;
                 }
                 backgroundShellCount = activeMatch.state.backgroundShellCount ?? undefined;
+                backgroundTaskCount = activeMatch.state.backgroundTaskCount ?? undefined;
               }
             }
             const lastReply: OverviewAgent["lastReply"] =
@@ -509,6 +521,7 @@ export async function buildOverviewSnapshot(
               ...(closeIdentity ? { closeIdentity } : {}),
               ...(terminalOverlay ? { terminalOverlay } : {}),
               ...(backgroundShellCount !== undefined ? { backgroundShellCount } : {}),
+              ...(backgroundTaskCount !== undefined ? { backgroundTaskCount } : {}),
             };
           }),
         }));

@@ -1,13 +1,50 @@
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
-import type { BackendCapabilities } from "./backend/pane-backend.js";
+import type { BackendCapabilities, BackendRequestFn } from "./backend/pane-backend.js";
+import type { LiveLocalProcess, ProcessIdentityReadOptions } from "./backend/process-instance.js";
 import type { AgentSessionRef, PaneProcessInfo } from "./backend/protocol.js";
 import { stripSessionArgsFromArgv } from "./backend/session-ref.js";
-import { sameRef } from "./binding.js";
-import type { ResolvedConfigureCapabilities } from "./config-capabilities.js";
-import type { HarnessAdapter, HarnessModel } from "./harness/types.js";
+import { sameSession } from "./binding.js";
+import { isUnrequestableModel, type ResolvedConfigureCapabilities } from "./config-capabilities.js";
+import type { HarnessAdapter, HarnessHostContext, HarnessModel } from "./harness/types.js";
 import type { ResetResolvedConfig } from "./launch.js";
+import type { OriginOwner } from "./origin-owner.js";
 import type { EagerFreshProcess } from "./origin-pre-reset.js";
+
+export interface ResetInPaneDeps {
+  request: BackendRequestFn;
+  /** Backend capabilities for the target pane(s). */
+  capabilities?: (paneId?: string) => BackendCapabilities;
+  /** Default: `process.kill`. */
+  signal?(pid: number, sig: NodeJS.Signals): void;
+  now?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  makeName?: () => string;
+  checkDirectory?: (path: string) => Promise<void>;
+  realpath?: (path: string) => Promise<string>;
+  /** Override Stage-1 in-process session-switch wait window (default 2500ms). */
+  inProcessTimeoutMs?: number;
+  /** Override pre-reset idle-settle grace window after Paseo's archive interrupt (default 1500ms). */
+  idleSettleMs?: number;
+  /** Live local process identity reader (default: `processInstanceId`). */
+  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
+  /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
+  inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
+  /** Whether `NATIVE_DEFAULT_MODEL` is a real selectable model in the provider catalog (default `true`). */
+  nativeDefaultSelectable?: boolean;
+  /** Optional catalog models used to normalize legacy/suffixed origin or config model IDs before planning. */
+  catalogModels?: readonly HarnessModel[] | null;
+  /** Optional daemon host paths/env forwarded to local adapter helpers during post-reset sync. */
+  host?: HarnessHostContext;
+  /** Tests: override settle delay between pasting text and verifying screen before Enter. */
+  promptSettleMs?: number;
+  /** Tests: override timeout when waiting for a post-reset TUI slash configure command to confirm. */
+  configureTimeoutMs?: number;
+  /** Tests: override poll cadence when waiting for post-reset screen settle or configure confirmation. */
+  configurePollMs?: number;
+  /** Tests: override settle window waiting for the post-`/new` footer to finish rendering (default 2500ms). */
+  postResetSettleMs?: number;
+}
 
 export interface ResetOrigin {
   readonly terminalId: string;
@@ -18,11 +55,13 @@ export interface ResetOrigin {
   readonly thinkingOption?: string;
   /** Previous Paseo session's effective permission mode, used to detect whether `/clear` / `/new` changed it. */
   readonly mode?: string;
+  /** What the origin chat owned (`origin-owner.ts`). Without it no running agent in the pane is cleared or stopped. */
+  readonly owner?: OriginOwner;
   /**
    * The conversation an eager `/clear` already left in the pane (`origin-pre-reset.ts`). While the pane still runs it
    * and the requested config needs no restart, the reset binds it instead of clearing the pane a second time.
    */
-  readonly freshSessionRef?: { readonly kind: string; readonly value: string };
+  readonly freshSessionRef?: AgentSessionRef;
   /**
    * Verified fresh local process left by an eager `/clear` Stage 2 restart for a lazy-ref adapter that had no
    * `sessionRef` yet at turn 0; reused only while the exact `(pid, instanceId)` is still running and its pane's
@@ -33,6 +72,8 @@ export interface ResetOrigin {
   readonly freshResolvedConfig?: ResetResolvedConfig;
   /** True when eager pre-reset already attempted a post-reset TUI slash configure on `freshSessionRef`. */
   readonly freshConfigureAttempted?: boolean;
+  /** The carried-over model the eager pre-reset left out when it started a process, for the chat to be told. */
+  readonly freshOmittedModel?: string;
 }
 
 /**
@@ -42,7 +83,7 @@ export interface ResetOrigin {
  * A missing ref alone proves nothing: some panes never report one.
  */
 export function matchesEagerFreshOrigin(params: {
-  adapter: Pick<HarnessAdapter, "sessionRefTiming">;
+  adapter: Pick<HarnessAdapter, "sessionRefTiming" | "sameSessionRef">;
   origin: Pick<ResetOrigin, "freshSessionRef" | "freshProcess">;
   liveRef: AgentSessionRef | null;
   sessionUnreadable?: boolean;
@@ -51,13 +92,13 @@ export function matchesEagerFreshOrigin(params: {
   liveActivity: string | null;
 }): boolean {
   const { adapter, origin, liveRef, sessionUnreadable, pid, liveInstanceId, liveActivity } = params;
-  if (origin.freshSessionRef && liveRef && sameRef(liveRef, origin.freshSessionRef)) {
+  if (origin.freshSessionRef && liveRef && sameSession(adapter, liveRef, origin.freshSessionRef)) {
     return true;
   }
   const freshProc = origin.freshProcess;
   return Boolean(
     freshProc &&
-      !(liveRef && sameRef(liveRef, freshProc.previousRef)) &&
+      !(liveRef && sameSession(adapter, liveRef, freshProc.previousRef)) &&
       !sessionUnreadable &&
       adapter.sessionRefTiming === "lazy" &&
       pid === freshProc.pid &&
@@ -68,15 +109,43 @@ export function matchesEagerFreshOrigin(params: {
   );
 }
 
-/** Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported. */
+interface ResetInputs {
+  config: ProviderSessionConfig;
+  origin: ResetOrigin;
+  /** The model the draft carried over and no process may be started with. */
+  omittedModel?: string;
+}
+
+/**
+ * A model that only came over from the old chat and cannot be asked for is taken out of both sides: the restart then
+ * names no model, so the old process's own `--model` flag stays, and no post-reset sync asks for it. A different model
+ * picked in the draft is left as it is.
+ */
+function withoutCarriedModel(
+  adapter: HarnessAdapter,
+  inputs: ResetInputs,
+  catalogModels: readonly HarnessModel[] | null | undefined,
+): ResetInputs {
+  const model = trimmedString(inputs.origin.model);
+  const requested = trimmedString(inputs.config.model);
+  if ((requested && requested !== model) || !isUnrequestableModel(adapter, model, catalogModels)) return inputs;
+  const { model: _requested, ...config } = inputs.config;
+  const { model: _carried, ...origin } = inputs.origin;
+  return { config, origin, ...(requested ? { omittedModel: model } : {}) };
+}
+
+/**
+ * Normalize incoming reset config and origin through `adapter.normalizeModelConfig` when supported, and drop a
+ * carried-over model that cannot be asked for. The eager pre-reset and the send path both pass through here.
+ */
 export function normalizeResetInputs(
   adapter: HarnessAdapter,
   config: ProviderSessionConfig,
   origin: ResetOrigin,
   catalogModels?: readonly HarnessModel[] | null,
-): { config: ProviderSessionConfig; origin: ResetOrigin } {
+): ResetInputs {
   if (typeof adapter.normalizeModelConfig !== "function") {
-    return { config, origin };
+    return withoutCarriedModel(adapter, { config, origin }, catalogModels);
   }
   const normalizedOrigin = adapter.normalizeModelConfig(
     { model: origin.model, thinkingOption: origin.thinkingOption },
@@ -88,6 +157,7 @@ export function normalizeResetInputs(
     ...(normalizedOrigin.model ? { model: normalizedOrigin.model } : {}),
     ...(normalizedOrigin.thinkingOption ? { thinkingOption: normalizedOrigin.thinkingOption } : {}),
     ...(origin.mode ? { mode: origin.mode } : {}),
+    ...(origin.owner ? { owner: origin.owner } : {}),
     ...(origin.freshSessionRef ? { freshSessionRef: origin.freshSessionRef } : {}),
     ...(origin.freshProcess ? { freshProcess: origin.freshProcess } : {}),
     ...(origin.freshResolvedConfig ? { freshResolvedConfig: origin.freshResolvedConfig } : {}),
@@ -110,7 +180,7 @@ export function normalizeResetInputs(
       ? { thinkingOption: normalizedConfig.thinkingOption }
       : {}),
   };
-  return { config: nextConfig, origin: nextOrigin };
+  return withoutCarriedModel(adapter, { config: nextConfig, origin: nextOrigin }, catalogModels);
 }
 
 export function sameStringArray(a: readonly string[], b: readonly string[]): boolean {

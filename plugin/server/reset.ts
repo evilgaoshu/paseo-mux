@@ -7,10 +7,8 @@ import { supportsApprovals } from "./approvals.js";
 import { sleep as defaultSleep } from "./backend/async.js";
 import { attachHint, readHint } from "./backend/attach.js";
 import type {
-  BackendCapabilities,
   BackendMethod,
   BackendParams,
-  BackendRequestFn,
   BackendResults,
 } from "./backend/pane-backend.js";
 import {
@@ -30,16 +28,16 @@ import {
 import {
   processInstanceId,
   readLiveLocalProcess,
-  type LiveLocalProcess,
   type ProcessIdentityReadOptions,
 } from "./backend/process-instance.js";
 import { extractSessionRefFromArgv, stripSessionArgsFromArgv } from "./backend/session-ref.js";
 import { BackendError } from "./backend/types.js";
 
 export { stripSessionArgsFromArgv };
-import { sameRef, sessionRefOf } from "./binding.js";
-import type { HarnessAdapter, HarnessHostContext, HarnessModel, PromptDeliveryContext } from "./harness/types.js";
+import { sameSession, sessionRefOf } from "./binding.js";
+import type { HarnessAdapter, PromptDeliveryContext } from "./harness/types.js";
 import { createBlockedGate, LaunchError, type LaunchResult } from "./launch.js";
+import { isOriginsConversation, stillRunsSession } from "./origin-owner.js";
 import { readPaneActivity } from "./origin-pre-reset.js";
 import { isPlainShellForeground } from "./shell.js";
 import {
@@ -55,46 +53,12 @@ import {
   normalizeResetInputs,
   planInPaneResetConfig,
   syncCompanionOnFreshBind,
+  type ResetInPaneDeps,
   type ResetOrigin,
 } from "./reset-config.js";
 import { resolveStage1TuiSlashConfigure, syncAfterStage1Reset } from "./reset-post-configure.js";
 
-export type { ResetOrigin };
-
-export interface ResetInPaneDeps {
-  request: BackendRequestFn;
-  /** Backend capabilities for the target pane(s). */
-  capabilities?: (paneId?: string) => BackendCapabilities;
-  /** Default: `process.kill`. */
-  signal?(pid: number, sig: NodeJS.Signals): void;
-  now?: () => number;
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  makeName?: () => string;
-  checkDirectory?: (path: string) => Promise<void>;
-  realpath?: (path: string) => Promise<string>;
-  /** Override Stage-1 in-process session-switch wait window (default 2500ms). */
-  inProcessTimeoutMs?: number;
-  /** Override pre-reset idle-settle grace window after Paseo's archive interrupt (default 1500ms). */
-  idleSettleMs?: number;
-  /** Live local process identity reader (default: `processInstanceId`). */
-  readProcessInstanceId?: (pid: number, options?: ProcessIdentityReadOptions) => Promise<string>;
-  /** Live local process inspector for confirming a surviving parent shell (default: `readLiveLocalProcess`). */
-  inspectLocalProcess?: (pid: number) => Promise<LiveLocalProcess>;
-  /** Whether `NATIVE_DEFAULT_MODEL` is a real selectable model in the provider catalog (default `true`). */
-  nativeDefaultSelectable?: boolean;
-  /** Optional catalog models used to normalize legacy/suffixed origin or config model IDs before planning. */
-  catalogModels?: readonly HarnessModel[] | null;
-  /** Optional daemon host paths/env forwarded to local adapter helpers during post-reset sync. */
-  host?: HarnessHostContext;
-  /** Tests: override settle delay between pasting text and verifying screen before Enter. */
-  promptSettleMs?: number;
-  /** Tests: override timeout when waiting for a post-reset TUI slash configure command to confirm. */
-  configureTimeoutMs?: number;
-  /** Tests: override poll cadence when waiting for post-reset screen settle or configure confirmation. */
-  configurePollMs?: number;
-  /** Tests: override settle window waiting for the post-`/new` footer to finish rendering (default 2500ms). */
-  postResetSettleMs?: number;
-}
+export type { ResetInPaneDeps, ResetOrigin };
 
 const START_TIMEOUT_MS = 30_000;
 const DEADLINE_SLACK_MS = 1_000;
@@ -151,7 +115,7 @@ export async function resetAgentInPane(
   if (remoteHostOf(origin.terminalId) !== null || (origin.paneId && remoteHostOf(origin.paneId) !== null)) {
     return null;
   }
-  const { config: effectiveConfig, origin: effectiveOrigin } = normalizeResetInputs(
+  const { config: effectiveConfig, origin: effectiveOrigin, omittedModel } = normalizeResetInputs(
     adapter,
     config,
     origin,
@@ -323,13 +287,6 @@ export async function resetAgentInPane(
       if (liveAgent?.agent && liveAgent.agent !== kind) {
         return null;
       }
-      if (!liveAgent || (liveAgent.agent_status !== "idle" && liveAgent.agent_status !== "done")) {
-        const status = liveAgent?.agent_status ?? "busy";
-        throw fail(
-          "not_ready",
-          `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`,
-        );
-      }
 
       let initialInstanceResult: { ok: true; id: string } | { ok: false; error: unknown };
       try {
@@ -342,6 +299,23 @@ export async function resetAgentInPane(
         throw fail("not_ready", `The foreground process in pane ${target.paneId} changed before reset; nothing was changed`);
       }
 
+      // An eager `/clear` already started this conversation (or fresh lazy-ref process), so it is the origin's too.
+      const liveInstanceId = initialInstanceResult.ok ? initialInstanceResult.id : null;
+      const matchedFresh = liveAgent !== undefined && matchesEagerFreshOrigin({
+        adapter, origin, liveRef: sessionRefOf(liveAgent), sessionUnreadable: liveAgent.agent_session_unreadable, pid,
+        liveInstanceId,
+        liveActivity: origin.freshProcess ? await readPaneActivity(deps.request, liveAgent, signal) : null,
+      });
+      // Anything else is left alone, without a byte or a signal: the caller then starts the new chat in a new pane.
+      if (!matchedFresh && !isOriginsConversation(adapter, origin.owner, liveAgent, pid, liveInstanceId)) return null;
+      if (!liveAgent || (liveAgent.agent_status !== "idle" && liveAgent.agent_status !== "done")) {
+        const status = liveAgent?.agent_status ?? "busy";
+        throw fail(
+          "not_ready",
+          `${adapter.label} is ${status} in the terminal; finish or stop the active turn before starting a new session`,
+        );
+      }
+
       previousPid = pid;
       oldRef = sessionRefOf(liveAgent);
       agentName = liveAgent.name ?? undefined;
@@ -350,12 +324,7 @@ export async function resetAgentInPane(
 
       const resetConfigPlan = planInPaneResetConfig(launch.args, effectiveConfig, effectiveOrigin, leaderArgv, planOptions);
       const configCaps = configureCapabilitiesOf(adapter);
-      // An eager `/clear` already started this conversation (or fresh lazy-ref process): bind it as is, writing nothing.
-      const matchedFresh = matchesEagerFreshOrigin({
-        adapter, origin, liveRef: oldRef, sessionUnreadable: liveAgent.agent_session_unreadable, pid,
-        liveInstanceId: initialInstanceResult.ok ? initialInstanceResult.id : null,
-        liveActivity: origin.freshProcess ? await readPaneActivity(deps.request, liveAgent, signal) : null,
-      });
+      // The fresh one is bound as it is, writing nothing.
       if (matchedFresh && resetConfigPlan.unchanged) {
         if (oldRef) {
           const freshPaneCaps = deps.capabilities?.(target.paneId);
@@ -372,6 +341,7 @@ export async function resetAgentInPane(
           ...target, agentName: name, createdWorkspace: false, cwd, sessionRef: oldRef,
           ...(origin.freshResolvedConfig ? { resolvedConfig: origin.freshResolvedConfig } : {}),
           ...(origin.freshConfigureAttempted ? { configureAttempted: true } : {}),
+          ...(origin.freshOmittedModel ? { omittedModel: origin.freshOmittedModel } : {}),
         };
       }
 
@@ -447,8 +417,19 @@ export async function resetAgentInPane(
         }
       }
 
+      const checkedRef = oldRef;
+      const stillChecked = async (): Promise<boolean> =>
+        stillRunsSession(
+          adapter,
+          (await listTargetedAgents().catch(() => [])).find((candidate) => candidate.terminal_id === origin.terminalId),
+          checkedRef,
+        );
       let stage1Wrote = false;
       if (resetCmd && oldRef !== null && !hasArgvPinnedSession && canApplyConfigInProcess) {
+        // The checks since the first look take a while: look again right before typing.
+        const unchanged = await stillChecked();
+        if (signal.aborted) throw abortedError();
+        if (!unchanged) return null;
         const submitReset = adapter.submitInProcessReset
           ? () => adapter.submitInProcessReset!(resetTarget, promptCtx)
           : () => adapter.submitPrompt({ ...resetTarget, ref: null }, resetCmd, promptCtx);
@@ -491,7 +472,7 @@ export async function resetAgentInPane(
               updated.interactive_ready &&
               (updated.agent_status === "idle" || updated.agent_status === "done") &&
               newRef !== null &&
-              !sameRef(newRef, oldRef)
+              !sameSession(adapter, newRef, oldRef)
             ) {
               const after = await foreground().catch(() => null);
               if (!after || after.pane_id !== target.paneId || after.foreground_process_group_id !== pid || !adapter.isOccupant(after)) {
@@ -639,7 +620,13 @@ export async function resetAgentInPane(
           if (signal.aborted) throw abortedError();
           throw fail("not_ready", `Pane ${target.paneId} is not writable before restart (${describe(error)})${stage2OutcomeSuffix}`);
         }
+        // Last look before the signal: the pane must still run the conversation that passed the check above.
+        const unchanged = await stillChecked();
         if (signal.aborted) throw abortedError();
+        if (!unchanged) {
+          if (!stage1Wrote) return null;
+          throw fail("not_ready", `The session in pane ${target.paneId} changed before restart${stage2OutcomeSuffix}`);
+        }
         kill(pid, "SIGTERM");
         let lastForeign: PaneProcessInfo | null = null;
         for (const exitDeadline = now() + EXIT_TIMEOUT_MS; ;) {
@@ -787,7 +774,7 @@ export async function resetAgentInPane(
 
     const reportedRef = sessionRefOf(info);
     // Reject stale pre-exit session refs if the backend hasn't refreshed away from `oldRef` yet.
-    if (oldRef !== null && reportedRef !== null && sameRef(reportedRef, oldRef)) return null;
+    if (oldRef !== null && reportedRef !== null && sameSession(adapter, reportedRef, oldRef)) return null;
     if (reportedRef === null && adapter.sessionRefTiming !== "lazy") return null;
 
     const after = await foreground().catch(() => null);
@@ -803,6 +790,7 @@ export async function resetAgentInPane(
       agentName: name, terminalId: target.terminalId, paneId: target.paneId,
       tabId: target.tabId, workspaceId: target.workspaceId, createdWorkspace: false, cwd, sessionRef: reportedRef,
       ...(nextInstanceId ? { freshProcess: { pid: nextPid, instanceId: nextInstanceId } } : {}),
+      ...(omittedModel ? { omittedModel } : {}),
     };
   };
 

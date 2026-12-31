@@ -3,6 +3,7 @@ import type { ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import type { HarnessAdapter } from "./harness/types.js";
 import type { AgentInfo, AgentSessionRef } from "./backend/protocol.js";
 import { DecisionRowSchema, type DecisionRowData } from "../shared/decision.js";
+import { ENDED_TERMINAL_ID_PREFIX } from "../shared/persisted-names.js";
 
 export const PERSISTENCE_VERSION = 1;
 export const MAX_SUBMITTED_MESSAGES = 256;
@@ -48,6 +49,23 @@ export function bindingOf(agent: AgentInfo, adapter: HarnessAdapter): Binding {
     submittedMessages: {},
   };
 }
+
+/**
+ * The binding of a saved session no pane runs, as the Import list offers it. It has no process on record, and its
+ * terminal id is one no pane has: opening it either waits to resume the session or finds it in a pane by its ref.
+ */
+export function endedBinding(harness: string, session: { id: string; ref: AgentSessionRef }, cwd: string): Binding {
+  return {
+    harness,
+    terminalId: `${ENDED_TERMINAL_ID_PREFIX}${harness}:${session.id}`,
+    agentName: null,
+    sessionRef: { kind: session.ref.kind, value: session.ref.value },
+    cwd,
+    submittedMessages: {},
+  };
+}
+
+export const isEndedTerminalId = (terminalId: string): boolean => terminalId.startsWith(ENDED_TERMINAL_ID_PREFIX);
 
 /** Keep only the most recent N entries by insertion order. */
 export function capSubmittedMessages(submitted: Record<string, string>): Record<string, string> {
@@ -134,4 +152,29 @@ function storedDecisionsOf(raw: unknown[]): StoredDecision[] {
 
 export function sameRef(a: { kind: string; value: string } | null, b: { kind: string; value: string } | null): boolean {
   return a?.kind === b?.kind && a?.value === b?.value;
+}
+
+/** Whether two refs name the same native session: written alike, or alike by the adapter's own rule. */
+export function sameSession(
+  adapter: Pick<HarnessAdapter, "sameSessionRef"> | null | undefined,
+  a: AgentSessionRef | null,
+  b: AgentSessionRef | null,
+): boolean {
+  return sameRef(a, b) || (a !== null && b !== null && adapter?.sameSessionRef?.(a, b) === true);
+}
+
+/** {@link sameSession} for code that holds refs but no adapter: any adapter's own rule counts. */
+export function sessionMatcher(
+  adapters: readonly Pick<HarnessAdapter, "sameSessionRef">[],
+): (a: AgentSessionRef | null, b: AgentSessionRef | null) => boolean {
+  return (a, b) => sameRef(a, b) || adapters.some((adapter) => sameSession(adapter, a, b));
+}
+
+/** `known`, when it is a path and `reported` only names the same session another way; otherwise `reported`. */
+export function richerRef(
+  adapter: Pick<HarnessAdapter, "sameSessionRef">,
+  known: AgentSessionRef,
+  reported: AgentSessionRef,
+): AgentSessionRef {
+  return known.kind === "path" && sameSession(adapter, known, reported) ? known : reported;
 }

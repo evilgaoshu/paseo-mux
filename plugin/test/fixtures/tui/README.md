@@ -1,8 +1,8 @@
 # Real Agent TUI Screen Fixtures
 
-This directory holds **genuine captured terminal screens** from real local agent CLIs running inside an isolated temporary `tmux` server (`120x40`, `tmux capture-pane -p` or `tmux capture-pane -e -p` for ANSI prompt-guard fixtures, matching `plugin/server/tmux/pane-io.ts`).
+**Genuine captured terminal screens** from real local agent CLIs in an isolated temporary `tmux` server (`120x40`, `tmux capture-pane -p` or `tmux capture-pane -e -p` for ANSI prompt-guard fixtures, matching `plugin/server/tmux/pane-io.ts`).
 
-**No screen in this directory is hand-written or fabricated.** Every `.screen.txt` file is paired with a `.meta.json` provenance record containing the exact CLI `--version`, `tmux -V`, terminal geometry, capture argv, redaction list, and SHA-256 digest.
+**No screen here is hand-written or fabricated.** Every `.screen.txt` file is paired with a `.meta.json` provenance record containing the exact CLI `--version`, `tmux -V`, terminal geometry, capture argv, redaction list, and SHA-256 digest.
 
 ## Captured Fixtures (Safe Mode — No LLM Calls)
 
@@ -26,6 +26,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs` on `darwin` using `tmux 3.
 | `claude` | `2.1.352` | `slash-config-{collapsed,search,no-results}-80x24`, `slash-config-short-80x12`, `slash-config-expanded-120x70`, `slash-status-80x24` | `idle` | `/config` & `/status` panels (`▔` top rule, `esc to go back`/`esc to clear`, short/scrolled footers) | Isolated `CLAUDE_CONFIG_DIR` + placeholder key |
 | `claude` | `2.1.353` | `model-picker-*`, `model-switched-session`, `model-switch-confirm` | `idle` (`blocked` for the confirmation) | `/model` picker, `s to use this session only`, `Switch model?` confirmation, `60x15` scrolled list | Loopback fake API |
 | `claude` | `2.1.353` | `background-shell-*`, `statusline-tall*`, `mode-dont-ask` | `idle` (`working`: `statusline-tall-working`) | Footer `· N shell(s)` (`run_in_background`), + `statusLine`; six-row one, `don't ask` (#546) | Loopback fake API |
+| `claude` | `2.1.358` | `background-{tasks-mixed,agent-only,monitor-one,shell-monitor}` | `idle` | Agent (#709), monitor | Same |
 | `claude` | `2.1.358` | `composer-scrolled-*` (`-e`, `80x24`, `30x24`) | `idle` (`working`: `*-working*`) | Input box scrolled under `↑ N more`, not submitted (#583) | Same |
 | `claude` | `2.1.353`, `2.1.332` | `slash-resume-*` | `idle` | `/resume` picker and preview; `v2.1.332-*` is captured only when named | Loopback fake API |
 | `codex` | `codex-cli 0.174.0` | `trust-prompt` | `blocked` | Workspace trust (`› 1. Trust and continue`, `2. Back to Agent Command Center`) | Isolated `CODEX_HOME` + fresh temp git repo |

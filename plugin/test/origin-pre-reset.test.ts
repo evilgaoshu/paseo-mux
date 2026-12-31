@@ -18,6 +18,7 @@ import { resetAgentInPane, type ResetOrigin } from "../server/reset.js";
 import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
+import { owning, savedChat } from "./support/origin-owner.js";
 import { noChats } from "./support/paseo-handles.js";
 
 const fakeBackends: FakeBackend[] = [];
@@ -31,6 +32,7 @@ afterEach(async () => {
 
 const BASE_CONFIG: ProviderSessionConfig = { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: true };
 const ORIGIN = { terminalId: "tmux:%1", paneId: "tmux:%1", agentId: "paseo-1" };
+const ref = (id: string) => ({ kind: "path" as const, value: `/sessions/${id}.jsonl` });
 
 type Archive = { kind: "at"; at: () => string | null } | { kind: "throws" } | { kind: "none" };
 
@@ -90,17 +92,19 @@ async function setupRig(
                 refresh: async () => {
                   refreshes++;
                   if (archive.kind === "throws") throw new Error("refresh failed");
-                  return { agent: { id, archivedAt: archive.at() } };
+                  return { agent: { id, archivedAt: archive.at(), persistence: savedChat("fake", "tmux:%1", ref("sess-old")) } };
                 },
               }),
               list: noChats,
             },
           }),
         }),
-    // Stands in for `resetAgentInPane`: binds `freshSessionRef` while the pane still runs it, resets otherwise.
+    // Stands in for `resetAgentInPane`: binds `freshSessionRef` while the pane still runs it, resets while it runs the
+    // origin chat's session, and leaves it alone otherwise.
     resetInPane: async (cfg, origin) => {
       const current = `/sessions/${activeSessionId}.jsonl`;
       if (origin.freshSessionRef?.value === current) reuses.push(current);
+      else if (!origin.owner?.sessionRefs.every((owned) => owned.value === current)) return null;
       else {
         resets.push(cfg);
         resetOrigins.push(origin);
@@ -264,9 +268,10 @@ describe("eager /clear: the draft probe resets the origin pane without waiting f
     await rig.probe();
     await vi.waitFor(() => expect(rig.resets).toHaveLength(1));
     rig.switchTerminalSession("sess-resumed-elsewhere");
-    await rig.send();
+    void rig.send().catch(() => {});
+    await vi.waitFor(() => expect(rig.launches).toHaveLength(1));
     expect(rig.reuses).toEqual([]);
-    expect(rig.resets).toHaveLength(2);
+    expect(rig.resets).toHaveLength(1);
   });
 
   it("uses the latest hydrated draft probe payload when a newer probe arrives before archive confirmation (#476)", async () => {
@@ -435,12 +440,12 @@ describe("resetAgentInPane with freshSessionRef", () => {
     expect(result).toMatchObject({ terminalId: "hc:t1", paneId: "hc:t1", agentName: "paseo-claude", sessionRef: fresh });
   });
 
-  it("resets as usual when the pane moved to another conversation", async () => {
-    const { deps, adapter, prompts } = rig({ sessionId: "claude-elsewhere" });
-    const origin = { terminalId: "hc:t1", paneId: "hc:t1", freshSessionRef: fresh };
-    const result = await resetAgentInPane(deps, adapter, config, origin, new AbortController().signal);
-    expect(prompts).toEqual([{ target: "hc:t1", text: "/clear", expected_pid: 200 }]);
-    expect(result?.sessionRef).toEqual({ kind: "id", value: "claude-new-3333" });
+  it("leaves a pane that moved to another conversation alone", async () => {
+    const { deps, adapter, prompts, signals } = rig({ sessionId: "claude-elsewhere" });
+    const origin = { terminalId: "hc:t1", paneId: "hc:t1", owner: owning("claude-old-1111"), freshSessionRef: fresh };
+    expect(await resetAgentInPane(deps, adapter, config, origin, new AbortController().signal)).toBeNull();
+    expect(prompts).toEqual([]);
+    expect(signals).toEqual([]);
   });
 
   it("does not bind the fresh conversation when the draft asks for a model that needs a restart", async () => {
@@ -591,7 +596,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
       argv: ["node", "/bin/claude"],
     });
     const depsWithCatalog = { ...deps, catalogModels: claudeCatalog, nativeDefaultSelectable: false };
-    const origin = { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-sonnet-4-5", mode: "default" };
+    const origin = { terminalId: "hc:t1", paneId: "hc:t1", model: "claude-sonnet-4-5", mode: "default", owner: owning("claude-old-1111") };
     const paseo022Config: ProviderSessionConfig = {
       ...config,
       model: "claude-sonnet-4-5",
@@ -720,7 +725,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
       catalogModels: codexCatalog,
       nativeDefaultSelectable: false,
     };
-    const codexOrigin = { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gpt-5.4-codex" };
+    const codexOrigin = { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gpt-5.4-codex", owner: owning("codex-old-1111") };
     const codexConfig: ProviderSessionConfig = { ...config, model: "gpt-5.4-codex", thinkingOption: "medium" };
 
     const eager = await resetAgentInPane(deps, adapter, codexConfig, codexOrigin, new AbortController().signal);
@@ -763,7 +768,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
     const signals: number[] = [];
     const starts: Array<Record<string, unknown>> = [];
     const agyConfig: ProviderSessionConfig = { ...config, model: "gemini-4-neon", thinkingOption: "high", mode: "full-access" };
-    const agyOrigin = { terminalId: "hc:t9", paneId: "hc:t9", model: "gemini-4-neon", thinkingOption: "high", mode: "full-access" };
+    const agyOrigin = { terminalId: "hc:t9", paneId: "hc:t9", model: "gemini-4-neon", thinkingOption: "high", mode: "full-access", owner: owning("ae034b36-old") };
     const oldRef = { source: "herdr-core:agy-pid", agent: "agy", kind: "id" as const, value: "ae034b36-old" };
     const processInfo = (pid: number, name: string, argv: string[]) => ({
       type: "pane_process_info",
@@ -880,20 +885,28 @@ describe("resetAgentInPane with freshSessionRef", () => {
     expect(starts).toHaveLength(1);
   });
 
+  it("restarts again when the previous conversation is reported", async () => {
+    const { state, starts, reset, eagerClear, oldRef } = lazyRig();
+    const { origin } = await eagerClear();
+    state.ref = oldRef;
+    await reset(origin);
+    expect(starts).toHaveLength(2);
+  });
+
   type Rig = ReturnType<typeof lazyRig>;
   it.each<[string, (rig: Rig) => void]>([
     ["a turn ran in the terminal", ({ state }) => { state.seq = 6; state.completionSeq = 6; }],
     ["the output changed without the counters moving", ({ state }) => { state.history = "> remember 42\n  Noted.\n"; }],
     ["the output cannot be read", ({ state }) => { state.failedReads = 1; }],
-    ["the previous conversation is reported", ({ state, oldRef }) => { state.ref = oldRef; }],
     ["the session ref is unreadable", ({ state }) => { state.sessionUnreadable = true; }],
     ["the process was replaced", ({ state }) => { state.instanceId = "replaced"; }],
-  ])("restarts again when %s", async (_name, change) => {
+  ])("leaves the restarted pane alone when %s", async (_name, change) => {
     const rig = lazyRig();
     const { origin } = await rig.eagerClear();
     change(rig);
-    await rig.reset(origin);
-    expect(rig.starts).toHaveLength(2);
+    expect(await rig.reset(origin)).toBeNull();
+    expect(rig.signals).toEqual([300]);
+    expect(rig.starts).toHaveLength(1);
   });
 
   it("takes no baseline from a pane that never holds still or cannot be read", async () => {
@@ -919,7 +932,7 @@ describe("resetAgentInPane with freshSessionRef", () => {
   it("does not take the restarted agent for ready on one unconfirmed sign-in block", async () => {
     const { state, reset } = lazyRig();
     state.startup = [{ agent_status: "blocked", blocked_unconfirmed: true }];
-    const launched = await reset({ terminalId: "hc:t9", paneId: "hc:t9" });
+    const launched = await reset({ terminalId: "hc:t9", paneId: "hc:t9", owner: owning("ae034b36-old") });
     expect(launched?.sessionRef).toBeNull();
     expect(state.reported).toBe("idle");
   });
@@ -980,7 +993,9 @@ describe("resetAgentInPane with freshSessionRef", () => {
         agents: {
           ref: (id: string) => ({
             respondToPermission: async () => {},
-            refresh: async () => ({ agent: { id, archivedAt: recently() } }),
+            refresh: async () => ({
+              agent: { id, archivedAt: recently(), persistence: savedChat("fake", "hc:t9", { kind: "id", value: "old-conv" }) },
+            }),
           }),
           list: noChats,
         },

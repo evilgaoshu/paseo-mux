@@ -5,6 +5,7 @@ import type { AdapterResolver } from "./harness/resolve.js";
 import { backendKindOfBackendId } from "./backend/composite.js";
 import type { AgentInfo } from "./backend/protocol.js";
 import type { ModelCache } from "./config.js";
+import { isUnrequestableModel } from "./config-capabilities.js";
 import type { LaunchResult } from "./launch.js";
 import { resetAgentInPane, type ResetOrigin } from "./reset.js";
 import { liveChat, muxChats, paneProcesses, type MuxChat } from "./rpc-chats.js";
@@ -14,6 +15,7 @@ import type { OpenSessions } from "./bound-sessions.js";
 import type { PendingSteerStore } from "./pending-steers.js";
 import { paneClaims } from "./pane-claims.js";
 import { takePreResetOutcome, type PreResetStore } from "./origin-pre-reset.js";
+import { originOwnerOf, type OriginOwner, type OriginRecord } from "./origin-owner.js";
 import type { PaseoSessionApi } from "./host.js";
 import { MUX_BACKEND_OPTION, MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -36,6 +38,8 @@ export interface ParsedOrigin {
   readonly model?: string;
   readonly thinkingOption?: string;
   readonly mode?: string;
+  /** From the origin chat's own record, never from the option (see `resolveEligibleOrigin`). */
+  readonly owner?: OriginOwner;
 }
 
 /** Parse and normalize a raw `muxOrigin` provider option using the adapter's model normalizer when present. */
@@ -76,6 +80,15 @@ export function parseOriginOption(
     ...(normalized.thinkingOption ? { thinkingOption: normalized.thinkingOption } : {}),
     ...(mode ? { mode } : {}),
   };
+}
+
+/**
+ * The model a `/clear`, `/new` or fork draft copied from its old chat. Read from the raw `muxOrigin`, which names no
+ * pane once a draft probe found the old one unusable.
+ */
+export function carriedModelOf(providerOptions: Readonly<Record<string, unknown>> | undefined): string | undefined {
+  const parsed = OriginOptionSchema.pick({ model: true }).safeParse(providerOptions?.[MUX_ORIGIN_OPTION]);
+  return (parsed.success && parsed.data.model?.trim()) || undefined;
 }
 
 /**
@@ -241,7 +254,8 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
   const list = paseo?.agents.list;
   if (!paseo || typeof list !== "function") return null;
   const knownArchived = hooks.isAgentArchived?.(candidate.agentId) === true;
-  if (!knownArchived && !(await archivedOrGone(paseo, candidate.agentId))) return null;
+  const originChat = await readOriginChat(paseo, candidate.agentId);
+  if (!knownArchived && !originChat.archived) return null;
   if (isClosed() || reqSignal.aborted) return null;
   let listed: [AgentInfo[], MuxChat[]];
   try {
@@ -266,16 +280,25 @@ export async function resolveEligibleOrigin(params: ResolveEligibleOriginParams)
       chat.agentId !== currentAgentId &&
       Boolean(liveChat(chat, liveMap, resolver, processes, { openSessions: hooks.openSessions })),
   );
-  return hasOtherOwner || consumedOrigins.has(candidate.agentId) ? null : candidate;
+  if (hasOtherOwner || consumedOrigins.has(candidate.agentId)) return null;
+  // Without an owner the reset can still start an agent at the pane's idle shell, but never clears or stops one.
+  const owner = originOwnerOf(originChat.record, adapter, candidate.terminalId);
+  return owner ? { ...candidate, owner } : candidate;
 }
 
-/** `true` only when Paseo says so: the chat is archived, or (`null`) no agent has that id any more. */
-async function archivedOrGone(paseo: PaseoSessionApi, agentId: string): Promise<boolean> {
+/**
+ * Paseo's record of the origin chat. `archived` is true only when Paseo says so: the chat is archived, or (`null`) no
+ * agent has that id any more.
+ */
+async function readOriginChat(paseo: PaseoSessionApi, agentId: string): Promise<{ archived: boolean; record?: OriginRecord }> {
   try {
     const refreshed = await paseo.agents.ref(agentId).refresh?.();
-    return refreshed === null || Boolean(refreshed?.agent?.archivedAt);
+    return {
+      archived: refreshed === null || Boolean(refreshed?.agent?.archivedAt),
+      ...(refreshed?.agent ? { record: refreshed.agent } : {}),
+    };
   } catch {
-    return false;
+    return { archived: false };
   }
 }
 
@@ -294,6 +317,8 @@ export interface WrapLaunchWithOriginReuseParams {
   /** Whether `NATIVE_DEFAULT_MODEL` is a selectable catalog entry (default `true`). */
   nativeDefaultSelectable?: boolean;
   modelCache?: ModelCache;
+  /** The model the draft copied from its old chat (`carriedModelOf`). */
+  carriedModel?: string;
   /** Eager `/clear` resets started from the draft probe, reused here instead of resetting a second time. */
   preResets?: PreResetStore;
   isClosed: () => boolean;
@@ -357,6 +382,7 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
     requestedNativeDefaultModel,
     nativeDefaultSelectable,
     modelCache,
+    carriedModel,
     preResets,
     isClosed,
   } = params;
@@ -382,6 +408,7 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
                 ...(preReset.freshProcess ? { freshProcess: preReset.freshProcess } : {}),
                 ...(preReset.resolvedConfig ? { freshResolvedConfig: preReset.resolvedConfig } : {}),
                 ...(preReset.configureAttempted ? { freshConfigureAttempted: true } : {}),
+                ...(preReset.omittedModel ? { freshOmittedModel: preReset.omittedModel } : {}),
               }
             : eligibleOrigin,
           signal,
@@ -418,8 +445,13 @@ export function wrapLaunchWithOriginReuse(params: WrapLaunchWithOriginReuseParam
         claims.delete(session);
       }
     }
-    const launched = await launch(config, signal);
+    // A new pane: a model the user did not pick is left out when it cannot be asked for.
+    const omit =
+      carriedModel !== undefined &&
+      config.model?.trim() === carriedModel &&
+      isUnrequestableModel(adapter, carriedModel, modelCache?.models);
+    const launched = await launch(omit ? { ...config, model: undefined } : config, signal);
     if (!isClosed() && !signal.aborted) claim(session, deps.socketPath, launched.terminalId);
-    return launched;
+    return omit ? { ...launched, omittedModel: carriedModel } : launched;
   };
 }

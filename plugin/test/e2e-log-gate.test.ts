@@ -367,7 +367,7 @@ describe("e2e-log-gate (#192)", () => {
       const suspendedMsg =
         "Input is suspended until the terminal backend and the bound native session are reconciled";
       const readonlyMsg =
-        "This conversation is read-only; import the current native session separately to continue";
+        "This conversation is read-only. Open current chat opens what the terminal runs now. If that is not this conversation, continue it with + New → Resume session on the Mux screen.";
       const unavailableMsg = "The bound native agent is unavailable; input was not sent";
 
       const makeStreamFailed = (time: number | string, agentId: string | undefined, message: string, code = "not_written") =>

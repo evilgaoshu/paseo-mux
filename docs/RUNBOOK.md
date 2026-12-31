@@ -55,7 +55,7 @@ All failed `session.prompt_result` events carry `PromptErrorCode` (`plugin/serve
      - `event=occupant_check_failed` (`warn`): `paneId`, `adapter`, `phase` (`agent_get` / `process_info`), `backendErrorCode` or `reason` (`schema_invalid` / `launch_pending` / `not_occupant` / `agent_blocked` / `foreground_unknown` / `pid_mismatch`)
      - `event=pre_send_guard_rejected` (`warn`): `paneId`, `adapter`, `phase`, `preParsedKind` (`draft` / `bash_mode` / `completion_menu`), optional `hasAttachments`
      - `event=pre_send_lexical_rejected` (`warn`): `paneId`, `adapter`, `phase`, `lexicalHazardKind` (`control_char` / `leading_bang` / `trailing_mention`), optional `hasAttachments`
-     - `event=send_text_failed` (`warn`), `event=post_paste_verify_failed` (`warn`, `verifyReason`), `event=guarded_enter_rejected` (`warn`, `guardedCode`), `event=post_paste_verify_retry` (`info`, `verifyReason` of the first read that failed; the box is read again for up to 2 s, and `post_paste_verify_failed` follows if it never matches), `event=guarded_enter_retried` (`info`, `attempts`; Enter was sent on a later read, because the box did not match at first or the screen changed before Enter), `event=guarded_enter_failed` (`warn`), `event=agent_prompt_failed` (`warn`, `backendErrorCode`)
+     - `event=send_text_failed` (`warn`), `event=post_paste_verify_failed` (`warn`, `verifyReason`), `event=guarded_enter_rejected` (`warn`, `guardedCode`), `event=post_paste_verify_retry` (`info`, `verifyReason` of the first read that failed; the box is read again for up to 2 s, and `post_paste_verify_failed` follows if it never matches), `event=guarded_enter_retried` (`info`, `attempts`; Enter was sent on a later read, because the box did not match at first or the screen changed before Enter), `event=guarded_enter_failed` (`warn`), `event=agent_prompt_failed` (`warn`, `backendErrorCode`, and on `herdr-core` `backendReason=still_starting` for a terminal whose output had not settled)
    - **Image paste & interrupt (`plugin/server/prompt-image-paste.ts`, `plugin/server/prompt-interrupt.ts`):**
      - `event=image_paste_fallback` (`info`), `event=image_paste_aborted` / `image_paste_rejected` / `image_paste_error` / `image_paste_partial_failed` / `image_paste_pre_enter_read_failed` / `image_paste_pre_enter_validate_failed` / `image_paste_pre_enter_refused` / `image_paste_guarded_enter_rejected` / `image_paste_guarded_enter_failed` (`warn`)
      - `event=native_interrupt_downgraded` (`info`, `backendErrorCode=unknown_method`), `event=interrupt_still_working` / `native_interrupt_reply_invalid` / `interrupt_adapter_outcome` / `interrupt_failed` (`warn`), `event=interrupt_watch_reconcile_failed` (`debug`, enable via `PASEO_MUX_DEBUG=prompt`)
@@ -143,6 +143,8 @@ Prompt failed
 
 ## 2. Chat unexpectedly frozen read-only (`freeze`)
 
+A read-only chat is not always a freeze: a chat reopened after its agent is gone (`reason=agent_gone`), or after its pane moved on to another session while its own is open nowhere (`reason=session_moved`), logs `[paseo-mux:session] level=info event=session_resumable` instead of `session_frozen`, and the next prompt resumes it in a new pane (`plugin/server/resume-chat.ts`). A refused resume fails that prompt with `not_written` and a `resume_*` reason.
+
 `MuxHarnessSession.freeze(title, description, meta?)` (`plugin/server/session.ts`) is **irreversible**: it logs `[paseo-mux:session] level=warn event=session_frozen`, records the freeze in `observability.sessions`, sets `state.outcome = "readonly"`, sets `state.connected = false`, stops `LiveSession`, withdraws open approval cards, mirrors `outcome: "readonly"` into `agent.metadata.mux`, and emits a single warning `session.notice` (`id: "history-or-agent-unavailable"`).
 
 ### Start here
@@ -179,6 +181,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 │
 ├─ "The native session changed"
 │  └─ Same agent kind, different `sessionRef` (e.g. user ran `/new`, `/clear`, or `/resume` in the terminal) (`plugin/server/session.ts`)
+│     └─ On a reopen, expected `session_resumable reason=session_moved` instead: the pane must be local and run the bound PID and start time with a ref that is not stale, and `isSessionFree` must pass (saved session listed, no pane reports it, every process of the agent read and none has it open, no start in progress; Pi needs the current companion) (`plugin/server/session-validation.ts`, `plugin/server/past-sessions.ts`)
 │
 ├─ "The bound agent was restarted"
 │  └─ In-place restart replaced the PID via `pane-claims` (`plugin/server/pane-claims.ts`, `plugin/server/rpc-panes.ts`)
@@ -212,7 +215,7 @@ Chat emitted `session.notice` (`id: "history-or-agent-unavailable"`)
 
 ### How to reproduce
 
-- **Expected freeze:** exit the agent to a bare shell (`"The bound agent was replaced"`), run `/new` in the terminal (`"The native session changed"`), or branch a Pi session (`"The native conversation branched"`).
+- **Expected freeze:** exit the agent to a bare shell (`"The bound agent was replaced"`), run `/new` in the terminal while the chat is open (`"The native session changed"`), or branch a Pi session (`"The native conversation branched"`).
 - **Regression check (must NOT freeze):** pause or stop `tmux`/`herdr-core`/`Rex` briefly and verify `Disconnected from <backend>` appears and recovers without freezing.
 
 ### Existing tests to consult
@@ -391,7 +394,7 @@ Overview pane list is wrong
 │
 └─ Panes are missing from Overview (or Import picker)
    ├─ Missing from **Import picker** only, still visible in Overview?
-   │  └─ `plugin/server/discovery.ts` intentionally excludes plain panes, all remote panes, other adapters (`resolver.select(agent.agent) !== adapter`), and mismatched `cwd`.
+   │  └─ `plugin/server/discovery.ts` intentionally excludes plain panes, all remote panes, other adapters (`resolver.select(agent.agent) !== adapter`), and mismatched `cwd`. Saved sessions that are not running come from `plugin/server/ended-sessions.ts`, only for a request with a `cwd`; a failed listing logs `saved_sessions_list_failed`.
    ├─ Missing in UI, present in backend CLI (`tmux ls` / `hc` / `rex`)?
    │  ├─ Check active client filters persisted in `OverviewPersistedState` (`filter`, `hostFilter`, `backendFilter`, `search` in `plugin/client/overview-state.ts`).
    │  ├─ Check `diagnostics.backends.*`:
@@ -611,7 +614,7 @@ Chat opened, but prior history is empty or new replies do not appear in timeline
 │  └─ Non-Claude agent (`codex`, `agy`, `pi`): capture `tmux capture-pane -p -t <pane>` and test against per-agent bottom-line rules in `plugin/server/tmux/detect.ts`.
 │
 ├─ Backend is `herdr-core`
-│  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly. `working` with the message `N shell(s) still running` maps to `idle` (also on Rex): the turn is over and only background commands run.
+│  └─ Status comes directly from OSC 7501 `term.status.state` (`mapHcStatusState`, `plugin/server/herdr-core/parse.ts`, `plugin/server/herdr-core/snapshot.ts`). Inspect `hc` terminal status directly. `working` with the message `N shell(s) still running` (or `monitor(s)`, or both) maps to `idle` (also on Rex): the turn is over and only background commands or monitors run.
 │
 ├─ Backend is `Rex` *(Experimental)*
 │  └─ Status comes from OSC 7501 `program_status` (`mapRexProgramStatus`, `plugin/server/rex/parse.ts`). Note: `state === "error"` with a truthy `status.kind` ALSO maps to `"blocked"`.

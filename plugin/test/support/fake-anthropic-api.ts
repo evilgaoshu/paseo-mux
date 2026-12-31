@@ -2,6 +2,8 @@
 // a login, tokens or network access. The last user text decides the answer:
 // - `bash: <command>`  one Bash tool call; after its result, `tool done: <result>` (or `tool refused: …`)
 // - `bg: <command>`    the same with `run_in_background`, so the turn ends while the command still runs
+// - `monitor: <command>` one Monitor call; the turn ends while the monitor goes on
+// - `agent: <prompt>`  one Agent call with `run_in_background`; the sub-agent gets its own answer to `<prompt>`
 // - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
 // - anything else      `reply: <text>`
@@ -28,6 +30,8 @@ export interface FakeAnthropicApi {
   /** Names of `hold:` turns whose request the CLI has since aborted. */
   readonly abortedHolds: ReadonlySet<string>;
   readonly startedHolds: ReadonlySet<string>;
+  /** Let a `hold:` turn end normally. */
+  releaseHold(name: string): void;
   /** Model the CLI asked for in its latest main-conversation request. */
   lastModel(): string | undefined;
   close(): Promise<void>;
@@ -77,6 +81,13 @@ function answerFor(messages: ApiMessage[]): Answer {
   const text = typed ?? "";
   if (text.startsWith("bash: ")) return bash(text.slice("bash: ".length));
   if (text.startsWith("bg: ")) return bash(text.slice("bg: ".length), { run_in_background: true });
+  if (text.startsWith("monitor: ")) {
+    return { tool: "Monitor", input: { command: text.slice("monitor: ".length), description: "test monitor", timeout_ms: 300_000 } };
+  }
+  if (text.startsWith("agent: ")) {
+    const prompt = text.slice("agent: ".length);
+    return { tool: "Agent", input: { description: "test agent", prompt, subagent_type: "general-purpose", run_in_background: true } };
+  }
   if (text.startsWith("ask: ")) return { tool: "AskUserQuestion", input: { questions: JSON.parse(text.slice("ask: ".length)) } };
   if (text.startsWith("hold: ")) return { text: `partial ${text.slice("hold: ".length)}`, hold: text.slice("hold: ".length) };
   return { text: `reply: ${text}` };
@@ -88,6 +99,8 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
   let counter = 0;
   const startedHolds = new Set<string>();
   const abortedHolds = new Set<string>();
+  const openHolds = new Map<string, () => void>();
+  const agentPrompts = new Set<string>();
 
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -111,11 +124,14 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
       // Side requests (titles, summaries) carry no tools and are not part of the conversation.
       const suggestion = isSuggestionRequest(body.messages);
       const main = !suggestion && (body.tools?.length ?? 0) > 0;
-      if (main) {
+      const firstUser = body.messages.find((m) => m.role === "user");
+      const subagent = firstUser !== undefined && typedTexts(firstUser).some((text) => agentPrompts.has(text));
+      if (main && !subagent) {
         conversation = body.messages;
         lastModel = body.model;
       }
       const answer: Answer = suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
+      if ("tool" in answer && answer.tool === "Agent") agentPrompts.add(String(answer.input.prompt));
       const id = `${++counter}`;
       setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
     });
@@ -149,14 +165,22 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
     });
     if (!isTool && answer.hold !== undefined) {
       const name = answer.hold;
+      const aborted = () => abortedHolds.add(name);
       startedHolds.add(name);
-      res.on("close", () => abortedHolds.add(name));
+      res.on("close", aborted);
+      openHolds.set(name, () => {
+        res.off("close", aborted);
+        finish();
+      });
       return;
     }
-    send({ type: "content_block_stop", index: 0 });
-    send({ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage });
-    send({ type: "message_stop" });
-    res.end();
+    finish();
+    function finish(): void {
+      send({ type: "content_block_stop", index: 0 });
+      send({ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage });
+      send({ type: "message_stop" });
+      res.end();
+    }
   }
 
   await new Promise<void>((resolve, reject) => {
@@ -167,6 +191,10 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
     baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     userTexts: () => conversation.flatMap(typedTexts),
     startedHolds,
+    releaseHold: (name) => {
+      openHolds.get(name)?.();
+      openHolds.delete(name);
+    },
     lastModel: () => lastModel,
     abortedHolds,
     close: () =>

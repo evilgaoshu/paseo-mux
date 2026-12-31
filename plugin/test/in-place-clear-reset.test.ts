@@ -23,6 +23,7 @@ import { FakeBackend, mockBackendRequest } from "./fake-backend.js";
 import { FakeTranscript, makeFakeAdapter } from "./fake-harness.js";
 import { createSocketProvider } from "./support/socket-backend.js";
 import { noChats, paseoWithoutChats } from "./support/paseo-handles.js";
+import { owning, owningProcess } from "./support/origin-owner.js";
 
 const tempDirs: string[] = [];
 const fakeBackends: FakeBackend[] = [];
@@ -220,7 +221,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       adapter,
       BASE_CONFIG,
-      { terminalId: "hc:t1", paneId: "hc:t1" },
+      { terminalId: "hc:t1", paneId: "hc:t1", owner: owning("claude-old-1111") },
       new AbortController().signal,
     );
 
@@ -395,7 +396,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         adapter,
         scenario.config,
-        scenario.origin,
+        { owner: owning("claude-old-1111"), ...scenario.origin },
         new AbortController().signal,
       );
       return { signals, prompts, starts, result };
@@ -544,7 +545,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         adapter,
         { ...BASE_CONFIG, model: "gpt-5.4", thinkingOption: "high" },
-        scenario.origin,
+        { owner: owning("codex-old-1"), ...scenario.origin },
         new AbortController().signal,
       );
       expect(signals, scenario.label).toEqual([]);
@@ -607,7 +608,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       degradedPi,
       { ...BASE_CONFIG, model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
-      { terminalId: "hc:p2", paneId: "hc:p2", model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
+      { terminalId: "hc:p2", paneId: "hc:p2", model: "anthropic/claude-sonnet-4-5", thinkingOption: "high", owner: owning("/sessions/pi-old.jsonl", "path") },
       new AbortController().signal,
     );
     expect(piSignals).toEqual([]);
@@ -683,7 +684,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       adapter,
       { ...BASE_CONFIG, model: "anthropic/claude-sonnet-4-5", thinkingOption: "high" },
-      { terminalId: "hc:p1", paneId: "hc:p1" },
+      { terminalId: "hc:p1", paneId: "hc:p1", owner: owning("/sessions/pi-old.jsonl", "path") },
       new AbortController().signal,
     );
 
@@ -717,7 +718,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       adapter,
       { ...BASE_CONFIG, model: NATIVE_DEFAULT_MODEL, thinkingOption: "medium" },
-      { terminalId: "hc:p1", paneId: "hc:p1" },
+      { terminalId: "hc:p1", paneId: "hc:p1", owner: owning("/sessions/pi-old-2.jsonl", "path") },
       new AbortController().signal,
     );
     expect(signals).toEqual([]);
@@ -801,7 +802,8 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         opts?.adapter ?? makeAdapter(),
         config,
-        origin,
+        // The chat that runs `/clear` owns the session the pane is on at that moment.
+        { owner: owning(sessionPath, "path"), ...origin },
         new AbortController().signal,
       );
       return { result, configured: [...configured], prompts: [...prompts], signals: [...signals] };
@@ -1050,7 +1052,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       adapter,
       BASE_CONFIG,
-      { terminalId: "tmux:%5", paneId: "tmux:%5" },
+      { terminalId: "tmux:%5", paneId: "tmux:%5", owner: owning("old-thread") },
       new AbortController().signal,
     );
 
@@ -1232,7 +1234,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         scenario.adapter,
         BASE_CONFIG,
-        { terminalId: "hc:t2" },
+        { terminalId: "hc:t2", owner: owning("old-id-1234") },
         new AbortController().signal,
       );
 
@@ -1308,7 +1310,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
         },
         claudeAdapter,
         BASE_CONFIG,
-        { terminalId: "tmux:%8", paneId: "tmux:%8" },
+        { terminalId: "tmux:%8", paneId: "tmux:%8", owner: owning("s1") },
         new AbortController().signal,
       );
 
@@ -1526,7 +1528,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
       },
       adapter,
       BASE_CONFIG,
-      { terminalId: "hc:direct1", paneId: "hc:direct1" },
+      { terminalId: "hc:direct1", paneId: "hc:direct1", owner: owning("claude-direct-1") },
       new AbortController().signal,
     );
 
@@ -1651,7 +1653,7 @@ describe("resetAgentInPane: Stage 1 in-process reset and Stage 2 in-pane restart
           },
           adapter,
           BASE_CONFIG,
-          { terminalId: "hc:g1", paneId: "hc:g1" },
+          { terminalId: "hc:g1", paneId: "hc:g1", owner: owning("old-session") },
           new AbortController().signal,
         );
 
@@ -1889,7 +1891,14 @@ describe("createMuxProvider muxOrigin lifecycle: Paseo /clear & /new vs Fork vs 
         agents: {
           ref: (id: string) => ({
             respondToPermission: async () => {},
-            refresh: async () => ({ agent: { id, archivedAt: options.paseoArchivedAt?.(id) ?? null } }),
+            // Agrees with `isAgentArchived`, or the draft probe's eager reset waits 5 s for an archive that never shows.
+            // The archive is old, so the probe does not start that reset.
+            refresh: async () => ({
+              agent: {
+                id,
+                archivedAt: options.paseoArchivedAt?.(id) ?? (options.archived?.has(id) ? "2026-01-01T00:00:00Z" : null),
+              },
+            }),
           }),
           list: noChats,
         },
@@ -2651,7 +2660,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
       { ...rig.deps, nativeDefaultSelectable: false },
       adapter,
       { ...BASE_CONFIG, cwd: workDir, model: NATIVE_DEFAULT_MODEL },
-      { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gemini-4-neon-high" },
+      { terminalId: "tmux:%1", paneId: "tmux:%1", model: "gemini-4-neon-high", owner: owning("11111111-1111-1111-1111-111111111111") },
       new AbortController().signal,
     );
     expect(directRes).toMatchObject({ terminalId: "tmux:%1", sessionRef: null });
@@ -2961,7 +2970,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
         { ...rig.deps, nativeDefaultSelectable: cache.hasNativeDefaultModel(), catalogModels: cache.models },
         adapter,
         { ...BASE_CONFIG, cwd: workDir, model: NATIVE_DEFAULT_MODEL, thinkingOption: tc.originThinking },
-        { terminalId: "tmux:%1", paneId: "tmux:%1", model: tc.originModel, thinkingOption: tc.originThinking },
+        { terminalId: "tmux:%1", paneId: "tmux:%1", model: tc.originModel, thinkingOption: tc.originThinking, owner: owning(`${tc.name}-old`) },
         new AbortController().signal,
       );
       expect(res, tc.name).not.toBeNull();
@@ -3378,7 +3387,7 @@ describe("preserving model and thinking across /clear (#438)", () => {
         deps,
         adapter,
         { ...BASE_CONFIG, cwd: workDir },
-        { terminalId: "rex:block:b-1", paneId: "rex:block:b-1" },
+        { terminalId: "rex:block:b-1", paneId: "rex:block:b-1", owner: owningProcess(4100, "inst-4100") },
         new AbortController().signal,
       ).catch((err: unknown) => err);
 

@@ -1,0 +1,102 @@
+{
+  "about": "Codex 0.180.0 composers, made like `codex.json`. A terminal attached at 100x30 answered the colour queries with the colours named in `theme`; for `no answer`, a pty relay around Codex dropped the queries. Isolated HOME, a provider on a closed local port, no model. `tui.animations = false` keeps the splash logo, about 15 KB a screen, out.",
+  "herdrCore": "0.1.23",
+  "cols": 100,
+  "rows": 30,
+  "capturedOn": "2026-12-30",
+  "redactions": [
+    "temp_cwd -> /work/demo"
+  ],
+  "cases": [
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "herdr-core's own colours (#ffffff on #282c34)",
+      "env": "COLORTERM=truecolor",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m›\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m \u001b[0m\u001b[2m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76mAsk Codex to do anything\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m                                                                          \u001b[0m\n\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;169;170;173m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n  \u001b[0m\u001b[1m\u001b[38;2;255;255;255m←\u001b[0m\u001b[38;2;169;170;173m for agents · \u001b[0m\u001b[1m\u001b[38;2;255;255;255m?\u001b[0m\u001b[38;2;169;170;173m for shortcuts\u001b[0m"
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "herdr-core's own colours (#ffffff on #282c34)",
+      "env": "COLORTERM=truecolor",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m›\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m please run the sample tests                                                                       \u001b[0m\n\u001b[0m\u001b[38;2;255;255;255m\u001b[48;2;65;69;76m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;169;170;173m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n "
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "light terminal (#000000 on #ffffff)",
+      "env": "COLORTERM=truecolor",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \n  \u001b[0m\u001b[38;2;28;100;200m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m›\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m \u001b[0m\u001b[2m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244mAsk Codex to do anything\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m                                                                          \u001b[0m\n\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;160;108;36mgpt-6.2-codex default\u001b[0m\u001b[38;2;101;101;101m · \u001b[0m\u001b[38;2;62;134;47m/work/demo\u001b[0m\n  \u001b[0m\u001b[1m\u001b[38;2;38;38;38m←\u001b[0m\u001b[38;2;101;101;101m for agents · \u001b[0m\u001b[1m\u001b[38;2;38;38;38m?\u001b[0m\u001b[38;2;101;101;101m for shortcuts\u001b[0m"
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "light terminal (#000000 on #ffffff)",
+      "env": "COLORTERM=truecolor",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \n  \u001b[0m\u001b[38;2;28;100;200m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m›\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m please run the sample tests                                                                       \u001b[0m\n\u001b[0m\u001b[38;2;0;0;0m\u001b[48;2;244;244;244m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;160;108;36mgpt-6.2-codex default\u001b[0m\u001b[38;2;101;101;101m · \u001b[0m\u001b[38;2;62;134;47m/work/demo\u001b[0m\n "
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "grey-text terminal (#808080 on #000000)",
+      "env": "COLORTERM=truecolor",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m \u001b[0m\u001b[2m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30mAsk Codex to do anything\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                          \u001b[0m\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;117;117;117m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n  \u001b[0m\u001b[1m\u001b[38;2;128;128;128m←\u001b[0m\u001b[38;2;117;117;117m for agents · \u001b[0m\u001b[1m\u001b[38;2;128;128;128m?\u001b[0m\u001b[38;2;117;117;117m for shortcuts\u001b[0m"
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "grey-text terminal (#808080 on #000000)",
+      "env": "COLORTERM=truecolor",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                                    \u001b[0m\n\u001b[0m\u001b[1m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m›\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m please run the sample tests                                                                       \u001b[0m\n\u001b[0m\u001b[38;2;133;133;133m\u001b[48;2;30;30;30m                                                                                                    \u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m\u001b[38;2;117;117;117m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n "
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "no answer to colour queries",
+      "env": "COLORTERM=truecolor",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\n\u001b[0m\u001b[1m›\u001b[0m \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m\n\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m? \u001b[0mfor shortcuts"
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "no answer to colour queries",
+      "env": "COLORTERM=truecolor",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \n  \u001b[0m\u001b[38;2;99;168;248m>_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\n\u001b[0m\u001b[1m›\u001b[0m please run the sample tests\n\u001b[0m\u001b[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────\u001b[0m\n  \u001b[0m\u001b[38;2;246;226;183mgpt-6.2-codex default\u001b[0m · \u001b[0m\u001b[38;2;171;223;167m/work/demo\u001b[0m\n "
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "herdr-core's own colours",
+      "env": "NO_COLOR=1",
+      "text": "Ask Codex to do anything",
+      "typed": false,
+      "screen": " \n  >_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[1m› \u001b[0m\u001b[2mAsk Codex to do anything\u001b[0m\n \n  gpt-6.2-codex default · /work/demo\n  \u001b[0m\u001b[1m←\u001b[0m for agents · \u001b[0m\u001b[1m? \u001b[0mfor shortcuts"
+    },
+    {
+      "agent": "codex",
+      "cliVersion": "0.180.0",
+      "theme": "herdr-core's own colours",
+      "env": "NO_COLOR=1",
+      "text": "please run the sample tests",
+      "typed": true,
+      "screen": " \n  >_ \u001b[0m\u001b[1mOpenAI Codex\u001b[0m\u001b[2m (v0.180.0)\u001b[0m\n     \u001b[0m\u001b[2m/work/demo\u001b[0m\n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n \n\u001b[0m\u001b[1m› \u001b[0mplease run the sample tests\n \n  gpt-6.2-codex default · /work/demo\n "
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 import { adapterAcceptsKind } from "./harness/resolve.js";
 import type { UnresolvableSessionRefPrediction } from "./harness/types.js";
+import { processInstanceId } from "./harness/process-identity.js";
+import { normalizeExpectedInstanceId } from "./harness/tui-menu-nav.js";
 import {
   PaneProcessIdentityResultSchema,
   PaneProcessInfoResultSchema,
@@ -10,7 +12,7 @@ import {
 } from "./backend/protocol.js";
 import { remoteHostOf } from "../shared/remote.js";
 import { BackendError, InputValidationFreezeError } from "./backend/types.js";
-import { sameRef, sessionRefOf, type Binding } from "./binding.js";
+import { isEndedTerminalId, sameSession, sessionRefOf, type Binding } from "./binding.js";
 import {
   applyDeferredSessionRebind,
   canConsumeDeferredSessionSwitch,
@@ -23,7 +25,7 @@ import { createLogger, extractErrorCode } from "./log.js";
 
 /** Remote panes have no **Open current chat** button, so the Mux screen is always named too. */
 const SESSION_CHANGED_NOTICE =
-  "The old conversation is frozen. To continue in the current one, tap Open current chat above the chat input, or open the agent from the Mux screen. Do not import it through the native provider: that creates a second process.";
+  "This conversation is frozen. For what the terminal runs now, tap Open current chat above the chat input, or open the agent from the Mux screen. To continue this conversation instead, use + New → Resume session on the Mux screen. Do not import through the native provider: that creates a second process.";
 
 const log = createLogger("session");
 
@@ -115,14 +117,28 @@ export class SessionValidator {
     let agent = agents.find((candidate) => candidate.terminal_id === binding.terminalId);
     const awaitingLazyRef = session.lazySessionRef && binding.sessionRef === null;
     const reportedRef = agent ? sessionRefOf(agent) : null;
-    const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameRef(reportedRef, binding.sessionRef);
-    // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session.
-    const refUnknown = refDiffers && binding.sessionRef !== null && agent?.agent_session_unreadable === true;
+    const refDiffers = Boolean(agent) && !awaitingLazyRef && !sameSession(session.adapter, reportedRef, binding.sessionRef);
+    if (agent && !refDiffers) session.resume.awaitingRef = false;
+    // A source that could not be read (e.g. a session file caught half-written) is no evidence of another session,
+    // and neither is a just-resumed agent that has not named its session yet.
+    let refUnknown = refDiffers && binding.sessionRef !== null &&
+      (agent?.agent_session_unreadable === true || (session.resume.awaitingRef && reportedRef === null));
+    if (agent && refDiffers && !refUnknown && reportedRef === null && session.adapter.unreportedSessionRefIsUnknown) {
+      refUnknown = await this.runsBoundProcess(agent, binding.occupant);
+      if (!session.current(generation) || session.state.outcome !== "active") return null;
+    }
     const deferredSwitch =
       agent && refDiffers && !refUnknown ? canConsumeDeferredSessionSwitch(session, reportedRef) : null;
     if (agent && (!adapterAcceptsKind(session.adapter, agent.agent) || (refDiffers && !refUnknown && !deferredSwitch))) {
       if (stale()) return this.committed;
       const changedSession = adapterAcceptsKind(session.adapter, agent.agent);
+      // A reopened chat whose pane has provably moved on waits to be resumed elsewhere instead. Nothing is sent here.
+      if (changedSession && session.resume.canPark) {
+        const movedOn = await this.hasMovedOn(agent, reportedRef, binding.occupant);
+        if (!session.current(generation) || session.state.outcome !== "active") return null;
+        if (stale()) return this.committed;
+        if (movedOn && session.resume.park("session_moved")) return null;
+      }
       session.freeze(
         changedSession ? "The native session changed" : "The bound agent was replaced",
         changedSession
@@ -144,11 +160,14 @@ export class SessionValidator {
           remoteHostOf(candidate.terminal_id) === bindingRemoteHost &&
           remoteHostOf(candidate.pane_id) === bindingRemoteHost &&
           adapterAcceptsKind(session.adapter, candidate.agent) &&
-          sameRef(sessionRefOf(candidate), binding.sessionRef))
+          sameSession(session.adapter, sessionRefOf(candidate), binding.sessionRef))
         : [];
-      // Recovery never trusts a native path alone; require retained process evidence below.
-      if (matches.length !== 1 || !binding.occupant) {
+      // Recovery never trusts a native path alone; require retained process evidence below. An imported ended session
+      // never had a process: it was picked by its ref, so the one pane that reports it now is validated like any other.
+      if (matches.length !== 1 || (!binding.occupant && !isEndedTerminalId(binding.terminalId))) {
         if (stale()) return this.committed;
+        // Gone, not ambiguous: a chat that is being reopened can resume its session on the next prompt instead.
+        if (matches.length === 0 && session.resume.park("agent_gone")) return null;
         session.freeze(
           `${session.adapter.label} agent unavailable`,
           "The bound agent is no longer present or recovery is ambiguous; this conversation is read-only.",
@@ -157,6 +176,10 @@ export class SessionValidator {
         return null;
       }
       agent = matches[0];
+      // With no process to check the match against, a ref kept from an earlier read proves nothing.
+      if (agent!.stale && isEndedTerminalId(binding.terminalId)) {
+        throw new BackendError("unavailable", `Could not read which session ${session.adapter.label} is running`);
+      }
     }
     if (!binding.sessionRef && !session.lazySessionRef) {
       if (stale()) return this.committed;
@@ -443,6 +466,39 @@ export class SessionValidator {
       }
     }
     return committed;
+  }
+
+  /**
+   * Whether the bound local process provably runs another, known session now while the chat's own is open nowhere.
+   * A replaced process, a stale or missing ref and anything unreadable are no.
+   */
+  private async hasMovedOn(agent: AgentInfo, reportedRef: Binding["sessionRef"], occupant: Binding["occupant"]): Promise<boolean> {
+    return reportedRef !== null && !agent.stale &&
+      (await this.runsBoundProcess(agent, occupant)) && (await this.session.resume.sessionIsFree());
+  }
+
+  /**
+   * Whether the pane's foreground is provably the very process the chat is bound to: local, same PID and start time.
+   * Anything remote or unreadable is no proof.
+   */
+  private async runsBoundProcess(agent: AgentInfo, occupant: Binding["occupant"]): Promise<boolean> {
+    const session = this.session;
+    if (!occupant || remoteHostOf(agent.terminal_id) !== null || remoteHostOf(agent.pane_id) !== null) return false;
+    const params = { pane_id: agent.pane_id };
+    const options = { signal: session.signal };
+    try {
+      if (session.deps.capabilities?.(agent.pane_id).processIdentity.remote) {
+        const identity = PaneProcessIdentityResultSchema.parse(await session.deps.request("pane.process_identity", params, options));
+        if (identity.remote || identity.host != null) return false;
+      }
+      const { process_info: process } = PaneProcessInfoResultSchema.parse(await session.deps.request("pane.process_info", params, options));
+      if (process.pane_id !== agent.pane_id || process.foreground_unknown ||
+          process.foreground_process_group_id !== occupant.pid || !session.adapter.isOccupant(process)) return false;
+      const read = session.deps.readProcessInstanceId ?? processInstanceId;
+      return await read(occupant.pid, { fresh: true }) === normalizeExpectedInstanceId(occupant.instanceId);
+    } catch {
+      return false;
+    }
   }
 
   /**

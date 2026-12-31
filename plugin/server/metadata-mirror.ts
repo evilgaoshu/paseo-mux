@@ -24,6 +24,9 @@ function toMetadataPatchValue(payload: MuxAgentMetadata): AgentMetadataPatch[str
   if (payload.backgroundShellCount !== undefined) {
     out.backgroundShellCount = payload.backgroundShellCount;
   }
+  if (payload.backgroundTaskCount !== undefined) {
+    out.backgroundTaskCount = payload.backgroundTaskCount;
+  }
   return out;
 }
 

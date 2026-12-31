@@ -13,11 +13,13 @@ export interface SgrState {
   mutedGray: boolean;
   /** An explicit foreground colour is set (any but the terminal's default). */
   colored: boolean;
+  /** The SGR parameters of an explicit 256-colour or truecolor foreground (`38;2;r;g;b`), else empty. */
+  foreground: string;
   inverse: boolean;
 }
 
 export function initialSgrState(): SgrState {
-  return { dim: false, mutedGray: false, colored: false, inverse: false };
+  return { dim: false, mutedGray: false, colored: false, foreground: "", inverse: false };
 }
 
 export interface ParsedAnsiLine {
@@ -50,6 +52,7 @@ function applySgrCodes(codes: readonly number[], state: SgrState): void {
   for (let i = 0; i < codes.length; i++) {
     const code = codes[i]!;
     if ((code >= 30 && code <= 38) || (code >= 90 && code <= 97)) state.colored = true;
+    if ((code >= 30 && code <= 39) || (code >= 90 && code <= 97)) state.foreground = "";
     if (code === 0) {
       Object.assign(state, initialSgrState());
     } else if (code === 7 || code === 27) {
@@ -67,6 +70,7 @@ function applySgrCodes(codes: readonly number[], state: SgrState): void {
       state.mutedGray = false;
     } else if (code === 38) {
       const mode = codes[i + 1];
+      if (mode === 5 || mode === 2) state.foreground = codes.slice(i, i + (mode === 2 ? 5 : 3)).join(";");
       if (mode === 5 && i + 2 < codes.length) {
         const n = codes[i + 2]!;
         state.mutedGray = n === 8 || (n >= 236 && n <= 250);
@@ -276,4 +280,30 @@ export function parseBoxContinuationLineAnsi(
     collector.push(ch);
   });
   return collector.result();
+}
+
+/**
+ * For a TUI that writes the terminal's own foreground as an explicit colour: takes the colour of the padding cell after
+ * the glyph on each prompt row and rewrites it, wherever it is set, to the default foreground (`39`).
+ */
+export function readPromptForegroundAsDefault(screen: string, promptLineRe: RegExp): string {
+  const state = initialSgrState();
+  const found = new Set<string>();
+  for (const line of screen.split("\n")) {
+    const isPrompt = promptLineRe.test(stripAnsi(line).trimEnd());
+    let column = 0;
+    let glyphColumn = -1;
+    walkAnsiLine(line, state, (ch) => {
+      if (isPrompt && glyphColumn < 0 && ch.trim() !== "") glyphColumn = column;
+      // Only a blank cell is padding: an animation may draw its own coloured glyph there.
+      else if (glyphColumn >= 0 && column === glyphColumn + 1 && /\s/.test(ch) && state.foreground) found.add(state.foreground);
+      column++;
+    });
+  }
+  if (found.size === 0) return screen;
+  return screen.replace(/\x1b\[([0-9;]*)m/g, (_sgr, params: string) => {
+    let bounded = `;${params};`;
+    for (const foreground of found) bounded = bounded.replaceAll(`;${foreground};`, ";39;");
+    return `\x1b[${bounded.slice(1, -1)}m`;
+  });
 }

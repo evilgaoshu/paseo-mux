@@ -18,6 +18,7 @@ import { createTmuxClient } from "../server/tmux/client.js";
 import { TMUX_FIELD_SEP } from "../server/tmux/exec.js";
 import { createTmuxProcessInspector, type TmuxProcessInspector } from "../server/tmux/process.js";
 import { mockBackendRequest } from "./fake-backend.js";
+import { owningProcess } from "./support/origin-owner.js";
 
 const SEP = TMUX_FIELD_SEP;
 const piAdapter = {
@@ -1046,7 +1047,7 @@ describe("restartAgent and resetAgentInPane write guards (#271 P0-3)", () => {
       },
       claudeAdapter,
       { cwd: "/repo", env: {}, mcpServers: {}, settings: {}, persist: false },
-      { terminalId: "tmux:%5", paneId: "tmux:%5" },
+      { terminalId: "tmux:%5", paneId: "tmux:%5", owner: owningProcess(200, "200@start") },
       new AbortController().signal,
     ).catch((e) => e);
 

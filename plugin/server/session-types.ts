@@ -19,6 +19,7 @@ import type { LaunchResult } from "./launch.js";
 import { configureCapabilitiesOf, supportsConfigure, type ModelCache } from "./config.js";
 import { supportsApprovals } from "./approvals.js";
 import type { PaseoSessionApi } from "./host.js";
+import type { PastSessionDeps } from "./past-sessions.js";
 import { isHerdrCoreBackendId, isRexBackendId, isTmuxBackendId } from "./backend/composite.js";
 import { MUX_METADATA_VERSION, type MuxAgentMetadata } from "../shared/contracts.js";
 import { NATIVE_DEFAULT_MODEL } from "../shared/model.js";
@@ -41,8 +42,10 @@ export interface SessionDeps {
   emit(event: ProviderEvent): void;
   /** Claim a validated terminal, releasing the previous terminal after a move. */
   claimPane?: (terminalId: string) => boolean;
-  /** Create path: launch a new agent. Absent when the provider cannot create agents. */
+  /** Create and resume: launch an agent. Absent when the provider cannot create agents. */
   launch?(config: ProviderSessionConfig, signal: AbortSignal): Promise<LaunchResult>;
+  /** Whether this agent is turned on in the plugin settings; asked before a chat resumes its session. */
+  isEnabled?: () => Promise<boolean>;
   /** Install-wide model list shared by every session of the provider (catalog source). */
   modelCache?: ModelCache;
   /** Bind path: fallback wait before re-sending history if the client never calls `flushHistory` (default {@link BIND_HISTORY_FALLBACK_MS}). */
@@ -95,6 +98,8 @@ export interface SessionDeps {
   now?: () => number;
   /** Optional daemon host paths/env forwarded to local adapter helpers (defaults to `os.homedir()` / `process.env`). */
   host?: HarnessHostContext;
+  /** Tests: host paths and process table for the check that a parked chat's session is free (as `LaunchDeps.resume`). */
+  resumeCheck?: PastSessionDeps & { host?: HarnessHostContext };
   /** Tests: override idle settle delay for unknown slash commands before treating them as local (default 1500ms). */
   softSlashSettleMs?: number;
   /** Tests: override pulse-coalescing delay for transient `working` status events (default 100ms). */
@@ -127,6 +132,8 @@ export interface SessionDeps {
  * resolves (so Paseo is listening), which flushes; this fallback covers a client that never does.
  */
 export const BIND_HISTORY_FALLBACK_MS = 5000;
+/** How long after `session.ready` Paseo surely listens to a chat's events (it subscribes a few awaits later). */
+export const CONFIG_ANNOUNCE_DELAY_MS = 2000;
 
 /** Active-turn prompt awaiting acceptance or transcript user-row correlation. */
 export interface PendingPrompt extends SubmittedPrompt {
@@ -212,6 +219,8 @@ export interface SessionState {
    * provider protocol can report them; a per-item list can join it later without renaming.
    */
   backgroundShellCount: number | null;
+  /** Total of mixed background tasks (agents, shells, monitors) when the footer names only that; same `null` rule, display-only. */
+  backgroundTaskCount: number | null;
   /** True while an in-place session-switch slash command is polling for a new session ref (defers reconcile). */
   switchingSession?: boolean;
   /** Single-shot deferred rebind armed after an accepted lazy-reset slash command whose ref only switches on the next turn. */
@@ -265,6 +274,7 @@ export function buildMuxAgentMetadata(
     canConfigureThinking?: boolean;
     terminalOverlay?: TerminalOverlayState;
     backgroundShellCount?: number | null;
+    backgroundTaskCount?: number | null;
   },
 ): MuxAgentMetadata | null {
   const backend = backendOfTerminalId(binding.terminalId);
@@ -284,6 +294,7 @@ export function buildMuxAgentMetadata(
       : {}),
     ...(options?.terminalOverlay !== undefined ? { terminalOverlay: options.terminalOverlay } : {}),
     ...(options?.backgroundShellCount !== undefined ? { backgroundShellCount: options.backgroundShellCount } : {}),
+    ...(options?.backgroundTaskCount !== undefined ? { backgroundTaskCount: options.backgroundTaskCount } : {}),
   };
 }
 

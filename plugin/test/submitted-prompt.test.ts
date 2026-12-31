@@ -38,6 +38,14 @@ describe("unwrapClaudePrompt", () => {
     expect(unwrap(recorded)).toBe(recorded);
   });
 
+  it("reads an escaped tag inside the wrapper both as recorded and without the backslash, and nowhere else", () => {
+    const escaped = `a\n<\\pasted_content id="7e26">\nold\n<\\/pasted_content id="7e26">\nb`;
+    const plain = `a\n<pasted_content id="7e26">\nold\n</pasted_content id="7e26">\nb`;
+    expect(unwrap(wrap(escaped))).toEqual([escaped, plain]);
+    expect(unwrap(escaped)).toBe(escaped);
+    expect(unwrap(`note\n${wrap(escaped).trimEnd()}`)).toBe(`note\n${wrap(escaped).trimEnd()}`);
+  });
+
   it("removes exactly the leading image chips Paseo's images account for", () => {
     expect(unwrap("[Image #1] explain", 1)).toBe("explain");
     expect(unwrap("[Image #3][Image #4]\nexplain", 2)).toBe("explain");
@@ -57,6 +65,21 @@ describe("matchSubmittedText", () => {
     // Claude Code 2.1.345 puts a blank line before the wrapper even when nothing precedes the paste.
     expect(match("hello\nworld", `\n\n${wrap("hello\nworld")}`)).toBe("equivalent");
     expect(match("explain", "[Image #1] explain", 1)).toBe("equivalent");
+  });
+
+  it("matches a paste with tags of its own, whether or not the CLI escaped them in the record", () => {
+    const sent = `summary\n<pasted_content id="7e26">\nold\n</pasted_content id="7e26">\nnow fix it`;
+    // Claude Code 2.1.358 escapes them; 2.1.339 and 2.1.346 do not.
+    const escaped = sent.replace("<pasted", "<\\pasted").replace("</pasted", "<\\/pasted");
+    expect(match(sent, `\n\n${wrap(escaped)}`)).toBe("equivalent");
+    expect(match(sent, wrap(sent))).toBe("equivalent");
+    expect(match(sent, wrap(escaped.replace("fix it", "drop it")))).toBeNull();
+    // Without the CLI's wrapper the backslashes are somebody's own text.
+    expect(match(sent, escaped)).toBeNull();
+    // A prompt typed with the backslashes keeps them, and is not the prompt without them.
+    expect(match(escaped, wrap(escaped))).toBe("equivalent");
+    expect(match(escaped, escaped)).toBe("exact");
+    expect(match(escaped, wrap(sent))).toBeNull();
   });
 
   it("ignores line-ending style, outer whitespace and invisible characters", () => {

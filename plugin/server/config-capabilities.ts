@@ -3,7 +3,21 @@ import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { PaneReadResultSchema, type AgentInfo } from "./backend/protocol.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
 import { validateModeChange } from "./config-mode.js";
-import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec } from "./harness/types.js";
+import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
+
+/**
+ * Paseo keeps the model the replies name as the chat's model. A gateway can answer under a name it refuses as a
+ * request, and then a process started with that name fails every message. True only for a name that is neither in the
+ * static catalog nor one the adapter says can be asked for. Never applies to a model the user picked.
+ */
+export function isUnrequestableModel(
+  adapter: Pick<HarnessAdapter, "canRequestModel">,
+  model: string,
+  catalog: readonly HarnessModel[] | null | undefined,
+): boolean {
+  if (!model || model === NATIVE_DEFAULT_MODEL || catalog?.some((candidate) => candidate.id === model)) return false;
+  return adapter.canRequestModel?.(model) === false;
+}
 
 export interface ResolvedConfigureCapabilities {
   readonly model: boolean;
@@ -96,6 +110,18 @@ export function validateConfigureChanges(
     };
   }
   return null;
+}
+
+/**
+ * What the idle screen may still stand in for: nothing once the chat has messages, and never what the transcript records.
+ * Records alone are not messages: the transcript a `/clear` starts already has some.
+ */
+export function screenStandIns(snapshot: TranscriptSnapshot | null): { mode: boolean; model: boolean } {
+  const empty = (snapshot?.items.length ?? 0) === 0;
+  return {
+    mode: empty && snapshot?.mode === undefined,
+    model: empty && snapshot?.model === undefined && snapshot?.thinkingLevel === undefined,
+  };
 }
 
 /** Read visible idle pane screen and parse active model/effort via `adapter.parseScreenConfig`, returning `null` on unknown/error. */

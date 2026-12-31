@@ -27,6 +27,7 @@ import { type Browser, type BrowserContext, chromium, type Page } from "playwrig
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { ZodType, z } from "zod";
 import { agentLabel } from "../client/helpers.js";
+import { paseoKeepsReportedModel } from "./support/paseo-version.js";
 import { MUX_BIND_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc } from "../shared/pending-steers.js";
 import { muxOverviewRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc } from "../shared/rpc.js";
@@ -731,6 +732,7 @@ esac
         uuid: "a1",
         parentUuid: null,
         timestamp: "2026-10-01T10:00:01.000Z",
+        effort: "high",
         message: {
           id: "msg-e2e-1",
           role: "assistant",
@@ -1070,6 +1072,57 @@ esac
     expect(homeBox).not.toBeNull();
     expect(terminalBox).not.toBeNull();
     expect(terminalBox!.x).toBeGreaterThan(homeBox!.x);
+
+    // The composer reads model, thinking, mode, backend from left to right, on one row.
+    const backendLabel = desktopPage.locator("[data-testid='mux-backend-label']:visible").first();
+    await backendLabel.waitFor({ state: "visible", timeout: 15_000 });
+    // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+    expect((await backendLabel.innerText()).trim()).toBe("tmux");
+    const thinkingSelector = desktopPage.locator("[data-testid='agent-thinking-selector']:visible").first();
+    await waitFor(
+      "the thinking selector to show High",
+      async () => {
+        if ((await thinkingSelector.count()) === 0) return undefined;
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        return (await thinkingSelector.innerText()).trim() === "High" ? true : undefined;
+      },
+      15_000,
+    );
+    await waitFor(
+      "model, thinking, mode and backend in that order on one row",
+      async () => {
+        const boxes = await Promise.all(
+          ["combined-model-selector", "agent-thinking-selector", "mode-control", "mux-backend-label"].map((testId) =>
+            desktopPage.locator(`[data-testid='${testId}']:visible`).first().boundingBox({ timeout: 1_000 }),
+          ),
+        );
+        const centre = (box: (typeof boxes)[number]) => box!.y + box!.height / 2;
+        return boxes.every(Boolean) &&
+          boxes.slice(1).every((box, i) => box!.x >= boxes[i]!.x + boxes[i]!.width && Math.abs(centre(box) - centre(boxes[0]!)) < 6)
+          ? true
+          : undefined;
+      },
+      10_000,
+    );
+    await desktopPage.screenshot({ path: shot("02b-backend-label-1280.png") });
+
+    // A narrow desktop pane moves the label into the model sheet while the layout stays non-compact: a row there too.
+    await desktopPage.setViewportSize({ width: 780, height: 800 });
+    await backendLabel.waitFor({ state: "hidden", timeout: 10_000 });
+    await desktopPage.locator("[data-testid='combined-model-selector']:visible").first().click();
+    const sheetLabel = desktopPage.getByTestId("agent-controls-settings-list").getByTestId("mux-backend-label");
+    await sheetLabel.waitFor({ state: "visible", timeout: 10_000 });
+    await waitFor(
+      "the backend label to lay out as a sheet row",
+      // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+      async () => ((await sheetLabel.innerText()).split("\n").map((line) => line.trim()).join(" ") === "Backend tmux" ? true : undefined),
+      10_000,
+    );
+    await desktopPage.waitForTimeout(350);
+    await desktopPage.screenshot({ path: shot("02c-backend-row-narrow-desktop-780.png") });
+    await desktopPage.keyboard.press("Escape");
+    await sheetLabel.waitFor({ state: "detached", timeout: 10_000 });
+    await desktopPage.setViewportSize({ width: 1280, height: 800 });
 
     await waitFor(
       "native Paseo composer model selector to display runtime model claude-opus-4-6",
@@ -1801,6 +1854,23 @@ esac
       },
       20_000,
     );
+
+    // The draft goes on in the same pane, so its composer still reads model, thinking level and backend as the chat did.
+    const paseoKeepsModel = paseoKeepsReportedModel(PASEO_BIN);
+    const composerTexts = async () => Promise.all(
+      ["combined-model-selector", "agent-thinking-selector", "mux-backend-label"].map(async (testId) => {
+        const item = desktopPage.locator(`[data-testid='${testId}']:visible`).first();
+        // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
+        return (await item.count()) === 0 ? null : (await item.innerText()).trim();
+      }),
+    );
+    await waitFor("the /clear draft to keep model, thinking and backend", async () => {
+      const texts = await composerTexts();
+      const keepsModel = !paseoKeepsModel || (texts[0]?.includes("claude-sonnet-4-5") && texts[1] === "High");
+      if (keepsModel && texts[2] === "tmux") return true;
+      throw new Error(`composer shows ${JSON.stringify(texts)}`);
+    }, 15_000);
+    await desktopPage.screenshot({ path: shot("438-clear-draft-composer.png") });
 
     const postClearPrompt = "after-webui-clear-438";
     await composer.click();

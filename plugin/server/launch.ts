@@ -1,5 +1,6 @@
 import type { BackendMethod, BackendParams, BackendRequestFn, BackendResults } from "./backend/pane-backend.js";
 import type { ProviderSessionConfig } from "@getpaseo/plugin/server/provider";
+import { richerRef } from "./binding.js";
 import type { HarnessAdapter, HarnessHostContext } from "./harness/types.js";
 import { randomBytes } from "node:crypto";
 import { access, constants, realpath as defaultRealpath, stat } from "node:fs/promises";
@@ -83,6 +84,8 @@ export interface LaunchResult {
   resolvedConfig?: ResetResolvedConfig;
   /** True when a post-reset TUI slash configure was already attempted for this fresh session (prevents resending on reuse). */
   configureAttempted?: boolean;
+  /** A carried-over model that cannot be asked for, left out when the process was started. */
+  omittedModel?: string;
 }
 
 /**
@@ -512,7 +515,9 @@ export async function launchAgent(
      */
     const readyResult = (info: AgentInfo): LaunchResult | null => {
       const result = resultOf(info);
-      if (!resume || (result.sessionRef && resume.matches(result.sessionRef))) return result;
+      if (!resume) return result;
+      // The chat keeps the listed session file when the agent only names that session another way.
+      if (result.sessionRef && resume.matches(result.sessionRef)) return { ...result, sessionRef: richerRef(adapter, resume.ref, result.sessionRef) };
       refMissingSince ??= now();
       if (now() - refMissingSince < RESUMED_REF_GRACE_MS) return null;
       if (!result.sessionRef) return result;

@@ -72,6 +72,10 @@ describe("persisted on-disk names", () => {
     expect(names.PASEO_CONFIG_BACKUP_PREFIX).toBe("config.json.paseo-mux-backup-");
   });
 
+  it("keeps the terminal id prefix that imported ended chats were saved with", () => {
+    expect(names.ENDED_TERMINAL_ID_PREFIX).toBe("ended:");
+  });
+
   it("settings id matches the persisted-names constant", () => {
     expect(names.MUX_SETTINGS_ID).toBe("mux-connection");
     expect(muxSettings.id).toBe(names.MUX_SETTINGS_ID);
