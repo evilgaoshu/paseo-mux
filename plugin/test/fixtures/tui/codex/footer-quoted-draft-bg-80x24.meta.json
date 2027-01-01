@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "footer-quoted-draft-bg-80x24",
+  "description": "An unsent draft in a shaded composer that quotes a footer, above the real one (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T20:09:42.765Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "f83e830eae29479af88adb5e84fde2cbf48ca1da3684f845bb4a692d823ce591"
+}

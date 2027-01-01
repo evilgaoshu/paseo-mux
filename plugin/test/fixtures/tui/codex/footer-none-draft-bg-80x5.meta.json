@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "footer-none-draft-bg-80x5",
+  "description": "An unsent draft in a pane too small for a footer, ending in a paragraph that reads like one (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 80,
+    "rows": 5
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2027-01-01T00:14:01.590Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "4a4bb880d40102629837479f62fc545a5975b63e77ca9fd409afaba2f267abf1"
+}

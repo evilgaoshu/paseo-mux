@@ -10,6 +10,7 @@ import { createRexClient } from "../server/rex/client.js";
 import { reconcileTerminalOverlay } from "../server/slash-commands.js";
 import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { classifyTmuxScreenStatus } from "../server/tmux/detect.js";
+import { agent, submit } from "./codex-submit.js";
 import { mockBackendRequest } from "./fake-backend.js";
 
 /** The captured screen with its styling. */
@@ -36,46 +37,6 @@ const QUOTED = [
   "dialog-quoted-bg-80x24",
   "dialog-quoted-diff-bg-80x24",
 ];
-
-const agent = {
-  terminal_id: "t", agent: "codex", agent_status: "idle", workspace_id: "w", tab_id: "tab", pane_id: "p", focused: false, revision: 0,
-};
-
-/**
- * `ansi`: `pane.read` can keep the styling (tmux, Rex). `observed`: it cannot, and `pane.observe_styled` can
- * (herdr-core). `blind`: that look fails.
- */
-type Reads = "ansi" | "observed" | "blind";
-
-/** Submit `text` while the pane shows what `current()` returns, recording everything that writes to it. */
-async function submit(text: string, current: (pasted: boolean) => string, reads: Reads, delivery: "auto" | "steer" = "auto") {
-  const writes: string[] = [];
-  let pasted = false;
-  const result = await codexAdapter.submitPrompt!({ paneId: "p", terminalId: "t", instanceId: "1", ref: null, pid: 1 } as never, text, {
-    request: mockBackendRequest(async (method, params) => {
-      const styled = current(pasted);
-      if (method === "pane.read") {
-        const plain = reads !== "ansi" || (params as { strip_ansi?: boolean }).strip_ansi;
-        return { type: "pane_read", read: { pane_id: "p", text: plain ? stripAnsi(styled) : styled } };
-      }
-      if (method === "pane.observe_styled") return { type: "pane_styled_screen", screen: reads === "blind" ? null : styled };
-      if (method === "agent.get") return { type: "agent_info", agent };
-      if (method === "pane.process_info") return { type: "pane_process_info", process_info: { pane_id: "p", foreground_process_group_id: 1 } };
-      writes.push(method);
-      if (method === "pane.send_text") pasted = true;
-      if (method === "pane.guarded_send_keys") return { type: "ok", mode: "best-effort" };
-      return method === "agent.prompt" ? { type: "agent_prompted", agent } : { type: "ok" };
-    }),
-    signal: new AbortController().signal,
-    delivery,
-    capabilities: () =>
-      (reads === "ansi"
-        ? { ansiScreenRead: true, guardedWrite: "best-effort" }
-        : { ansiScreenRead: false, styledObservation: true, requireRecognisedInputBox: true, guardedWrite: "best-effort" }) as never,
-    promptSettleMs: 0,
-  });
-  return { result, writes };
-}
 
 describe("Codex dialogs floating above the composer (real captures)", () => {
   it.each(DIALOGS)("writes nothing over %s, idle or mid-turn, however the screen is read", async (scenario) => {

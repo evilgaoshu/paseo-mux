@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "agent": "codex",
+  "scenario": "footer-goal-active-bg-120x40",
+  "description": "A running goal and its elapsed time in the footer of a shaded composer (isolated CODEX_HOME + loopback fake API, zero tokens)",
+  "expectedStatus": "working",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "codex-cli 0.177.4",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-e",
+    "-p"
+  ],
+  "argv": [
+    "codex",
+    "--no-daemon"
+  ],
+  "capturedAt": "2026-12-31T20:09:28.765Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "temp_cwd"
+  ],
+  "screenSha256": "9b1c6632eb94eb57a8777659f704c3250ee4423f5a35aa4f9815e04569de2f7b"
+}

@@ -1,0 +1,23 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.4)[0m
+     [2m/tmp/pmx-workspace[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[48;2;30;30;30m
+[1m›[0m[48;2;30;30;30m a draft above the status line
+
+[49m  [38;2;246;226;183mmy-own-model-with-a-much-longer-name-v2 default[38;2;132;132;132m · [38;2;171;223;167m/tmp/[39m
+  [38;2;171;223;167mpmx-workspace[39m

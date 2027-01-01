@@ -19,6 +19,7 @@ import {
   stripPromptLineCursors,
   type ExtractedPrompt,
 } from "./prompt-guard-box.js";
+import { codexFooterStart } from "./prompt-guard-codex-footer.js";
 import {
   COMPLETION_CURSOR_ROW_RE,
   COMPLETION_HINT_RE,
@@ -218,7 +219,12 @@ function classifyCodexCandidateRow(line: string, boxText: string): CompletionMen
   return null;
 }
 
-function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseInputBoxOptions): ParsedInputBox {
+function parseCodexUnborderedComposer(
+  screen: NormalizedScreen,
+  options: ParseInputBoxOptions,
+  /** Where the footer starts. Rows proven to be one are neither the composer nor its text, whatever they hold. */
+  footerAt = codexFooterStart(screen),
+): ParsedInputBox {
   const { lines, rawLines, hasAnsiSgr } = screen;
   const tailStart = Math.max(0, lines.length - TAIL_WINDOW_LINES);
   const bottom12 = lines.slice(Math.max(0, lines.length - 12));
@@ -229,7 +235,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
 
   // Locate the bottommost `›` or column-0/1 `!` prompt line in the tail window.
   let promptIdx = -1;
-  for (let i = lines.length - 1; i >= tailStart; i--) {
+  for (let i = footerAt - 1; i >= tailStart; i--) {
     const line = lines[i]!;
     if (CODEX_UNBORDERED_PROMPT_RE.test(line)) {
       promptIdx = i;
@@ -307,7 +313,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
     !hasAnsiSgr && isCodexPromptGlyph(glyph) && CODEX_PLACEHOLDER_RE.test(stripBraille(rawFirstText).trim());
   const firstTextForScan = firstLineIsDimPlaceholder || firstLineMatchesStaticPlaceholder ? "" : firstNonDim;
 
-  const afterLines = lines.slice(promptIdx + 1);
+  const afterLines = lines.slice(promptIdx + 1, footerAt);
   const afterRawLines = rawLines.slice(promptIdx + 1);
 
   // Separate trailing Codex footer lines from intermediate lines between composer and footer.
@@ -320,7 +326,7 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
       break;
     }
   }
-  const hasFooter = afterLines.slice(footerStart).some((l) => isCodexFooterLine(l));
+  const hasFooter = footerAt < lines.length || afterLines.slice(footerStart).some((l) => isCodexFooterLine(l));
   const middleLines = afterLines.slice(0, footerStart);
 
   // Check whether middle lines contain a completion popup.
@@ -426,6 +432,17 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   }
   if (overlay) {
     return formatCompletionMenu(effectiveText, overlay);
+  }
+
+  // A plain read cannot tell a footer from a draft's last paragraph that reads like one, and in a very small pane Codex
+  // draws no footer. A message goes out over an empty box or one unrecognised line, so neither rests on the footer
+  // alone: an empty box shows its placeholder beside `›`, and one line that cannot be read without the footer is a draft.
+  const writable = classified.kind === "unknown" || (classified.kind === "empty" && rawFirstText === "");
+  if (writable && footerAt < lines.length) {
+    const unaided = parseCodexUnborderedComposer(screen, options, lines.length);
+    return classified.kind === "unknown" && unaided.kind === "unknown" && !unaided.boxRecognised
+      ? { kind: "draft", text: joinedPlain }
+      : unaided;
   }
 
   return classified;
