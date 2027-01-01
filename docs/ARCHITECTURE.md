@@ -14,6 +14,10 @@ Paseo daemon
                └─ agent transcripts (JSONL), tailed by the server
 ```
 
+![Layered architecture: Paseo client, server core, composite PaneBackend and backends](images/architecture-diagram.svg)
+
+![Safety pipeline: identity check, pre-send guards, verified delivery and safe approvals](images/safety-pipeline.svg)
+
 ## Seams
 
 | Seam | What crosses it | Code |
