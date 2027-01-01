@@ -85,7 +85,7 @@ async function withCompanion() {
     submitPiPrompt(
       { pid: process.pid, instanceId, paneId: "tmux:%1", terminalId: "tmux:%1", ref: REF },
       text,
-      { ...context(request, delivery), listedCommands },
+      { ...context(request, delivery), listedCommands, cwd: join(root, "work") },
       { inputDeps: companion.deps, companionInstalled: async () => false },
     );
   return { send, typed, sent: () => companion.pi.sent.map((item) => item.text), pi: companion.pi };
@@ -106,10 +106,22 @@ describe("Pi prompt templates with the input companion", () => {
     expect(chat.typed).toEqual([]);
   });
 
-  it("sends anything that names no listed template", async () => {
+  it("refuses one the menu leaves out: behind a symlink, or with a name it does not show", async () => {
+    await put("dotfiles/linked.md", "Linked\n");
+    await symlink(join(root, "dotfiles/linked.md"), join(root, "work/.pi/prompts/linked.md"));
+    await put("work/.pi/prompts/评审.md", "Review\n");
+    const chat = await withCompanion();
+    for (const name of ["linked", "评审"]) {
+      expect(await names()).not.toContain(name);
+      expect(await chat.send(`/${name} now`), name).toMatchObject({ type: "rejected", message: expect.stringContaining(`template /${name}, so nothing`) });
+    }
+    expect(chat.sent()).toEqual([]);
+  });
+
+  it("sends anything that names no template", async () => {
     const chat = await withCompanion();
     chat.pi.idle = false;
-    const texts = ["run /review", "/reviewer", "/review/src", "/audit", "/Review", "/tmp/review"];
+    const texts = ["run /review", "/reviewer", "/review/src", "/audit", "/Review", "/Ship", "/tmp/review"];
     for (const text of texts) expect(await chat.send(text, "steer"), text).toEqual({ type: "accepted" });
     expect(chat.sent()).toEqual(texts);
   });
@@ -131,6 +143,9 @@ describe("Pi /reload", () => {
     expect(await chat.send("/reload")).toEqual(refusal);
     expect(await chat.send(" /reload ")).toEqual(refusal);
     expect(chat.typed).toEqual([]);
+    // Only the bare word is the command in Pi.
+    expect(await chat.send("/reload endpoint fails")).toEqual({ type: "accepted" });
+    expect(chat.typed).toEqual(["/reload endpoint fails"]);
     expect(chat.sent()).toEqual([]);
   });
 

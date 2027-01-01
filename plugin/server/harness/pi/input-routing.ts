@@ -781,7 +781,7 @@ export async function submitPiPrompt(
     }
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
   }
-  const template = isRemotePane(target) ? null : refusePiPromptTemplate(text, listedCommands);
+  const template = isRemotePane(target) ? null : await refusePiPromptTemplate(text, listedCommands, cwd);
   if (template) return template;
   // Only here: Pi expands a typed `/skill:` itself, and a remote pane's files are not on this machine. Before the panel
   // check, which stays next to the write.

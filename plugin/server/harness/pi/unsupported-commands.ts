@@ -1,30 +1,47 @@
+import { readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { HarnessCommand, PromptRejection } from "../types.js";
 import { isPiBuiltinCommand } from "./commands.js";
+import { piAgentDir } from "./session-path.js";
 
 /** `/name args` as Pi splits it, after its editor trimmed the text. */
 function commandName(text: string): string | null {
   return /^\/(\S+)(?:\s|$)/.exec(text.trim())?.[1] ?? null;
 }
 
+/** Pi also loads files the menu leaves out: behind a symlink, or with a name like `评审.md`. */
+async function hasTemplateFile(name: string, cwd: string | null | undefined): Promise<boolean> {
+  const dirs = [join(piAgentDir({ cwd: cwd ?? process.cwd() }), "prompts"), ...(cwd ? [join(cwd, ".pi", "prompts")] : [])];
+  for (const dir of dirs) {
+    // Not `stat` alone: on a case-insensitive disk `/Review` would find `review.md`, which Pi does not run.
+    if (!(await readdir(dir).catch((): string[] => [])).includes(`${name}.md`)) continue;
+    if (await stat(join(dir, `${name}.md`)).then((info) => info.isFile(), () => false)) return true;
+  }
+  return false;
+}
+
 /**
- * For text handed to the input companion, which makes Pi take it literally: a listed prompt template would reach the
+ * For text handed to the input companion, which makes Pi take it literally: a prompt template would reach the
  * model as the words `/name args` and look sent (#693). Returns the refusal, `null` for anything else.
  */
-export function refusePiPromptTemplate(
+export async function refusePiPromptTemplate(
   text: string,
   listedCommands: readonly HarnessCommand[] | undefined,
-): PromptRejection | null {
+  cwd?: string | null,
+): Promise<PromptRejection | null> {
   const name = commandName(text);
   if (name === null || isPiBuiltinCommand(name)) return null;
-  if (!listedCommands?.some((item) => item.kind === "command" && item.name === name)) return null;
+  const listed = listedCommands?.some((item) => item.kind === "command" && item.name === name);
+  if (!listed && !(await hasTemplateFile(name, cwd))) return null;
   return {
     type: "rejected",
     message: `Mux cannot run the Pi prompt template /${name}, so nothing was sent. Run it in the terminal instead.`,
   };
 }
 
+/** Pi runs only the bare word; `/reload now` is a message. */
 export function isPiReload(text: string): boolean {
-  return commandName(text) === "reload";
+  return text.trim() === "/reload";
 }
 
 /** `/reload` starts a new input companion, and a chat never moves to another one: it turns read-only (#693). */
