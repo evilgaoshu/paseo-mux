@@ -20,82 +20,22 @@ import type {
 import type { EmitPromptResultMeta } from "./prompt.js";
 import type { PromptResult } from "./prompt-idempotency.js";
 import type { MuxHarnessSession } from "./session.js";
+import { holdWorkingWhileTyping } from "./working-pulse.js";
 
 /** Default idle settle window for unknown slash commands before treating them as local. */
 export const DEFAULT_SOFT_SLASH_SETTLE_MS = 1_500;
 /** Default dwell time bare `working` must persist before graduating a soft-reserved unknown slash command. */
 export const DEFAULT_SOFT_SLASH_WORKING_CONFIRM_MS = 200;
-/** Default dwell time a fresh `status_changed_ms`-stamped idle->working pulse must persist before opening a terminal turn. */
-export const DEFAULT_WORKING_PULSE_SETTLE_MS = 100;
 /** Default timeout when polling for a session-switching slash command to confirm its new session ref. */
 export const DEFAULT_SESSION_SWITCH_TIMEOUT_MS = 2_500;
 const SESSION_SWITCH_POLL_MS = 100;
 
 const softSlashTimers = new WeakMap<MuxHarnessSession, NodeJS.Timeout>();
-const workingPulseStates = new WeakMap<
-  MuxHarnessSession,
-  { statusMs: number; seenAtMs: number; timer?: NodeJS.Timeout }
->();
 const overlayCloseNoticeEmitted = new WeakSet<MuxHarnessSession>();
 
 /** Record that a `"terminal-overlay-close"` notice was emitted so clearing the overlay dismisses it. */
 export function markOverlayCloseNoticeEmitted(session: MuxHarnessSession): void {
   overlayCloseNoticeEmitted.add(session);
-}
-
-/** Clear any pending working-pulse dwell timer/state for `session`. */
-export function clearWorkingPulseTimer(session: MuxHarnessSession): void {
-  const existing = workingPulseStates.get(session);
-  if (existing?.timer !== undefined) clearTimeout(existing.timer);
-  workingPulseStates.delete(session);
-}
-
-/**
- * Guard passive idle->working detection against brief OSC 7501 `working -> idle` pulses (~7 ms on local/panel
- * commands that bump `status_changed_ms` without running a turn). While `agent.status_changed_ms` is present and
- * fresher than `workingPulseSettleMs`, defer opening a terminal-origin turn and re-reconcile after the dwell window.
- */
-export function shouldDeferWorkingPulse(session: MuxHarnessSession, agent: AgentInfo): boolean {
-  const state = session.state;
-  if (
-    state.tracker.activeTurn !== null ||
-    state.staleWorking !== null ||
-    agent.agent_status !== "working" ||
-    typeof agent.status_changed_ms !== "number" ||
-    !Number.isFinite(agent.status_changed_ms)
-  ) {
-    clearWorkingPulseTimer(session);
-    return false;
-  }
-  const settleMs = Math.max(0, session.deps.workingPulseSettleMs ?? DEFAULT_WORKING_PULSE_SETTLE_MS);
-  if (settleMs === 0) {
-    clearWorkingPulseTimer(session);
-    return false;
-  }
-  const now = session.now();
-  let entry = workingPulseStates.get(session);
-  if (!entry || entry.statusMs !== agent.status_changed_ms) {
-    if (entry?.timer !== undefined) clearTimeout(entry.timer);
-    entry = { statusMs: agent.status_changed_ms, seenAtMs: now };
-    workingPulseStates.set(session, entry);
-  }
-  const dwellMs = Math.max(Math.max(0, now - agent.status_changed_ms), Math.max(0, now - entry.seenAtMs));
-  const remaining = settleMs - dwellMs;
-  if (remaining <= 0) {
-    clearWorkingPulseTimer(session);
-    return false;
-  }
-  if (entry.timer === undefined && !session.isAborted && state.outcome === "active") {
-    const timer = setTimeout(() => {
-      const current = workingPulseStates.get(session);
-      if (current) current.timer = undefined;
-      if (session.isAborted || session.state.outcome !== "active") return;
-      void session.live.reconcile();
-    }, remaining);
-    timer.unref?.();
-    entry.timer = timer;
-  }
-  return true;
 }
 
 export interface ClassifiedSlashInput {
@@ -504,29 +444,32 @@ export async function deliverLocalSlashCommand(params: {
 }): Promise<void> {
   const { session, generation, clientMessageId, commandLabel, activeAgent, target, text, ctx, progress, fail, emitResult } = params;
   progress.deliveryStarted = true;
-  const outcome = await session.adapter.submitPrompt(target, text, ctx);
-  if (!session.current(generation)) {
-    if (!session.isAborted) {
-      if (outcome.type === "accepted") {
-        fail("The conversation changed while the command was being delivered", "delivery_uncertain", "conversation_changed");
-      } else {
-        settleNonAcceptedDelivery(outcome, fail);
+  const delivered = await holdWorkingWhileTyping(session, async () => {
+    const outcome = await session.adapter.submitPrompt(target, text, ctx);
+    if (!session.current(generation)) {
+      if (!session.isAborted) {
+        if (outcome.type === "accepted") {
+          fail("The conversation changed while the command was being delivered", "delivery_uncertain", "conversation_changed");
+        } else {
+          settleNonAcceptedDelivery(outcome, fail);
+        }
       }
+      return false;
     }
-    return;
-  }
-  if (outcome.type !== "accepted") {
-    if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
-      applyTerminalOverlayFromRejection(session, outcome);
+    if (outcome.type !== "accepted") {
+      if (outcome.type === "rejected" || outcome.type === "written_not_submitted") {
+        applyTerminalOverlayFromRejection(session, outcome);
+      }
+      settleNonAcceptedDelivery(outcome, fail);
+      return false;
     }
-    settleNonAcceptedDelivery(outcome, fail);
-    return;
-  }
-  // Work reported from here on is the command's own (Pi's `/compact`), not a late echo of the turn before it.
-  session.state.staleWorking = null;
-  emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
-  emitLocalCommandRow(session, commandLabel);
-  await inspectOverlayAfterLocalCommand(session, activeAgent, generation);
+    // Work reported from here on is the command's own (Pi's `/compact`), not a late echo of the turn before it.
+    session.state.staleWorking = null;
+    emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
+    emitLocalCommandRow(session, commandLabel);
+    return true;
+  });
+  if (delivered) await inspectOverlayAfterLocalCommand(session, activeAgent, generation);
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {

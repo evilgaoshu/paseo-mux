@@ -410,6 +410,22 @@ describe("slash-command classes and terminal overlay", () => {
     expect(turnsOf(rig.events)).toMatchObject([{ state: "started" }]);
   });
 
+  it("opens the turn of a local command after its result, not from the command's own text on screen (#693)", async () => {
+    const rig = await setupRig({
+      submitPrompt: async () => {
+        rig.setStatus("working"); // tmux: the half-typed command changed the screen
+        await rig.session.live.reconcile();
+        return { type: "accepted" };
+      },
+    });
+    await rig.session.prompt(textPrompt("local-typed", "/diff"));
+    expect(turnsOf(rig.events)).toHaveLength(0);
+    // The status does not change again, so no backend event follows: the session looks by itself.
+    await vi.waitFor(() => expect(turnsOf(rig.events)).toMatchObject([{ state: "started" }]), { timeout: 3_000 });
+    const order = rig.events.map((e) => e.type).filter((type) => type === "session.prompt_result" || type === "session.turn");
+    expect(order).toEqual(["session.prompt_result", "session.turn"]);
+  });
+
   it("handles local slash commands: refuses steer & busy, runs when idle without a turn, emits completed + info row, and is idempotent", async () => {
     const rig = await setupRig();
 
