@@ -71,25 +71,25 @@ All screenshots below are live captures from Paseo running `paseo-mux`.
 
 Open **Mux** from Paseo's sidebar, the command center, or the **Mux** pill in any chat composer. Every agent row gives you one-click access to its full Paseo **Chat** (attaching automatically on demand if no chat exists yet) and, on backends with terminal attach, its live **Terminal** — while plain shells open directly as Paseo terminals.
 
-![Real Paseo Desktop running the Mux Overview screen with Needs you banner, Status filters, Antigravity, Claude Code, Codex, and Chat + Terminal actions](plugin/assets/showcase-desktop-mux.png)
+![Real Paseo Desktop running the Mux Overview screen with herdr-core and tmux backends, Needs you banner, status filters, Claude Code, Codex, Antigravity, Pi, plain shell, and Chat + Terminal actions](plugin/assets/showcase-desktop-mux.png)
 
 ### 2. Full Agent Chat — Native Transcript, Tool Calls & Steer
 
-Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls, clickable file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry (see [Known limitations](#known-limitations) for per-adapter details). The composer also includes a live **Terminal** pill to jump straight to the underlying pane (for Claude Code it reads `Terminal · 2 shells` while background shells run; the count also appears in the row's Details, read-only from the terminal footer), shows a **Goal** pill while Claude Code or Codex has a `/goal` (its condition, last check and **Clear goal**; local panes), and surfaces the active session's model, thinking level, and (for Claude Code, Codex, and Antigravity) permission mode directly in Paseo's native composer selectors.
+Click **Chat** on any agent row to open a running multiplexer agent as a Paseo chat — with native conversation history and tool calls, clickable file links, scoped approval cards (`[Allow once]` / `[Trust folder]` / `[Deny]`), images/files, mid-turn Steer, Stop (`Esc`), and context/quota telemetry (see [Known limitations](#known-limitations) for per-adapter details). The composer also includes a live **Terminal** pill to jump straight to the underlying pane (for Claude Code it reads `Terminal · 2 shells` or `Terminal · 4 background tasks` while background work runs; the count also appears in the row's Details, read-only from the terminal footer), shows a goal pill (**Goal active**, **Goal paused**, **Goal blocked**, or **Goal limit reached**) while a local Claude Code or Codex session records a `/goal` (its condition, last check, and **Clear goal**), displays the pane's terminal backend next to the selectors, and surfaces the active session's model, thinking level, and (for Claude Code, Codex, and Antigravity) permission mode directly in Paseo's native composer selectors.
 
-![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with tool call, structured markdown response, and Mux composer pill](plugin/assets/showcase-desktop-chat.png)
+![Real Paseo Desktop Agent Chat attached to a live Claude Code tmux pane with an expanded file read tool call, structured markdown reply, Mux and Terminal composer pills, and backend selector bar](plugin/assets/showcase-desktop-chat.png)
 
 ### 3. Live Terminal — Same Process, Zero Context Switch
 
 Click **Terminal** on a row (or in the chat composer / sibling terminal tab) to interact directly with the **exact same live `tmux` / `herdr-core` pane** inside Paseo. Closing a terminal tab only detaches the attach client — your pane and agent keep running untouched.
 
-![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical reply in Claude Code TUI](plugin/assets/showcase-desktop-terminal.png)
+![Real Paseo Desktop Live Terminal tab attached to the exact same Claude Code tmux pane showing the identical prompt, file read, and reply inside the live xterm view](plugin/assets/showcase-desktop-terminal.png)
 
 ### 4. On the Go — Mobile Overview & Attached Chat
 
 Watch running panes, respond to blocked approvals, and chat with your desktop or remote-host agents straight from your phone — with unread **Finished** badges synced across devices.
 
-![Real Paseo Mobile screenshots showing the compact Mux Overview and attached Claude Code chat side by side](plugin/assets/showcase-mobile.png)
+![Real Paseo Mobile screenshots side by side showing the compact Mux Overview with all four agents and shell on the left and the attached Claude Code chat on the right](plugin/assets/showcase-mobile.png)
 
 ---
 
@@ -109,6 +109,7 @@ Watch running panes, respond to blocked approvals, and chat with your desktop or
 | Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ |
 | Switch model live | ✅ local | ✅ local | ❌ | 🧩 local |
 | Switch thinking live | ❌ | ❌ | ❌ | 🧩 local |
+| Switch permission mode live | ✅ local | ✅ local | ❌ | — |
 | Plan quota | 🪝 | ✅ | On request | ❌ |
 
 🪝 needs [session hooks](#what-needs-hooks) · 🧩 needs the [Pi input companion](#pi-input-companion) · Other CLI agents (`omp`, `opencode`, `gemini`, `aider`) are listed as terminals, without chat
@@ -148,7 +149,7 @@ You can use both side by side.
 |---|:---:|:---:|---|
 | **Where the agent runs** | | | |
 | Chat and your own terminal drive the same process | ❌ | ✅ | |
-| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process; Mux resumes one in a pane with **+ New** |
+| Attach to an agent that is already running | ❌ | ✅ | Built-in can import a saved session, which starts a new process; Mux resumes saved sessions in a new pane via **+ New** → **Session**, Paseo's **Import session**, or sending in a reopened chat |
 | Open the agent's live terminal in Paseo | ❌ | 🟡 | `tmux` and `herdr-core`; Rex is chat only |
 | Start a new agent from Paseo | ✅ | ✅ | Mux: **+ New** |
 | **Chat** | | | |
@@ -173,7 +174,7 @@ You can use both side by side.
 | Plan quota | ✅ | 🟡 | Mux: Codex automatic, Antigravity on request, Claude Code 🪝. Built-in polling reads your CLI credentials, so [turn it off](#2-disable-paseos-built-in-usage-polling) |
 | One screen for every pane, backend and host | ❌ | ✅ | Groups, filters, **Needs you**, **Finished** |
 
-<sub>Checked against Paseo 0.22.1 and the current `main` of this repo.</sub>
+<sub>Checked against Paseo 0.23.2 and the current `main` of this repo.</sub>
 
 ---
 
@@ -325,7 +326,7 @@ To remove only optional session hooks while keeping the plugin installed, use **
 ## Develop
 
 ```bash
-cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
+cd plugin && npm ci && npm run lint && npm run typecheck && npm test
 ```
 
 > After modifying `plugin/harness-extension/pi.ts`, run `npm run sync:companion-source`.
@@ -339,7 +340,10 @@ Run from `plugin/`:
 npm run test:tmux-smoke                                # real tmux integration smoke
 npm run test:herdr-core-smoke                          # real herdr-core smoke (skips if not on PATH)
 npm run test:rex-smoke                                 # real Rex smoke on a private `rex server run` (skips if not on PATH)
-npm run test:e2e:daemon                                # isolated paseo daemon + real tmux e2e gate (skips if paseo/tmux not on PATH)
+npm run test:e2e:daemon                                # isolated paseo daemon + real tmux, herdr-core & Rex e2e gate
+npm run test:e2e:frontend                              # isolated paseo daemon + Playwright Chromium desktop/mobile e2e gate
+npm run test:e2e:fake-model                            # real Claude Code against a local fake model (zero tokens)
+npm run test:e2e:real-cli                              # real CLIs startup/control-plane canary + TUI fixture diff (zero tokens)
 node ../scripts/record-rex-fixtures.mjs --allow-mutating --diff   # re-record & diff Rex golden fixtures
 node ../scripts/capture-tui-fixtures.mjs --diff                   # re-capture & diff real TUI fixtures in isolated tmux
 ```

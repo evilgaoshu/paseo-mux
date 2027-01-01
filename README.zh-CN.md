@@ -6,7 +6,7 @@
 
 **在桌面端和手机端，同时通过完整 Chat 对话与实时 Terminal 控制你的终端多路复用器 Agent。**
 
-一款 [Paseo](https://paseo.sh) 插件（界面名称 **Mux**），让运行在 **herdr-core**、**[Rex](https://superlogical.ai/rex)** 或 **tmux** 面板中的 Claude Code、Codex、Antigravity（`agy`）、[Pi](https://github.com/earendil-works/pi)以及普通终端无缝接入 Paseo。
+一款 [Paseo](https://paseo.sh) 插件（界面名称 **Mux**），让运行在 **herdr-core**、**[Rex](https://superlogical.ai/rex)** 或 **tmux** 面板中的 Claude Code、Codex、Antigravity（`agy`）、[Pi](https://github.com/earendil-works/pi) 以及普通终端无缝接入 Paseo。
 
 [English](README.md) · **简体中文**
 
@@ -71,25 +71,25 @@
 
 从 Paseo 侧边栏、命令中心或任意 Mux 聊天的输入框 **Mux** 胶囊进入总览页。每个 Agent 行都提供 **Chat**（进入或按需自动附着完整对话），支持终端附着的后端还提供 **Terminal**（进入实时终端）；普通 Shell 面板则直接作为 Paseo 终端打开。
 
-![Paseo 桌面端 Mux 总览真实运行截图：包含 Needs you 提示横幅、Status 筛选、Antigravity/Claude Code/Codex 列表以及 Chat 和 Terminal 按钮](plugin/assets/showcase-desktop-mux.png)
+![Paseo 桌面端 Mux 总览真实运行截图：包含 herdr-core 与 tmux 后端、Needs you 提示横幅、状态筛选、Claude Code/Codex/Antigravity/Pi、普通 Shell 以及 Chat 和 Terminal 按钮](plugin/assets/showcase-desktop-mux.png)
 
 ### 2. 完整 Agent Chat —— 原生时间线、工具调用与运行中 Steer
 
-点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊（Claude Code 有后台 shell 运行时显示为 `Terminal · 2 shells`；该数量也出现在行的 Details 中，只读，取自终端底部栏），在 Claude Code 或 Codex 设有 `/goal` 时显示 **Goal** 胶囊（可查看目标条件与最近一次检查，并可 **Clear goal**；仅本地面板），并在 Paseo 原生底部选择器中直接显示当前会话的模型、思考强度以及（Claude Code、Codex 与 Antigravity 的）权限模式。
+点击任意 Agent 行的 **Chat** 即可将运行在终端面板中的 Agent 作为 Paseo 对话打开，提供原生对话历史与工具调用、可点击代码行链接、标注授权范围的审批卡片（`[Allow once]` / `[Trust folder]` / `[Deny]`）、图片/文件发送、运行中 **Steer**、**Stop**（`Esc`）与上下文/配额遥测（各适配器边界见[已知限制](#已知限制)）。输入框旁还提供直达底层面板的 **Terminal** 胶囊（Claude Code 有后台任务运行时显示为 `Terminal · 2 shells` 或 `Terminal · 4 background tasks`；该数量也出现在行的 Details 中，只读，取自终端底部栏），在本地 Claude Code 或 Codex 会话记录了 `/goal` 时显示目标状态胶囊（**Goal active**、**Goal paused**、**Goal blocked** 或 **Goal limit reached**，可查看目标条件与最近一次检查，并可 **Clear goal**），在选择器旁显示面板所属的终端后端，并在 Paseo 原生底部选择器中直接显示当前会话的模型、思考强度以及（Claude Code、Codex 与 Antigravity 的）权限模式。
 
-![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图，含工具调用、结构化回复及底部 Mux 胶囊](plugin/assets/showcase-desktop-chat.png)
+![Paseo 桌面端附着到实时 Claude Code tmux 面板后的真实 Agent Chat 截图：含展开的文件读取工具调用、结构化回复、Mux 与 Terminal 胶囊及底部后端与选择器栏](plugin/assets/showcase-desktop-chat.png)
 
 ### 3. 实时 Terminal —— 同一进程，随时切回原生终端
 
 点击行尾的 **Terminal** 按钮、聊天输入框旁的 **Terminal** 胶囊或右侧终端标签页，即可在 Paseo 内直连**同一个正在运行的 `tmux` / `herdr-core` 面板**。关闭终端标签页仅会 detach，不会终止后台面板或 Agent 进程。
 
-![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图，展示与 Chat 中完全同步的 Claude Code TUI 输出](plugin/assets/showcase-desktop-terminal.png)
+![Paseo 桌面端实时 Terminal 标签页附着到同一个 Claude Code tmux 面板的真实截图：在实时 xterm 终端中展示完全一致的提问、文件读取与回复](plugin/assets/showcase-desktop-terminal.png)
 
 ### 4. 移动端随时响应 —— 手机端总览与对话
 
 在手机上随时查看各面板状态、处理阻塞中的权限审批、继续与桌面或远程主机上的 Agent 对话；未读 **Finished** 状态绿点在桌面端与手机端实时同步。
 
-![Paseo 手机端 Mux 总览页与附着后的 Claude Code Chat 真实双机截图](plugin/assets/showcase-mobile.png)
+![Paseo 手机端真实双机并排截图：左侧为包含四个 Agent 与普通 Shell 的精简 Mux 总览页，右侧为附着后的 Claude Code Chat 对话页](plugin/assets/showcase-mobile.png)
 
 ---
 
@@ -109,6 +109,7 @@
 | 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ |
 | 实时切换模型 | ✅ 本地 | ✅ 本地 | ❌ | 🧩 本地 |
 | 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 |
+| 实时切换权限模式 | ✅ 本地 | ✅ 本地 | ❌ | — |
 | 套餐配额 | 🪝 | ✅ | 手动刷新 | ❌ |
 
 🪝 需要[会话 Hook](#需要-hook-的功能) · 🧩 需要 [Pi Input Companion](#pi-input-companion) · 其他 CLI Agent（`omp`、`opencode`、`gemini`、`aider`）作为普通终端列出，不支持 Chat
@@ -148,7 +149,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 |---|:---:|:---:|---|
 | **Agent 运行在哪里** | | | |
 | Chat 与你自己的终端操作同一个进程 | ❌ | ✅ | |
-| 附着到正在运行的 Agent | ❌ | ✅ | 内置可以导入已保存的会话，但会另起一个新进程；Mux 可用 **+ New** 在 pane 中恢复已保存的会话 |
+| 附着到正在运行的 Agent | ❌ | ✅ | 内置可以导入已保存的会话，但会另起一个新进程；Mux 可通过 **+ New** → **Session**、Paseo 的 **Import session** 或在重新打开的对话中发送消息，在新面板中恢复已保存的会话 |
 | 在 Paseo 中打开 Agent 的实时终端 | ❌ | 🟡 | 支持 `tmux` 和 `herdr-core`；Rex 仅支持 Chat |
 | 从 Paseo 启动新 Agent | ✅ | ✅ | Mux 使用 **+ New** |
 | **对话** | | | |
@@ -173,7 +174,7 @@ Paseo 本身就能运行 Claude Code、Codex、Antigravity 和 Pi，进程由 Pa
 | 套餐配额 | ✅ | 🟡 | Mux：Codex 自动显示，Antigravity 手动刷新，Claude Code 🪝。内置轮询会读取 CLI 凭证，建议[关闭](#2-关闭-paseo-自带的用量轮询) |
 | 一屏查看所有面板、后端和主机 | ❌ | ✅ | 分组、筛选、**Needs you**、**Finished** |
 
-<sub>依据 Paseo 0.22.1 与本仓库当前 `main` 核对。</sub>
+<sub>依据 Paseo 0.23.2 与本仓库当前 `main` 核对。</sub>
 
 ---
 
@@ -325,7 +326,7 @@ paseo plugin remove paseo-mux
 ## 开发与测试
 
 ```bash
-cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
+cd plugin && npm ci && npm run lint && npm run typecheck && npm test
 ```
 
 > 修改 `plugin/harness-extension/pi.ts` 后，请运行 `npm run sync:companion-source`。
@@ -339,7 +340,10 @@ cd plugin && npm install --legacy-peer-deps && npm run typecheck && npm test
 npm run test:tmux-smoke                                # 真实 tmux 集成冒烟测试
 npm run test:herdr-core-smoke                          # 真实 herdr-core 冒烟测试（无 PATH 时自动跳过）
 npm run test:rex-smoke                                 # 在独立的 `rex server run` 上跑真实 Rex 冒烟测试（无 PATH 时自动跳过）
-npm run test:e2e:daemon                                # 隔离 paseo daemon + 真实 tmux 端到端门禁（无 paseo/tmux 时自动跳过）
+npm run test:e2e:daemon                                # 隔离 paseo daemon + 真实 tmux / herdr-core / Rex 端到端门禁
+npm run test:e2e:frontend                              # 隔离 paseo daemon + Playwright Chromium 桌面/移动端端到端门禁
+npm run test:e2e:fake-model                            # 真实 Claude Code 对接本地假模型（零 token）
+npm run test:e2e:real-cli                              # 真实 CLI 启动与控制面金丝雀 + TUI fixture 对比（零 token）
 node ../scripts/record-rex-fixtures.mjs --allow-mutating --diff   # 重新录制并对比 Rex golden fixtures
 node ../scripts/capture-tui-fixtures.mjs --diff                   # 在隔离 tmux 中重新抓取真实 Agent TUI fixtures
 ```
