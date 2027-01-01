@@ -308,7 +308,8 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const createInFlight = useIsMutating({ mutationKey: NEW_SHEET_CREATE_MUTATION_KEY }) > 0;
   const starting = isPending || createInFlight;
 
-  const needsChoice = where.kind === "choose";
+  // A picked workspace that has since gone leaves no row checked: starting would fall back to a folder typed earlier and no longer shown.
+  const needsChoice = where.kind === "choose" || (where.kind === "workspace" && !workspace);
 
   const start = useCallback(() => {
     if (starting || !navigation || agentBlocked || terminalBlocked || needsChoice) return;
@@ -355,8 +356,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     return launchBackends.length === 1 ? launchBackends[0]! : null;
   })();
   const summary = newSheetSummary({
-    // A picked workspace that has since gone leaves no row checked and no folder field: ask for a pick.
-    needsChoice: needsChoice || (where.kind === "workspace" && !workspace),
+    needsChoice,
     tabIn: workspace && usesSelectedWorkspace ? workspace : null,
     folder: workspace ? compactHomePath(workspace.cwd?.trim() ?? "") ?? "" : folder,
     backend: workspace && usesSelectedWorkspace ? workspaceBackend : summaryBackend,

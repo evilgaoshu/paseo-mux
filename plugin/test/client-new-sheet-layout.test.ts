@@ -160,11 +160,13 @@ it("asks for a workspace when one must be chosen, and gives the reason in the fo
   expect(ofType("Button")[0]!.props.disabled).toBe(true);
 });
 
-it("asks for a pick when the picked workspace is gone", async () => {
+it("asks for a pick, and starts nothing, when the picked workspace is gone", async () => {
   const update = await mount();
   expect(summary()).toBe("New tab in proj-1 · herdr-core");
+  expect(ofType("Button")[0]!.props.disabled).toBe(false);
   update({ workspaces: [workspace(2)] });
   expect(summary()).toBe("Pick a workspace above, or New folder…");
+  expect(ofType("Button")[0]!.props).toMatchObject({ label: "Choose a workspace", disabled: true });
 });
 
 it("opens one option at a time", async () => {
