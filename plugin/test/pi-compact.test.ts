@@ -65,6 +65,8 @@ describe("Pi /compact with the input companion", () => {
     for (const text of ["/compact", "/compact keep the plan"]) expect(await c.send(text, "auto"), text).toEqual({ type: "accepted" });
     expect(c.typed).toMatchObject([{ text: "/compact" }, { text: "/compact keep the plan" }]);
     expect(c.sent()).toEqual([]);
+    for (const text of ["/compact keep C:\\", "/compact keep @notes.md"]) expect(await c.send(text, "auto"), text).toMatchObject({ type: "rejected" });
+    expect(c.typed).toHaveLength(2);
   });
 
   it("types a message sent while Pi compacts, so Pi queues it", async () => {
@@ -78,7 +80,7 @@ describe("Pi /compact with the input companion", () => {
   it("types nothing while Pi compacts when the text would be joined to a draft or run something", async () => {
     const c = await chat(screen(...editor(COMPACTING)));
     c.pi.idle = false;
-    for (const text of ["!ls", " !!ls", "/ne", "a path C:\\"]) expect(await c.send(text, "steer"), text).toMatchObject({ type: "rejected" });
+    for (const text of ["!ls", " !!ls", "/ne", "a path C:\\", "look at @notes.md"]) expect(await c.send(text, "steer"), text).toMatchObject({ type: "rejected" });
     c.pi.draft = "half a thought";
     expect(await c.send("and then this", "steer")).toMatchObject({ type: "rejected", message: expect.stringContaining("Pi has a terminal draft") });
     expect(c.typed).toEqual([]);
@@ -108,12 +110,13 @@ describe("Pi /compact with the input companion", () => {
 });
 
 describe("Pi without the input companion", () => {
-  it("does not type a message that starts with !, which Pi runs in a shell, or ends with \\, which Enter does not send", async () => {
+  it("does not type a message that starts with !, which Pi runs in a shell, or ends with \\ or @word, which Enter does not send", async () => {
     const c = await chat(screen(...editor(null)));
     for (const text of ["!rm x", "  !!ls"]) {
       expect(await c.send(text, "auto", "backend:1@1"), text).toMatchObject({ type: "rejected", message: expect.stringContaining('starts with "!"') });
     }
     expect(await c.send("a path C:\\", "auto", "backend:1@1")).toMatchObject({ type: "rejected", message: expect.stringContaining("new line") });
+    expect(await c.send("look at @notes.md", "auto", "backend:1@1")).toMatchObject({ type: "rejected", message: expect.stringContaining("completion menu") });
     expect(c.typed).toEqual([]);
   });
 });

@@ -39,7 +39,7 @@ import {
 import { isSamePiSessionRef } from "./session-path.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
-import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate, refuseTypedText } from "./unsupported-commands.js";
+import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate, refuseTypedText, refuseUnsentText } from "./unsupported-commands.js";
 import { checkFallbackScreenState, hasVisiblePiPanelMarker, isPiCompactingScreen, piResendCheck, readPiVisibleScreenText } from "./fallback-screen.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
 
@@ -766,7 +766,7 @@ export async function submitPiPrompt(
     return PI_RELOAD_REFUSAL;
   }
   if (slashEffect === "local" || slashEffect === "session") {
-    const preCheck = await checkPiResetInput(target, { signal, request }, opts);
+    const preCheck = refuseUnsentText(text) ?? (await checkPiResetInput(target, { signal, request }, opts));
     if (preCheck) return preCheck;
     if (slashEffect === "local") {
       const twoEnter = parsePiTwoEnterSlashCommand(text);

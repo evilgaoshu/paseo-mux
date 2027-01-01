@@ -85,7 +85,7 @@ export type WrittenNotSubmittedSubject = "text" | "images" | "images_and_text";
  */
 const TRAILING_MENTION_RE = /(?:^|[\s([{"'])(@[\p{L}\p{M}\p{N}._/-]*)$/u;
 
-export function checkLexicalPromptHazard(_harness: GuardedPromptHarnessId, text: string): LexicalHazard | null {
+export function checkLexicalPromptHazard(_harness: GuardedPromptHarnessId | "pi", text: string): LexicalHazard | null {
   const controlChar = findDisallowedControlChar(text);
   if (controlChar !== null) {
     return { kind: "control_char", codePoint: controlChar };

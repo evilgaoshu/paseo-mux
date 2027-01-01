@@ -1,6 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { formatLexicalRejection } from "../prompt-guards.js";
+import { checkLexicalPromptHazard, formatLexicalRejection } from "../prompt-guards.js";
 import type { HarnessCommand, PromptRejection } from "../types.js";
 import { isPiBuiltinCommand, refuseUnknownPiCommand } from "./commands.js";
 import { piAgentDir } from "./session-path.js";
@@ -40,18 +40,17 @@ export async function refusePiPromptTemplate(
   };
 }
 
-/**
- * Text Pi's editor would not take as a message: `!` runs the rest in a shell, an unknown `/word` can run another
- * command, and Enter after a `\` starts a new line instead of sending.
- */
+/** Typed text that Enter would not send: after a `\` it starts a new line, and after `@word` it picks a file from the menu. */
+export function refuseUnsentText(text: string): PromptRejection | null {
+  const hazard = checkLexicalPromptHazard("pi", text);
+  if (hazard) return { type: "rejected", message: formatLexicalRejection("Pi", hazard) };
+  if (!text.trimEnd().endsWith("\\")) return null;
+  return { type: "rejected", message: 'Prompt ends with "\\", which makes Enter start a new line in Pi instead of sending; rephrase or send it directly in the terminal.' };
+}
+
+/** Text Pi's editor would not take as a message, which includes `!` (runs a shell) and an unknown `/word` (can run another command). */
 export function refuseTypedText(text: string, listedCommands: readonly HarnessCommand[] | undefined): PromptRejection | null {
-  if (text.trimStart().startsWith("!")) {
-    return { type: "rejected", message: formatLexicalRejection("Pi", { kind: "leading_bang", token: "!" }) };
-  }
-  if (text.trimEnd().endsWith("\\")) {
-    return { type: "rejected", message: 'Prompt ends with "\\", which makes Enter start a new line in Pi instead of sending; rephrase or send it directly in the terminal.' };
-  }
-  return refuseUnknownPiCommand(text, listedCommands);
+  return refuseUnsentText(text) ?? refuseUnknownPiCommand(text, listedCommands);
 }
 
 /** Pi runs only the bare word; `/reload now` is a message. */
