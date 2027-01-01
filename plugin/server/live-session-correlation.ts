@@ -36,6 +36,7 @@ export const PENDING_STEER_IDLE_EXPIRE_MS = 5_000;
 export const UNCORRELATED_PROMPT_IDLE_EXPIRE_MS = 5_000;
 
 const MAX_UNCORRELATED_PROMPTS = 16;
+const MAX_PENDING_STEERS = 16;
 
 function waitingPending(session: MuxHarnessSession): SubmittedPrompt[] {
   const { pending, binding } = session.state;
@@ -83,6 +84,29 @@ function correlateQueue<T extends SubmittedPrompt>(
 }
 
 /**
+ * Remember an accepted mid-turn steer until its transcript user row is read, so that the row carries Paseo's message
+ * id. `queued` is false for a slash command of unknown effect, which is never shown as queued: it may run as a command,
+ * which leaves no row, or be recorded as a message (Codex 0.178+ `/goal <objective>`).
+ */
+export function trackAcceptedSteer(session: MuxHarnessSession, steer: PendingSteer, queued: boolean): void {
+  const { state } = session;
+  if (queued) {
+    state.pendingSteers.push(steer);
+    if (state.pendingSteers.length > MAX_PENDING_STEERS) state.pendingSteers.splice(0, state.pendingSteers.length - MAX_PENDING_STEERS);
+    session.publishPendingSteers();
+    return;
+  }
+  state.uncorrelatedPrompts.push(steer);
+  trimUncorrelatedPrompts(session);
+}
+
+function trimUncorrelatedPrompts({ state }: MuxHarnessSession): void {
+  if (state.uncorrelatedPrompts.length > MAX_UNCORRELATED_PROMPTS) {
+    state.uncorrelatedPrompts.splice(0, state.uncorrelatedPrompts.length - MAX_UNCORRELATED_PROMPTS);
+  }
+}
+
+/**
  * Retain an accepted, not-yet-correlated prompt in FIFO order when its turn settles from backend status
  * (lazy-ref Turn 1 or `transcriptIdleSettleMs`) before its transcript user row is read.
  */
@@ -104,9 +128,7 @@ export function retainUncorrelatedPending(session: MuxHarnessSession): void {
     previousUserIds: pending.previousUserIds,
     idleSince: null,
   });
-  if (state.uncorrelatedPrompts.length > MAX_UNCORRELATED_PROMPTS) {
-    state.uncorrelatedPrompts.splice(0, state.uncorrelatedPrompts.length - MAX_UNCORRELATED_PROMPTS);
-  }
+  trimUncorrelatedPrompts(session);
 }
 
 /**

@@ -122,11 +122,12 @@ describe("per-adapter slash command classification", () => {
       expect(classify("/tmp/file.txt"), `${adapter.id} tmp path`).toBeNull();
     }
 
-    // Only the `/goal` that opens something in the terminal is refused; others may or may not start a turn.
+    // Only the `/goal` that needs the terminal is refused; others may or may not start a turn. Codex's bare one opens a
+    // model picker or turns Persistent mode on with 0.178+.
     expect(claudeAdapter.classifySlashInput!("/goal")).toBe("panel");
     for (const args of ["tests pass", "clear", "edit"]) expect(claudeAdapter.classifySlashInput!(`/goal ${args}`)).toBe("unknown");
-    for (const args of [" edit", " EDIT"]) expect(codexAdapter.classifySlashInput!(`/goal${args}`)).toBe("panel");
-    for (const args of ["", " ship it", " edit the docs", " clear", " pause", " resume"]) {
+    for (const args of ["", "  ", " edit", " EDIT"]) expect(codexAdapter.classifySlashInput!(`/goal${args}`)).toBe("panel");
+    for (const args of [" ship it", " edit the docs", " clear", " pause", " resume"]) {
       expect(codexAdapter.classifySlashInput!(`/goal${args}`)).toBe("unknown");
     }
     expect(agyAdapter.classifySlashInput!("/goal")).toBe("turn");

@@ -802,6 +802,23 @@ describe("slash-command classes and terminal overlay", () => {
     expect(turnsOf(rig.events).at(-1)?.state).toBe("completed");
   });
 
+  it("gives a steered command the CLI recorded as a message its Paseo message id, without ever queueing it", async () => {
+    const rig = await setupRig();
+    await rig.session.prompt(textPrompt("work", "run something"));
+    rig.setStatus("working");
+    rig.transcript.append({ id: "u-work", kind: "user", text: "run something" });
+    await rig.session.live.reconcile();
+
+    // Codex 0.178+ takes `/goal <objective>` as a message where its model catalog offers Persistent mode.
+    await rig.session.prompt(textPrompt("goal-steer", "/goal ship it", "steer"));
+    expect(rig.session.state.pendingSteers).toEqual([]);
+    rig.transcript.append({ id: "u-goal", kind: "user", text: "/goal ship it" });
+    await rig.session.live.reconcile();
+    const sent = rig.events.flatMap((e) =>
+      e.type === "timeline.item" && e.item.type === "user_message" && e.item.text === "/goal ship it" ? [e.item.clientMessageId] : []);
+    expect(sent).toEqual(["goal-steer"]);
+  });
+
   it("populates state.discoveredCommands from listCommands and forwards them to classifySlashInput", async () => {
     const seenDiscovered: Array<readonly HarnessCommand[] | undefined> = [];
     const rig = await setupRig({
