@@ -26,6 +26,8 @@ export interface QueueSendContext {
   readonly capabilities?: BackendCapabilities;
   /** A fresh read of the transcript. */
   readonly readTranscript: () => Promise<TranscriptSnapshot | null>;
+  /** Why the chat can no longer send now (a Stop, a card, the turn over, …), or `null`. Synchronous, so no wait can follow it. */
+  readonly blocked: () => string | null;
   /** Called once the write attempt is over, so that Stop and messages need not wait for the confirmation. */
   readonly onWritten: () => void;
   readonly signal: AbortSignal;

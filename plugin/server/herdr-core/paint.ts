@@ -6,7 +6,9 @@
  */
 
 /** A complete first paint ends with the win32-input-mode sequence, followed at most by OSC reports (status). */
-export const HC_PAINT_END_RE = /\x1b\[\?9001[hl](?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*$/;
+const PAINT_END = String.raw`\x1b\[\?9001[hl](?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*`;
+const PAINT_END_RE = new RegExp(PAINT_END);
+const ENDS_WITH_PAINT_END_RE = new RegExp(`${PAINT_END}$`);
 
 /** CSI, OSC, the two- and three-byte escapes the replay uses, CRLF, CAN, or a run of printable text. */
 const TOKEN_RE =
@@ -18,11 +20,21 @@ const CURSOR_MOVES = "ABCDEFGHdf";
 const UNDERLINE_COLOR_RE = /^5[89](?:[;:]|$)/;
 
 /**
+ * The first paint out of what the stream has sent so far, or `null` while it has not ended. A working agent redraws
+ * several times a second, and that live output can arrive in the same read as the paint, so it is cut off. The end
+ * sequence occurs once in a paint (measured on 0.1.23, also with an alternate screen and with win32 input mode on).
+ */
+export function takeHcFirstPaint(stream: string): string | null {
+  const end = PAINT_END_RE.exec(stream);
+  return end ? stream.slice(0, end.index + end[0].length) : null;
+}
+
+/**
  * The shown screen as newline-separated rows with their SGR sequences (like `tmux capture-pane -e`), or `null`
  * when the paint is incomplete or holds anything this reader does not understand.
  */
 export function renderHcPaint(paint: string): string | null {
-  if (!HC_PAINT_END_RE.test(paint)) return null;
+  if (!ENDS_WITH_PAINT_END_RE.test(paint)) return null;
   let rows = [""];
   // `setup` until the home position is followed by the first row; `trailer` once anything but text/SGR follows.
   let phase: "setup" | "content" | "trailer" = "setup";

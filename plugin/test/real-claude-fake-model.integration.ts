@@ -8,7 +8,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { unwrapClaudePrompt } from "../server/harness/claude/recorded-prompt.js";
 import { MUX_RESUME_OPTION } from "../shared/model.js";
 import { muxPendingSteersRpc, muxSteersSendNowRpc } from "../shared/pending-steers.js";
@@ -375,6 +375,14 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       const steers = async () =>
         muxPendingSteersRpc.output.parse(await sandbox.client.invokePluginRpc("paseo-mux", muxPendingSteersRpc.name, { agentId }));
       const terminalId = (await overviewRow())!.terminalId!;
+      // A failure must not leave the turn held and messages queued for the cases that follow. Unlike a `finally`, this
+      // runs after `afterEach`, which prints the screen as the failure left it.
+      onTestFinished(async () => {
+        if (api.abortedHolds.has("queued-behind")) return;
+        api.releaseHold("queued-behind");
+        await waitFor("an empty queue card", async () => ((await steers()).items.length === 0 ? true : undefined));
+        await waitForIdle();
+      });
       await send("hold: queued-behind");
       await waitFor("the held answer", () => (api.startedHolds.has("queued-behind") ? true : undefined));
       await waitFor("running chat", async () => ((await snapshot())?.status === "running" ? true : undefined));

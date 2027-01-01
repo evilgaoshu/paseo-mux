@@ -44,14 +44,14 @@ export class SendNowController {
     return run.finally(() => { this.stops -= 1; });
   }
 
-  private refusal(): string | null {
+  /** The chat's own conditions: checked on the press, and again right before the keys. */
+  private blocked(): string | null {
     const { session } = this;
     const { state } = session;
     if (!this.available) return "Send now is not available for this chat.";
     if (session.isAborted || !state.connected) return "This chat is not connected to its terminal.";
-    if (this.running) return "Send now is already in progress.";
     if (this.stops > 0 || state.tracker.isStopPending) return "A Stop is in progress.";
-    if (state.admitting || state.configuring || state.switchingSession) return "Another action is in progress.";
+    if (state.configuring || state.switchingSession) return "Another action is in progress.";
     if (state.terminalOverlay !== "closed") return "A panel is open in the terminal.";
     // Open or resolving, including a hook decision being handed over to the screen.
     if (session.approvals.hasOpenCards()) return "A question or approval is waiting.";
@@ -61,10 +61,12 @@ export class SendNowController {
   }
 
   async run(): Promise<SendNowResult> {
-    const reason = this.refusal();
-    if (reason) return refused(reason);
     const { session } = this;
     const { state } = session;
+    if (this.running) return refused("Send now is already in progress.");
+    if (state.admitting) return refused("Another action is in progress.");
+    const reason = this.blocked();
+    if (reason) return refused(reason);
     let release!: () => void;
     this.writing = new Promise<void>((resolve) => { release = resolve; });
     this.running = true;
@@ -97,6 +99,7 @@ export class SendNowController {
           await session.live.readTranscript();
           return state.snapshot;
         },
+        blocked: () => (session.current(generation) ? this.blocked() : "The terminal session changed."),
         onWritten,
         signal: session.signal,
       });
