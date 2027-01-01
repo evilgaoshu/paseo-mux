@@ -16,7 +16,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 vi.mock("@getpaseo/plugin/client/ui", () => {
   const Modal = Object.assign(({ children }: { children?: unknown }) => children, { Content: "ModalContent" });
-  return { Icon: "Icon", Modal, TextInput: "TextInput", useToast: () => ({ show: vi.fn(), error: vi.fn() }) };
+  return { Icon: "Icon", Modal, ScrollView: "SheetScrollView", TextInput: "TextInput", useToast: () => ({ show: vi.fn(), error: vi.fn() }) };
 });
 vi.mock("@tanstack/react-query", () => ({
   useMutation: (options: { mutationFn(): Promise<unknown>; onSuccess(result: unknown): void }) => ({
@@ -50,7 +50,7 @@ async function mount(workspaceId: string | null = "ws1") {
 const all = (match: (props: Record<string, unknown>, type: unknown) => boolean): ReactTestInstance[] => tree.root.findAll((node) => typeof node.type === "string" && match(node.props, node.type));
 const labelled = (label: RegExp) => all((props) => typeof props.accessibilityLabel === "string" && label.test(props.accessibilityLabel) && "onPress" in props);
 const press = async (node: ReactTestInstance) => { await act(async () => { node.props.onPress(); }); };
-const row = () => labelled(/^Resume session, /)[0]!;
+const row = () => labelled(/^Session, /)[0]!;
 const button = () => all((_props, type) => type === "Button")[0]!;
 const text = () => collectText(tree.root).join("\n");
 
@@ -62,10 +62,10 @@ afterEach(() => tree.unmount());
 
 it("reads nothing until opened, defaults to a new session, and starts one without a resume option", async () => {
   await mount();
-  expect(row().props.accessibilityLabel).toBe("Resume session, New session");
+  expect(row().props.accessibilityLabel).toBe("Session, New");
   expect(row().props.accessibilityState).toMatchObject({ expanded: false });
   expect(listSessions).not.toHaveBeenCalled();
-  expect(button().props.label).toBe("Start Claude Code in proj");
+  expect(button().props.label).toBe("Start Claude Code");
   await press(button());
   expect(createAgent.mock.calls[0]![0].config.options).toEqual({ muxWorkspaceId: "ws1" });
   expect(chatReady).not.toHaveBeenCalled();
@@ -76,10 +76,10 @@ it("lists the folder's sessions with a relative time and sends only the picked i
   await press(row());
   expect(listSessions).toHaveBeenCalledExactlyOnceWith({ provider: "mux-claude", cwd: "/repo/proj" });
   await press(labelled(/^Session 2, 2h ago$/)[0]!);
-  expect(row().props.accessibilityLabel).toBe("Resume session, Session 2");
+  expect(row().props.accessibilityLabel).toBe("Session, Session 2");
   expect(row().props.accessibilityState).toMatchObject({ expanded: false });
-  expect(text()).toMatch(/Agent options you set below apply to it/);
-  expect(button().props.label).toBe("Resume Claude Code in proj");
+  expect(text()).toMatch(/What you set under Model and mode applies to it/);
+  expect(button().props.label).toBe("Resume Claude Code");
   await press(button());
   const created = createAgent.mock.calls[0]![0];
   expect(created.config.options).toEqual({ muxWorkspaceId: "ws1", muxResume: "id-2" });
@@ -94,7 +94,7 @@ it("goes back to a new session, and drops the pick with the agent or folder", as
   await press(row());
   await press(labelled(/^Session 1,/)[0]!);
   await press(all((props, type) => type === "Chip" && props.label === "Pi")[0]!);
-  expect(row().props.accessibilityLabel).toBe("Resume session, New session");
+  expect(row().props.accessibilityLabel).toBe("Session, New");
   await press(button());
   expect(createAgent.mock.calls[0]![0].config.options).toEqual({ muxWorkspaceId: "ws1" });
 
@@ -102,7 +102,7 @@ it("goes back to a new session, and drops the pick with the agent or folder", as
   await press(row());
   expect(listSessions).toHaveBeenCalledTimes(2); // read again on every opening
   await press(labelled(/^New session$/)[0]!);
-  expect(row().props.accessibilityLabel).toBe("Resume session, New session");
+  expect(row().props.accessibilityLabel).toBe("Session, New");
 });
 
 it("opens the chat of a session that is already open instead of resuming it", async () => {
@@ -147,14 +147,14 @@ it("explains an empty, unavailable, failed or shortened list", async () => {
 
 it("is not offered for a terminal, a remote workspace, or before a folder is entered", async () => {
   await mount(null);
-  expect(labelled(/^Resume session/)).toEqual([]);
+  expect(labelled(/^Session, /)).toEqual([]);
   await act(async () => { all((_props, type) => type === "FolderField")[0]!.props.onChangeText("~/code"); });
   await press(row());
   expect(listSessions).toHaveBeenCalledExactlyOnceWith({ provider: "mux-claude", cwd: "~/code" });
   await press(all((props, type) => type === "Chip" && props.label === "Terminal")[0]!);
-  expect(labelled(/^Resume session/)).toEqual([]);
+  expect(labelled(/^Session, /)).toEqual([]);
   tree.unmount();
   await mount("hc:m/ws");
   await press(all((props, type) => type === "Chip" && props.label === "Claude Code")[0]!);
-  expect(labelled(/^Resume session/)).toEqual([]);
+  expect(labelled(/^Session, /)).toEqual([]);
 });

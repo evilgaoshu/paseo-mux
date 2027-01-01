@@ -49,6 +49,7 @@ import {
 } from "./support/e2e-sandbox.js";
 import { chatComposer } from "./e2e-frontend/composer.js";
 import { TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
+import { reachLastOption, sheetFooter } from "./e2e-frontend/new-sheet.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1198,6 +1199,14 @@ esac
     await dialog.waitFor({ state: "visible", timeout: 10_000 });
 
     await dialog.locator("button, [role='button'], [role='radio']").filter({ hasText: "e2e-ws" }).first().click();
+    // The button is pinned: inside the viewport as the sheet stands, before anything scrolls it.
+    const footer = await sheetFooter(desktopPage);
+    expect(footer).not.toBeNull();
+    expect(footer!.summary).toBe("New tab in e2e-ws · tmux");
+    expect(footer!.top).toBeGreaterThanOrEqual(0);
+    expect(footer!.bottom).toBeLessThanOrEqual(800);
+    expect(footer!.hittable).toBe(true);
+    await dialog.locator("[aria-label^='Backend, ']").first().click();
     await waitFor(
       "Backend selector visible for existing workspace in NewSheet",
       async () => {
@@ -1217,6 +1226,9 @@ esac
       },
       10_000,
     );
+    expect((await sheetFooter(desktopPage))!.summary).toBe(`New herdr-core pane in ${workDir}`);
+    expect(await reachLastOption(desktopPage)).toBe(true);
+    expect((await sheetFooter(desktopPage))!.bottom).toBeLessThanOrEqual(800);
     await desktopPage.waitForTimeout(300);
     await desktopPage.screenshot({ path: shot("04-new-sheet-1280.png") });
     await desktopPage.keyboard.press("Escape");
@@ -2106,8 +2118,9 @@ esac
       await singleDialog.getByText(workDir, { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
 
       await singleDialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
-      const openInSingleBtn = singleDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in e2e-ws$/ }).first();
+      const openInSingleBtn = singleDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal$/ }).first();
       await openInSingleBtn.waitFor({ state: "visible", timeout: 10_000 });
+      await singleDialog.getByText("New tab in e2e-ws · tmux", { exact: true }).waitFor({ state: "visible", timeout: 10_000 });
       await openInSingleBtn.click();
       await singleDialog.waitFor({ state: "detached", timeout: 15_000 });
     } finally {
@@ -2173,6 +2186,7 @@ esac
       const folderInput = mergedDialog.getByLabel("Folder", { exact: true });
       await folderInput.waitFor({ state: "visible", timeout: 10_000 });
       expect(await folderInput.inputValue()).toBe(mergedDir);
+      await mergedDialog.locator("[aria-label^='Backend, ']").first().click();
       // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
       const mergedDialogText = await mergedDialog.innerText();
       expect(mergedDialogText).toContain("Auto");
@@ -2181,7 +2195,7 @@ esac
 
       await mergedDialog.locator("button, [role='button']").filter({ hasText: /^Terminal$/ }).first().click();
       await mergedDialog.locator("button, [role='button']").filter({ hasText: /^tmux$/ }).first().click();
-      const openMergedBtn = mergedDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in / }).first();
+      const openMergedBtn = mergedDialog.locator("button, [role='button']").filter({ hasText: /^Open terminal$/ }).first();
       await openMergedBtn.waitFor({ state: "visible", timeout: 10_000 });
       await openMergedBtn.click();
       await mergedDialog.waitFor({ state: "detached", timeout: 15_000 });
@@ -2213,7 +2227,7 @@ esac
     await folderInput.waitFor({ state: "visible", timeout: 10_000 });
     await folderInput.fill(badFolder);
 
-    const submitBtn = dialog.locator("button, [role='button']").filter({ hasText: /^Open terminal in / }).first();
+    const submitBtn = dialog.locator("button, [role='button']").filter({ hasText: /^Open terminal$/ }).first();
     await submitBtn.waitFor({ state: "visible", timeout: 10_000 });
     await submitBtn.click();
 

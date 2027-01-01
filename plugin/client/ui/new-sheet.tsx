@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView as SheetScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { formatBackendChoiceLabel } from "../../shared/experimental.js";
 import { availableLaunchBackends, backendSupportsTerminalAttach, muxChatReadyRpc, muxPaneCreateRpc, muxWorkspaceCreateRpc, type BackendKind, type BackendsHealth, type LaunchBackendWire } from "../../shared/rpc.js";
@@ -15,10 +15,13 @@ import { agentBlockedReason } from "../helpers-row-actions.js";
 import type { FlatAgent } from "../view.js";
 import type { SectionNewTarget } from "../view-sections.js";
 import { useResolveHome } from "./hooks.js";
-import { LaunchConfigSections, useLaunchConfig } from "./new-sheet-launch-config.js";
-import { ResumeSection, useResumeSession } from "./new-sheet-resume.js";
-import { Button, Chip, ErrorText, SheetSection } from "./primitives.js";
-import { toneColor, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
+import { NewSheetFooter, newSheetSummary } from "./new-sheet-footer.js";
+import { ModelModeOption, useLaunchConfig } from "./new-sheet-launch-config.js";
+import { BackendOption, NameRow } from "./new-sheet-options.js";
+import { SessionOption, useResumeSession } from "./new-sheet-resume.js";
+import { Reveal, RowCheck, sheetRowStyle, useReveal } from "./new-sheet-rows.js";
+import { Button, Chip, SheetSection } from "./primitives.js";
+import { SPACE, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
 /** A workspace the sheet can open something in; `remoteMachines` is non-empty when its panes run on another machine. */
 type Workspace = FlatAgent["workspace"] & { remoteMachines: readonly string[] };
@@ -40,12 +43,14 @@ function matchesWorkspaceFilter(candidate: Workspace, query: string): boolean {
   ].some((field) => field.toLowerCase().includes(needle));
 }
 
+const BARE_CONTENT = { padding: 0, gap: 0 } as const;
+
 /** Stable TanStack Query mutation key so closing and reopening the sheet still reflects an in-flight create. */
 export const NEW_SHEET_CREATE_MUTATION_KEY = ["mux", "new-sheet", "create"] as const;
 
 /**
  * One sheet for everything "new": pick what to run (an agent, or a plain terminal) and where (an existing workspace, or a
- * folder, which gets a new workspace). An agent starts in a new pane and its chat opens; a terminal opens as a Paseo
+ * folder). An agent starts in a new pane and its chat opens; a terminal opens as a Paseo
  * terminal. Opened from the header (no workspace picked) or a workspace's "+" (that workspace picked).
  */
 export function NewSheet({ open, initialWorkspaceId, initialTarget, workspaces, launchAgents, backends, defaultLaunchBackend, onClose, theme, styles, navigation, onChanged }: {
@@ -65,7 +70,8 @@ export function NewSheet({ open, initialWorkspaceId, initialTarget, workspaces, 
   const onOpenChange = useCallback((next: boolean) => { if (!next) onClose(); }, [onClose]);
   return (
     <Modal title="New" open={open} onOpenChange={onOpenChange}>
-      <Modal.Content>
+      {/* The body scrolls itself, so the footer under it stays on screen. */}
+      <Modal.Content scrollable={false} contentContainerStyle={BARE_CONTENT}>
         {open ? (
           <NewSheetBody
             initialWorkspaceId={initialWorkspaceId}
@@ -134,7 +140,7 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const [workspaceFilter, setWorkspaceFilter] = useState("");
   const [workspaceFilterFocused, setWorkspaceFilterFocused] = useState(false);
   const [name, setName] = useState("");
-  const [nameFocused, setNameFocused] = useState(false);
+  const [backendOpen, setBackendOpen] = useState(false);
   const [chosenBackend, setChosenBackend] = useState<LaunchBackendWire | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -209,6 +215,13 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const resumeFolder = catalogCwd ?? (where.kind === "folder" && !validateFolder(folder) ? folder.trim() : null);
   const resume = useResumeSession(agent && !agentBlocked ? agent.provider : null, resumeFolder);
   const resumed = resume.pick ? { resume: { id: resume.pick.id, ready: chatReady } } : {};
+  const { contentRef, scrollProps, reveal } = useReveal();
+  // One option is open at a time.
+  const toggleOption = (option: "session" | "config" | "backend") => {
+    if (option === "session") resume.toggleOpen(); else resume.close();
+    if (option === "config") launchConfig.toggleOpen(); else launchConfig.close();
+    setBackendOpen(option === "backend" && !backendOpen);
+  };
   const effectiveTargetBackend: BackendKind | null = (() => {
     if (workspace && usesSelectedWorkspace) return workspaceBackend;
     if (showBackendSelector && activeBackend !== "auto") return activeBackend;
@@ -332,11 +345,30 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
     ? (agent ? `Starting ${agent.label}…` : canAttachTerminal ? "Opening…" : "Creating…")
     : needsChoice
       ? "Choose a workspace"
-      : place
-        ? `${verb} in ${place}`
-        : agent || canAttachTerminal
-          ? verb
-          : "Create Rex pane";
+      : verb;
+  // The backend the summary may name: only what the daemon's settings and health make certain.
+  const summaryBackend: LaunchBackendWire | null = (() => {
+    if (!backends) return null;
+    if (backends.mode !== "auto") return backends.mode;
+    if (showBackendSelector) return activeBackend;
+    if (defaultBackend !== "auto") return defaultBackend;
+    return launchBackends.length === 1 ? launchBackends[0]! : null;
+  })();
+  const summary = newSheetSummary({
+    // A picked workspace that has since gone leaves no row checked and no folder field: ask for a pick.
+    needsChoice: needsChoice || (where.kind === "workspace" && !workspace),
+    tabIn: workspace && usesSelectedWorkspace ? workspace : null,
+    folder: workspace ? compactHomePath(workspace.cwd?.trim() ?? "") ?? "" : folder,
+    backend: workspace && usesSelectedWorkspace ? workspaceBackend : summaryBackend,
+    terminal: !agent,
+  });
+  const backendNote = switchesBackend && workspace?.cwd
+    ? activeBackend === "auto"
+      ? `Starts in ${shortPath(workspace.cwd)} with Auto backend priority, not necessarily in ${workspaceText(workspace)}.`
+      : `Starts in ${shortPath(workspace.cwd)} on ${backendLabel(activeBackend)} instead of adding a tab to ${workspaceText(workspace)}.`
+    : null;
+  const sessionOption = Boolean(agent && !agentBlocked && resume.target);
+  const configOption = Boolean(agent && !agentBlocked && launchConfig.available);
   const targetIdSet = useMemo(() => new Set(targetWorkspaceIds), [targetWorkspaceIds]);
   const sortedWorkspaces = useMemo(() => {
     const ordered = [...workspaces].sort((a, b) => a.number - b.number);
@@ -355,224 +387,180 @@ function NewSheetBody({ initialWorkspaceId, initialTarget, workspaces, launchAge
   const visibleWorkspaces = filteredWorkspaces;
   const chooserGroupTitle = initialTarget?.kind === "choose" ? initialTarget.title : null;
 
+  const folderSelected = where.kind === "folder";
+
   return (
     <>
-      <SheetSection label="Run" styles={styles}>
-        <View style={styles.wrap}>
-          {launchAgents.map((option) => (
-            <Chip key={option.provider} label={option.label} selected={what === option.provider} disabled={starting} onPress={() => setWhat(option.provider)} styles={styles} theme={theme} />
-          ))}
-          <Chip label="Terminal" selected={!agent} disabled={starting} onPress={() => setWhat(TERMINAL_LAUNCH_ID)} styles={styles} theme={theme} />
-        </View>
-        {!agent ? (
-          <Text style={styles.small}>
-            {canAttachTerminal
-              ? "An empty pane, opened here as a terminal. Start anything you like in it."
-              : workspace && usesSelectedWorkspace && workspace.remoteMachines.length > 0
-                ? `Creates a new terminal pane in Rex (Experimental) on ${workspace.remoteMachines.join(", ")}. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app.`
-                : "Creates a new terminal pane in Rex (Experimental). Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app."}
-          </Text>
-        ) : null}
-      </SheetSection>
+      <SheetScrollView {...scrollProps} style={styles.newSheetBody} keyboardShouldPersistTaps="handled">
+        <View ref={contentRef} collapsable={false} style={styles.newSheetBodyContent}>
+          <SheetSection label="Run" styles={styles}>
+            <View style={styles.wrap}>
+              {launchAgents.map((option) => (
+                <Chip key={option.provider} label={option.label} selected={what === option.provider} disabled={starting} onPress={() => setWhat(option.provider)} styles={styles} theme={theme} />
+              ))}
+              <Chip label="Terminal" selected={!agent} disabled={starting} onPress={() => setWhat(TERMINAL_LAUNCH_ID)} styles={styles} theme={theme} />
+            </View>
+            {!agent ? (
+              <Text style={styles.small}>
+                {canAttachTerminal
+                  ? "An empty pane, opened here as a terminal. Start anything you like in it."
+                  : workspace && usesSelectedWorkspace && workspace.remoteMachines.length > 0
+                    ? `Creates a new terminal pane in Rex (Experimental) on ${workspace.remoteMachines.join(", ")}. Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app.`
+                    : "Creates a new terminal pane in Rex (Experimental). Rex panes can't be attached as interactive terminals in Paseo — open it in the Rex app."}
+              </Text>
+            ) : null}
+          </SheetSection>
 
-      <SheetSection label="In" styles={styles}>
-        {needsChoice && chooserGroupTitle ? (
-          <Text style={styles.muted}>
-            {`Choose a workspace in ${chooserGroupTitle}, or pick New folder…`}
-          </Text>
-        ) : null}
-        {showWorkspaceControls ? (
-          <TextInput
-            accessibilityLabel="Filter workspaces"
-            placeholder={`Filter ${sortedWorkspaces.length} workspaces…`}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            value={workspaceFilter}
-            onChangeText={setWorkspaceFilter}
-            onFocus={() => setWorkspaceFilterFocused(true)}
-            onBlur={() => setWorkspaceFilterFocused(false)}
-            autoCapitalize="none"
-            autoCorrect={false}
-            editable={!starting}
-            style={[styles.input, workspaceFilterFocused && styles.inputFocused]}
-          />
-        ) : null}
-        <View style={styles.card}>
-          <ScrollView style={styles.newSheetListCard} nestedScrollEnabled keyboardShouldPersistTaps="handled">
-            <View accessibilityRole="radiogroup" accessibilityLabel="In">
-              {visibleWorkspaces.map((candidate, index) => {
-                const selected = where.kind === "workspace" && where.id === candidate.id;
-                const candidateBackend = backendOf({ backend: candidate.backend, workspaceId: candidate.id });
-                const hostPart =
-                  candidate.remoteMachines.length > 0
-                    ? candidate.remoteMachines.join(", ")
-                    : multiHost
-                      ? "local"
-                      : null;
-                const backendPart =
-                  candidateBackend && (multiBackend || candidate.remoteMachines.length > 0 || multiHost)
-                    ? backendLabel(candidateBackend)
-                    : null;
-                const metaSuffix = [hostPart, backendPart].filter(Boolean).join(" · ");
-                const cwdText = candidate.cwd?.trim() ? (compactHomePath(candidate.cwd.trim()) ?? candidate.cwd.trim()) : null;
-                const displayTitle = workspaceText(candidate);
-                const spokenLabel = [displayTitle, metaSuffix, cwdText].filter(Boolean).join(", ");
-                return (
-                  <Pressable
-                    key={candidate.id}
-                    accessibilityRole="radio"
-                    accessibilityState={{ checked: selected, disabled: starting }}
-                    aria-checked={selected}
-                    accessibilityLabel={spokenLabel}
-                    disabled={starting}
-                    onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
-                    style={({ pressed, hovered, focused }: WebPressableState) => [
-                      styles.sortOption,
-                      styles.newSheetRow,
-                      index === 0 && { borderTopWidth: 0 },
-                      selected && styles.sortOptionSelected,
-                      hovered && !starting && (selected ? styles.hovered : styles.surfaceHovered),
-                      focused && !starting && styles.focusedInset,
-                      pressed && !starting && styles.pressed,
-                      starting && styles.disabled,
-                    ]}
-                  >
-                    <View style={styles.grow}>
-                      <Text
-                        style={selected ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong}
-                        numberOfLines={1}
-                      >
-                        {displayTitle}
-                        {metaSuffix ? <Text style={styles.muted}>{` · ${metaSuffix}`}</Text> : null}
-                      </Text>
-                      {cwdText ? (
-                        <Text style={[styles.small, styles.mono]} numberOfLines={1}>{cwdText}</Text>
-                      ) : null}
-                    </View>
-                    {selected ? (
-                      <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-                        <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
-                      </View>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
-              <Pressable
-                key="__new-folder__"
-                accessibilityRole="radio"
-                accessibilityState={{ checked: where.kind === "folder", disabled: starting }}
-                aria-checked={where.kind === "folder"}
-                accessibilityLabel="New folder…"
-                disabled={starting}
-                onPress={() => setWhere({ kind: "folder" })}
-                style={({ pressed, hovered, focused }: WebPressableState) => [
-                  styles.sortOption,
-                  styles.newSheetRow,
-                  visibleWorkspaces.length === 0 && { borderTopWidth: 0 },
-                  where.kind === "folder" && styles.sortOptionSelected,
-                  hovered && !starting && (where.kind === "folder" ? styles.hovered : styles.surfaceHovered),
-                  focused && !starting && styles.focusedInset,
-                  pressed && !starting && styles.pressed,
-                  starting && styles.disabled,
-                ]}
-              >
-                <Icon
-                  name="FolderPlus"
-                  size={15}
-                  color={where.kind === "folder" ? toneColor(theme, "accent") : theme.colors.foregroundMuted}
-                />
-                <View style={styles.grow}>
-                  <Text
-                    style={where.kind === "folder" ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong}
-                    numberOfLines={1}
-                  >
-                    New folder…
-                  </Text>
+          <SheetSection label="In" styles={styles}>
+            {needsChoice && chooserGroupTitle ? (
+              <Text style={styles.muted}>
+                {`Choose a workspace in ${chooserGroupTitle}, or pick New folder…`}
+              </Text>
+            ) : null}
+            <View style={styles.card}>
+              {showWorkspaceControls ? (
+                <View style={styles.newSheetCardPad}>
+                  <TextInput
+                    accessibilityLabel="Filter workspaces"
+                    placeholder={`Filter ${sortedWorkspaces.length} workspaces…`}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    value={workspaceFilter}
+                    onChangeText={setWorkspaceFilter}
+                    onFocus={() => setWorkspaceFilterFocused(true)}
+                    onBlur={() => setWorkspaceFilterFocused(false)}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!starting}
+                    style={[styles.input, workspaceFilterFocused && styles.inputFocused]}
+                  />
                 </View>
-                {where.kind === "folder" ? (
-                  <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-                    <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
+              ) : null}
+              <View accessibilityRole="radiogroup" accessibilityLabel="In">
+                {/* "New folder…" stays below the list, outside its scroll view: in sight however long the list is. */}
+                <ScrollView style={styles.newSheetListCard} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                  {visibleWorkspaces.map((candidate, index) => {
+                    const selected = where.kind === "workspace" && where.id === candidate.id;
+                    const candidateBackend = backendOf({ backend: candidate.backend, workspaceId: candidate.id });
+                    const hostPart =
+                      candidate.remoteMachines.length > 0
+                        ? candidate.remoteMachines.join(", ")
+                        : multiHost
+                          ? "local"
+                          : null;
+                    const backendPart =
+                      candidateBackend && (multiBackend || candidate.remoteMachines.length > 0 || multiHost)
+                        ? backendLabel(candidateBackend)
+                        : null;
+                    const metaSuffix = [hostPart, backendPart].filter(Boolean).join(" · ");
+                    const cwdText = candidate.cwd?.trim() ? (compactHomePath(candidate.cwd.trim()) ?? candidate.cwd.trim()) : null;
+                    const displayTitle = workspaceText(candidate);
+                    const spokenLabel = [displayTitle, metaSuffix, cwdText].filter(Boolean).join(", ");
+                    return (
+                      <Pressable
+                        key={candidate.id}
+                        accessibilityRole="radio"
+                        accessibilityState={{ checked: selected, disabled: starting }}
+                        aria-checked={selected}
+                        accessibilityLabel={spokenLabel}
+                        disabled={starting}
+                        onPress={() => setWhere({ kind: "workspace", id: candidate.id })}
+                        style={(state: WebPressableState) => [
+                          ...sheetRowStyle(styles, starting, index === 0 && !showWorkspaceControls, selected)(state),
+                          index === 0 && !showWorkspaceControls && styles.newSheetCardTop,
+                        ]}
+                      >
+                        <View style={styles.grow}>
+                          <Text style={styles.strong} numberOfLines={1}>{displayTitle}</Text>
+                          {cwdText ? <Text style={styles.newSheetPath} numberOfLines={1}>{cwdText}</Text> : null}
+                        </View>
+                        {metaSuffix ? <Text style={styles.newSheetMeta} numberOfLines={1}>{metaSuffix}</Text> : null}
+                        <RowCheck selected={selected} theme={theme} styles={styles} />
+                      </Pressable>
+                    );
+                  })}
+                  {isFilteringWorkspaces && filteredWorkspaces.length === 0 ? (
+                    <Text style={[styles.newSheetNote, { paddingTop: SPACE.sm }]}>{`No workspaces match “${workspaceFilter.trim()}”.`}</Text>
+                  ) : null}
+                </ScrollView>
+                <Pressable
+                  accessibilityRole="radio"
+                  accessibilityState={{ checked: folderSelected, disabled: starting }}
+                  aria-checked={folderSelected}
+                  accessibilityLabel="New folder…"
+                  disabled={starting}
+                  onPress={() => setWhere({ kind: "folder" })}
+                  style={(state: WebPressableState) => {
+                    const alone = !showWorkspaceControls && visibleWorkspaces.length === 0;
+                    return [
+                      ...sheetRowStyle(styles, starting, alone, folderSelected, styles.newSheetOptionRow)(state),
+                      alone && styles.newSheetCardTop,
+                      !folderSelected && styles.newSheetCardBottom,
+                    ];
+                  }}
+                >
+                  <Icon name="FolderPlus" size={15} color={theme.colors.foregroundMuted} />
+                  <View style={styles.grow}>
+                    <Text style={styles.strong} numberOfLines={1}>New folder…</Text>
+                  </View>
+                  <RowCheck selected={folderSelected} theme={theme} styles={styles} />
+                </Pressable>
+              </View>
+              <Reveal reveal={reveal}>
+                {folderSelected ? (
+                  <View style={styles.newSheetCardPad}>
+                    <FolderField
+                      accessibilityLabel="Folder"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      value={folder}
+                      onChangeText={pickFolder}
+                      editable={!starting}
+                      onSubmitEditing={start}
+                      styles={styles}
+                    />
+                    <Text style={styles.small}>
+                      {agent ? "The agent starts in a new pane in this folder. " : "A new workspace opens in this folder. "}
+                      <Text style={styles.codeInline}>~</Text>
+                      {" expands on the daemon host."}
+                    </Text>
                   </View>
                 ) : null}
-              </Pressable>
+              </Reveal>
             </View>
-          </ScrollView>
+          </SheetSection>
+
+          <SheetSection label="Options" styles={styles}>
+            <View style={styles.card}>
+              {sessionOption && agent ? (
+                <SessionOption resume={resume} agentLabel={agent.label} starting={starting} first onToggle={() => toggleOption("session")} onClose={onClose} reveal={reveal} navigation={navigation} theme={theme} styles={styles} />
+              ) : null}
+              {configOption ? (
+                <ModelModeOption config={launchConfig} starting={starting} first={!sessionOption} onToggle={() => toggleOption("config")} reveal={reveal} theme={theme} styles={styles} />
+              ) : null}
+              {showBackendSelector ? (
+                <BackendOption
+                  choices={backendChoices}
+                  active={activeBackend}
+                  changed={activeBackend !== implicitBackend}
+                  note={backendNote}
+                  expanded={backendOpen}
+                  starting={starting}
+                  first={!sessionOption && !configOption}
+                  onToggle={() => toggleOption("backend")}
+                  onChoose={setChosenBackend}
+                  reveal={reveal}
+                  theme={theme}
+                  styles={styles}
+                />
+              ) : null}
+              <NameRow value={name} onChangeText={setName} placeholder={agent ? "Optional chat title" : "Optional"} starting={starting} first={!sessionOption && !configOption && !showBackendSelector} theme={theme} styles={styles} />
+            </View>
+          </SheetSection>
         </View>
-        {isFilteringWorkspaces && filteredWorkspaces.length === 0 ? (
-          <Text style={styles.small}>{`No workspaces match “${workspaceFilter.trim()}”.`}</Text>
-        ) : null}
-        {submitBlockedReason ? <Text accessibilityRole="alert" style={styles.warning}>{submitBlockedReason}</Text> : null}
-        {where.kind === "folder" ? (
-          <View style={styles.stack}>
-            <FolderField
-              accessibilityLabel="Folder"
-              placeholderTextColor={theme.colors.foregroundMuted}
-              value={folder}
-              onChangeText={pickFolder}
-              editable={!starting}
-              onSubmitEditing={start}
-              styles={styles}
-            />
-            <Text style={styles.small}>
-              {"A new workspace opens in this folder. "}
-              <Text style={styles.codeInline}>~</Text>
-              {" expands on the daemon host."}
-            </Text>
-          </View>
-        ) : null}
-      </SheetSection>
+      </SheetScrollView>
 
-      {agent && !agentBlocked ? (
-        <ResumeSection resume={resume} agentLabel={agent.label} starting={starting} onClose={onClose} navigation={navigation} theme={theme} styles={styles} />
-      ) : null}
-
-      {agent && !agentBlocked ? (
-        <LaunchConfigSections config={launchConfig} starting={starting} theme={theme} styles={styles} />
-      ) : null}
-
-      {showBackendSelector ? (
-        <SheetSection label="Backend" styles={styles}>
-          <View style={styles.wrap}>
-            {backendChoices.map((choice) => (
-              <Chip
-                key={choice.value}
-                label={choice.label}
-                selected={activeBackend === choice.value}
-                disabled={starting}
-                onPress={() => setChosenBackend(choice.value)}
-                styles={styles}
-                theme={theme}
-              />
-            ))}
-          </View>
-          {switchesBackend && workspace?.cwd ? (
-            <Text style={styles.small}>
-              {activeBackend === "auto"
-                ? `Starts in ${shortPath(workspace.cwd)} with Auto backend priority instead of adding a tab to ${workspaceText(workspace)}.`
-                : `Starts in ${shortPath(workspace.cwd)} on ${backendLabel(activeBackend)} instead of adding a tab to ${workspaceText(workspace)}.`}
-            </Text>
-          ) : null}
-        </SheetSection>
-      ) : null}
-
-      <SheetSection label="Name (optional)" styles={styles}>
-        <TextInput
-          accessibilityLabel="Name"
-          placeholder={agent ? "Chat title" : "Workspace or tab name"}
-          placeholderTextColor={theme.colors.foregroundMuted}
-          value={name}
-          onChangeText={setName}
-          onFocus={() => setNameFocused(true)}
-          onBlur={() => setNameFocused(false)}
-          editable={!starting}
-          maxLength={80}
-          style={[styles.input, nameFocused && styles.inputFocused]}
-        />
-      </SheetSection>
-
-      <View style={styles.actions}>
+      <NewSheetFooter summary={summary} warn={switchesBackend} blockedReason={submitBlockedReason} error={localError ?? (error ? errorMessage(error) : null)} styles={styles}>
         <Button kind="primary" label={startLabel} disabled={starting || !navigation || agentBlocked || terminalBlocked || needsChoice} onPress={start} styles={styles} />
-      </View>
-      <ErrorText error={localError ?? (error ? errorMessage(error) : null)} styles={styles} />
+      </NewSheetFooter>
     </>
   );
 }

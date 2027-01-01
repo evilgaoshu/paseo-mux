@@ -122,6 +122,7 @@ const TextInput = () => null;
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
   Modal,
+  ScrollView: "SheetScrollView",
   TextInput,
   useToast: () => mockToast,
 }));
@@ -164,10 +165,14 @@ function expandSheet(node: unknown): unknown {
     el.type === Chip ||
     el.type === ErrorText ||
     el.type === FolderField ||
-    el.type === SheetSection ||
     el.type === TextInput
   ) {
     return el;
+  }
+  if (el.type === SheetSection) {
+    return el.props && "children" in el.props
+      ? { ...el, props: { ...el.props, children: expandSheet(el.props.children) } }
+      : el;
   }
   if (typeof el.type === "function") {
     return expandSheet((el.type as (props: Record<string, unknown>) => unknown)(el.props ?? {}));
@@ -307,6 +312,33 @@ async function renderNewSheet(overrides: {
   };
 }
 
+const textContent = (node: unknown): string => {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textContent).join("");
+  return node && typeof node === "object" && "props" in node ? textContent((node as ElementNode).props?.children) : "";
+};
+/** The footer's polite live region: the summary, or why Start is off. */
+const footerText = (tree: unknown) =>
+  textContent(collectElements(tree, (el) => el.type === "View" && el.props?.["aria-live"] === "polite")[0]);
+const optionRows = (tree: unknown, name: string) =>
+  collectElements(tree, (el) => el.type === "Pressable" && String(el.props?.accessibilityLabel ?? "").startsWith(`${name}, `));
+
+/** Render with the Backend option open (its chips only exist then). */
+async function renderBackendOpen(overrides: Parameters<typeof renderNewSheet>[0] & { instance: HookInstance }) {
+  const sheet = await renderNewSheet(overrides);
+  const row = optionRows(sheet.tree, "Backend")[0];
+  if (!row || (row.props!.accessibilityState as { expanded: boolean }).expanded) return sheet;
+  (row.props!.onPress as () => void)();
+  return renderNewSheet(overrides);
+}
+
+/** The Backend option's block: its row and, while open, the chips. */
+function isBackendBlock(el: ElementNode): boolean {
+  const children = el.props?.children;
+  return Array.isArray(children) && (children as Array<ElementNode | null>).some(
+    (child) => child?.type === "Pressable" && String(child.props?.accessibilityLabel ?? "").startsWith("Backend, "));
+}
+
 function submitStart(tree: unknown): MutateCallOptions {
   const startBtn = collectElements(tree, (el) => el.type === Button && el.props?.kind === "primary")[0];
   expect(startBtn).toBeDefined();
@@ -427,7 +459,8 @@ describe("NewSheet error toast and re-entry guard", () => {
     mockCreateMutation.isPending = false;
     const { tree: idleTree } = await renderNewSheet();
     const idleBtn = collectElements(idleTree, (el) => el.type === Button && el.props?.kind === "primary")[0];
-    expect(idleBtn?.props).toMatchObject({ label: "Start Claude Code in main", disabled: false });
+    expect(idleBtn?.props).toMatchObject({ label: "Start Claude Code", disabled: false });
+    expect(footerText(idleTree)).toBe("New tab in main · herdr-core");
     (idleBtn!.props!.onPress as () => void)();
     expect(mockCreateMutation.mutate).toHaveBeenCalledOnce();
   });
@@ -669,7 +702,7 @@ function multiBackends(overrides: Partial<BackendsHealth> = {}): BackendsHealth 
 describe("NewSheet workspace passthrough and launch backend selector (Issue #163)", () => {
   it("shows Backend chips defaulted to the workspace's own backend and passes muxWorkspaceId (without muxBackend) when launching in place", async () => {
     const instance = createHookInstance();
-    const sheet = await renderNewSheet({
+    const sheet = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       backends: multiBackends(),
@@ -688,7 +721,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(collectElements(sheet.tree, (el) => el.type === FolderField)).toEqual([]);
 
     // Backend selector stays visible for local workspaces with a folder and defaults to the workspace's backend (not defaultLaunchBackend).
-    const backendSections = collectElements(sheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend");
+    const backendSections = collectElements(sheet.tree, (el) => el.type === "View" && isBackendBlock(el));
     expect(backendSections).toHaveLength(1);
     const backendChips = collectElements(backendSections[0], (el) => el.type === Chip);
     expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
@@ -711,7 +744,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     // Switching to Terminal without changing Backend still calls mux.pane.create on the workspace.
     const termChip = collectElements(sheet.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
     (termChip.props!.onPress as () => void)();
-    const termSheet = await renderNewSheet({
+    const termSheet = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       backends: multiBackends(),
@@ -728,7 +761,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     ];
     const backends = multiBackends();
     const instance = createHookInstance();
-    const initial = await renderNewSheet({
+    const initial = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       workspaces,
@@ -738,11 +771,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Pick tmux instead of the workspace's herdr-core backend.
     const tmuxChip = collectElements(
-      collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(initial.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "tmux",
     )[0]!;
     (tmuxChip.props!.onPress as () => void)();
-    const onTmux = await renderNewSheet({
+    const onTmux = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       workspaces,
@@ -751,7 +784,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     });
 
     const primaryBtn = collectElements(onTmux.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
-    expect(primaryBtn.props?.label).toBe("Start Claude Code in …/repo/quipu");
+    expect(primaryBtn.props?.label).toBe("Start Claude Code");
+    expect(footerText(onTmux.tree)).toBe("New tmux pane in ~/repo/quipu");
 
     await (onTmux.mutationOptions!.mutationFn as () => Promise<unknown>)();
     expect(mockOpenWorkspace).toHaveBeenLastCalledWith("/home/yue/repo/quipu");
@@ -766,7 +800,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     // Switch to Terminal on tmux: calls mux.workspace.create with backend instead of mux.pane.create on hc:ws:1.
     const termChip = collectElements(onTmux.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
     (termChip.props!.onPress as () => void)();
-    const termOnTmux = await renderNewSheet({
+    const termOnTmux = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       workspaces,
@@ -781,11 +815,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const agentChip = collectElements(termOnTmux.tree, (el) => el.type === Chip && el.props?.label === "Claude Code")[0]!;
     (agentChip.props!.onPress as () => void)();
     const autoChip = collectElements(
-      collectElements(termOnTmux.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(termOnTmux.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "Auto",
     )[0]!;
     (autoChip.props!.onPress as () => void)();
-    const onAuto = await renderNewSheet({
+    const onAuto = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       workspaces,
@@ -803,11 +837,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Switch back to herdr-core (workspace's own backend): restores direct muxWorkspaceId targeting.
     const hcChip = collectElements(
-      collectElements(onAuto.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(onAuto.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "herdr-core",
     )[0]!;
     (hcChip.props!.onPress as () => void)();
-    const backToHc = await renderNewSheet({
+    const backToHc = await renderBackendOpen({
       instance,
       initialWorkspaceId: "hc:ws:1",
       workspaces,
@@ -815,7 +849,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       defaultLaunchBackend: "herdr-core",
     });
     const restoredBtn = collectElements(backToHc.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
-    expect(restoredBtn.props?.label).toBe("Start Claude Code in paseo-mux");
+    expect(restoredBtn.props?.label).toBe("Start Claude Code");
+    expect(footerText(backToHc.tree)).toBe("New tab in paseo-mux · herdr-core");
     await (backToHc.mutationOptions!.mutationFn as () => Promise<unknown>)();
     expect(mockCreateAgent).toHaveBeenLastCalledWith({
       title: "paseo-mux",
@@ -834,7 +869,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     const instance = createHookInstance();
 
     // Opened from header ("New folder…"): defaults to defaultLaunchBackend ("herdr-core").
-    const initial = await renderNewSheet({
+    const initial = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       workspaces,
@@ -848,7 +883,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     (wsRadio.props!.onPress as () => void)();
 
     // Selecting the tmux workspace without an explicit backend pick keeps Backend visible and highlights tmux.
-    const onWs = await renderNewSheet({
+    const onWs = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       workspaces,
@@ -856,7 +891,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       defaultLaunchBackend: "herdr-core",
     });
     const wsBackendChips = collectElements(
-      collectElements(onWs.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(onWs.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip,
     );
     expect(wsBackendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
@@ -871,7 +906,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && el.props?.accessibilityLabel === "New folder…",
     )[0]!;
     (newFolderRadio.props!.onPress as () => void)();
-    const backToFolder = await renderNewSheet({
+    const backToFolder = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       workspaces,
@@ -886,7 +921,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(inText).not.toContain("`~`");
     expect(inText).toContain("~");
     const folderBackendChips = collectElements(
-      collectElements(backToFolder.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(backToFolder.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip,
     );
     expect(folderBackendChips.find((c) => c.props?.label === "herdr-core")?.props?.selected).toBe(true);
@@ -898,7 +933,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel ?? "").includes("paseo-mux, tmux"),
     )[0]!;
     (wsRadioAgain.props!.onPress as () => void)();
-    const explicitOnWs = await renderNewSheet({
+    const explicitOnWs = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       workspaces,
@@ -906,7 +941,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       defaultLaunchBackend: "herdr-core",
     });
     const explicitBackendChips = collectElements(
-      collectElements(explicitOnWs.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(explicitOnWs.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip,
     );
     expect(explicitBackendChips.find((c) => c.props?.label === "herdr-core")?.props?.selected).toBe(true);
@@ -931,7 +966,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
       defaultLaunchBackend: "tmux",
     });
-    expect(collectElements(remoteSheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+    expect(collectElements(remoteSheet.tree, (el) => el.type === "View" && isBackendBlock(el))).toEqual([]);
 
     resetHooks();
     const folderlessWs = [
@@ -943,7 +978,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       backends,
       defaultLaunchBackend: "herdr-core",
     });
-    expect(collectElements(folderlessSheet.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+    expect(collectElements(folderlessSheet.tree, (el) => el.type === "View" && isBackendBlock(el))).toEqual([]);
   });
 
   it("hides Backend chips and omits backend param for single-backend or non-auto modes", async () => {
@@ -955,12 +990,12 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     for (const backends of [undefined, singleAvailable, nonAuto]) {
       resetHooks();
       const instance = createHookInstance();
-      const initial = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
-      expect(collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")).toEqual([]);
+      const initial = await renderBackendOpen({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+      expect(collectElements(initial.tree, (el) => el.type === "View" && isBackendBlock(el))).toEqual([]);
 
       const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
       (folderField.props!.onChangeText as (v: string) => void)("/repo/new");
-      const ready = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+      const ready = await renderBackendOpen({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
 
       mockCreateAgent.mockClear();
       await (ready.mutationOptions!.mutationFn as () => Promise<unknown>)();
@@ -972,7 +1007,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
       // Switch to Terminal and verify backend is also omitted from mux.workspace.create.
       const termChip = collectElements(ready.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
       (termChip.props!.onPress as () => void)();
-      const termReady = await renderNewSheet({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
+      const termReady = await renderBackendOpen({ instance, initialWorkspaceId: null, backends, defaultLaunchBackend: "tmux" });
       mockCreateWorkspaceRpc.mockClear();
       await (termReady.mutationOptions!.mutationFn as () => Promise<unknown>)();
       expect(mockCreateWorkspaceRpc).toHaveBeenCalledWith({ cwd: "/repo/new" });
@@ -982,14 +1017,14 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
   it("shows Backend chips for New folder when backendMode is auto and >= 2 backends are available, defaults to defaultLaunchBackend, and applies selection to both Agent and Terminal", async () => {
     const backends = multiBackends(); // herdr-core + tmux available, rex unavailable
     const instance = createHookInstance();
-    const initial = await renderNewSheet({
+    const initial = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
       defaultLaunchBackend: "tmux",
     });
 
-    const backendSections = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend");
+    const backendSections = collectElements(initial.tree, (el) => el.type === "View" && isBackendBlock(el));
     expect(backendSections).toHaveLength(1);
     const backendChips = collectElements(backendSections[0], (el) => el.type === Chip);
     expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
@@ -1001,7 +1036,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     // Type a folder and launch Agent with default ("tmux").
     const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
     (folderField.props!.onChangeText as (v: string) => void)("/repo/app");
-    const withFolder = await renderNewSheet({
+    const withFolder = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
@@ -1018,11 +1053,11 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Explicitly pick "Auto" (overriding defaultLaunchBackend="tmux") and launch Agent.
     const autoChip = collectElements(
-      collectElements(withFolder.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(withFolder.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "Auto",
     )[0]!;
     (autoChip.props!.onPress as () => void)();
-    const withAuto = await renderNewSheet({
+    const withAuto = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
@@ -1039,13 +1074,13 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
 
     // Pick "herdr-core" and switch to Terminal: passes backend to mux.workspace.create.
     const hcChip = collectElements(
-      collectElements(withAuto.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(withAuto.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "herdr-core",
     )[0]!;
     (hcChip.props!.onPress as () => void)();
     const termChip = collectElements(withAuto.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
     (termChip.props!.onPress as () => void)();
-    const withTerminal = await renderNewSheet({
+    const withTerminal = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
@@ -1058,14 +1093,14 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
   it("keeps an unavailable defaultLaunchBackend selected (no silent fallback to Auto), lets the user override it, and propagates explicit backend errors cleanly", async () => {
     const backends = multiBackends(); // rex is unavailable, herdr-core + tmux are available
     const instance = createHookInstance();
-    const initial = await renderNewSheet({
+    const initial = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
       defaultLaunchBackend: "rex",
     });
 
-    const backendSection = collectElements(initial.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0]!;
+    const backendSection = collectElements(initial.tree, (el) => el.type === "View" && isBackendBlock(el))[0]!;
     const backendChips = collectElements(backendSection, (el) => el.type === Chip);
     expect(backendChips.map((c) => [c.props?.label, c.props?.selected])).toEqual([
       ["Auto", false],
@@ -1077,7 +1112,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     // Submitting without changing chips passes defaultLaunchBackend ("rex") so the server fails cleanly without fallback.
     const folderField = collectElements(initial.tree, (el) => el.type === FolderField)[0]!;
     (folderField.props!.onChangeText as (v: string) => void)("/repo/fail");
-    const withFolder = await renderNewSheet({
+    const withFolder = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
@@ -1098,7 +1133,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     (tmuxChip.props!.onPress as () => void)();
     const termChip = collectElements(withFolder.tree, (el) => el.type === Chip && el.props?.label === "Terminal")[0]!;
     (termChip.props!.onPress as () => void)();
-    const withTmux = await renderNewSheet({
+    const withTmux = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
@@ -1109,45 +1144,45 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(mockCreateWorkspaceRpc).toHaveBeenLastCalledWith({ cwd: "/repo/fail", backend: "tmux" });
 
     const rexChip = collectElements(
-      collectElements(withTmux.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(withTmux.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip && el.props?.label === "Rex (Experimental, unavailable)",
     )[0]!;
     (rexChip.props!.onPress as () => void)();
-    const backToRex = await renderNewSheet({
+    const backToRex = await renderBackendOpen({
       instance,
       initialWorkspaceId: null,
       backends,
       defaultLaunchBackend: "rex",
     });
     const backToRexChips = collectElements(
-      collectElements(backToRex.tree, (el) => el.type === SheetSection && el.props?.label === "Backend")[0],
+      collectElements(backToRex.tree, (el) => el.type === "View" && isBackendBlock(el))[0],
       (el) => el.type === Chip,
     );
     expect(backToRexChips.find((c) => c.props?.label === "Rex (Experimental, unavailable)")?.props?.selected).toBe(true);
   });
 
-  it("applies styles.inputFocused on the Name TextInput when focused and clears it on blur", async () => {
-    const inputStyle = { borderColor: "#252B2A" };
-    const inputFocusedStyle = { borderColor: "#4a9", outlineColor: "#4a9", outlineWidth: 2, outlineStyle: "solid" };
+  it("draws the focus ring on the Name row while its input is focused, and clears it on blur", async () => {
+    const ring = { outlineWidth: 2 };
     const taggedStyles = new Proxy(
-      { input: inputStyle, inputFocused: inputFocusedStyle } as Record<string, unknown>,
+      { focusedInset: ring } as Record<string, unknown>,
       { get: (target, key) => (typeof key === "string" && key in target ? target[key] : {}) },
     );
+    const nameRow = (tree: unknown) => collectElements(tree, (el) =>
+      el.type === "View" && Array.isArray(el.props?.children) &&
+      (el.props.children as ElementNode[]).some((child) => child?.type === TextInput && child.props?.accessibilityLabel === "Name"))[0]!;
+    const nameInput = (tree: unknown) => collectElements(tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
 
     const instance = createHookInstance();
     const initial = await renderNewSheet({ instance, styles: taggedStyles });
-    const nameInput = collectElements(initial.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
-    expect(nameInput.props?.style).toEqual([inputStyle, false]);
+    expect(nameRow(initial.tree).props?.style).not.toContain(ring);
 
-    (nameInput.props!.onFocus as () => void)();
+    (nameInput(initial.tree).props!.onFocus as () => void)();
     const focused = await renderNewSheet({ instance, styles: taggedStyles });
-    const focusedInput = collectElements(focused.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
-    expect(focusedInput.props?.style).toEqual([inputStyle, inputFocusedStyle]);
+    expect(nameRow(focused.tree).props?.style).toContain(ring);
 
-    (focusedInput.props!.onBlur as () => void)();
+    (nameInput(focused.tree).props!.onBlur as () => void)();
     const blurred = await renderNewSheet({ instance, styles: taggedStyles });
-    const blurredInput = collectElements(blurred.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Name")[0]!;
-    expect(blurredInput.props?.style).toEqual([inputStyle, false]);
+    expect(nameRow(blurred.tree).props?.style).not.toContain(ring);
   });
 
   it("prefills FolderField when opened from a merged project group whose local workspaces share one directory", async () => {
@@ -1173,7 +1208,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     expect(folderField!.props?.value).toBe("/Users/yue/Repo/paseo-mux");
     const startBtn = collectElements(rendered.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(startBtn.props?.disabled).toBe(false);
-    expect(startBtn.props?.label).toBe("Start Claude Code in …/Repo/paseo-mux");
+    expect(startBtn.props?.label).toBe("Start Claude Code");
+    expect(footerText(rendered.tree)).toBe("New pane in /Users/yue/Repo/paseo-mux · Auto backend");
   });
 
   it("shows a chooser instead of an empty New folder when merged project workspaces differ or are remote-only", async () => {
@@ -1219,7 +1255,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     });
     const pickedStart = collectElements(picked.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(pickedStart.props?.disabled).toBe(false);
-    expect(pickedStart.props?.label).toBe("Open terminal in api");
+    expect(pickedStart.props?.label).toBe("Open terminal");
+    expect(footerText(picked.tree)).toBe("New tab in api · herdr-core");
 
     // Switching explicitly to "New folder…" still has sharedFolder prefilled.
     const newFolderRadio = collectElements(picked.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && el.props?.accessibilityLabel === "New folder…")[0]!;
@@ -1340,7 +1377,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     };
     const texts = collectElements(rendered.tree, (el) => el.type === "Text").map(flattenText);
     const hint = texts.find((t) => t.includes("expands on the daemon host"));
-    expect(hint).toBe("A new workspace opens in this folder. ~ expands on the daemon host.");
+    expect(hint).toBe("The agent starts in a new pane in this folder. ~ expands on the daemon host.");
     expect(hint).not.toContain("`");
   });
 
@@ -1400,7 +1437,8 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     });
     const remoteHcBtn = collectElements(remoteHc.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(remoteHcBtn.props?.disabled).toBe(false);
-    expect(remoteHcBtn.props?.label).toBe("Open terminal in remote-hc");
+    expect(remoteHcBtn.props?.label).toBe("Open terminal");
+    expect(footerText(remoteHc.tree)).toBe("New tab in remote-hc · herdr-core");
     const remoteHcTexts = collectElements(remoteHc.tree, (el) => el.type === "Text").map((el) => String(el.props?.children ?? ""));
     expect(remoteHcTexts).toContain("An empty pane, opened here as a terminal. Start anything you like in it.");
 
@@ -1421,6 +1459,7 @@ describe("NewSheet workspace passthrough and launch backend selector (Issue #163
     });
     const tmuxBtn = collectElements(localTmux.tree, (el) => el.type === Button && el.props?.kind === "primary")[0]!;
     expect(tmuxBtn.props?.disabled).toBe(false);
-    expect(tmuxBtn.props?.label).toBe("Open terminal in local-tmux");
+    expect(tmuxBtn.props?.label).toBe("Open terminal");
+    expect(footerText(localTmux.tree)).toBe("New tab in local-tmux · tmux");
   });
 });
