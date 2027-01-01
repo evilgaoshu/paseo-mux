@@ -1154,19 +1154,44 @@ async function startStreamingModelServer(lines, opts = {}) {
 }
 
 /**
+ * Write the CLI's own bundled model catalog, without Persistent mode, into `configDir`. Where the catalog offers that
+ * mode (Codex 0.178+), a new chat gets no goal tools and `/goal <objective>` is sent to the model as a plain prompt
+ * (openai/codex#67314, #67315). Without it `/goal <objective>` sets a goal, as it does on 0.177.
+ * @param {string} configDir
+ * @returns {Promise<string>} the catalog's path, for `model_catalog_json`
+ */
+async function writeCodexCatalogWithoutPersistentMode(configDir) {
+  const { stdout } = await execFileAsync("codex", ["debug", "models", "--bundled"], {
+    env: { ...process.env, CODEX_HOME: configDir },
+    timeout: 20_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  /** @type {{ models: { supported_reasoning_levels?: { effort: string }[] }[] }} */
+  const catalog = JSON.parse(stdout);
+  for (const model of catalog.models) {
+    model.supported_reasoning_levels = model.supported_reasoning_levels?.filter((level) => level.effort !== "persistent");
+  }
+  const file = path.join(configDir, "models.json");
+  await fsp.writeFile(file, JSON.stringify(catalog));
+  return file;
+}
+
+/**
  * Point an isolated `CODEX_HOME` at {@link startStreamingModelServer} and trust `cwd`.
  * @param {string} configDir
  * @param {string} cwd
  * @param {string} baseUrl
- * @param {string} [model]
- * @param {boolean} [noStatusLine]
+ * @param {{ model?: string; noStatusLine?: boolean; noPersistentMode?: boolean }} [opts]
  */
-async function writeCodexLoopbackConfig(configDir, cwd, baseUrl, model = "gpt-fixture", noStatusLine = false) {
+async function writeCodexLoopbackConfig(configDir, cwd, baseUrl, opts = {}) {
+  const { model = "gpt-fixture", noStatusLine, noPersistentMode } = opts;
+  const catalog = noPersistentMode ? await writeCodexCatalogWithoutPersistentMode(configDir) : null;
   await fsp.writeFile(
     path.join(configDir, "config.toml"),
     [
       'model_provider = "fixture"',
       `model = ${JSON.stringify(model)}`,
+      ...(catalog ? [`model_catalog_json = ${JSON.stringify(catalog)}`] : []),
       "check_for_update_on_startup = false",
       "[model_providers.fixture]",
       'name = "fixture"',
@@ -1212,7 +1237,7 @@ function panelTurnScenarios(agent) {
    * @param {string} scenario
    * @param {string} description
    * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<boolean>; streamDone: () => Promise<void> }) => Promise<string | null>} run
-   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked"; windowStyle?: string; replies?: Record<string, string>; model?: string; noStatusLine?: boolean }} [cfg]
+   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked"; windowStyle?: string; replies?: Record<string, string>; model?: string; noStatusLine?: boolean; noPersistentMode?: boolean }} [cfg]
    * @returns {ScenarioSpec}
    */
   const scene = (scenario, description, run, cfg = {}) => ({
@@ -1253,7 +1278,7 @@ function panelTurnScenarios(agent) {
         );
         return { extraEnv: { ANTHROPIC_BASE_URL: server.baseUrl } };
       }
-      await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl, cfg.model, cfg.noStatusLine);
+      await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl, cfg);
     },
     teardown: async ({ configDir }) => {
       const entry = servers.get(configDir);
@@ -1343,7 +1368,7 @@ function panelTurnScenarios(agent) {
 
   /**
    * Set a goal, then interrupt its first turn: the thread is left with a paused (unfinished) goal. The objective says
-   * `stream-now`, so the goal's turn is still streaming when `Escape` arrives.
+   * `stream-now`, so the goal's turn is still streaming when `Escape` arrives. The scenario must set `noPersistentMode`.
    * @param {InteractContext & { slash: (c: string) => Promise<void> }} ctx
    * @returns {Promise<boolean>}
    */
@@ -1471,6 +1496,18 @@ function panelTurnScenarios(agent) {
     ),
     scene("slash-popup-midturn-a-80x24", "Codex `/` autocomplete popup over a streaming reply (hides esc to interrupt)", midTurnSlashPopup(1500, codexSlashPopup)),
     scene("slash-popup-midturn-b-80x24", "Codex `/` autocomplete popup over the same reply, later (turn running)", midTurnSlashPopup(4500, codexSlashPopup)),
+    // Codex 0.178+ only: an older CLI prints its goal usage here instead, so capture these with a newer one.
+    ...[["slash-goal-model-picker-80x24", undefined], ["slash-goal-model-picker-bg-80x24", reportedColours]].map(([scenario, windowStyle]) =>
+      scene(
+        /** @type {string} */ (scenario),
+        "Codex bare `/goal` under a model without Persistent mode: the model picker in place of the composer",
+        async (ctx) => {
+          await ctx.slash("/goal");
+          return ctx.waitFor(/Select a Model for Persistent Mode[\s\S]*esc back/, 15_000);
+        },
+        { windowStyle },
+      ),
+    ),
     // Centred confirmation dialogs float over an intact composer; `Enter` picks the highlighted row.
     scene(
       "dialog-goal-replace-120x40",
@@ -1480,7 +1517,7 @@ function panelTurnScenarios(agent) {
         await ctx.slash("/goal replacement objective");
         return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
       },
-      { cols: 120, rows: 40 },
+      { cols: 120, rows: 40, noPersistentMode: true },
     ),
     scene(
       "dialog-goal-replace-30x20",
@@ -1490,7 +1527,7 @@ function panelTurnScenarios(agent) {
         await ctx.slash("/goal replacement objective");
         return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
       },
-      { cols: 30, rows: 20 },
+      { cols: 30, rows: 20, noPersistentMode: true },
     ),
     scene(
       "dialog-goal-replace-120x10",
@@ -1500,7 +1537,7 @@ function panelTurnScenarios(agent) {
         await ctx.slash("/goal replacement objective");
         return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
       },
-      { cols: 120, rows: 10 },
+      { cols: 120, rows: 10, noPersistentMode: true },
     ),
     scene("dialog-goal-resume-80x24", "Codex `Resume paused goal?` dialog after `/resume` of a session with a paused goal", async (ctx) => {
       if (!(await pausedGoal(ctx))) return null;
@@ -1510,7 +1547,7 @@ function panelTurnScenarios(agent) {
       if ((await ctx.waitFor(/Resume a previous session[\s\S]*fixture objective/, 15_000)) === null) return null;
       await ctx.sendKeys(["Enter"]);
       return ctx.waitFor(/Resume paused goal\?[\s\S]*esc back/, 15_000);
-    }),
+    }, { noPersistentMode: true }),
     ...[[80, 24], [120, 40]].map(([cols, rows]) =>
       scene(
         `dialog-goal-replace-bg-${cols}x${rows}`,
@@ -1520,7 +1557,7 @@ function panelTurnScenarios(agent) {
           await ctx.slash("/goal replacement objective");
           return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
         },
-        { cols, rows, windowStyle: reportedColours },
+        { cols, rows, windowStyle: reportedColours, noPersistentMode: true },
       ),
     ),
     scene(
@@ -1533,7 +1570,7 @@ function panelTurnScenarios(agent) {
         await ctx.slash("/goal replacement objective");
         return ctx.waitFor(/Replace goal\?[\s\S]*esc back/, 15_000);
       },
-      { cols: 120, rows: 30, windowStyle: reportedColours, replies: { "emoji-now": emojiReply } },
+      { cols: 120, rows: 30, windowStyle: reportedColours, replies: { "emoji-now": emojiReply }, noPersistentMode: true },
     ),
     scene(
       "dialog-misalignment-80x24",
@@ -1605,7 +1642,7 @@ function panelTurnScenarios(agent) {
         if ((await ctx.waitFor(/[●•] ok/, 30_000)) === null || !(await pausedGoal(ctx))) return null;
         return ctx.waitFor(/Goal paused \(\/goal resume\)/, 5_000);
       },
-      { cols: 60, rows: 24, windowStyle: reportedColours },
+      { cols: 60, rows: 24, windowStyle: reportedColours, noPersistentMode: true },
     ),
     scene(
       "footer-goal-active-bg-120x40",
@@ -1614,7 +1651,7 @@ function panelTurnScenarios(agent) {
         await ctx.slash("/goal stream-now fixture objective");
         return ctx.waitFor(/streamed line [3-9][\s\S]*Pursuing goal \(\d+s\)/, 30_000);
       },
-      { cols: 120, rows: 40, windowStyle: reportedColours, expectedStatus: "working" },
+      { cols: 120, rows: 40, windowStyle: reportedColours, expectedStatus: "working", noPersistentMode: true },
     ),
     scene(
       "footer-custom-model-bg-80x24",
@@ -1633,7 +1670,7 @@ function panelTurnScenarios(agent) {
         await ctx.pasteText("the footer said\n\n  gpt-fixture default \u00b7 /tmp\n  Goal paused (/goal resume)");
         return ctx.waitFor(/the footer said[\s\S]*for agents|the footer said[\s\S]*Goal paused[\s\S]*Goal paused/, 15_000);
       },
-      { windowStyle: reportedColours },
+      { windowStyle: reportedColours, noPersistentMode: true },
     ),
     scene(
       "footer-wrapped-draft-bg-60x24",
@@ -1669,7 +1706,7 @@ function panelTurnScenarios(agent) {
         if (!(await pausedGoal(ctx))) return null;
         return ctx.waitFor(/Goal paused \(\/goal resume\)/, 5_000);
       },
-      { cols: 44, rows: 24, windowStyle: reportedColours, noStatusLine: true },
+      { cols: 44, rows: 24, windowStyle: reportedColours, noStatusLine: true, noPersistentMode: true },
     ),
     scene("dialog-archive-80x24", "Codex `/archive` confirmation dialog (the same centred dialog, not about goals)", async (ctx) => {
       await ctx.slash("first saved session");

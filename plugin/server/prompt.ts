@@ -46,6 +46,7 @@ import {
 import { createLogger, extractErrorCode } from "./log.js";
 import { observability, type DeliveryOutcome } from "./observability.js";
 import type { MuxHarnessSession } from "./session.js";
+import { trackAcceptedSteer } from "./live-session-correlation.js";
 import { isSubmittedMessageLinked } from "./submitted-prompt.js";
 
 const log = createLogger("prompt");
@@ -783,20 +784,16 @@ export class PromptController {
           return;
         }
         if (outcome.type === "accepted") {
-          if (slash?.effect !== "unknown") {
-            state.pendingSteers.push({
-              id: prompt.clientMessageId.trim() || randomUUID(),
-              clientMessageId: prompt.clientMessageId,
-              text: deliveredLabel,
-              pastedImages,
-              previousUserIds: baselineUserIds,
-              queuedAt: new Date(session.now()).toISOString(),
-              idleSince: null,
-              ...(steerTurnId ? { queuedTurnId: steerTurnId } : {}),
-            });
-            if (state.pendingSteers.length > 16) state.pendingSteers.splice(0, state.pendingSteers.length - 16);
-            session.publishPendingSteers();
-          }
+          trackAcceptedSteer(session, {
+            id: prompt.clientMessageId.trim() || randomUUID(),
+            clientMessageId: prompt.clientMessageId,
+            text: deliveredLabel,
+            pastedImages,
+            previousUserIds: baselineUserIds,
+            queuedAt: new Date(session.now()).toISOString(),
+            idleSince: null,
+            ...(steerTurnId ? { queuedTurnId: steerTurnId } : {}),
+          }, slash?.effect !== "unknown");
           this.emitResult(prompt.clientMessageId, { type: "steer", turnId: steerTurnId! }, { delivery: "steer", pastedCount });
           void session.live.reconcile();
         } else if (outcome.type === "uncertain") {
