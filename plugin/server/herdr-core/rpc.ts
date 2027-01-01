@@ -15,7 +15,7 @@ import {
   RpcTransportError,
   SLOW_LIST_RPC_METHODS,
 } from "./transport.js";
-import { HC_PAINT_END_RE } from "./paint.js";
+import { takeHcFirstPaint } from "./paint.js";
 import type { HcTerminal } from "./parse.js";
 import type { DisposeScope } from "../backend/dispose-scope.js";
 
@@ -300,8 +300,8 @@ export class HerdrCoreRpc {
         if (kind !== HC_FRAME_KIND.DATA) return;
         paint = Buffer.concat([paint, payload]);
         if (paint.length >= HC_OBSERVE_MAX_BYTES) return finish(null);
-        const text = paint.toString("utf8");
-        if (HC_PAINT_END_RE.test(text)) finish(text);
+        const first = takeHcFirstPaint(paint.toString("utf8"));
+        if (first !== null) finish(first);
       };
 
       const onData = (chunk: Buffer) => {

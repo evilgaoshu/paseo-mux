@@ -606,6 +606,21 @@ describe("herdr-core observation channel", () => {
     expectWatchOnly(fake);
   });
 
+  // A working agent's spinner redraw right behind the paint, as captured from Claude Code on herdr-core 0.1.23.
+  const redraw = "\x1b[?2026h\x1b[H\r\x1b[12B\x1b[38;2;215;119;87m✢\x1b[39m\x1b[?2026l";
+
+  it.each<[string, string[]]>([
+    ["the same frame", [`${full}${redraw}`]],
+    ["the frame that completes it", [full.slice(0, -40), `${full.slice(-40)}${redraw}`]],
+  ])("cuts off live output that arrives in %s", async (_name, chunks) => {
+    const fake = await fakeCore((send) =>
+      answer(send, ...chunks.map((chunk): [number, string] => [HC_FRAME_KIND.DATA, chunk])),
+    );
+    const observed = await observe(fake);
+    expect(observed).toBe(full);
+    expect(stripAnsi(renderHcPaint(observed!)!)).toContain(SUGGESTION);
+  });
+
   it.each<[string, Attach]>([
     ["an attach error", (send) => send(0, JSON.stringify({ id: 2, error: { message: "gone", data: { kind: "finished" } } }), 0)],
     ["no reply at all", () => {}],

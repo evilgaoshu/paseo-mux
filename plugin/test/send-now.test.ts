@@ -94,11 +94,19 @@ interface Rig {
   command: string;
   /** What the guarded write does: the queue it leaves, and its reply. */
   write: (rig: Rig) => unknown;
+  /**
+   * herdr-core: `pane.read` carries no styling, and this answers one `pane.observe_styled` look (`null`: it missed).
+   * Unset: `pane.read` keeps styling (tmux, Rex).
+   */
+  observe?: (rig: Rig, look: number, signal: AbortSignal | undefined) => string | null | Promise<string | null>;
+  blocked: () => string | null;
+  recheckMs: number;
 }
 
 async function attempt(overrides: Partial<Rig> = {}, instanceId?: string) {
   const sent: Record<string, unknown>[] = [];
   let written = false;
+  let looks = 0;
   const rig: Rig = {
     status: "working",
     frame: screen(),
@@ -109,6 +117,8 @@ async function attempt(overrides: Partial<Rig> = {}, instanceId?: string) {
       state.queue = { pending: 0, dequeued: 2, absorbed: 0, withdrawn: 0 };
       return { type: "ok", mode: "best-effort" };
     },
+    blocked: () => null,
+    recheckMs: 2_000,
     ...overrides,
   };
   const support = createClaudeSendNowSupport({
@@ -116,12 +126,17 @@ async function attempt(overrides: Partial<Rig> = {}, instanceId?: string) {
     detectPanelMarker: () => false,
     confirmMs: 40,
     pollMs: 5,
+    recheckMs: rig.recheckMs,
   });
   const result = await support.sendQueuedNow({
     paneId: "w1:p1",
     terminalId: "term_1",
     target: { pid: process.pid, instanceId: instanceId ?? (await processInstanceId(process.pid)) },
-    request: mockBackendRequest((method, params) => {
+    capabilities: (rig.observe ? { ansiScreenRead: false, styledObservation: true } : undefined) as BackendCapabilities | undefined,
+    request: mockBackendRequest(async (method, params, requestOptions) => {
+      if (method === "pane.observe_styled") {
+        return { type: "pane_styled_screen", screen: await rig.observe!(rig, ++looks, requestOptions?.signal) };
+      }
       if (method === "agent.get") {
         return { agent: agentInfo(rig.status) };
       }
@@ -132,7 +147,7 @@ async function attempt(overrides: Partial<Rig> = {}, instanceId?: string) {
         };
       }
       if (method === "pane.read") {
-        const text = params?.strip_ansi ? stripAnsi(rig.frame) : rig.frame;
+        const text = params?.strip_ansi || rig.observe ? stripAnsi(rig.frame) : rig.frame;
         return { type: "pane_read", read: { pane_id: "w1:p1", text, source: "visible", truncated: false, revision: 1 } };
       }
       if (method === "pane.guarded_send_keys") {
@@ -142,10 +157,11 @@ async function attempt(overrides: Partial<Rig> = {}, instanceId?: string) {
       throw new Error(`unexpected ${method}`);
     }),
     readTranscript: async () => ({ ...(rig.queue ? { queuedInput: rig.queue } : {}) }) as TranscriptSnapshot,
+    blocked: () => rig.blocked(),
     onWritten: () => { written = true; },
     signal: new AbortController().signal,
   });
-  return { result, sent, written };
+  return { result, sent, written, looks };
 }
 
 function agentInfo(status: AgentInfo["agent_status"]) {
@@ -214,6 +230,106 @@ describe("Claude Code send now", () => {
     const { result, sent } = await attempt({ write });
     expect(result.type).toBe("uncertain");
     expect(sent).toHaveLength(1);
+  });
+});
+
+describe("Claude Code send now when one styled look misses (herdr-core)", () => {
+  const noBox = "✻ Vibing… (7s · ↓ 2 tokens)";
+  const coloured = (box: string) => screen({ box }).replaceAll(RULE, `\x1b[38;5;244m${RULE}\x1b[0m`);
+
+  it.each<[string, () => string | null]>([
+    ["fails", () => null],
+    ["throws", () => { throw new Error("attach refused"); }],
+    ["catches a half-drawn screen", () => noBox],
+  ])("looks again when it %s, and writes once, guarded by the passing read", async (_name, miss) => {
+    // The hint's chord changes between the looks, so the two reads hash differently.
+    const later = screen({ hint: "  ⎿  Queued · ctrl+enter to send now" });
+    const { result, sent, looks } = await attempt({
+      observe: (rig, look) => {
+        if (look > 1) return rig.frame;
+        rig.frame = later;
+        return miss();
+      },
+    });
+    expect(result).toEqual({ type: "sent" });
+    expect(looks).toBe(2);
+    expect(sent).toEqual([expect.objectContaining({
+      keys: SEND_NOW_KEYS,
+      expected_pid: process.pid,
+      expected_screen_hash: hashGuardedScreen(stripAnsi(later), "composer"),
+    })]);
+  });
+
+  it("refuses with no key, within the bound, when no look ever succeeds", async () => {
+    const started = Date.now();
+    const { result, sent, looks } = await attempt({ observe: () => null, recheckMs: 150 });
+    expect(result).toEqual({ type: "refused", reason: "The terminal does not show an empty input box." });
+    expect(sent).toEqual([]);
+    expect(looks).toBeGreaterThan(2);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("cuts short a look that would outlast the bound", async () => {
+    const { result, sent, looks } = await attempt({
+      recheckMs: 100,
+      observe: (_rig, look, signal) =>
+        look === 1 ? null : new Promise((resolve) => signal!.addEventListener("abort", () => resolve(null))),
+    });
+    expect(result).toEqual({ type: "refused", reason: "The terminal does not show an empty input box." });
+    expect(sent).toEqual([]);
+    expect(looks).toBe(2);
+  });
+
+  it.each<[string, string]>([
+    ["typed text in a coloured frame", coloured("❯ unsent draft")],
+    ["text that is not dim, in a frame without colour", screen({ box: "❯ unsent draft" })],
+  ])("refuses at once over %s", async (_name, frame) => {
+    const { result, sent, looks } = await attempt({ frame, observe: (rig) => rig.frame });
+    expect(result.type).toBe("refused");
+    expect(sent).toEqual([]);
+    expect(looks).toBe(1);
+  });
+
+  it.each<[string, (rig: Rig) => void, string]>([
+    ["the turn ends", (rig) => { rig.status = "idle"; }, "not working"],
+    ["an approval is waiting", (rig) => { rig.status = "blocked"; }, "not working"],
+    ["a dialog appears", (rig) => { rig.frame = `${screen()}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel`; }, ""],
+    ["the process changes", (rig) => { rig.processPid = process.pid + 1; }, ""],
+    ["the foreground is another program", (rig) => { rig.command = "vim"; }, "foreground process"],
+    ["the queue drains", (rig) => { rig.queue = { pending: 0, dequeued: 2, absorbed: 0, withdrawn: 0 }; }, "no queued message"],
+    ["the hint goes", (rig) => { rig.frame = screen({ hint: "" }); }, "does not offer"],
+    ["a draft appears", (rig) => { rig.frame = coloured("❯ unsent draft"); }, "empty input box"],
+    ["the chat is stopped", (rig) => { rig.blocked = () => "A Stop is in progress."; }, "Stop"],
+  ])("writes nothing when %s between the looks", async (_name, change, reason) => {
+    const { result, sent } = await attempt({
+      recheckMs: 150,
+      observe: (rig, look) => {
+        if (look > 1) return rig.frame;
+        change(rig);
+        return null;
+      },
+    });
+    expect(result).toMatchObject({ type: "refused", reason: expect.stringContaining(reason) });
+    expect(sent).toEqual([]);
+  });
+
+  it("stops looking as soon as the chat is stopped", async () => {
+    let stopped = false;
+    const { result, looks } = await attempt({
+      blocked: () => (stopped ? "A Stop is in progress." : null),
+      observe: () => {
+        stopped = true;
+        return null;
+      },
+    });
+    expect(result).toEqual({ type: "refused", reason: "A Stop is in progress." });
+    expect(looks).toBe(1);
+  });
+
+  it("asks the chat again right before the write, also when the first look passes", async () => {
+    const { result, sent } = await attempt({ blocked: () => "A question or approval is waiting." });
+    expect(result).toEqual({ type: "refused", reason: "A question or approval is waiting." });
+    expect(sent).toEqual([]);
   });
 });
 
@@ -306,6 +422,30 @@ describe("send now against everything else that types", () => {
       expect(chat.failed("after")).toBe(false);
       chat.finish({ type: "sent" });
       expect(await sending).toEqual({ result: "sent" });
+    } finally {
+      chat.session.close();
+    }
+  });
+
+  it.each<[string, (chat: Awaited<ReturnType<typeof queuedChat>>) => unknown]>([
+    ["a Stop arrives", (chat) => chat.session.interrupt("stop-1")],
+    ["a card opens", (chat) => { chat.session.approvals.hasOpenCards = () => true; }],
+    ["a panel opens", (chat) => { chat.session.state.terminalOverlay = "open"; }],
+    ["the queue drains", (chat) => { chat.session.state.pendingSteers = []; }],
+    ["the terminal session is replaced", (chat) => { chat.session.state.generation++; }],
+  ])("tells the adapter, before it writes, that %s", async (_name, change) => {
+    const chat = await queuedChat();
+    try {
+      const sending = chat.session.sendQueuedNow();
+      await vi.waitFor(() => expect(chat.calls).toHaveLength(1));
+      // Its own hold on messages is not a reason to stop.
+      expect(chat.calls[0]!.blocked()).toBeNull();
+      const changed = change(chat);
+      expect(chat.calls[0]!.blocked()).toEqual(expect.any(String));
+      chat.finish({ type: "refused", reason: "no" });
+      await sending;
+      await changed;
+      expect(chat.session.state.admitting).toBe(false);
     } finally {
       chat.session.close();
     }
