@@ -2014,6 +2014,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-goal-model-picker-80x24",
+      "screenFile": "codex/slash-goal-model-picker-80x24.screen.txt",
+      "metaFile": "codex/slash-goal-model-picker-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "codex",
+      "scenario": "slash-goal-model-picker-bg-80x24",
+      "screenFile": "codex/slash-goal-model-picker-bg-80x24.screen.txt",
+      "metaFile": "codex/slash-goal-model-picker-bg-80x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.180.0"
     }
   ],
   "sequences": [
