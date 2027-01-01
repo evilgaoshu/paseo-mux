@@ -73,6 +73,8 @@ const isNonTuiMode = Boolean(modeValue && modeValue !== "tui");
  *   (0700/0600) speaking Pi input companion protocol v1 (`inspect`, `submit`, `steer`, `configure`, `abort`).
  * - Renders Pi's clean idle/working UI (`─` rules, NO false draft text) and emits OSC 7501
  *   (`\x1b]7501;app=pi:state=<idle|working>\x1b\\`).
+ * - A prompt starting with `FAIL:` ends like a run whose API call failed for good: an assistant entry with `stopReason`
+ *   `error`, and OSC 7501 `error` until the next run.
  * - On Turn 1 (stdin fallback OR companion `submit`), creates the Pi v3 JSONL transcript, writes user +
  *   assistant messages, and emits signed OSC 7577 (`pi --session <sessionId>`) AFTER the JSONL file exists.
  */
@@ -156,6 +158,7 @@ let filePersisted = false;
 let osc7577Reported = false;
 let lastEntryId = null;
 let working = false;
+let lastRunFailed = false;
 let draft = "";
 let lastReplyLine = "";
 let totalInputTokens = 0;
@@ -398,7 +401,7 @@ function emitOscStatus(state) {
 }
 
 function render() {
-  emitOscStatus(working ? "working" : "idle");
+  emitOscStatus(working ? "working" : lastRunFailed ? "error" : "idle");
   const tokenPrefix = totalInputTokens > 0 ? `↑${totalInputTokens} ↓${totalOutputTokens} ` : "";
   const lines = [
     `Fake Pi ready (${currentSessionId})`,
@@ -414,7 +417,8 @@ function render() {
 }
 
 function finishTurn(promptText, source) {
-  appendAssistantMessage(`pi-echo: ${promptText}`);
+  lastRunFailed = promptText.startsWith("FAIL:");
+  appendAssistantMessage(lastRunFailed ? "" : `pi-echo: ${promptText}`, lastRunFailed ? "error" : "stop");
   if (!osc7577Reported) {
     emitOsc7577Session();
   }

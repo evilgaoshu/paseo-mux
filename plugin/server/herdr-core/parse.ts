@@ -133,12 +133,17 @@ export interface HcStatusClassification {
     | "osc_working_background_only"
     | "osc_blocked"
     | "osc_done"
+    | "osc_error_idle"
     | "osc_error_unknown"
     | "osc_unknown"
     | "osc_absent";
 }
 
-/** Classify `herdr-core` OSC 7501 status word (`idle|working|done|blocked|error`) with a static rule ID. */
+/**
+ * Classify `herdr-core` OSC 7501 status word (`idle|working|done|blocked|error`) with a static rule ID.
+ * Pi, Claude Code and Codex report `error` only once a run is over: they stay `working` while they retry (#691). Pi also
+ * keeps it after a failed `/compact`. An `error` with a `kind` may be asking for something, so it stays `unknown`.
+ */
 export function classifyHcStatusState(status: HcStatus | null | undefined): HcStatusClassification {
   const state = status?.state;
   if (!state) return { status: "unknown", rule: "osc_absent" };
@@ -154,7 +159,7 @@ export function classifyHcStatusState(status: HcStatus | null | undefined): HcSt
     case "done":
       return { status: "done", rule: "osc_done" };
     case "error":
-      return { status: "unknown", rule: "osc_error_unknown" };
+      return status?.kind ? { status: "unknown", rule: "osc_error_unknown" } : { status: "idle", rule: "osc_error_idle" };
     default:
       return { status: "unknown", rule: "osc_unknown" };
   }

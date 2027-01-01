@@ -357,6 +357,19 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       }
     }, 90_000);
 
+    // On herdr-core Claude Code then reports OSC 7501 `error`, which used to read as an unknown state (#691).
+    it("the next message works after a turn that ended with an API error", async () => {
+      await send("fail: bad request");
+      await waitFor("the error in the chat", async () =>
+        (JSON.stringify((await sandbox.client.fetchAgentTimeline(agentId)).entries).includes("fake bad request") ? true : undefined));
+      // Paseo shows a chat whose last turn failed as `error`.
+      await waitFor("the failed turn to end", async () => ((await snapshot())?.status !== "running" ? true : undefined));
+
+      await send("after api error");
+      await waitForReply("reply: after api error");
+      expect(api.userTexts().filter((t) => t === "after api error")).toHaveLength(1);
+    }, 90_000);
+
     // The queue hint differs by terminal (`ctrl+x ctrl+s` on tmux, `ctrl+enter` on herdr-core and Rex).
     it("Send now makes a working Claude take its queued messages at once, each shown once", async () => {
       const steers = async () =>
