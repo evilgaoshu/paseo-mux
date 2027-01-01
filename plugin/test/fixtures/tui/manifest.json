@@ -1987,6 +1987,33 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-none-draft-bg-80x5",
+      "screenFile": "codex/footer-none-draft-bg-80x5.screen.txt",
+      "metaFile": "codex/footer-none-draft-bg-80x5.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-none-typed-draft-bg-80x5",
+      "screenFile": "codex/footer-none-typed-draft-bg-80x5.screen.txt",
+      "metaFile": "codex/footer-none-typed-draft-bg-80x5.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
+    },
+    {
+      "agent": "codex",
+      "scenario": "footer-no-status-goal-bg-44x24",
+      "screenFile": "codex/footer-no-status-goal-bg-44x24.screen.txt",
+      "metaFile": "codex/footer-no-status-goal-bg-44x24.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "codex-cli 0.177.4"
     }
   ],
   "sequences": [

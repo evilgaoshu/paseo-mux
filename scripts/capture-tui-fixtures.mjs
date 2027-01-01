@@ -1159,8 +1159,9 @@ async function startStreamingModelServer(lines, opts = {}) {
  * @param {string} cwd
  * @param {string} baseUrl
  * @param {string} [model]
+ * @param {boolean} [noStatusLine]
  */
-async function writeCodexLoopbackConfig(configDir, cwd, baseUrl, model = "gpt-fixture") {
+async function writeCodexLoopbackConfig(configDir, cwd, baseUrl, model = "gpt-fixture", noStatusLine = false) {
   await fsp.writeFile(
     path.join(configDir, "config.toml"),
     [
@@ -1175,6 +1176,7 @@ async function writeCodexLoopbackConfig(configDir, cwd, baseUrl, model = "gpt-fi
       "supports_websockets = false",
       `[projects.${JSON.stringify(cwd)}]`,
       'trust_level = "trusted"',
+      ...(noStatusLine ? ["[tui]", "status_line = []"] : []),
       "",
     ].join("\n"),
   );
@@ -1210,7 +1212,7 @@ function panelTurnScenarios(agent) {
    * @param {string} scenario
    * @param {string} description
    * @param {(ctx: InteractContext & { slash: (command: string) => Promise<void>; prompt: () => Promise<boolean>; streamDone: () => Promise<void> }) => Promise<string | null>} run
-   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked"; windowStyle?: string; replies?: Record<string, string>; model?: string }} [cfg]
+   * @param {{ lines?: number; initialDelayMs?: number; cols?: number; rows?: number; expectedStatus?: "idle" | "working" | "blocked"; windowStyle?: string; replies?: Record<string, string>; model?: string; noStatusLine?: boolean }} [cfg]
    * @returns {ScenarioSpec}
    */
   const scene = (scenario, description, run, cfg = {}) => ({
@@ -1251,7 +1253,7 @@ function panelTurnScenarios(agent) {
         );
         return { extraEnv: { ANTHROPIC_BASE_URL: server.baseUrl } };
       }
-      await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl, cfg.model);
+      await writeCodexLoopbackConfig(configDir, cwd, server.baseUrl, cfg.model, cfg.noStatusLine);
     },
     teardown: async ({ configDir }) => {
       const entry = servers.get(configDir);
@@ -1259,6 +1261,8 @@ function panelTurnScenarios(agent) {
       if (entry) await entry.close();
     },
     interact: async (ctx) => {
+      // A very small pane draws no footer to wait for: start in a usual one, and let the scenario shrink it.
+      if ((cfg.rows ?? 24) < 10) await ctx.resizeWindow(cfg.cols ?? 80, 24);
       // A 30-column pane cuts the hint off after `← for agents`.
       if ((await ctx.waitFor(/\? for shortcuts|\u2190 for agents/, 30_000)) === null) return null;
       const submit = async (/** @type {string} */ text) => {
@@ -1639,6 +1643,33 @@ function panelTurnScenarios(agent) {
         return ctx.waitFor(/above the status line/, 15_000);
       },
       { cols: 60, rows: 24, windowStyle: reportedColours, model: "my-own-model-with-a-much-longer-name-v2" },
+    ),
+    // A 5-row pane draws no footer: the last paragraph of a draft is the last thing on the screen.
+    ...[
+      ["footer-none-draft-bg-80x5", "", "see \u00b7 /tmp/x"],
+      ["footer-none-typed-draft-bg-80x5", "hello", "Plan mode"],
+    ].map(([scenario, first, last]) =>
+      scene(
+        scenario,
+        "An unsent draft in a pane too small for a footer, ending in a paragraph that reads like one",
+        async (ctx) => {
+          await ctx.pasteText(`${first}\n\n${last}`);
+          if ((await ctx.waitFor(new RegExp(last), 15_000)) === null) return null;
+          await ctx.resizeWindow(80, 5);
+          await ctx.sleep(2_000);
+          return ctx.waitFor(new RegExp(last), 5_000);
+        },
+        { rows: 5, windowStyle: reportedColours },
+      ),
+    ),
+    scene(
+      "footer-no-status-goal-bg-44x24",
+      "A paused goal in the footer of a shaded composer with the status line turned off: a hint row alone",
+      async (ctx) => {
+        if (!(await pausedGoal(ctx))) return null;
+        return ctx.waitFor(/Goal paused \(\/goal resume\)/, 5_000);
+      },
+      { cols: 44, rows: 24, windowStyle: reportedColours, noStatusLine: true },
     ),
     scene("dialog-archive-80x24", "Codex `/archive` confirmation dialog (the same centred dialog, not about goals)", async (ctx) => {
       await ctx.slash("first saved session");

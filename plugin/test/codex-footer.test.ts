@@ -16,6 +16,8 @@ const EMPTY = [
   "footer-goal-active-bg-120x40",
   // A model whose name says nothing about Codex.
   "footer-custom-model-bg-80x24",
+  // No status line at all, only the row of hints with the goal on it.
+  "footer-no-status-goal-bg-44x24",
 ];
 
 /** `capture` with `from`, which it must hold, replaced. */
@@ -141,6 +143,32 @@ describe("Codex footer under a shaded composer (real captures)", () => {
     ]) {
       expect(parseInputBox("codex", broken)).toEqual({ kind: "unknown" });
     }
+  });
+
+  // A pane of 5 rows draws no footer, and herdr-core's plain read has no paint to show that these rows are a draft.
+  it.each(["footer-none-draft-bg-80x5", "footer-none-typed-draft-bg-80x5"])(
+    "writes nothing over the draft of %s, whose last paragraph reads like a footer",
+    async (scenario) => {
+      const draft = await screen(scenario);
+      expect(parseInputBox("codex", stripAnsi(draft)).kind).not.toBe("empty");
+      const { result, writes } = await submit("hello from paseo", () => draft, "observed");
+      expect(result).toMatchObject({ type: "rejected" });
+      expect(writes).toEqual([]);
+    },
+  );
+
+  it("reads one typed line above a goal footer as a draft on a plain read", async () => {
+    const paused = stripAnsi(await screen("footer-goal-paused-bg-60x24"));
+    const typed = edited(paused, "Ask Codex to do anything", "half a sentence");
+    expect(parseInputBox("codex", typed)).toEqual({ kind: "draft", text: "half a sentence" });
+    // A footer the older patterns know too: still the one line that may be a suggestion (#587).
+    const running = stripAnsi(await screen("footer-goal-active-bg-120x40"));
+    const known = edited(
+      edited(running, "Ask Codex to do anything", "half a sentence"),
+      /\n {2}[^\n]*Pursuing goal[^\n]*/,
+      "\n  ? for shortcuts",
+    );
+    expect(parseInputBox("codex", known)).toEqual({ kind: "unknown", boxRecognised: true });
   });
 
   it("delivers a message over a goal footer and a custom model, with either kind of styled read", async () => {

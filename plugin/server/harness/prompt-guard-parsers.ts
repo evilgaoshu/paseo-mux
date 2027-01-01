@@ -219,7 +219,12 @@ function classifyCodexCandidateRow(line: string, boxText: string): CompletionMen
   return null;
 }
 
-function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseInputBoxOptions): ParsedInputBox {
+function parseCodexUnborderedComposer(
+  screen: NormalizedScreen,
+  options: ParseInputBoxOptions,
+  /** Where the footer starts. Rows proven to be one are neither the composer nor its text, whatever they hold. */
+  footerAt = codexFooterStart(screen),
+): ParsedInputBox {
   const { lines, rawLines, hasAnsiSgr } = screen;
   const tailStart = Math.max(0, lines.length - TAIL_WINDOW_LINES);
   const bottom12 = lines.slice(Math.max(0, lines.length - 12));
@@ -227,9 +232,6 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   if (hasApprovalFooter || looksLikeSelectionMenu(bottom12)) {
     return { kind: "unknown" };
   }
-
-  // Rows proven to be Codex's footer are neither the composer nor its text, whatever they hold.
-  const footerAt = codexFooterStart(screen);
 
   // Locate the bottommost `›` or column-0/1 `!` prompt line in the tail window.
   let promptIdx = -1;
@@ -430,6 +432,17 @@ function parseCodexUnborderedComposer(screen: NormalizedScreen, options: ParseIn
   }
   if (overlay) {
     return formatCompletionMenu(effectiveText, overlay);
+  }
+
+  // A plain read cannot tell a footer from a draft's last paragraph that reads like one, and in a very small pane Codex
+  // draws no footer. A message goes out over an empty box or one unrecognised line, so neither rests on the footer
+  // alone: an empty box shows its placeholder beside `›`, and one line that cannot be read without the footer is a draft.
+  const writable = classified.kind === "unknown" || (classified.kind === "empty" && rawFirstText === "");
+  if (writable && footerAt < lines.length) {
+    const unaided = parseCodexUnborderedComposer(screen, options, lines.length);
+    return classified.kind === "unknown" && unaided.kind === "unknown" && !unaided.boxRecognised
+      ? { kind: "draft", text: joinedPlain }
+      : unaided;
   }
 
   return classified;
