@@ -47,7 +47,7 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
-import { chatComposer } from "./e2e-frontend/composer.js";
+import { chatComposer, composerPainted, composerText } from "./e2e-frontend/composer.js";
 import { TUI_REPLAY_PTY_SCRIPT } from "./support/tui-replay.js";
 import { reachLastOption, sheetFooter } from "./e2e-frontend/new-sheet.js";
 
@@ -1952,14 +1952,24 @@ esac
 
   it("sends composer text, with a skill picked from the `/` menu, to the pane unchanged", async () => {
     const composer = chatComposer(desktopPage);
+    const skillMenuEntry = desktopPage.getByText("E2E notes skill", { exact: false }).first();
+    // Each step waits for the draft, so a lost key fails here and not later at the pane.
+    const expectDraft = (text: string) => expect.poll(() => composerText(desktopPage), { timeout: 10_000 }).toBe(text);
     await composer.click();
     await composer.pressSequentially("/e2e-not");
-    await desktopPage.getByText("E2E notes skill", { exact: false }).first().waitFor({ state: "visible", timeout: 15_000 });
+    await skillMenuEntry.waitFor({ state: "visible", timeout: 15_000 });
+    await composerPainted(desktopPage);
     await composer.press("Enter"); // picks the highlighted skill; it does not send
+    await expectDraft("/e2e-notes ");
+    // The menu is still up until Paseo's next paint, and would take the Shift+Enter below (#746).
+    await skillMenuEntry.waitFor({ state: "hidden", timeout: 15_000 });
     const typed = 'two  spaces "quoted" back\\slash <b>&amp;</b> é中';
     await composer.pressSequentially(typed);
+    await expectDraft(`/e2e-notes ${typed}`);
     await composer.press("Shift+Enter");
+    await expectDraft(`/e2e-notes ${typed}\n`);
     await composer.pressSequentially("second line");
+    await expectDraft(`/e2e-notes ${typed}\nsecond line`);
     await desktopPage.getByRole("button", { name: "Send message", exact: true }).first().click();
 
     const received = await waitFor(
