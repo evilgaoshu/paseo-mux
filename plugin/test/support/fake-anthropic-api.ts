@@ -6,6 +6,7 @@
 // - `agent: <prompt>`  one Agent call with `run_in_background`; the sub-agent gets its own answer to `<prompt>`
 // - `ask: <json>`     one AskUserQuestion call with these `questions`; after its result, the same `tool done: …`
 // - `hold: <name>`     streams `partial <name>` and then nothing, until the client disconnects
+// - `fail: <text>`     HTTP 400, which Claude Code does not retry
 // - anything else      `reply: <text>`
 // Claude Code's check of a `/goal` condition (its Stop hook) is answered as met, or as not met when the condition
 // starts with `unmet: `; the turn Claude then starts to go on is held as `goal <rest of the condition>`.
@@ -148,6 +149,11 @@ export async function startFakeAnthropicApi(): Promise<FakeAnthropicApi> {
         ? { text: JSON.stringify(unmet ? { ok: false, reason: "not yet" } : { ok: true, reason: "done" }) }
         : suggestion ? { text: PROMPT_SUGGESTION } : main ? answerFor(body.messages) : { text: "ok" };
       if ("tool" in answer && answer.tool === "Agent") agentPrompts.add(String(answer.input.prompt));
+      if (main && "text" in answer && answer.text.startsWith("reply: fail: ")) {
+        res.writeHead(400, { "content-type": "application/json" })
+          .end('{"type":"error","error":{"type":"invalid_request_error","message":"fake bad request"}}');
+        return;
+      }
       const id = `${++counter}`;
       setTimeout(() => sendAnswer(res, id, body.model, body.stream === true, answer), ANSWER_DELAY_MS);
     });
