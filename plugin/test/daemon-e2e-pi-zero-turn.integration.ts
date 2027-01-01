@@ -12,6 +12,7 @@
  *    submits Turn 1 over the private companion Unix socket, and attaches full JSONL history on all 3 backends.
  * 2b. Stop during a slow companion turn (#521): the turn ends as stopped (the fake records the aborted row real Pi
  *    writes) and the next message is accepted and completes.
+ * 2d. A companion turn that ends with an API error (OSC 7501 `error`): the next message is accepted and completes (#691).
  * 3. `+ New` Pi (`createAgent({ provider: "mux-pi" })`): launches a 0-turn Pi without freezing and completes Turn 1.
  * 4. Two 0-turn Pi panes in the SAME cwd: both bind cleanly and never cross-bind or cross-deliver prompts.
  * 5. Plugin reload (`reloadPlugin`): bindings recover cleanly and subsequent messages complete without
@@ -918,6 +919,26 @@ function registerPiZeroTurnSuite(driver: BackendDriver): void {
         expect(events.filter((e) => e.pid === compPid && e.event === "turn_completed" && e.text === text)).toHaveLength(1);
       }
     }, 90_000);
+
+    it("2d. accepts the next message after a turn that ended with an API error (#691)", async () => {
+      const failing = "FAIL: rate limited";
+      const next = "after-api-error";
+      await ctx.client.sendMessage(compAgentId, failing, { messageId: "pi-error-a" });
+      await waitFor("the failed turn", async () =>
+        (await readEvents(ctx.eventLogPath)).some((e) => e.pid === compPid && e.event === "turn_completed" && e.text === failing) ? true : undefined,
+      );
+      await waitFor("chat no longer running after the error", async () =>
+        (extractAgentStatus(await ctx.client.fetchAgent(compAgentId)) !== "running" ? true : undefined));
+
+      await ctx.client.sendMessage(compAgentId, next, { messageId: "pi-error-b" });
+      await waitFor("reply after the error", async () => {
+        const texts = extractTimelineTexts(await ctx.client.fetchAgentTimeline(compAgentId));
+        if (!texts.some((t) => t.text.includes(`pi-echo: ${next}`))) return undefined;
+        return extractAgentStatus(await ctx.client.fetchAgent(compAgentId)) === "idle" ? true : undefined;
+      });
+      const events = await readEvents(ctx.eventLogPath);
+      expect(events.filter((e) => e.pid === compPid && e.event === "turn_started" && e.text === next)).toHaveLength(1);
+    }, 60_000);
 
     it("3. launches '+ New' Pi via createAgent(mux-pi) at Turn 0 without freezing and completes Turn 1", async () => {
       const eventsBefore = (await readEvents(ctx.eventLogPath)).length;

@@ -637,13 +637,15 @@ describe("Area 6 observability: all 3 sibling backend status classifiers", () =>
     }
   });
 
-  it("classifies herdr-core and Rex OSC status rules consistently (including Rex error+kind -> blocked vs herdr-core error -> unknown)", () => {
+  it("classifies herdr-core and Rex OSC status rules consistently (a plain error is idle; with a kind it is blocked on Rex, unknown on herdr-core)", () => {
     // herdr-core sibling
     expect(classifyHcStatusState({ state: "idle" })).toEqual({ status: "idle", rule: "osc_idle" });
     expect(classifyHcStatusState({ state: "working" })).toEqual({ status: "working", rule: "osc_working" });
     expect(classifyHcStatusState({ state: "blocked" })).toEqual({ status: "blocked", rule: "osc_blocked" });
     expect(classifyHcStatusState({ state: "done" })).toEqual({ status: "done", rule: "osc_done" });
     expect(classifyHcStatusState({ state: "error", kind: "auth" })).toEqual({ status: "unknown", rule: "osc_error_unknown" });
+    // Pi, Claude Code and Codex after a failed run: no kind (#691).
+    expect(classifyHcStatusState({ state: "error", app: "pi", msg: "429 rate limited" })).toEqual({ status: "idle", rule: "osc_error_idle" });
     expect(classifyHcStatusState(null)).toEqual({ status: "unknown", rule: "osc_absent" });
     expect(mapHcStatusState({ state: "error", kind: "auth" })).toBe("unknown");
 
