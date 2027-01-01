@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AgentInfo } from "./backend/protocol.js";
-import { refreshBackgroundCountsWhileWaiting } from "./background-shells.js";
+import { clearWaitingReadTimer, refreshBackgroundCountsWhileWaiting } from "./background-shells.js";
 import { InputValidationFreezeError, type BackendSubscription, type SubscriptionEventEnvelope } from "./backend/types.js";
 import {
   evaluateBusyVerdict,
@@ -105,6 +105,7 @@ export class LiveSession {
     } else if (state === "completed" || state === "failed" || state === "canceled") {
       clearSoftSlashTimer(this.session);
       clearWorkingPulseTimer(this.session);
+      clearWaitingReadTimer(this.session);
       if (this.connectivity.hasNoticeTimer) this.scheduleConnectivityNotice();
       dropUnmatchedSlashSteers(this.session, turnId);
       this.reconcileQueuedPromptExpiry();
@@ -205,10 +206,12 @@ export class LiveSession {
     clearTimeout(this.earlyAbortTimer);
     clearSoftSlashTimer(this.session);
     clearWorkingPulseTimer(this.session);
+    clearWaitingReadTimer(this.session);
     this.forks.stop();
   }
   paneChanged(): void { if (this.running) this.subscribePane(); }
   onReaderReplaced(): void {
+    clearWaitingReadTimer(this.session);
     this.readerUnsubscribe?.();
     this.readerUnsubscribe = this.running ? (this.session.state.reader?.subscribe(() => { this.notify(); }) ?? null) : null;
     this.lastTelemetrySnapshot = null;

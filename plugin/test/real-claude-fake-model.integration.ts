@@ -500,7 +500,13 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
     }, 90_000);
 
     // With an agent beside the shell, Claude's report names no shells and its footer only a total (#709).
-    it("a background agent beside the shell is counted from the footer's total", async () => {
+    it("a background agent beside the shell is counted from the footer's total", async ({ onTestFinished }) => {
+      // A `finally` for a failure too, after `afterEach` has printed its screen: a sub-agent left running, or Claude's
+      // turn about its completion, would fail the next case as well.
+      onTestFinished(async () => {
+        api.releaseHold("helper");
+        await waitForReply("reply:").catch(() => {});
+      }, 60_000);
       await send("agent: hold: helper");
       await waitFor("the agent to run", async () => (api.startedHolds.has("helper") ? true : undefined));
       await waitFor("the task total", async () => {
