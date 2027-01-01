@@ -48,10 +48,9 @@ import {
 import {
   checkSoftSlashSettle,
   clearSoftSlashTimer,
-  clearWorkingPulseTimer,
   reconcileTerminalOverlay,
-  shouldDeferWorkingPulse,
 } from "./slash-commands.js";
+import { clearWorkingPulseTimer, shouldDeferWorkingPulse } from "./working-pulse.js";
 
 export {
   PENDING_STEER_IDLE_EXPIRE_MS,

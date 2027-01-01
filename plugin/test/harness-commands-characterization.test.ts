@@ -191,7 +191,8 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       // Exact case overwrites built-in `compact`; different case `Compact` stays separate. Pi names a template after
       // its file, so a frontmatter `name` changes nothing.
       await writeFile(join(agentDir, "prompts", "compact.md"), "---\ndescription: Custom compact\n---\n");
-      await writeFile(join(agentDir, "prompts", "Compact.md"), "---\nname: other\ndescription: Uppercase Compact\n---\n");
+      // In the other root: on macOS both names would be one file.
+      await writeFile(join(cwd, ".pi", "prompts", "Compact.md"), "---\nname: other\ndescription: Uppercase Compact\n---\n");
       await writeFile(join(agentDir, "prompts", "shared.md"), "---\ndescription: User prompt\n---\n");
       await writeFile(join(agentDir, "skills", "s1", "SKILL.md"), "---\nname: shared\ndescription: User skill\n---\n");
       await writeFile(join(cwd, ".pi", "prompts", "shared.md"), "---\ndescription: Project prompt\n---\n");

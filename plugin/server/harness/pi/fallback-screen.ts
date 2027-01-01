@@ -1,9 +1,10 @@
 import { PaneReadResultSchema } from "../../backend/protocol.js";
 import type { BackendRequestFn } from "../../backend/pane-backend.js";
+import { stripAnsi } from "../../backend/shell-quote.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 
-async function readPiVisibleScreenText(
+export async function readPiVisibleScreenText(
   request: BackendRequestFn,
   paneId: string,
   signal: AbortSignal,
@@ -19,6 +20,23 @@ async function readPiVisibleScreenText(
   } catch {
     return null;
   }
+}
+
+/**
+ * The status Pi 1.10.0 puts in its editor's top border: `── ⠙ Compacting context... (escape to cancel) ────`, cut to
+ * leave one `─` in a narrow pane. `Retrying (1/3) in 4s...` stands for a retried summary or a retried turn. Above a long
+ * draft only the spinner may fit.
+ */
+const PI_COMPACTING_BORDER_RE = /^[─━═]{2,}\s+[\u2801-\u28FF]\s+(?:(?:Compacting|Summarizing|Retrying)\b.*)?[─━═]/;
+const PI_RULE_RE = /^[─━═]{2}.*[─━═]$/;
+
+/**
+ * Whether Pi runs a `/compact` (or summarises a branch) right now, or may do so. Only the border of the live editor
+ * counts, which has one more rule below it: a border quoted in the conversation has the whole editor below it.
+ */
+export function isPiCompactingScreen(screenText: string): boolean {
+  const rules = stripAnsi(screenText).split(/\r?\n/).map((line) => line.trim()).filter((line) => PI_RULE_RE.test(line));
+  return rules.length >= 2 && PI_COMPACTING_BORDER_RE.test(rules[rules.length - 2]!);
 }
 
 /**
