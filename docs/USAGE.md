@@ -169,6 +169,16 @@ The plugin reads the **daemon's** environment, not your shell's: set `HC_SOCKET`
 
 Optional session hooks tell Mux exactly which transcript belongs to which pane (without them Mux matches transcripts by process and folder, which can be ambiguous when several agents share one folder). Hooks are strictly opt-in and are **never installed, updated, or removed automatically**.
 
+Finding agents, chat, sending, Stop, approval cards, **+ New** and the live terminal all work without hooks. What they add:
+
+| With hooks you get | Agents | Without hooks |
+|---|---|---|
+| The exact transcript for each pane, even with several agents in one folder | Claude Code `>= 1.0.62`, Codex, Antigravity `>= 1.5.22`, Pi | Matched by process and folder, which can be ambiguous |
+| 5-hour and weekly quota | Claude Code on Pro, Max or Ultra | Not shown |
+| The full `Bash` command on approval cards | Claude Code `>= 2.1.75` | Only what fits on the terminal screen |
+| Approvals sent straight to Claude, with no keystrokes | Claude Code `>= 2.1.332`, for `Bash`, `Edit`, `Write`, `NotebookEdit` | A guarded keystroke in the terminal dialog |
+| Proof that a hook decision took effect (**Confirmed** / **Unconfirmed** / **Not applied**) | Claude Code `>= 2.1.332` | Not shown |
+
 Install or remove them in Paseo (covering **Claude Code** `>= 1.0.62`, **Codex**, **Antigravity (`agy`)** `>= 1.5.22`, and **Pi**): open **Hooks** on the Mux screen (or **Review hooks** on an outdated-hooks banner) or go to **Settings → Plugins → Mux → Session hooks**, then click **Install hooks** → **Confirm install** (or **Remove hooks** → **Confirm remove**). To change one agent only, use **Install**, **Update** or **Remove** on its row; the confirmation then lists and changes only that agent's files. Before touching disk, Mux displays an inline confirmation banner listing every file that will be created, updated, modified, or removed (preserving custom user hooks and foreign files).
 
 For **Claude Code**, the installer version-gates hook registrations in `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` (script at `hooks/paseo-mux-tmux-session.sh`, plus optional `hooks/paseo-mux-claude-statusline.sh` as the `statusLine`; a custom command `statusLine` is chained behind it, getting the same stdin and producing the status line output and exit code, and is restored on removal; any other custom `statusLine` is left alone) while preserving any existing user hooks on the same events:
