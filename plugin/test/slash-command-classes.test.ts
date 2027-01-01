@@ -1031,7 +1031,7 @@ describe("slash-command classes and terminal overlay", () => {
     });
   });
 
-  it("Pi submitPiPrompt routes local (/reload) and session (/clone) via agent.prompt after checking the editor", async () => {
+  it("Pi submitPiPrompt routes local (/session) and session (/clone) via agent.prompt after checking the editor", async () => {
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     const emptyPiScreen = [
       "────────────────────────────────────────────────────────────────",
@@ -1064,9 +1064,9 @@ describe("slash-command classes and terminal overlay", () => {
     };
     const controller = new AbortController();
 
-    // Local command `/reload` checks the editor first, then uses agent.prompt with expected_pid
+    // Local command `/session` checks the editor first, then uses agent.prompt with expected_pid
     const localTarget = { ...target, ref: { kind: "path" as const, value: "/sessions/switched.jsonl" } };
-    const reloadRes = await submitPiPrompt(localTarget, "/reload", {
+    const reloadRes = await submitPiPrompt(localTarget, "/session", {
       clientMessageId: "pi-reload",
       delivery: "auto",
       request,
@@ -1085,7 +1085,7 @@ describe("slash-command classes and terminal overlay", () => {
 
     expect(calls.filter((call) => call.method === "pane.read")).toHaveLength(2);
     expect(calls.filter((call) => call.method === "agent.prompt")).toEqual([
-      { method: "agent.prompt", params: { target: "hc:pi-1", text: "/reload", expected_pid: 4242 } },
+      { method: "agent.prompt", params: { target: "hc:pi-1", text: "/session", expected_pid: 4242 } },
       { method: "agent.prompt", params: { target: "hc:pi-1", text: "/clone", expected_pid: 4242 } },
     ]);
   });

@@ -3,9 +3,9 @@ import { join } from "node:path";
 import { discoverMarkdownCommands, type MarkdownCommandRoot } from "../kit/markdown-commands.js";
 import { classifyWithTable, type SlashClassifyTable } from "../kit/slash-classify.js";
 import type { HarnessCommand, HarnessHostContext, PromptRejection, SlashCommandEffect } from "../types.js";
+import { piCompanionInstalled } from "./companion-install.js";
 import { piAgentDir } from "./session-path.js";
 
-const MAX_SCAN_DEPTH = 3;
 const MAX_FILES_PER_ROOT = 128;
 const MAX_READ_BYTES = 16 * 1024;
 const VALID_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
@@ -55,6 +55,11 @@ const PI_SLASH_RULES: SlashClassifyTable = {
   compact: "turn",
 };
 
+/** A command of Pi itself, which wins over a prompt template with the same name. */
+export function isPiBuiltinCommand(name: string): boolean {
+  return Object.hasOwn(PI_SLASH_RULES, name);
+}
+
 /** Classify a Pi slash command into its behavioral effect, or `null` for non-slash input. */
 export function classifyPiSlashInput(
   text: string,
@@ -93,12 +98,13 @@ export function refuseUnknownPiCommand(
   };
 }
 
+/** Pi loads the `.md` files directly in the folder and names each after its file, whatever its frontmatter says. */
 function piPromptRoot(dir: string): MarkdownCommandRoot {
   return {
     dir,
-    layout: "recursive-md",
+    layout: "flat-md",
     kind: "command",
-    maxDepth: MAX_SCAN_DEPTH,
+    ignoreFrontmatterName: true,
     maxEntries: MAX_FILES_PER_ROOT,
     limitAccounting: "matched-file",
     merge: "overwrite-all",
@@ -123,6 +129,7 @@ function piSkillRoot(dir: string): MarkdownCommandRoot {
 export async function listPiCommands(ctx: {
   cwd: string;
   host?: HarnessHostContext;
+  remote?: boolean;
 }): Promise<readonly HarnessCommand[]> {
   const home = ctx.host?.home ?? homedir();
   const env = ctx.host?.env ?? process.env;
@@ -139,8 +146,10 @@ export async function listPiCommands(ctx: {
     );
   }
 
+  // Mux refuses `/reload` where it starts a companion, so the menu does not offer it there.
+  const noReload = !ctx.remote && (await piCompanionInstalled(env, home));
   return discoverMarkdownCommands({
-    builtins: PI_BUILTIN_COMMANDS,
+    builtins: noReload ? PI_BUILTIN_COMMANDS.filter((item) => item.name !== "reload") : PI_BUILTIN_COMMANDS,
     roots,
     parallel: false,
     sortEntries: false,

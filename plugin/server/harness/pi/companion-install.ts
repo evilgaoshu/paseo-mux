@@ -87,6 +87,16 @@ export async function piCompanionInstallStatus(env: NodeJS.ProcessEnv = process.
   return { state, path: target };
 }
 
+/** Whether a `/reload` in Pi would start an input companion. An install that cannot be read counts as one. */
+export async function piCompanionInstalled(env?: NodeJS.ProcessEnv, home?: string): Promise<boolean> {
+  try {
+    const { state } = await piCompanionInstallStatus(env, home);
+    return state === "current" || state === "outdated";
+  } catch {
+    return true;
+  }
+}
+
 /** The real location of `file`, following links in the part of the path that exists. */
 async function realLocation(file: string): Promise<string> {
   try {

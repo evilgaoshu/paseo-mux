@@ -21,7 +21,7 @@ import {
   type PromptRejection,
 } from "../types.js";
 import { classifyPiSlashInput, refuseUnknownPiCommand } from "./commands.js";
-import { piCompanionInstallStatus } from "./companion-install.js";
+import { piCompanionInstalled, piCompanionInstallStatus } from "./companion-install.js";
 import {
   abortPi,
   configurePi,
@@ -37,6 +37,7 @@ import {
 import { isSamePiSessionRef } from "./session-path.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
+import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate } from "./unsupported-commands.js";
 import { checkFallbackScreenState, hasVisiblePiPanelMarker, piResendCheck } from "./fallback-screen.js";
 
 export { detectPiScreenDraft };
@@ -721,10 +722,17 @@ export async function submitPiPrompt(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   text: string,
   { signal, request, delivery, capabilities, promptSettleMs, cwd, listedCommands }: PromptDeliveryContext,
-  opts?: { inputDeps?: PiInputDeps; skillDeps?: PiSkillDeps },
+  opts?: { inputDeps?: PiInputDeps; skillDeps?: PiSkillDeps; companionInstalled?: () => Promise<boolean> },
 ): Promise<PromptDelivery> {
   const inputDeps = opts?.inputDeps;
   const slashEffect = classifyPiSlashInput(text);
+  if (
+    isPiReload(text) &&
+    !isRemotePane(target) &&
+    ((await piInputReachable(target.pid, inputDeps)) || (await (opts?.companionInstalled ?? piCompanionInstalled)()))
+  ) {
+    return PI_RELOAD_REFUSAL;
+  }
   if (slashEffect === "local" || slashEffect === "session") {
     const preCheck = await checkPiResetInput(target, { signal, request }, opts);
     if (preCheck) return preCheck;
@@ -773,6 +781,8 @@ export async function submitPiPrompt(
     }
     return submitPiViaBackendPrompt(target, text, { signal, request, delivery }, target.ref);
   }
+  const template = isRemotePane(target) ? null : refusePiPromptTemplate(text, listedCommands);
+  if (template) return template;
   // Only here: Pi expands a typed `/skill:` itself, and a remote pane's files are not on this machine. Before the panel
   // check, which stays next to the write.
   const sent = isRemotePane(target) ? text : await expandPiSkill(text, { pid: target.pid, ref: target.ref, cwd, listedCommands }, opts?.skillDeps);

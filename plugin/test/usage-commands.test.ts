@@ -388,10 +388,10 @@ describe("Pi adapter usage & commands", () => {
     tempDirs.push(dir);
     const agentDir = join(dir, "agent");
     const cwd = join(dir, "project");
-    await mkdir(join(agentDir, "prompts", "ops"), { recursive: true });
+    await mkdir(join(agentDir, "prompts"), { recursive: true });
     await mkdir(join(agentDir, "skills", "global-skill"), { recursive: true });
     await mkdir(join(cwd, ".pi", "skills", "local-skill"), { recursive: true });
-    await writeFile(join(agentDir, "prompts", "ops", "deploy.md"), "---\ndescription: Deploy service\nargument-hint: <env>\n---\nBody");
+    await writeFile(join(agentDir, "prompts", "deploy.md"), "---\ndescription: Deploy service\nargument-hint: <env>\n---\nBody");
     await writeFile(join(agentDir, "skills", "global-skill", "SKILL.md"), "---\nname: global-skill\ndescription: Global helper\n---\nInstructions");
     await writeFile(join(cwd, ".pi", "skills", "local-skill", "SKILL.md"), "---\nname: local-skill\ndescription: Project helper\n---\nInstructions");
     await writeFile(join(dir, "secret.md"), "---\ndescription: Should be skipped\n---\nSecret");
@@ -401,7 +401,7 @@ describe("Pi adapter usage & commands", () => {
     const commands = await listPiCommands({ cwd, host: { home: dir, env: { PI_CODING_AGENT_DIR: agentDir } } });
     const byName = new Map(commands.map((c) => [c.name, c]));
     expect(byName.get("compact")).toMatchObject({ kind: "command" });
-    expect(byName.get("ops:deploy")).toEqual({ name: "ops:deploy", description: "Deploy service", argumentHint: "<env>", kind: "command", effect: "turn" });
+    expect(byName.get("deploy")).toEqual({ name: "deploy", description: "Deploy service", argumentHint: "<env>", kind: "command", effect: "turn" });
     expect(byName.get("skill:global-skill")).toEqual({ name: "skill:global-skill", description: "Global helper", kind: "skill", effect: "turn" });
     expect(byName.get("skill:local-skill")).toEqual({ name: "skill:local-skill", description: "Project helper", kind: "skill", effect: "turn" });
     expect(byName.has("leak")).toBe(false);

@@ -82,7 +82,7 @@ function makeThinkingPopupStillOpenScreen(commandLine = "/thinking low"): string
 afterEach(cleanupPi);
 
 describe("Item 2: Pi local & session slash command draft/dialog/unknown guards", () => {
-  it("refuses /reload on real Pi draft fixtures with rejected (zero bytes written)", async () => {
+  it("refuses /session on real Pi draft fixtures with rejected (zero bytes written)", async () => {
     for (const [label, screen] of [
       ["working-draft (tmux ANSI)", WORKING_DRAFT_SCREEN],
       ["working-draft-hc (herdr-core plain)", WORKING_DRAFT_HC_SCREEN],
@@ -105,7 +105,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
           paneId: "tmux:%1",
           terminalId: "tmux:%1",
         },
-        "/reload",
+        "/session",
         {
           signal: new AbortController().signal,
           request,
@@ -121,7 +121,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     }
   });
 
-  it("refuses /reload on real Pi panel/dialog/unrecognised screens (zero bytes written)", async () => {
+  it("refuses /session on real Pi panel/dialog/unrecognised screens (zero bytes written)", async () => {
     for (const [label, screen, expectedMessage, expectedReason] of [
       ["slash-model-1.5s panel", SLASH_MODEL_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
       ["slash-thinking-1.5s panel", SLASH_THINKING_PANEL_SCREEN, /panel or dialog is open/i, "terminal_panel_open"],
@@ -146,7 +146,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
           paneId: "tmux:%1",
           terminalId: "tmux:%1",
         },
-        "/reload",
+        "/session",
         {
           signal: new AbortController().signal,
           request,
@@ -163,7 +163,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     }
   });
 
-  it("refuses /reload when pane.read fails (unknown editor state, zero bytes written)", async () => {
+  it("refuses /session when pane.read fails (unknown editor state, zero bytes written)", async () => {
     const calls: string[] = [];
     const request = mockBackendRequest(async (method) => {
       calls.push(method);
@@ -179,7 +179,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
         paneId: "tmux:%1",
         terminalId: "tmux:%1",
       },
-      "/reload",
+      "/session",
       {
         signal: new AbortController().signal,
         request,
@@ -194,7 +194,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     expect(calls).toEqual(["pane.read"]);
   });
 
-  it("allows /reload and /clone on real Pi empty-editor fixtures and refuses /clone on draft", async () => {
+  it("allows /session and /clone on real Pi empty-editor fixtures and refuses /clone on draft", async () => {
     for (const [label, screen] of [
       ["idle.screen.txt", IDLE_SCREEN],
       ["slash-session-1.5s.screen.txt", SLASH_SESSION_SCREEN],
@@ -219,7 +219,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
           paneId: "tmux:%1",
           terminalId: "tmux:%1",
         },
-        "/reload",
+        "/session",
         {
           signal: new AbortController().signal,
           request,
@@ -229,7 +229,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
       expect(reloadRes, label).toEqual({ type: "accepted" });
       expect(calls, label).toEqual([
         { method: "pane.read", params: { pane_id: "tmux:%1", source: "visible", lines: 25, strip_ansi: true } },
-        { method: "agent.prompt", params: { target: "tmux:%1", text: "/reload", expected_pid: 4242 } },
+        { method: "agent.prompt", params: { target: "tmux:%1", text: "/session", expected_pid: 4242 } },
       ]);
     }
 
@@ -289,7 +289,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     started.pi.draft = "half-written prompt";
     const draftRes = await submitPiPrompt(
       target,
-      "/reload",
+      "/session",
       { signal: new AbortController().signal, request, capabilities: () => GUARDED_CAPS },
       { inputDeps: started.deps },
     );
@@ -316,7 +316,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     started.pi.emit("ui_prompt_start");
     const dialogRes = await submitPiPrompt(
       target,
-      "/reload",
+      "/session",
       { signal: new AbortController().signal, request, capabilities: () => GUARDED_CAPS },
       { inputDeps: started.deps },
     );
@@ -332,7 +332,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     started.pi.idle = false;
     const busyRes = await submitPiPrompt(
       target,
-      "/reload",
+      "/session",
       { signal: new AbortController().signal, request, capabilities: () => GUARDED_CAPS },
       { inputDeps: started.deps },
     );
@@ -350,7 +350,7 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     };
     const unknownEditorRes = await submitPiPrompt(
       target,
-      "/reload",
+      "/session",
       { signal: new AbortController().signal, request, capabilities: () => GUARDED_CAPS },
       { inputDeps: started.deps },
     );
@@ -361,17 +361,17 @@ describe("Item 2: Pi local & session slash command draft/dialog/unknown guards",
     expect(calls).toEqual([]);
     started.pi.context.ui.getEditorText = origGetEditorText;
 
-    // 6. Companion clean & idle -> checks screen for built-in panels, then delivers `/reload` via agent.prompt.
+    // 6. Companion clean & idle -> checks screen for built-in panels, then delivers `/session` via agent.prompt.
     const okRes = await submitPiPrompt(
       target,
-      "/reload",
+      "/session",
       { signal: new AbortController().signal, request, capabilities: () => GUARDED_CAPS },
       { inputDeps: started.deps },
     );
     expect(okRes).toEqual({ type: "accepted" });
     expect(calls).toEqual([
       { method: "pane.read", params: { pane_id: "hc:t1", source: "visible", lines: 25, strip_ansi: true } },
-      { method: "agent.prompt", params: { target: "hc:t1", text: "/reload", expected_pid: process.pid } },
+      { method: "agent.prompt", params: { target: "hc:t1", text: "/session", expected_pid: process.pid } },
     ]);
   });
 });

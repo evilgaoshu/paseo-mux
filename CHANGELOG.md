@@ -18,6 +18,9 @@ All notable changes to `paseo-mux` are documented in this file.
 - Emoji such as `✅`, `⭐` and `🌡` are measured as wide as the terminal draws them when Mux checks a long message that scrolled the input box.
 - Codex in a terminal that reports its colours, and on `herdr-core`: messages are delivered again while a goal is shown under the input box (active, paused, stalled or achieved), with a model whose name does not start with `gpt-`, `o1`, `o3`, `o4` or `codex`, and under a long status line that wraps. Before, Mux could not tell where the input box ended: a send stopped with the text typed but not submitted or was refused with `A panel is open`, and **Close panel** reported that the panel was still open.
 - A message is less often left unsent in the terminal because the screen keeps changing, such as the seconds Claude Code counts beside an active `/goal`. When Enter is refused for that reason, Mux now waits for the next change before it checks everything again and presses Enter, and keeps trying for 3 seconds. The text is still typed only once. A slow terminal under heavy load can still refuse.
+- Pi with the input companion: a custom prompt template sent from Paseo is now refused, with nothing sent, instead of reaching the model as the words `/name args` while Mux reported it as sent. Run templates in the terminal (#693).
+- Pi with the input companion: `/reload` is no longer offered when you type `/`, and is refused with the reason when you send it, because it makes the chat read-only. Run it in the terminal, then use **Open current chat** (#693).
+- Pi: the `/` list names prompt templates as Pi does, after their file, and no longer lists files in subfolders, which Pi does not load.
 
 ## 0.6.5 (2026-12-31)
 
