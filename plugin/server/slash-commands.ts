@@ -522,6 +522,8 @@ export async function deliverLocalSlashCommand(params: {
     settleNonAcceptedDelivery(outcome, fail);
     return;
   }
+  // Work reported from here on is the command's own (Pi's `/compact`), not a late echo of the turn before it.
+  session.state.staleWorking = null;
   emitResult(clientMessageId, { type: "completed" }, { delivery: "auto" });
   emitLocalCommandRow(session, commandLabel);
   await inspectOverlayAfterLocalCommand(session, activeAgent, generation);

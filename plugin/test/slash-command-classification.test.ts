@@ -96,7 +96,7 @@ describe("per-adapter slash command classification", () => {
     expect(codexByName.get("mention")).toBe("panel");
 
     const piByName = new Map(PI_BUILTIN_COMMANDS.map((c) => [c.name, c.effect]));
-    expect(piByName.get("compact")).toBe("turn");
+    expect(piByName.get("compact")).toBe("local");
     expect(piByName.get("reload")).toBe("local");
     expect(piByName.get("tree")).toBe("panel");
     expect(piByName.get("settings")).toBe("panel");
@@ -383,7 +383,7 @@ describe("per-adapter slash command classification", () => {
     for (const cmd of ["clear", "config", "agents", "permissions", "usage", "help"]) {
       expect(classify(`/${cmd}`), `pi removed /${cmd}`).toBe("unknown");
     }
-    expect(classify("/compact")).toBe("turn");
+    expect(classify("/compact")).toBe("local");
     expect(classify("/Compact")).toBe("unknown");
     expect(classify("/MODEL")).toBe("unknown");
     expect(classify("/MySkill")).toBe("turn");
@@ -428,7 +428,7 @@ describe("per-adapter slash command classification", () => {
       pi: {
         fork: { expected: "panel", reason: "local on empty session, panel once messages exist" },
         clone: { expected: "session", reason: "local error on empty unsaved session, clones session when active" },
-        compact: { expected: "turn", reason: "local error on too-small session, compaction turn otherwise" },
+        compact: { expected: "local", reason: "the input companion would send it to the model as text, so it is typed; the compaction reports working" },
       },
     };
 

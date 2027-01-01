@@ -12,7 +12,7 @@ const VALID_COMMAND_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
 /** Safe built-in Pi slash commands (excludes session-resetting commands like `/new` or `/quit`). */
 export const PI_BUILTIN_COMMANDS: readonly HarnessCommand[] = [
-  { name: "compact", description: "Compact conversation context to free up the context window", argumentHint: "[instructions]", kind: "command", effect: "turn" },
+  { name: "compact", description: "Compact conversation context to free up the context window", argumentHint: "[instructions]", kind: "command", effect: "local" },
   { name: "tree", description: "Navigate conversation branches in the session tree", kind: "command", effect: "panel" },
   { name: "reload", description: "Reload Pi extensions, skills, and prompt templates", kind: "command", effect: "local" },
   { name: "settings", description: "View or update Pi settings", kind: "command", effect: "panel" },
@@ -40,6 +40,8 @@ const PI_SLASH_RULES: SlashClassifyTable = {
   thinking: { noArgs: "panel", withArgs: "local" },
   // Local commands
   changelog: "local",
+  // Typed into Pi: the input companion would hand it to the model as text. Pi reports `working` while it compacts.
+  compact: "local",
   copy: "local",
   export: "local",
   hotkeys: "local",
@@ -51,8 +53,6 @@ const PI_SLASH_RULES: SlashClassifyTable = {
   // State-dependent: prints an error on an empty unsaved session, clones to a new session file when active.
   clone: "session",
   new: "session",
-  // Built-in turn commands
-  compact: "turn",
 };
 
 /** A command of Pi itself, which wins over a prompt template with the same name. */

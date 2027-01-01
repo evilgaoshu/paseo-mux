@@ -397,6 +397,19 @@ describe("slash-command classes and terminal overlay", () => {
     expect(rig.session.state.tracker.activeTurn).toBe(activeTurnId);
   });
 
+  it("shows the work of a local command as running, also right after a turn too fast to be seen working (#693)", async () => {
+    const rig = await setupRig();
+    // Armed by that turn. tmux and Rex report a status once, so a swallowed `working` would not come again.
+    rig.session.state.staleWorking = {
+      endId: rig.session.state.snapshot?.lastTurnEndId, echoed: false, armedAtMs: Date.now(), armedStatusMs: null, suppressedCount: 0,
+    };
+    await rig.session.prompt(textPrompt("local-work", "/diff"));
+    expect(turnsOf(rig.events)).toHaveLength(0);
+    rig.setStatus("working");
+    await rig.session.live.reconcile();
+    expect(turnsOf(rig.events)).toMatchObject([{ state: "started" }]);
+  });
+
   it("handles local slash commands: refuses steer & busy, runs when idle without a turn, emits completed + info row, and is idempotent", async () => {
     const rig = await setupRig();
 

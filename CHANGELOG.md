@@ -22,6 +22,8 @@ All notable changes to `paseo-mux` are documented in this file.
 - Pi with the input companion: `/reload` is no longer offered when you type `/`, and is refused with the reason when you send it, because it makes the chat read-only. Run it in the terminal, then use **Open current chat** (#693).
 - Pi: the `/` list names prompt templates as Pi does, after their file, and no longer lists files in subfolders, which Pi does not load.
 - `herdr-core`: after a run of Pi, Claude Code or Codex ended with an API error, such as a rate limit, the chat takes the next message again, also after a failed `/compact` in Pi. Before, Mux read the reported error as an unknown state, refused every message and setting change, and the chat stayed stuck until the agent ran again in the terminal. While the agent is still retrying by itself it counts as working, as before. tmux and Rex were not affected (#691).
+- Pi with the input companion: `/compact`, with or without instructions, now compacts the conversation instead of reaching the model as text. While Pi is working it ends the current turn first, as in the terminal. A message sent during the compaction waits in Pi's queue and is sent once it ends; before, Pi dropped it although Mux reported it as sent (#693).
+- Pi without the input companion, also on another host: a message that starts with `!` is no longer typed into Pi, which would have run it as a shell command. Mux refuses it with nothing sent, as for the other agents.
 
 ## 0.6.5 (2026-12-31)
 
