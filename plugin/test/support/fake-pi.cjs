@@ -73,6 +73,8 @@ const isNonTuiMode = Boolean(modeValue && modeValue !== "tui");
  *   (0700/0600) speaking Pi input companion protocol v1 (`inspect`, `submit`, `steer`, `configure`, `abort`).
  * - Renders Pi's clean idle/working UI (`─` rules, NO false draft text) and emits OSC 7501
  *   (`\x1b]7501;app=pi:state=<idle|working>\x1b\\`).
+ * - `/compact` typed into the editor compacts for 5 s, reported as `working`. Lines typed meanwhile are queued and run
+ *   afterwards; a companion `steer` is answered `accepted` and then lost, as in Pi 1.10.0.
  * - A prompt starting with `FAIL:` ends like a run whose API call failed for good: an assistant entry with `stopReason`
  *   `error`, and OSC 7501 `error` until the next run.
  * - On Turn 1 (stdin fallback OR companion `submit`), creates the Pi v3 JSONL transcript, writes user +
@@ -84,6 +86,9 @@ const BRACKET_START = "\x1b[200~";
 const BRACKET_END = "\x1b[201~";
 const RULE = "─".repeat(60);
 const WORKING_TOP_RULE = `── ⠼ Working ${"─".repeat(47)}`;
+
+const COMPACTING_TOP_RULE = `── ⠙ Compacting context... (escape to cancel) ${"─".repeat(14)}`;
+const COMPACTION_MS = 5_000;
 
 const AVAILABLE_MODELS = [
   {
@@ -159,6 +164,7 @@ let osc7577Reported = false;
 let lastEntryId = null;
 let working = false;
 let lastRunFailed = false;
+let compacting = false;
 let draft = "";
 let lastReplyLine = "";
 let totalInputTokens = 0;
@@ -392,8 +398,8 @@ function appendAssistantMessage(replyText, stopReason = "stop") {
  * `stopReason: "aborted"`, so the transcript always shows how the turn ended. Only a turn in progress writes one.
  */
 function recordAbortedTurn() {
-  if (!working) return;
-  appendAssistantMessage("", "aborted");
+  if (working && !compacting) appendAssistantMessage("", "aborted");
+  compacting = false;
 }
 
 function emitOscStatus(state) {
@@ -406,7 +412,7 @@ function render() {
   const lines = [
     `Fake Pi ready (${currentSessionId})`,
     ...(lastReplyLine ? [lastReplyLine] : []),
-    working ? WORKING_TOP_RULE : RULE,
+    compacting ? COMPACTING_TOP_RULE : working ? WORKING_TOP_RULE : RULE,
     // Keep the interior empty when draft === "" so `detectPiScreenDraft` sees "empty" (NO false draft text).
     draft,
     RULE,
@@ -425,7 +431,26 @@ function finishTurn(promptText, source) {
   working = false;
   render();
   logEvent({ event: "turn_completed", source, text: promptText, queuedCount: queuedSteers.length });
+  drainQueue();
+}
 
+function compact() {
+  working = true;
+  compacting = true;
+  render();
+  logEvent({ event: "compaction_started" });
+  activeTimer = setTimeout(() => {
+    activeTimer = null;
+    working = false;
+    compacting = false;
+    appendEntry({ type: "compaction", summary: "fake summary", tokensBefore: 20 });
+    render();
+    logEvent({ event: "compaction_completed" });
+    drainQueue();
+  }, COMPACTION_MS);
+}
+
+function drainQueue() {
   if (queuedSteers.length > 0) {
     const nextSteer = queuedSteers.shift();
     activeTimer = setTimeout(() => {
@@ -554,6 +579,10 @@ function handleCompanionRequest(request, socket) {
     }
     if (draft.trim()) {
       return refuse("editor_not_empty", "Pi has a terminal draft. Send or remove it in the terminal first; it has not been changed.");
+    }
+    if (compacting) {
+      logEvent({ event: "companion_steer_lost", text: text.trim() });
+      return reply({ type: "accepted" });
     }
     queuedSteers.push({ text: text.trim(), source: "companion" });
     logEvent({ event: "companion_steer", text: text.trim(), queueLength: queuedSteers.length });
@@ -737,6 +766,11 @@ function handleSubmittedLine(rawLine) {
     initSession("/new");
     render();
     logEvent({ event: "reset_completed", command: "/new", oldSessionId, newSessionId: currentSessionId, generation });
+    return;
+  }
+
+  if (!working && /^\/compact(?: |$)/.test(text)) {
+    compact();
     return;
   }
 

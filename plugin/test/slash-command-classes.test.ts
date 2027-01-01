@@ -397,6 +397,35 @@ describe("slash-command classes and terminal overlay", () => {
     expect(rig.session.state.tracker.activeTurn).toBe(activeTurnId);
   });
 
+  it("shows the work of a local command as running, also right after a turn too fast to be seen working (#693)", async () => {
+    const rig = await setupRig();
+    // Armed by that turn. tmux and Rex report a status once, so a swallowed `working` would not come again.
+    rig.session.state.staleWorking = {
+      endId: rig.session.state.snapshot?.lastTurnEndId, echoed: false, armedAtMs: Date.now(), armedStatusMs: null, suppressedCount: 0,
+    };
+    await rig.session.prompt(textPrompt("local-work", "/diff"));
+    expect(turnsOf(rig.events)).toHaveLength(0);
+    rig.setStatus("working");
+    await rig.session.live.reconcile();
+    expect(turnsOf(rig.events)).toMatchObject([{ state: "started" }]);
+  });
+
+  it("opens the turn of a local command after its result, not from the command's own text on screen (#693)", async () => {
+    const rig = await setupRig({
+      submitPrompt: async () => {
+        rig.setStatus("working"); // tmux: the half-typed command changed the screen
+        await rig.session.live.reconcile();
+        return { type: "accepted" };
+      },
+    });
+    await rig.session.prompt(textPrompt("local-typed", "/diff"));
+    expect(turnsOf(rig.events)).toHaveLength(0);
+    // The status does not change again, so no backend event follows: the session looks by itself.
+    await vi.waitFor(() => expect(turnsOf(rig.events)).toMatchObject([{ state: "started" }]), { timeout: 3_000 });
+    const order = rig.events.map((e) => e.type).filter((type) => type === "session.prompt_result" || type === "session.turn");
+    expect(order).toEqual(["session.prompt_result", "session.turn"]);
+  });
+
   it("handles local slash commands: refuses steer & busy, runs when idle without a turn, emits completed + info row, and is idempotent", async () => {
     const rig = await setupRig();
 

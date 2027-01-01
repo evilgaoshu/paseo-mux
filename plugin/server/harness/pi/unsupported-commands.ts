@@ -1,7 +1,8 @@
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { checkLexicalPromptHazard, formatLexicalRejection } from "../prompt-guards.js";
 import type { HarnessCommand, PromptRejection } from "../types.js";
-import { isPiBuiltinCommand } from "./commands.js";
+import { isPiBuiltinCommand, refuseUnknownPiCommand } from "./commands.js";
 import { piAgentDir } from "./session-path.js";
 
 /** `/name args` as Pi splits it, after its editor trimmed the text. */
@@ -37,6 +38,19 @@ export async function refusePiPromptTemplate(
     type: "rejected",
     message: `Mux cannot run the Pi prompt template /${name}, so nothing was sent. Run it in the terminal instead.`,
   };
+}
+
+/** Typed text that Enter would not send: after a `\` it starts a new line, and after `@word` it picks a file from the menu. */
+export function refuseUnsentText(text: string): PromptRejection | null {
+  const hazard = checkLexicalPromptHazard("pi", text);
+  if (hazard) return { type: "rejected", message: formatLexicalRejection("Pi", hazard) };
+  if (!text.trimEnd().endsWith("\\")) return null;
+  return { type: "rejected", message: 'Prompt ends with "\\", which makes Enter start a new line in Pi instead of sending; rephrase or send it directly in the terminal.' };
+}
+
+/** Text Pi's editor would not take as a message, which includes `!` (runs a shell) and an unknown `/word` (can run another command). */
+export function refuseTypedText(text: string, listedCommands: readonly HarnessCommand[] | undefined): PromptRejection | null {
+  return refuseUnsentText(text) ?? refuseUnknownPiCommand(text, listedCommands);
 }
 
 /** Pi runs only the bare word; `/reload now` is a message. */

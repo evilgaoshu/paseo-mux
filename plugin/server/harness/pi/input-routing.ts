@@ -12,6 +12,7 @@ import {
   type ConfigTarget,
   type ConfigureResult,
   type ConfigureTarget,
+  type HarnessCommand,
   type HarnessConfig,
   type InputMode,
   type InputTarget,
@@ -20,7 +21,7 @@ import {
   type PromptDeliveryContext,
   type PromptRejection,
 } from "../types.js";
-import { classifyPiSlashInput, refuseUnknownPiCommand } from "./commands.js";
+import { classifyPiSlashInput } from "./commands.js";
 import { piCompanionInstalled, piCompanionInstallStatus } from "./companion-install.js";
 import {
   abortPi,
@@ -33,12 +34,14 @@ import {
   submitPiInput,
   type PiCompanionProbe,
   type PiInputDeps,
+  type PiLiveState,
 } from "./input.js";
 import { isSamePiSessionRef } from "./session-path.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
-import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate } from "./unsupported-commands.js";
-import { checkFallbackScreenState, hasVisiblePiPanelMarker, piResendCheck } from "./fallback-screen.js";
+import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate, refuseTypedText, refuseUnsentText } from "./unsupported-commands.js";
+import { checkFallbackScreenState, hasVisiblePiPanelMarker, isPiCompactingScreen, piResendCheck, readPiVisibleScreenText } from "./fallback-screen.js";
+import { hasPiPanelMarker } from "./panel-markers.js";
 
 export { detectPiScreenDraft };
 
@@ -718,6 +721,35 @@ export async function inspectPiPaneInput(
   return { pid, instanceId };
 }
 
+/**
+ * A message sent while Pi compacts. The companion would answer "accepted" and Pi drop it: its extension API takes no
+ * prompt until the compaction ends. Typed into the editor, Pi queues it and sends it afterwards.
+ */
+async function queueDuringCompaction(
+  target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
+  text: string,
+  { signal, request }: Pick<PromptDeliveryContext, "signal" | "request">,
+  listedCommands: readonly HarnessCommand[] | undefined,
+  inputDeps: PiInputDeps | undefined,
+): Promise<PromptDelivery> {
+  const unsafe = refuseTypedText(text, listedCommands);
+  if (unsafe) return unsafe;
+  let live: PiLiveState;
+  try {
+    live = await inspectPiInput(target.pid, requireRef(target.ref), signal, inputDeps);
+  } catch (error) {
+    if (error instanceof InputValidationFreezeError) throw error;
+    return { type: "rejected", message: `Could not check Pi's editor, so nothing was sent. (${error instanceof Error ? error.message : String(error)})` };
+  }
+  if (live.instanceId !== target.instanceId) {
+    return { type: "rejected", message: "The Pi process or its input companion was replaced; reconnect first." };
+  }
+  // Busy is expected here; a draft, an unreadable editor or a dialog still refuses.
+  const refusal = checkPiCompanionLiveState({ ...live, idle: true, hasPendingMessages: false });
+  if (refusal) return refusal;
+  return submitPiViaBackendPrompt(target, text, { signal, request, delivery: "steer" }, target.ref);
+}
+
 export async function submitPiPrompt(
   target: InputTarget & { instanceId: string; paneId: string; terminalId: string },
   text: string,
@@ -734,7 +766,7 @@ export async function submitPiPrompt(
     return PI_RELOAD_REFUSAL;
   }
   if (slashEffect === "local" || slashEffect === "session") {
-    const preCheck = await checkPiResetInput(target, { signal, request }, opts);
+    const preCheck = refuseUnsentText(text) ?? (await checkPiResetInput(target, { signal, request }, opts));
     if (preCheck) return preCheck;
     if (slashEffect === "local") {
       const twoEnter = parsePiTwoEnterSlashCommand(text);
@@ -759,8 +791,8 @@ export async function submitPiPrompt(
     isBackendInstance(target.instanceId) ||
     (canFallback && (isRemotePane(target) || !(await piInputReachable(target.pid, inputDeps))))
   ) {
-    const unknown = refuseUnknownPiCommand(text, listedCommands);
-    if (unknown) return unknown;
+    const unsafe = refuseTypedText(text, listedCommands);
+    if (unsafe) return unsafe;
     const screenCheck = await checkFallbackScreenState(request, target.paneId, signal);
     if (screenCheck === "panel") {
       return piPanelOpenRejection();
@@ -787,13 +819,17 @@ export async function submitPiPrompt(
   // check, which stays next to the write.
   const sent = isRemotePane(target) ? text : await expandPiSkill(text, { pid: target.pid, ref: target.ref, cwd, listedCommands }, opts?.skillDeps);
   if (typeof sent !== "string") return sent;
-  if (await hasVisiblePiPanelMarker(request, target.paneId, signal)) {
+  const screen = await readPiVisibleScreenText(request, target.paneId, signal);
+  if (screen !== null && hasPiPanelMarker(screen)) {
     return piPanelOpenRejection();
   }
   if (signal.aborted) {
     return { type: "rejected", message: "Prompt delivery was aborted before input was sent." };
   }
   if (delivery === "steer") {
+    if (screen !== null && !isRemotePane(target) && isPiCompactingScreen(screen)) {
+      return queueDuringCompaction(target, text, { signal, request }, listedCommands, inputDeps);
+    }
     return steerPiInput(target.pid, requireRef(target.ref), target.instanceId, sent, signal, inputDeps);
   }
   return submitPiInput(target.pid, requireRef(target.ref), target.instanceId, sent, signal, inputDeps);
