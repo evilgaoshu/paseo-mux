@@ -8,6 +8,7 @@ import type { AgentInfo } from "../server/backend/protocol.js";
 import { bindingOf } from "../server/binding.js";
 import { WAITING_FOOTER_READ_MS } from "../server/background-shells.js";
 import { STALE_WORKING_EXPIRE_MS } from "../server/busy-verdict.js";
+import { RECONCILE_FALLBACK_INTERVAL_MS } from "../server/reconnect-backoff.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { parseClaudeBackgroundShellCount, parseClaudeBackgroundTaskCount } from "../server/harness/claude/background-shells.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
@@ -220,6 +221,7 @@ const caps = (over: Partial<BackendCapabilities> = {}): BackendCapabilities => (
 const sessions: MuxHarnessSession[] = [];
 afterEach(() => {
   for (const s of sessions.splice(0)) s.close();
+  vi.useRealTimers();
 });
 
 async function rig(opts: { adapter: HarnessAdapter; kind: string; screen: string; capabilities?: Partial<BackendCapabilities> }) {
@@ -405,17 +407,18 @@ describe("a turn that leaves a background shell running", () => {
   });
 });
 
-describe("waiting for a background agent after the turn (#709)", () => {
-  const waiting = async () => {
-    const r = await rig({
-      adapter: claudeAdapter, kind: "claude", screen: fixture("idle"), capabilities: { requireRecognisedInputBox: true },
-    });
-    r.setReport({ state: "working" });
-    r.transcript.append({ id: "u1", kind: "user", text: "start both" });
-    await r.session.live.reconcile();
-    return r;
-  };
+/** A chat whose turn runs while the backend says `working`; append its turn end to start the waiting. */
+const waiting = async () => {
+  const r = await rig({
+    adapter: claudeAdapter, kind: "claude", screen: fixture("idle"), capabilities: { requireRecognisedInputBox: true },
+  });
+  r.setReport({ state: "working" });
+  r.transcript.append({ id: "u1", kind: "user", text: "start both" });
+  await r.session.live.reconcile();
+  return r;
+};
 
+describe("waiting for a background agent after the turn (#709)", () => {
   it("reads the footer though the backend still says working, at most every WAITING_FOOTER_READ_MS", async () => {
     const r = await waiting();
     r.setScreen(fixture("background-tasks-mixed"));
@@ -468,6 +471,106 @@ describe("waiting for a background agent after the turn (#709)", () => {
     r.skipTime(WAITING_FOOTER_READ_MS + 1);
     await r.session.live.reconcile();
     expect(r.session.state).toMatchObject({ connected: true, backgroundShellCount: null, backgroundTaskCount: null });
+  });
+});
+
+describe("a footer read that came before Claude redrew it (#657)", () => {
+  /** The turn has ended and the footer was read once, still showing what it did before. */
+  const readTooEarly = async () => {
+    vi.useFakeTimers();
+    const r = await waiting();
+    r.setScreen(fixture("background-agent-only"));
+    r.transcript.append({ id: "a1", kind: "assistant", text: "started", end: "completed" });
+    const before = r.reads.length;
+    const timeouts = vi.spyOn(globalThis, "setTimeout");
+    await r.session.live.reconcile();
+    expect(r.reads.length - before).toBe(1);
+    expect(r.session.state.backgroundTaskCount).toBe(0);
+    const scheduled = timeouts.mock.results.filter((_result, i) => timeouts.mock.calls[i]?.[1] === WAITING_FOOTER_READ_MS);
+    timeouts.mockRestore();
+    return { ...r, scheduled: scheduled.map((result) => result.value) };
+  };
+
+  it("reads once more when the window expires, though no event follows the first read", async () => {
+    const r = await readTooEarly();
+    const before = r.reads.length;
+    r.setScreen(fixture("background-tasks-mixed"));
+    await vi.advanceTimersByTimeAsync(WAITING_FOOTER_READ_MS - 1);
+    expect(r.reads.length).toBe(before);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(r.reads.length).toBe(before + 1);
+    expect(r.session.state).toMatchObject({ status: "working", backgroundTaskCount: 2 });
+  });
+
+  it("reads once when the window expires instead of a reconcile it skipped, and piles no timers up", async () => {
+    const r = await readTooEarly();
+    // Past the read that follows every turn end and past its window: from here only a skipped read asks for another.
+    await vi.advanceTimersByTimeAsync(2 * WAITING_FOOTER_READ_MS + 1_000);
+    const before = r.reads.length;
+    await r.session.live.reconcile();
+    expect(r.reads.length).toBe(before + 1);
+    expect(r.session.state.backgroundTaskCount).toBe(0);
+    const timers = vi.getTimerCount();
+
+    r.setScreen(fixture("background-tasks-mixed"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    for (let i = 0; i < 5; i++) await r.session.live.reconcile();
+    expect(r.reads.length).toBe(before + 1);
+    expect(vi.getTimerCount()).toBe(timers + 1);
+
+    await vi.advanceTimersByTimeAsync(WAITING_FOOTER_READ_MS - 1_000);
+    expect(r.reads.length).toBe(before + 2);
+    expect(r.session.state.backgroundTaskCount).toBe(2);
+    expect(vi.getTimerCount()).toBe(timers);
+  });
+
+  it("does not turn into a poll: without events only the fallback reconcile reads on", async () => {
+    const r = await readTooEarly();
+    await vi.advanceTimersByTimeAsync(RECONCILE_FALLBACK_INTERVAL_MS);
+    const before = r.reads.length;
+    await vi.advanceTimersByTimeAsync(10 * RECONCILE_FALLBACK_INTERVAL_MS);
+    expect(r.reads.length - before).toBe(10);
+  });
+
+  it("keeps the count when that extra read fails", async () => {
+    const r = await readTooEarly();
+    r.setScreen(new Error("pane read failed"));
+    const before = r.reads.length;
+    await vi.advanceTimersByTimeAsync(WAITING_FOOTER_READ_MS);
+    expect(r.reads.length).toBe(before + 1);
+    expect(r.session.state).toMatchObject({ connected: true, backgroundShellCount: 0, backgroundTaskCount: 0 });
+  });
+
+  it.each([
+    ["the chat closes", (r: Awaited<ReturnType<typeof readTooEarly>>) => r.session.close()],
+    ["the chat is frozen", (r: Awaited<ReturnType<typeof readTooEarly>>) => r.session.freeze("Gone", "gone")],
+    ["the chat is rebound", (r: Awaited<ReturnType<typeof readTooEarly>>) => r.session.rebindSessionRef(null)],
+    ["the turn ends", async (r: Awaited<ReturnType<typeof readTooEarly>>) => {
+      r.setReport({ state: "idle" });
+      await r.session.live.reconcile();
+      expect(r.session.state.tracker.activeTurn).toBeNull();
+    }],
+  ])("drops the scheduled read when %s", async (_name, end) => {
+    const r = await readTooEarly();
+    expect(r.scheduled).toHaveLength(1);
+    const reconcile = vi.spyOn(r.session.live, "reconcile");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    await end(r);
+    expect(cleared).toHaveBeenCalledWith(r.scheduled[0]);
+    reconcile.mockClear();
+    const before = r.reads.length;
+    await vi.advanceTimersByTimeAsync(WAITING_FOOTER_READ_MS);
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(r.reads.length).toBe(before);
+  });
+
+  it("drops the scheduled read when the chat is no longer waiting as it comes due", async () => {
+    const r = await readTooEarly();
+    // The next turn has started, and nothing has read it yet.
+    r.session.state.snapshot = { ...r.session.state.snapshot!, turnState: "working" };
+    const reconcile = vi.spyOn(r.session.live, "reconcile");
+    await vi.advanceTimersByTimeAsync(WAITING_FOOTER_READ_MS);
+    expect(reconcile).not.toHaveBeenCalled();
   });
 });
 
