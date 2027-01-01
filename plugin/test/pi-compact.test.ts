@@ -78,9 +78,19 @@ describe("Pi /compact with the input companion", () => {
   it("types nothing while Pi compacts when the text would be joined to a draft or run something", async () => {
     const c = await chat(screen(...editor(COMPACTING)));
     c.pi.idle = false;
-    for (const text of ["!ls", " !!ls", "/ne"]) expect(await c.send(text, "steer"), text).toMatchObject({ type: "rejected" });
+    for (const text of ["!ls", " !!ls", "/ne", "a path C:\\"]) expect(await c.send(text, "steer"), text).toMatchObject({ type: "rejected" });
     c.pi.draft = "half a thought";
     expect(await c.send("and then this", "steer")).toMatchObject({ type: "rejected", message: expect.stringContaining("Pi has a terminal draft") });
+    expect(c.typed).toEqual([]);
+    expect(c.sent()).toEqual([]);
+  });
+
+  it("writes nothing, and says so, when Pi's editor cannot be checked or another companion answers", async () => {
+    const c = await chat(screen(...editor(COMPACTING)));
+    c.pi.idle = false;
+    expect(await c.send("and then this", "steer", "1@other|companion")).toMatchObject({ type: "rejected", message: expect.stringContaining("was replaced") });
+    Object.defineProperty(c.pi, "model", { get: () => { throw new Error("busy"); } });
+    expect(await c.send("and then this", "steer")).toMatchObject({ type: "rejected", message: expect.stringContaining("nothing was sent") });
     expect(c.typed).toEqual([]);
     expect(c.sent()).toEqual([]);
   });
@@ -98,11 +108,12 @@ describe("Pi /compact with the input companion", () => {
 });
 
 describe("Pi without the input companion", () => {
-  it("does not type a message that starts with !, which Pi runs in a shell", async () => {
+  it("does not type a message that starts with !, which Pi runs in a shell, or ends with \\, which Enter does not send", async () => {
     const c = await chat(screen(...editor(null)));
     for (const text of ["!rm x", "  !!ls"]) {
       expect(await c.send(text, "auto", "backend:1@1"), text).toMatchObject({ type: "rejected", message: expect.stringContaining('starts with "!"') });
     }
+    expect(await c.send("a path C:\\", "auto", "backend:1@1")).toMatchObject({ type: "rejected", message: expect.stringContaining("new line") });
     expect(c.typed).toEqual([]);
   });
 });
@@ -118,5 +129,15 @@ describe("isPiCompactingScreen", () => {
     expect(isPiCompactingScreen(screen(editor(COMPACTING)[0]!, ...editor(null)))).toBe(false);
     expect(isPiCompactingScreen(screen(editor(COMPACTING)[0]!, ...editor("Working")))).toBe(false);
     expect(isPiCompactingScreen("")).toBe(false);
+  });
+
+  it("knows the borders Pi draws in a narrow pane, while it retries, and above a long draft", () => {
+    const at = (width: number, top: string) => isPiCompactingScreen(screen(top, "", "─".repeat(width), ...FOOTER));
+    expect(at(40, "── ⠋ Compacting context... (escape to ──")).toBe(true);
+    expect(at(47, `── ⠋ ${COMPACTING} ─`)).toBe(true);
+    expect(at(80, `── ⠋ Retrying (1/3) in 4s... (escape to cancel) ${"─".repeat(32)}`)).toBe(true);
+    expect(at(80, `── ⠋ ${"─".repeat(30)} ↑ 3 more ${"─".repeat(35)}`)).toBe(true);
+    expect(at(14, "── ⠋ Working ─")).toBe(false);
+    expect(at(80, `${"─".repeat(35)} ↑ 3 more ${"─".repeat(35)}`)).toBe(false);
   });
 });

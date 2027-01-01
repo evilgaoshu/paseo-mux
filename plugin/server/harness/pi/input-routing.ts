@@ -21,7 +21,7 @@ import {
   type PromptDeliveryContext,
   type PromptRejection,
 } from "../types.js";
-import { classifyPiSlashInput, refuseUnknownPiCommand } from "./commands.js";
+import { classifyPiSlashInput } from "./commands.js";
 import { piCompanionInstalled, piCompanionInstallStatus } from "./companion-install.js";
 import {
   abortPi,
@@ -34,14 +34,14 @@ import {
   submitPiInput,
   type PiCompanionProbe,
   type PiInputDeps,
+  type PiLiveState,
 } from "./input.js";
 import { isSamePiSessionRef } from "./session-path.js";
 import { detectPiScreenDraft } from "./screen-draft.js";
 import { expandPiSkill, type PiSkillDeps } from "./skill-expansion.js";
-import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate } from "./unsupported-commands.js";
+import { isPiReload, PI_RELOAD_REFUSAL, refusePiPromptTemplate, refuseTypedText } from "./unsupported-commands.js";
 import { checkFallbackScreenState, hasVisiblePiPanelMarker, isPiCompactingScreen, piResendCheck, readPiVisibleScreenText } from "./fallback-screen.js";
 import { hasPiPanelMarker } from "./panel-markers.js";
-import { formatLexicalRejection } from "../prompt-guards.js";
 
 export { detectPiScreenDraft };
 
@@ -721,14 +721,6 @@ export async function inspectPiPaneInput(
   return { pid, instanceId };
 }
 
-/** Text Pi's editor would not take as a message: `!` runs the rest in a shell, and an unknown `/word` another command. */
-function refuseTypedText(text: string, listedCommands: readonly HarnessCommand[] | undefined): PromptRejection | null {
-  if (text.trimStart().startsWith("!")) {
-    return { type: "rejected", message: formatLexicalRejection("Pi", { kind: "leading_bang", token: "!" }) };
-  }
-  return refuseUnknownPiCommand(text, listedCommands);
-}
-
 /**
  * A message sent while Pi compacts. The companion would answer "accepted" and Pi drop it: its extension API takes no
  * prompt until the compaction ends. Typed into the editor, Pi queues it and sends it afterwards.
@@ -742,7 +734,16 @@ async function queueDuringCompaction(
 ): Promise<PromptDelivery> {
   const unsafe = refuseTypedText(text, listedCommands);
   if (unsafe) return unsafe;
-  const live = await inspectPiInput(target.pid, requireRef(target.ref), signal, inputDeps);
+  let live: PiLiveState;
+  try {
+    live = await inspectPiInput(target.pid, requireRef(target.ref), signal, inputDeps);
+  } catch (error) {
+    if (error instanceof InputValidationFreezeError) throw error;
+    return { type: "rejected", message: `Could not check Pi's editor, so nothing was sent. (${error instanceof Error ? error.message : String(error)})` };
+  }
+  if (live.instanceId !== target.instanceId) {
+    return { type: "rejected", message: "The Pi process or its input companion was replaced; reconnect first." };
+  }
   // Busy is expected here; a draft, an unreadable editor or a dialog still refuses.
   const refusal = checkPiCompanionLiveState({ ...live, idle: true, hasPendingMessages: false });
   if (refusal) return refusal;

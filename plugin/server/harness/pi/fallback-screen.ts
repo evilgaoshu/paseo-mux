@@ -22,13 +22,17 @@ export async function readPiVisibleScreenText(
   }
 }
 
-/** The label Pi 1.10.0 puts in its editor's top border: `── ⠙ Compacting context... (escape to cancel) ────`. */
-const PI_COMPACTING_BORDER_RE = /^[─━═]{2,}\s+[\u2801-\u28FF]\s+(?:Compacting|Summarizing branch)\b.*[─━═]{3,}$/;
-const PI_RULE_RE = /^[─━═]{2}.*[─━═]{3}$/;
+/**
+ * The status Pi 1.10.0 puts in its editor's top border: `── ⠙ Compacting context... (escape to cancel) ────`, cut to
+ * leave one `─` in a narrow pane. `Retrying (1/3) in 4s...` stands for a retried summary or a retried turn. Above a long
+ * draft only the spinner may fit.
+ */
+const PI_COMPACTING_BORDER_RE = /^[─━═]{2,}\s+[\u2801-\u28FF]\s+(?:(?:Compacting|Summarizing|Retrying)\b.*)?[─━═]/;
+const PI_RULE_RE = /^[─━═]{2}.*[─━═]$/;
 
 /**
- * Whether Pi runs a `/compact` (or summarises a branch) right now. Only the border of the live editor counts, which has
- * one more rule below it: a border quoted in the conversation has the whole editor below it.
+ * Whether Pi runs a `/compact` (or summarises a branch) right now, or may do so. Only the border of the live editor
+ * counts, which has one more rule below it: a border quoted in the conversation has the whole editor below it.
  */
 export function isPiCompactingScreen(screenText: string): boolean {
   const rules = stripAnsi(screenText).split(/\r?\n/).map((line) => line.trim()).filter((line) => PI_RULE_RE.test(line));
