@@ -124,6 +124,7 @@ const TextInput = () => null;
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
   Modal,
+  ScrollView: "SheetScrollView",
   TextInput,
   useToast: () => mockToast,
 }));
@@ -353,6 +354,8 @@ const chip = (sheet: Rendered, label: string) =>
   collectElements(sheet.tree, (el) => el.type === Chip && el.props?.label === label);
 const pressable = (sheet: Rendered, label: string) =>
   collectElements(sheet.tree, (el) => el.type === "Pressable" && el.props?.accessibilityLabel === label);
+const optionRows = (sheet: Rendered, name: string) =>
+  collectElements(sheet.tree, (el) => el.type === "Pressable" && String(el.props?.accessibilityLabel ?? "").startsWith(`${name}, `));
 const sectionLabels = (sheet: Rendered) =>
   collectElements(sheet.tree, (el) => el.type === SheetSection).map((el) => el.props?.label);
 const texts = (sheet: Rendered) =>
@@ -430,11 +433,11 @@ describe("NewSheet agent options", () => {
     expect(mockListModels).not.toHaveBeenCalled();
     expect(mockListModes).not.toHaveBeenCalled();
     expect(mockSnapshot).not.toHaveBeenCalled();
-    expect(pressable(sheet, "Agent options, Configured default")).toHaveLength(1);
+    expect(pressable(sheet, "Model and mode, Default")).toHaveLength(1);
 
     const closed = await launchedConfig(sheet);
     // Opening the options is not a pick either, even though the catalog names defaults.
-    const opened = await press(inst, pressable(sheet, "Agent options, Configured default"));
+    const opened = await press(inst, pressable(sheet, "Model and mode, Default"));
     expect(sectionLabels(opened)).toEqual(expect.arrayContaining(["Model", "Mode"]));
     for (const config of [closed, await launchedConfig(opened)]) {
       expect(config.provider).toBe("mux-agy/native-default");
@@ -446,7 +449,7 @@ describe("NewSheet agent options", () => {
 
   it("sends exactly the picked model, thinking level, and mode, and lets the user undo each pick", async () => {
     const inst = createHookInstance();
-    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Model and mode, Default"));
     sheet = await press(inst, pressable(sheet, "Model, Configured default"));
     sheet = await press(inst, pressable(sheet, "Claude Opus 5.5"));
     expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-agy/claude-opus-5-5" });
@@ -455,7 +458,7 @@ describe("NewSheet agent options", () => {
     expect(chip(sheet, "Extra")).toHaveLength(0);
     sheet = await press(inst, chip(sheet, "Low"));
     sheet = await press(inst, chip(sheet, "Accept File Edits"));
-    expect(pressable(sheet, "Agent options, Claude Opus 5.5 · Low · Accept File Edits")).toHaveLength(1);
+    expect(pressable(sheet, "Model and mode, Claude Opus 5.5 · Low · Accept File Edits")).toHaveLength(1);
     expect(await launchedConfig(sheet)).toMatchObject({
       provider: "mux-agy/claude-opus-5-5", thinkingOptionId: "low", modeId: "accept-edits",
     });
@@ -490,13 +493,18 @@ describe("NewSheet agent options", () => {
     const workspaceRow = (sheet: Rendered, name: string) =>
       collectElements(sheet.tree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "radio" && String(el.props?.accessibilityLabel).includes(name));
 
-    let sheet = await tap(pressable(await render(), "Agent options, Configured default"));
+    let sheet = await tap(pressable(await render(), "Model and mode, Default"));
     sheet = await tap(chip(sheet, "Full Access"));
-    expect(texts(sheet)).toContain("Auto-approve all tool requests.");
+    expect(texts(sheet).filter((text) => text === "Auto-approve all tool requests.")).toHaveLength(1);
     expect(await launchedConfig(sheet)).toMatchObject({ modeId: "full-access" });
+    // Closing the row keeps the warning: Start still launches in that mode.
+    sheet = await tap(pressable(sheet, "Model and mode, Full Access"));
+    expect(chip(sheet, "Full Access")).toHaveLength(0);
+    expect(texts(sheet).filter((text) => text === "Auto-approve all tool requests.")).toHaveLength(1);
+    sheet = await tap(pressable(sheet, "Model and mode, Full Access"));
 
     sheet = await tap(workspaceRow(sheet, "other"));
-    expect(pressable(sheet, "Agent options, Configured default")).toHaveLength(1);
+    expect(pressable(sheet, "Model and mode, Default")).toHaveLength(1);
     expect(await launchedConfig(sheet)).not.toHaveProperty("modeId");
     expect(mockListModels).toHaveBeenCalledTimes(1);
 
@@ -506,11 +514,11 @@ describe("NewSheet agent options", () => {
     expect(mockListModels).toHaveBeenCalledTimes(1);
 
     sheet = await tap(chip(sheet, "Terminal"));
-    expect(sectionLabels(sheet)).not.toContain("Agent options");
+    expect(optionRows(sheet, "Model and mode")).toHaveLength(0);
 
     sheet = await tap(chip(sheet, "Antigravity"));
     sheet = await tap(workspaceRow(sheet, "paseo-mux"));
-    expect(pressable(sheet, "Agent options, Full Access")).toHaveLength(1);
+    expect(pressable(sheet, "Model and mode, Full Access")).toHaveLength(1);
     expect(await launchedConfig(sheet)).toMatchObject({ modeId: "full-access" });
     expect(mockListModels).toHaveBeenCalledTimes(1);
   });
@@ -524,10 +532,10 @@ describe("NewSheet agent options", () => {
     mockListModes = vi.fn(async () => { throw new Error("daemon busy"); });
 
     const inst = createHookInstance();
-    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Model and mode, Default"));
     expect(texts(sheet)).toContain("Loading options…");
     sheet = await press(inst, chip(sheet, "Pi"));
-    sheet = await press(inst, pressable(sheet, "Agent options, Configured default"));
+    sheet = await press(inst, pressable(sheet, "Model and mode, Default"));
     resolveAgy({ models: agyModelsPayload });
     await flushMicrotasks();
     sheet = await renderSheet({ instance: inst });
@@ -539,7 +547,7 @@ describe("NewSheet agent options", () => {
   it("hides the options when Paseo has no catalog API", async () => {
     mockProvidersEnabled = false;
     const sheet = await renderSheet();
-    expect(sectionLabels(sheet)).not.toContain("Agent options");
+    expect(optionRows(sheet, "Model and mode")).toHaveLength(0);
     expect(await launchedConfig(sheet)).toMatchObject({ provider: "mux-agy/native-default" });
   });
 
@@ -552,7 +560,7 @@ describe("NewSheet agent options", () => {
       })),
     }));
     const inst = createHookInstance();
-    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Agent options, Configured default"));
+    let sheet = await press(inst, pressable(await renderSheet({ instance: inst }), "Model and mode, Default"));
     sheet = await press(inst, pressable(sheet, "Model, Configured default"));
     const input = collectElements(sheet.tree, (el) => el.type === TextInput && el.props?.accessibilityLabel === "Filter models")[0]!;
     (input.props!.onChangeText as (v: string) => void)("special");

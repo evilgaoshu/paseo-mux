@@ -1,16 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { muxPastSessionsRpc, type PastSessionRow, type PastSessionsResult } from "../../shared/past-sessions.js";
 import { muxChatReadyRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import { errorMessage } from "../helpers.js";
 import { shortPath } from "../helpers-place.js";
 import { agoText } from "../time.js";
-import { SheetChevron, sheetRowStyle } from "./new-sheet-launch-config.js";
-import { ErrorText, SheetSection } from "./primitives.js";
-import { toneColor, type Navigation, type Styles, type Theme } from "./styles.js";
+import { OptionRow, RowCheck, sheetRowStyle, type RevealFn } from "./new-sheet-rows.js";
+import { ErrorText } from "./primitives.js";
+import type { Navigation, Styles, Theme } from "./styles.js";
 
 /** The default choice: nothing is resumed. */
 export const NEW_SESSION_LABEL = "New session";
@@ -50,6 +49,7 @@ export function useResumeSession(provider: string | null, cwd: string | null) {
     loaded: open && loaded?.key === key ? loaded : null,
     pick,
     toggleOpen: () => setOpenKey(open ? null : key),
+    close: () => setOpenKey(null),
     select: (session: PastSessionRow | null) => {
       setPicked(session && key !== null ? { key, id: session.id, title: session.title ?? UNTITLED } : null);
       setOpenKey(null);
@@ -59,12 +59,15 @@ export function useResumeSession(provider: string | null, cwd: string | null) {
 
 export type ResumeSessionState = ReturnType<typeof useResumeSession>;
 
-/** Collapsed "Resume session" row of `NewSheet` and, once opened, the agent's saved sessions in the folder. */
-export function ResumeSection({ resume, agentLabel, starting, onClose, navigation, theme, styles }: {
+/** The "Session" row of `NewSheet` and, while open, the agent's saved sessions in the folder. */
+export function SessionOption({ resume, agentLabel, starting, first, onToggle, onClose, reveal, navigation, theme, styles }: {
   resume: ResumeSessionState;
   agentLabel: string;
   starting: boolean;
+  first: boolean;
+  onToggle(): void;
   onClose(): void;
+  reveal: RevealFn;
   navigation: Navigation;
   theme: Theme;
   styles: Styles;
@@ -76,7 +79,6 @@ export function ResumeSection({ resume, agentLabel, starting, onClose, navigatio
   const { target, loaded, pick } = resume;
   if (!target) return null;
   const disabled = starting || opening;
-  const summary = pick?.title ?? NEW_SESSION_LABEL;
   const result = loaded && "result" in loaded ? loaded : null;
   const sessions = result?.result.sessions ?? [];
   const refusals = [...new Set(sessions.flatMap((session) => session.refusal ?? []))];
@@ -117,54 +119,50 @@ export function ResumeSection({ resume, agentLabel, starting, onClose, navigatio
         style={sheetRowStyle(styles, rowDisabled, index === 0, free && selected)}
       >
         <View style={styles.grow}>
-          <Text style={free && selected ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong} numberOfLines={1}>{title}</Text>
+          <Text style={styles.strong} numberOfLines={1}>{title}</Text>
           {meta ? <Text style={styles.small} numberOfLines={1}>{meta}</Text> : null}
         </View>
-        {free && selected ? (
-          <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-            <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
-          </View>
-        ) : null}
+        <RowCheck selected={free && selected} theme={theme} styles={styles} />
       </Pressable>
     );
   };
 
-  return (
-    <SheetSection label="Resume session" styles={styles}>
-      <View style={styles.card}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`Resume session, ${summary}`}
-          accessibilityState={{ expanded: resume.open, disabled }}
-          disabled={disabled}
-          onPress={resume.toggleOpen}
-          style={sheetRowStyle(styles, disabled, true)}
-        >
-          <View style={styles.grow}>
-            <Text style={styles.strong} numberOfLines={1}>{summary}</Text>
-          </View>
-          <SheetChevron expanded={resume.open} theme={theme} styles={styles} />
-        </Pressable>
-      </View>
+  const notice = (
+    <>
       {pick && !resume.open ? (
-        <Text style={styles.small}>{`Continues this session in a new pane. Agent options you set below apply to it; ${agentLabel} decides the rest.`}</Text>
+        <Text style={styles.newSheetNote}>{`Continues this session in a new pane. What you set under Model and mode applies to it; ${agentLabel} decides the rest.`}</Text>
       ) : null}
-      {resume.open && !loaded ? <Text style={styles.small}>Loading sessions…</Text> : null}
-      {loaded && "error" in loaded ? <Text style={styles.small}>{`Could not load the sessions: ${loaded.error}`}</Text> : null}
-      {result?.result.unavailable ? <Text style={styles.small}>{result.result.unavailable}</Text> : null}
-      {result && !result.result.unavailable && sessions.length === 0 ? (
-        <Text style={styles.small}>{`No saved ${agentLabel} sessions found in this folder.`}</Text>
-      ) : null}
+      {openError ? <View style={styles.newSheetCardPad}><ErrorText error={openError} styles={styles} /></View> : null}
+    </>
+  );
+  const note = (text: string) => <Text key={text} style={styles.newSheetNote}>{text}</Text>;
+
+  return (
+    <OptionRow
+      name="Session"
+      value={pick?.title ?? "New"}
+      changed={pick !== null}
+      expanded={resume.open}
+      disabled={disabled}
+      first={first}
+      onToggle={onToggle}
+      reveal={reveal}
+      notice={notice}
+      flush
+      theme={theme}
+      styles={styles}
+    >
+      {!loaded ? note("Loading sessions…") : null}
+      {loaded && "error" in loaded ? note(`Could not load the sessions: ${loaded.error}`) : null}
+      {result?.result.unavailable ? note(result.result.unavailable) : null}
+      {result && !result.result.unavailable && sessions.length === 0 ? note(`No saved ${agentLabel} sessions found in this folder.`) : null}
       {sessions.length > 0 ? (
-        <View style={styles.card}>
-          <ScrollView style={styles.newSheetListCard} nestedScrollEnabled keyboardShouldPersistTaps="handled">
-            <View accessibilityRole="radiogroup" accessibilityLabel="Resume session">{[null, ...sessions].map(row)}</View>
-          </ScrollView>
-        </View>
+        <ScrollView style={[styles.newSheetListCard, styles.newSheetSublist]} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+          <View accessibilityRole="radiogroup" accessibilityLabel="Session">{[null, ...sessions].map(row)}</View>
+        </ScrollView>
       ) : null}
-      {result?.result.truncated && sessions.length > 0 ? <Text style={styles.small}>Only the most recent sessions are listed.</Text> : null}
-      {refusals.map((refusal) => <Text key={refusal} style={styles.small}>{refusal}</Text>)}
-      <ErrorText error={openError} styles={styles} />
-    </SheetSection>
+      {result?.result.truncated && sessions.length > 0 ? note("Only the most recent sessions are listed.") : null}
+      {refusals.map(note)}
+    </OptionRow>
   );
 }

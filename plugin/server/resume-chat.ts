@@ -249,7 +249,7 @@ export class ChatResume {
     return isUnrequestableModel(session.adapter, model, session.config.cache.models) ? model : null;
   }
 
-  /** What `+ New` → Resume session would launch with, on the old pane's backend where it still answers. */
+  /** What `+ New` → Session would launch with, on the old pane's backend where it still answers. */
   private async launchConfig(ref: AgentSessionRef, mode: string | undefined, dropModel: boolean): Promise<ProviderSessionConfig> {
     const { session } = this;
     const { binding } = session.state;

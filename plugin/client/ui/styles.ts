@@ -94,7 +94,8 @@ export function useStyles(theme: Theme, compact: boolean) {
       gap: 5,
     };
     const iconSize = compact ? HIT : 32;
-    const newSheetRowHeight = compact ? 60 : 58;
+    const newSheetRowHeight = compact ? 56 : 52;
+    const cardInnerRadius = RADIUS.lg - 1;
     return {
       screen: { flex: 1, backgroundColor: c.surface0 },
       // The overview list. A virtualized list spaces its cells with a separator, not `gap`: gap would also pad the spacers standing in for
@@ -510,9 +511,48 @@ export function useStyles(theme: Theme, compact: boolean) {
       },
       sortOptionSelected: { backgroundColor: p.accentTint },
       sortOptionCheck: { flexShrink: 0 },
+
+      // `+ New`: a body that scrolls above a pinned footer.
+      newSheetBody: { flex: 1, minHeight: 0 },
+      newSheetBodyContent: { paddingHorizontal: compact ? SPACE.lg : SPACE.xl, paddingVertical: compact ? SPACE.lg : 20, gap: 20 },
       // Rows of one nominal height (never clipping their text) and a viewport of whole rows: a row cut in half at the scroll edge reads as a rendering fault.
-      newSheetRow: { minHeight: newSheetRowHeight },
+      newSheetRow: { minHeight: newSheetRowHeight, paddingVertical: 6 },
       newSheetListCard: { maxHeight: newSheetRowHeight * NEW_SHEET_VISIBLE_ROWS },
+      newSheetOptionRow: { minHeight: compact ? 48 : HIT, paddingVertical: 6 },
+      // The end rows follow the card's corners, or its `overflow: hidden` cuts their focus ring square.
+      newSheetCardTop: { borderTopLeftRadius: cardInnerRadius, borderTopRightRadius: cardInnerRadius },
+      newSheetCardBottom: { borderBottomLeftRadius: cardInnerRadius, borderBottomRightRadius: cardInnerRadius },
+      newSheetCardPad: { padding: SPACE.sm, gap: SPACE.sm },
+      newSheetCheck: { width: 16, flexShrink: 0, alignItems: "center" as const },
+      newSheetPath: { color: c.foregroundMuted, fontSize: 12, fontFamily: monoFontFamily() },
+      newSheetMeta: { color: c.foregroundMuted, fontSize: 12, flexShrink: 1, maxWidth: "40%" as const },
+      newSheetValue: { color: c.foregroundMuted, fontSize: 14, flex: 1, minWidth: 0, textAlign: "right" as const },
+      newSheetValueSet: { color: p.readableAccent, fontSize: 14, fontWeight: "600" as const, flex: 1, minWidth: 0, textAlign: "right" as const },
+      newSheetInlineInput: {
+        flex: 1,
+        minWidth: 0,
+        minHeight: 32,
+        padding: 0,
+        borderWidth: 0,
+        backgroundColor: "transparent",
+        color: c.foreground,
+        fontSize: 14,
+        textAlign: "right" as const,
+        outlineWidth: 0,
+        outlineColor: "transparent",
+      },
+      newSheetPanel: { paddingHorizontal: SPACE.md, paddingTop: SPACE.xs, paddingBottom: SPACE.md, gap: SPACE.md },
+      newSheetNote: { color: c.foregroundMuted, fontSize: 12, paddingHorizontal: SPACE.md, paddingBottom: SPACE.sm },
+      newSheetNoteWarn: { color: p.statusWarning, fontSize: 13, paddingHorizontal: SPACE.md, paddingBottom: SPACE.sm },
+      newSheetSublist: { borderTopColor: c.border, borderTopWidth: 1, backgroundColor: c.surface0 },
+      newSheetFooter: { borderTopColor: c.border, borderTopWidth: 1, paddingHorizontal: compact ? SPACE.lg : SPACE.xl, paddingVertical: SPACE.md, gap: SPACE.sm },
+      newSheetFooterRow: compact
+        ? { flexDirection: "column" as const, alignItems: "stretch" as const, gap: SPACE.sm }
+        : { flexDirection: "row" as const, alignItems: "center" as const, gap: SPACE.lg },
+      newSheetSummary: compact ? {} : { flex: 1, minWidth: 0 },
+      newSheetSummaryText: { color: c.foregroundMuted, fontSize: 13, textAlign: compact ? ("center" as const) : ("left" as const) },
+      newSheetSummaryWarn: { color: p.statusWarning, fontSize: 13, textAlign: compact ? ("center" as const) : ("left" as const) },
+      newSheetError: { maxHeight: 96, flexGrow: 0 },
       codeInline: { fontFamily: monoFontFamily(), backgroundColor: p.surface3, color: c.foreground, fontSize: 11 },
       label: { color: c.foregroundMuted, fontSize: 12, fontWeight: "600" as const, letterSpacing: 0.4 },
       // In compact column mode, `flexWrap: "wrap"` triggers Yoga's multi-line column path where `alignContent`

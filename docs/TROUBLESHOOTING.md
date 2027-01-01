@@ -18,7 +18,7 @@ The daemon uses its own environment, not your shell's. "Disconnected from …" (
 
 ## A chat went read-only
 
-See the table in [USAGE.md](USAGE.md#read-only-chats). In short: **Open current chat** above the chat input, or the agent on the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked), opens what the terminal is running now. If that is not this conversation, continue it with **+ New** → **Resume session** on the Mux screen. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
+See the table in [USAGE.md](USAGE.md#read-only-chats). In short: **Open current chat** above the chat input, or the agent on the Mux screen when that button is not there (the pane is closed, runs something else, or could not be checked), opens what the terminal is running now. If that is not this conversation, continue it with **+ New** → **Session** on the Mux screen. A chat you reopen after its agent is gone, or after its terminal moved on to another conversation, may say that sending a message resumes it, and [does so](USAGE.md#resume-a-chat-whose-agent-is-gone); if that is refused, the message was not sent and the reason says what to close or check. Don't import a Pi session through Paseo's built-in Pi provider; that starts a second Pi process on the same file.
 
 ## Reconnect failed
 
@@ -87,7 +87,7 @@ Mux can switch the permission mode of an idle local Claude Code session by press
 | Message | Cause and fix |
 |---|---|
 | The permission mode of a running terminal session can only be changed in the terminal | The agent (Antigravity) has no mode switching from Paseo. Switch it in the terminal, or start a new chat with the desired mode. |
-| This session's Shift+Tab cycle may include Bypass, which skips approvals, so Mux does not switch its mode | Claude Code was started without an explicit `--permission-mode`, or with Bypass available, so pressing `Shift+Tab` might turn approvals off. Nothing was pressed. Switch the mode in the terminal, or start Claude Code through **+ New** with a permission mode selected (or with `claude --permission-mode default`). |
+| This session's Shift+Tab cycle may include Bypass, which skips approvals, so Mux does not switch its mode | Claude Code was started without an explicit `--permission-mode`, or with Bypass available, so pressing `Shift+Tab` might turn approvals off. Nothing was pressed. Switch the mode in the terminal, or start Claude Code through **+ New** with a permission mode picked under **Model and mode** (or with `claude --permission-mode default`). |
 | A permission mode that skips approvals can only be turned on in the terminal | Mux never switches to Bypass or Full Access. |
 | Codex records its permission mode only after the first message, so send one before changing it | Mux confirms the switch from the Codex session file, which has no permission record before the first message. Nothing was typed. |
 | The session is in Full Access; leave that mode in the terminal / The session uses custom permissions; change them in the terminal | Mux does not switch a Codex session that skips approvals or whose permissions match none of the four modes. Use `/permissions` in the terminal. |

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import { TextInput } from "@getpaseo/plugin/client/ui";
 import {
   EMPTY_LAUNCH_CATALOG,
   loadLaunchCatalog,
@@ -14,8 +14,9 @@ import {
   type LaunchPicks,
   type ResolvedLaunchPicks,
 } from "../launch-config.js";
+import { OptionRow, RowCheck, SheetChevron, sheetRowStyle, type RevealFn } from "./new-sheet-rows.js";
 import { Chip, SheetSection } from "./primitives.js";
-import { toneColor, type Styles, type Theme, type WebPressableState } from "./styles.js";
+import type { Styles, Theme, WebPressableState } from "./styles.js";
 
 type Paseo = PluginClientContext["paseo"];
 
@@ -84,6 +85,7 @@ export function useLaunchConfig(paseo: Paseo, provider: string | null, cwd: stri
     setModelFilter,
     setModelFilterFocused,
     toggleOpen: () => setOpenKey(open ? null : key),
+    close: () => setOpenKey(null),
     toggleModelPicker: () => {
       setModelPickerKey(modelPickerOpen ? null : key);
       setModelFilter("");
@@ -105,40 +107,24 @@ export function useLaunchConfig(paseo: Paseo, provider: string | null, cwd: stri
 export type LaunchConfigState = ReturnType<typeof useLaunchConfig>;
 
 function picksSummary({ model, thinking, mode }: ResolvedLaunchPicks): string {
-  return [model?.label, thinking?.label, mode?.label].filter(Boolean).join(" · ") || CONFIGURED_DEFAULT_LABEL;
+  return [model?.label, thinking?.label, mode?.label].filter(Boolean).join(" · ");
 }
 
-/** Style of a pressable row in one of the sheet's cards. */
-export const sheetRowStyle = (styles: Styles, disabled: boolean, first: boolean, selected = false) =>
-  ({ pressed, hovered, focused }: WebPressableState) => [
-    styles.sortOption,
-    styles.newSheetRow,
-    first && { borderTopWidth: 0 },
-    selected && styles.sortOptionSelected,
-    hovered && !disabled && (selected ? styles.hovered : styles.surfaceHovered),
-    focused && !disabled && styles.focusedInset,
-    pressed && !disabled && styles.pressed,
-    disabled && styles.disabled,
-  ];
-
-export function SheetChevron({ expanded, theme, styles }: { expanded: boolean; theme: Theme; styles: Styles }) {
-  return (
-    <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={15} color={theme.colors.foregroundMuted} />
-    </View>
-  );
-}
-
-/** Collapsed options row plus, once opened, the Model / Thinking / Mode sections of `NewSheet`. */
-export function LaunchConfigSections({ config, starting, theme, styles }: {
+/** The "Model and mode" row of `NewSheet` and, while open, its Model / Thinking / Mode choices. */
+export function ModelModeOption({ config, starting, first, onToggle, reveal, theme, styles }: {
   config: LaunchConfigState;
   starting: boolean;
+  first: boolean;
+  onToggle(): void;
+  reveal: RevealFn;
   theme: Theme;
   styles: Styles;
 }) {
   if (!config.available) return null;
   const { catalog, resolved, modelPickerOpen, modelFilter } = config;
   const summary = picksSummary(resolved);
+  // A mode that skips approvals is spelled out whether the row is open or not.
+  const unattended = resolved.mode?.isUnattended ? resolved.mode.description : undefined;
   const models = selectableModels(catalog);
   const showModelFilter = modelPickerOpen && models.length > NEW_SHEET_MODEL_FILTER_THRESHOLD;
   const isFilteringModels = showModelFilter && modelFilter.trim().length > 0;
@@ -151,33 +137,25 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
   const chevron = (expanded: boolean) => <SheetChevron expanded={expanded} theme={theme} styles={styles} />;
 
   return (
-    <>
-      <SheetSection label="Agent options" styles={styles}>
-        <View style={styles.card}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Agent options, ${summary}`}
-            accessibilityState={{ expanded: config.open, disabled: starting }}
-            disabled={starting}
-            onPress={config.toggleOpen}
-            style={rowStyle(true)}
-          >
-            <View style={styles.grow}>
-              <Text style={styles.strong} numberOfLines={1}>{summary}</Text>
-            </View>
-            {chevron(config.open)}
-          </Pressable>
-        </View>
-        {config.open && config.status === "loading" ? <Text style={styles.small}>Loading options…</Text> : null}
-        {config.open && config.status === "error" ? (
-          <Text style={styles.small}>Could not load the options. The agent starts with its configured defaults.</Text>
-        ) : null}
-        {resolved.mode?.isUnattended && resolved.mode.description ? (
-          <Text style={styles.warning}>{resolved.mode.description}</Text>
-        ) : null}
-      </SheetSection>
+    <OptionRow
+      name="Model and mode"
+      value={summary || "Default"}
+      changed={summary !== ""}
+      expanded={config.open}
+      disabled={starting}
+      first={first}
+      onToggle={onToggle}
+      reveal={reveal}
+      notice={!config.open && unattended ? <Text style={styles.newSheetNoteWarn}>{unattended}</Text> : null}
+      theme={theme}
+      styles={styles}
+    >
+      {config.status === "loading" ? <Text style={styles.small}>Loading options…</Text> : null}
+      {config.status === "error" ? (
+        <Text style={styles.small}>Could not load the options. The agent starts with its configured defaults.</Text>
+      ) : null}
 
-      {config.open && models.length > 0 ? (
+      {models.length > 0 ? (
         <SheetSection label="Model" styles={styles}>
           <View style={styles.card}>
             <Pressable
@@ -186,7 +164,7 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
               accessibilityState={{ expanded: modelPickerOpen, disabled: starting }}
               disabled={starting}
               onPress={config.toggleModelPicker}
-              style={rowStyle(true)}
+              style={(state: WebPressableState) => [...rowStyle(true)(state), styles.newSheetCardTop, styles.newSheetCardBottom]}
             >
               <View style={styles.grow}>
                 <Text style={styles.strong} numberOfLines={1}>{resolved.model?.label ?? CONFIGURED_DEFAULT_LABEL}</Text>
@@ -225,19 +203,17 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
                         accessibilityLabel={row.description ? `${row.label}, ${row.description}` : row.label}
                         disabled={starting}
                         onPress={() => config.selectModel(row.id)}
-                        style={rowStyle(index === 0, selected)}
+                        style={(state: WebPressableState) => [
+                          ...rowStyle(index === 0, selected)(state),
+                          index === 0 && styles.newSheetCardTop,
+                          index === modelRows.length - 1 && styles.newSheetCardBottom,
+                        ]}
                       >
                         <View style={styles.grow}>
-                          <Text style={selected ? [styles.strong, { color: toneColor(theme, "accent") }] : styles.strong} numberOfLines={1}>
-                            {row.label}
-                          </Text>
+                          <Text style={styles.strong} numberOfLines={1}>{row.label}</Text>
                           {row.description ? <Text style={styles.small} numberOfLines={1}>{row.description}</Text> : null}
                         </View>
-                        {selected ? (
-                          <View style={styles.sortOptionCheck} accessibilityElementsHidden importantForAccessibility="no">
-                            <Icon name="Check" size={15} color={toneColor(theme, "accent")} />
-                          </View>
-                        ) : null}
+                        <RowCheck selected={selected} theme={theme} styles={styles} />
                       </Pressable>
                     );
                   })}
@@ -251,7 +227,7 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
         </SheetSection>
       ) : null}
 
-      {config.open && resolved.thinkingOptions.length > 0 ? (
+      {resolved.thinkingOptions.length > 0 ? (
         <SheetSection label="Thinking" styles={styles}>
           <View style={styles.wrap}>
             {[{ id: null, label: CONFIGURED_DEFAULT_LABEL }, ...resolved.thinkingOptions].map((option) => (
@@ -269,7 +245,7 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
         </SheetSection>
       ) : null}
 
-      {config.open && catalog.modes.length > 0 ? (
+      {catalog.modes.length > 0 ? (
         <SheetSection label="Mode" styles={styles}>
           <View style={styles.wrap}>
             {[{ id: null, label: CONFIGURED_DEFAULT_LABEL }, ...catalog.modes].map((mode) => (
@@ -284,11 +260,11 @@ export function LaunchConfigSections({ config, starting, theme, styles }: {
               />
             ))}
           </View>
-          {resolved.mode?.description && !resolved.mode.isUnattended ? (
-            <Text style={styles.small}>{resolved.mode.description}</Text>
+          {resolved.mode?.description ? (
+            <Text style={unattended ? styles.warning : styles.small}>{resolved.mode.description}</Text>
           ) : null}
         </SheetSection>
       ) : null}
-    </>
+    </OptionRow>
   );
 }

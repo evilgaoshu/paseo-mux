@@ -43,6 +43,7 @@ import {
   writeRexUnreachableStub,
   writeUnavailableAgentCliStubs,
 } from "./support/e2e-sandbox.js";
+import { reachLastOption, sheetFooter } from "./e2e-frontend/new-sheet.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -832,29 +833,33 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       }
       await dismissMobileSheet(page, "Settings → Plugins → Mux");
 
-      // 4. NewSheet: fits horizontally, scrolls vertically so bottom primary submit button is reachable & clickable.
+      // 4. NewSheet: fits horizontally, keeps the submit button pinned in the viewport, and scrolls to the last option.
       const newBtn = page.locator("button, [role='button']").filter({ hasText: /^\+\s*New$/ }).first();
       await newBtn.waitFor({ state: "visible", timeout: 10_000 });
       await newBtn.tap();
       await page.getByText("New folder…", { exact: true }).first().waitFor({ state: "visible", timeout: 10_000 });
-      // Pick existing workspace `mob-ws` so Run + In + Backend + Name + primary submit button all render (tallest layout).
+      // Pick existing workspace `mob-ws` so Run + In + every option row render (tallest layout).
       const wsChip = page.locator("[role='radiogroup'] [role='radio']").filter({ hasText: /mob-ws/ }).last();
       await wsChip.waitFor({ state: "visible", timeout: 10_000 });
       await wsChip.tap();
       await page.waitForTimeout(250);
-      const newSubmitBox = await scrollAndMeasureButton(page, "in mob-ws");
-      expect(newSubmitBox, `${profile.name} NewSheet bottom submit button`).not.toBeNull();
-      expect(newSubmitBox!.left).toBeGreaterThanOrEqual(0);
-      expect(newSubmitBox!.right).toBeLessThanOrEqual(width + 1);
-      expect(newSubmitBox!.top).toBeGreaterThanOrEqual(0);
-      expect(newSubmitBox!.bottom).toBeLessThanOrEqual(height);
-      expect(newSubmitBox!.hittable, `${profile.name} NewSheet submit button must be clickable/unoccluded`).toBe(true);
+      // The button is pinned: inside the viewport as the sheet stands, before anything scrolls it.
+      const newSubmit = await sheetFooter(page);
+      expect(newSubmit, `${profile.name} NewSheet pinned submit button`).not.toBeNull();
+      expect(newSubmit!.summary).toBe("New tab in mob-ws · tmux");
+      expect(newSubmit!.left).toBeGreaterThanOrEqual(0);
+      expect(newSubmit!.right).toBeLessThanOrEqual(width + 1);
+      expect(newSubmit!.top).toBeGreaterThanOrEqual(0);
+      expect(newSubmit!.bottom).toBeLessThanOrEqual(height);
+      expect(newSubmit!.height, `${profile.name} submit touch target`).toBeGreaterThanOrEqual(44);
+      expect(newSubmit!.hittable, `${profile.name} NewSheet submit button must be clickable/unoccluded`).toBe(true);
+      expect(await reachLastOption(page), `${profile.name} NewSheet last option reachable above the footer`).toBe(true);
       expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
       if (opts.sheetShots) {
         await page.screenshot({ path: shot(opts.sheetShots.newSheet) });
       }
 
-      // 4b. Resume session: opens under the folder, fits the screen, and a tapped session becomes the primary action.
+      // 4b. Session: opens under its row, fits the screen, and a tapped session becomes the primary action.
       const folderChip = page.locator("[role='radiogroup'] [role='radio']").filter({ hasText: "New folder…" }).first();
       await folderChip.scrollIntoViewIfNeeded();
       await folderChip.tap();
@@ -862,7 +867,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       const claudeChip = page.locator("button, [role='button']").filter({ hasText: /^Claude Code$/ }).first();
       await claudeChip.scrollIntoViewIfNeeded();
       await claudeChip.tap();
-      const resumeRow = page.locator("[role='button'][aria-label^='Resume session, '], button[aria-label^='Resume session, ']").first();
+      const resumeRow = page.locator("[role='button'][aria-label^='Session, '], button[aria-label^='Session, ']").first();
       await resumeRow.scrollIntoViewIfNeeded();
       await resumeRow.tap();
       const savedRow = page.locator("[role='radio'][aria-label^='Fix the flaky login test']").first();
@@ -879,8 +884,9 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(await page.evaluate<number>("document.documentElement.scrollWidth")).toBeLessThanOrEqual(width);
       await page.screenshot({ path: shot(`17-resume-list-${width}.png`) });
       await savedRow.tap();
-      const resumeSubmit = await scrollAndMeasureButton(page, "Resume Claude Code in");
-      expect(resumeSubmit, `${profile.name} resume submit button`).not.toBeNull();
+      const resumeSubmit = await sheetFooter(page);
+      expect(resumeSubmit?.label, `${profile.name} resume submit button`).toBe("Resume Claude Code");
+      expect(resumeSubmit!.bottom).toBeLessThanOrEqual(height);
       expect(resumeSubmit!.right).toBeLessThanOrEqual(width + 1);
       expect(resumeSubmit!.hittable, `${profile.name} resume submit button must be clickable/unoccluded`).toBe(true);
       await page.screenshot({ path: shot(`18-resume-picked-${width}.png`) });
@@ -1177,7 +1183,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
 
     await writeFile(join(root, "c", "herdr-core", "config.toml"), 'notes = false\nshell = ["/bin/sh"]\n', "utf8");
 
-    // Two saved Claude Code sessions for the phone check of `+ New` → Resume session.
+    // Two saved Claude Code sessions for the phone check of `+ New` → Session.
     const savedDir = join(root, "h", ".claude", "projects", encodeClaudeCwd(resumeDir));
     await mkdir(savedDir, { recursive: true });
     for (const [n, text] of ["Fix the flaky login test that only fails on slow machines and in the nightly run", "Second session"].entries()) {

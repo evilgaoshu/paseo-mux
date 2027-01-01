@@ -376,7 +376,7 @@ export class PromptController {
     if (state.outcome !== "active" && !resuming) {
       return fail(state.binding.sessionRef === null
           ? "This conversation is read-only because no native session reference was reported for this agent. Install or reload the agent's session hook, then open a new chat from the Mux screen."
-          : "This conversation is read-only. Open current chat opens what the terminal runs now. If that is not this conversation, continue it with + New → Resume session on the Mux screen.",
+          : "This conversation is read-only. Open current chat opens what the terminal runs now. If that is not this conversation, continue it with + New → Session on the Mux screen.",
         "not_written", "session_readonly");
     }
     if (!state.connected && !resuming) return fail("Input is suspended until the terminal backend and the bound native session are reconciled", "not_written", "session_disconnected");

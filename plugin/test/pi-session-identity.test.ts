@@ -102,7 +102,7 @@ describe("a resumed session whose agent first reports the id", () => {
     expect(world.persisted()?.sessionRef).toEqual(PATH);
   });
 
-  it.each([["then the file", PATH], ["and keeps to it", undefined]])("+ New → Resume session: id %s", async (_name, companion) => {
+  it.each([["then the file", PATH], ["and keeps to it", undefined]])("+ New → Session: id %s", async (_name, companion) => {
     const { world } = piWorld(ID, companion);
     const session = new MuxHarnessSession("s", { harness: world.adapter.id, terminalId: "", agentName: null, sessionRef: null, cwd: CWD, submittedMessages: {} }, world.deps());
     sessions.push(session);
