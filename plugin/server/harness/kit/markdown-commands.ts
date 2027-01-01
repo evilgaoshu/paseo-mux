@@ -105,6 +105,8 @@ export interface MarkdownCommandRoot {
   merge?: "keep-existing" | "overwrite-all" | "overwrite-skills";
   /** Put before every name from this root, as part of it: dedup and `namePattern` see the whole name. */
   namePrefix?: string;
+  /** Name every entry after its file, as the agent does, even when its frontmatter has a `name`. */
+  ignoreFrontmatterName?: boolean;
 }
 
 export interface DiscoverMarkdownCommandsOptions {
@@ -399,10 +401,11 @@ function buildCommandEntry(
 
   const pattern = options.namePattern ?? DEFAULT_NAME_PATTERN;
   const invalidPolicy = options.invalidFrontmatterName ?? "drop";
+  const ownName = root.ignoreFrontmatterName ? undefined : fm.name;
   const name =
     invalidPolicy === "fallback"
-      ? (normalizeCommandName(fm.name, pattern) ?? normalizeCommandName(fallbackName, pattern))
-      : normalizeCommandName(fm.name ?? fallbackName, pattern);
+      ? (normalizeCommandName(ownName, pattern) ?? normalizeCommandName(fallbackName, pattern))
+      : normalizeCommandName(ownName ?? fallbackName, pattern);
   const listedName = name && root.namePrefix ? normalizeCommandName(root.namePrefix + name, pattern) : name;
   if (!name || !listedName) return null;
 

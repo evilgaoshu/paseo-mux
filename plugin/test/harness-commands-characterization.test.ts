@@ -188,9 +188,10 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       await mkdir(join(cwd, ".pi", "prompts"), { recursive: true });
       await mkdir(join(cwd, ".pi", "skills", "s2"), { recursive: true });
 
-      // Exact case overwrites built-in `compact`; different case `Compact` stays separate.
+      // Exact case overwrites built-in `compact`; different case `Compact` stays separate. Pi names a template after
+      // its file, so a frontmatter `name` changes nothing.
       await writeFile(join(agentDir, "prompts", "compact.md"), "---\ndescription: Custom compact\n---\n");
-      await writeFile(join(agentDir, "prompts", "upper.md"), "---\nname: Compact\ndescription: Uppercase Compact\n---\n");
+      await writeFile(join(agentDir, "prompts", "Compact.md"), "---\nname: other\ndescription: Uppercase Compact\n---\n");
       await writeFile(join(agentDir, "prompts", "shared.md"), "---\ndescription: User prompt\n---\n");
       await writeFile(join(agentDir, "skills", "s1", "SKILL.md"), "---\nname: shared\ndescription: User skill\n---\n");
       await writeFile(join(cwd, ".pi", "prompts", "shared.md"), "---\ndescription: Project prompt\n---\n");
@@ -211,7 +212,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
   });
 
   describe("recursion depth caps and file/entry budget accounting", () => {
-    it("enforces recursion depth: claude=4, codex=3, pi=3, agy=flat", async () => {
+    it("enforces recursion depth: claude=4, codex=3, pi=flat, agy=flat", async () => {
       const root = await makeTempDir();
       const claudeCfg = join(root, "claude");
       const codexDir = join(root, "codex");
@@ -228,10 +229,10 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       await writeFile(join(codexDir, "prompts", "a", "b", "c", "ok.md"), "---\ndescription: depth 3\n---\n");
       await writeFile(join(codexDir, "prompts", "a", "b", "c", "d", "deep.md"), "---\ndescription: depth 4\n---\n");
 
-      // Pi: depth 3 allowed, depth 4 skipped.
-      await mkdir(join(piDir, "prompts", "a", "b", "c", "d"), { recursive: true });
-      await writeFile(join(piDir, "prompts", "a", "b", "c", "ok.md"), "---\ndescription: depth 3\n---\n");
-      await writeFile(join(piDir, "prompts", "a", "b", "c", "d", "deep.md"), "---\ndescription: depth 4\n---\n");
+      // Pi: the folder itself only.
+      await mkdir(join(piDir, "prompts", "a"), { recursive: true });
+      await writeFile(join(piDir, "prompts", "ok.md"), "---\ndescription: flat\n---\n");
+      await writeFile(join(piDir, "prompts", "a", "deep.md"), "---\ndescription: nested\n---\n");
 
       // Agy: workflows flat only.
       await mkdir(join(cwd, ".agent", "workflows", "sub"), { recursive: true });
@@ -247,8 +248,8 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(codexMap.has("a:b:c:d:deep")).toBe(false);
 
       const piMap = byNameMap(await listPiCommands({ cwd, host: { home: root, env: { PI_CODING_AGENT_DIR: piDir } } }));
-      expect(piMap.has("a:b:c:ok")).toBe(true);
-      expect(piMap.has("a:b:c:d:deep")).toBe(false);
+      expect(piMap.has("ok")).toBe(true);
+      expect([...piMap.keys()].filter((name) => name.includes("deep"))).toEqual([]);
 
       const agyMap = byNameMap(await listAgyCommands({ cwd, host: { home: root, env: { AGY_DATA_DIR: join(root, "agy") } } }));
       expect(agyMap.has("top")).toBe(true);
@@ -374,7 +375,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
 
       const piMap = byNameMap(await listPiCommands({ cwd, host: { home: root, env: { PI_CODING_AGENT_DIR: piDir } } }));
       expect(piMap.has("UPPER")).toBe(false);
-      expect(piMap.has("from-dot-file")).toBe(true);
+      expect(piMap.has("from-dot-file")).toBe(false);
       expect(piMap.has("skill:from-dot-skill")).toBe(true);
     });
 
@@ -431,14 +432,13 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(agyMap.has("ns/subcmd")).toBe(false);
       expect(agyMap.has("valid-fallback")).toBe(false);
 
+      // Pi never reads a template's frontmatter `name`; the longer limit covers file names and skills.
+      await writeFile(join(piDir, "prompts", `${name128}.md`), "---\ndescription: len128\n---\n");
+      await writeFile(join(piDir, "prompts", `${name129}.md`), "---\ndescription: len129\n---\n");
       const piMap = byNameMap(await listPiCommands({ cwd, host: { home: root, env: { PI_CODING_AGENT_DIR: piDir } } }));
-      expect(piMap.has("trimmed-cmd")).toBe(true);
-      expect(piMap.has(name64)).toBe(true);
-      expect(piMap.has(name65)).toBe(true);
+      for (const file of ["slash-prefix", "n64", "n65", "n129", "with-slash", "valid-fallback"]) expect(piMap.has(file), file).toBe(true);
+      for (const name of ["trimmed-cmd", name64, name65, "ns/subcmd", name129]) expect(piMap.has(name), name).toBe(false);
       expect(piMap.has(name128)).toBe(true);
-      expect(piMap.has(name129)).toBe(false);
-      expect(piMap.has("ns/subcmd")).toBe(true);
-      expect(piMap.has("valid-fallback")).toBe(false);
     });
 
     it("enforces agy cwd validation (rejects relative and `..`) and claude configDir === projectClaudeDir dedup", async () => {
@@ -556,7 +556,7 @@ describe("harness command scanner characterization (Issue #151 Phase 2)", () => 
       expect(claude.has("top-indented")).toBe(false);
       expect(codex.get("top-indented")?.description).toBe("Body line");
       expect(agy.get("top-indented")?.description).toBe("Body line");
-      expect(pi.get("top-indented")?.description).toBe("Body line");
+      expect(pi.get("indented")?.description).toBe("Body line");
 
       // Lone quote char: claude & agy keep `"`; codex & pi strip to `""` and fall back to body.
       expect(claude.get("lone-quote")?.description).toBe("\"");

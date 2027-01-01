@@ -113,7 +113,7 @@ describe("Pi without the input companion", () => {
 
   it("types the built-ins that switch or act on the session", async () => {
     const pane = degraded();
-    const texts = ["/new", "/clone", "/session", "/reload"];
+    const texts = ["/new", "/clone", "/session", "/hotkeys"];
     for (const text of texts) expect(await pane.send(text), text).toEqual({ type: "accepted" });
     expect(pane.typed).toEqual(texts);
   });

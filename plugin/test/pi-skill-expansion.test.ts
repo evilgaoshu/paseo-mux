@@ -102,7 +102,7 @@ describe("a skill sent through the Pi input companion", () => {
   });
 
   it("sends an unlisted skill and ordinary text as they are", async () => {
-    const s = await setup({ "agent/skills/triage/SKILL.md": skill("# Steps"), "agent/prompts/note.md": "Note" });
+    const s = await setup({ "agent/skills/triage/SKILL.md": skill("# Steps") });
     const texts = ["/skill:xyz do it", "/skill:triage\nsecond line", "look at /skill:triage", "/note", "/skill:Triage"];
     for (const text of texts) expect(await s.send(text)).toEqual({ type: "accepted" });
     expect(await s.send("/skill:triage", { listedCommands: undefined })).toEqual({ type: "accepted" });
