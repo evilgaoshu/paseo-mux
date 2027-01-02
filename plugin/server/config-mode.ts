@@ -1,5 +1,13 @@
 import type { ProviderConfigChanges } from "@getpaseo/plugin/server/provider";
+import type { PaneProcessInfo } from "./backend/protocol.js";
+import type { ProcessMode, ScreenMode } from "./harness/config-types.js";
 import type { HarnessAdapter, ModeSwitchResult, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
+
+/** What the validated foreground process proves about the mode. Without one, an adapter that reads it cannot tell. */
+export function processModeOf(adapter: HarnessAdapter, process: PaneProcessInfo | null): ProcessMode {
+  if (!adapter.processPermissionMode) return { kind: "none" };
+  return process ? adapter.processPermissionMode(process) : { kind: "unknown" };
+}
 
 /** Refusals shared by both kinds of live change; nothing was written when one of these is shown. */
 export const MODEL_CHANGE_TEXT = {
@@ -53,10 +61,25 @@ export function validateModeChange(
  * prompt, so this outranks the transcript until the transcript gets a newer mode record.
  */
 export class ScreenModeEvidence {
-  private seen: { readonly mode: string | null; readonly records: number | undefined; readonly recorded: string | null | undefined } | null = null;
+  private seen: {
+    readonly mode: string | null;
+    readonly records: number | undefined;
+    readonly recorded: string | null | undefined;
+    readonly labelled: boolean;
+  } | null = null;
 
-  record(mode: string | null, snapshot: TranscriptSnapshot | null): void {
-    this.seen = { mode, records: snapshot?.modeRecords, recorded: snapshot?.mode };
+  /** `labelled`: the idle screen names this mode. */
+  record(mode: string | null, snapshot: TranscriptSnapshot | null, labelled = false): void {
+    this.seen = { mode, records: snapshot?.modeRecords, recorded: snapshot?.mode, labelled };
+  }
+
+  /**
+   * The mode to show after a look at the idle screen: `null` clears it, `undefined` changes nothing. Only a mode the
+   * screen has named is cleared, so a launch choice it never showed stays.
+   */
+  afterScreen(screen: ScreenMode): string | null | undefined {
+    if (screen.kind === "mode") return screen.mode;
+    return "unlabelled" in screen && this.seen?.labelled && this.seen.mode !== null ? null : undefined;
   }
 
   /** Mode to show for `snapshot`; `fallback` when neither the screen nor the transcript names one. */

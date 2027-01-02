@@ -10,6 +10,7 @@ import { hasAgyQuestionDialogOnScreen } from "./question-parse.js";
 import { agyQuotaCachePath, readAgyQuotaCache, refreshAgyQuotaManual } from "./quota.js";
 import { agyCatalogCacheKey, agyLaunchArgs, normalizeAgyModelConfig, readAgyCatalog } from "./models.js";
 import { AGY_PERMISSION_MODES } from "./modes.js";
+import { createAgyModeDisplaySupport } from "./mode-display.js";
 import type { HarnessAdapter, TranscriptLocator, TranscriptReader } from "../types.js";
 import { foldAgyTranscriptLines } from "./activity.js";
 import { classifyAgySlashInput, listAgyCommands } from "./commands.js";
@@ -241,6 +242,7 @@ export const agyAdapter: AgyAdapter = {
     args: agyLaunchArgs,
   },
   permissionModes: AGY_PERMISSION_MODES,
+  ...createAgyModeDisplaySupport({ isOccupant: isAgyProcess }),
   catalogRefresh: "on_demand",
   normalizeModelConfig: normalizeAgyModelConfig,
   readCatalog: (ctx) => readAgyCatalog({ host: ctx?.host, signal: ctx?.signal }),

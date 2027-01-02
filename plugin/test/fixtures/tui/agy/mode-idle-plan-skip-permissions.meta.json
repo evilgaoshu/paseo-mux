@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "mode-idle-plan-skip-permissions",
+  "description": "Idle footer under --mode plan --dangerously-skip-permissions: labelled plan although approvals are skipped",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}",
+    "--mode",
+    "plan",
+    "--dangerously-skip-permissions"
+  ],
+  "capturedAt": "2027-01-02T05:10:01.624Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "22d774bf864dfdf3c86ab7e254ac0dd56fea496b11905af0a90e3ca1b2fe3a9b"
+}

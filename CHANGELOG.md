@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- **Antigravity chats no longer show "Plan mode" for sessions in another mode after a reload, reopen or bind (#754).** A session whose `agy` process was started with `--dangerously-skip-permissions` shows **Full access**, also while it is working. Otherwise Mux reads `plan`, `accept-edits` or `auto` from the idle footer, in chats with history too, and follows a switch made in the terminal. "Request review" mode has no label on screen, so such a session still shows Paseo's first entry. Display only: Mux sends no key and does not switch `agy`'s mode.
+
 ## 0.6.6 (2027-01-01)
 
 ### Features
