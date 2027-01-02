@@ -1764,10 +1764,11 @@ async function waitForDialog(capture, pattern, timeoutMs) {
  * @param {{
  *   sendKeys: (keys: string[]) => Promise<void>;
  *   capture: () => Promise<string>;
- * }} ctx
+ *   ready?: RegExp;
+ * }} ctx  `ready` is what the settled screen shows; by default a footer with a mode label.
  * @returns {Promise<string | null>}
  */
-async function waitForAgyIdle({ sendKeys, capture }) {
+async function waitForAgyIdle({ sendKeys, capture, ready: readyPattern = /\b(?:auto|plan|accept-edits)\s*·/i }) {
   const deadline = Date.now() + 20_000;
   let ready = false;
   let loginHits = 0;
@@ -1779,7 +1780,7 @@ async function waitForAgyIdle({ sendKeys, capture }) {
     } else {
       loginHits = 0;
     }
-    if (plain.includes("Antigravity CLI") && /\b(?:auto|plan|accept-edits)\s*·/i.test(plain)) {
+    if (plain.includes("Antigravity CLI") && readyPattern.test(plain)) {
       ready = true;
       break;
     }
@@ -1794,6 +1795,11 @@ async function waitForAgyIdle({ sendKeys, capture }) {
   }
   return capture();
 }
+
+/** Idle `agy` footers by permission mode: a label before the model, or none (skip-permissions and request-review). */
+const AGY_UNLABELLED_FOOTER_RE = /^\? for shortcuts\s{2,}Gemini\b/m;
+/** @param {string} mode */
+const agyFooterRe = (mode) => new RegExp(`^\\? for shortcuts\\s{2,}${mode} · Gemini\\b`, "m");
 
 /** Dummy files seeded into the temp workspace so `@` file mentions have candidates. */
 const DUMMY_WORKSPACE_FILES = /** @type {const} */ ([
@@ -4022,6 +4028,56 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
         interact: config.interact,
       });
 
+      /**
+       * Idle footer under one permission-mode launch flag, as Mux reads it (`capture-pane -p`, never typed into).
+       * @param {string} scenario
+       * @param {string} description
+       * @param {string[]} flags
+       * @param {RegExp} ready
+       * @param {number} [cols]
+       * @returns {ScenarioSpec}
+       */
+      const agyModeScenario = (scenario, description, flags, ready, cols) => ({
+        agent: "agy",
+        scenario,
+        description,
+        expectedStatus: "idle",
+        expectedDialog: false,
+        ...(cols ? { cols } : {}),
+        captureMode: "safe",
+        isolatedConfig: false,
+        argv: ["agy", "--settings", '{"trustedWorkspaces":["__CWD__"]}', ...flags],
+        interact: async ({ sendKeys, capture }) => waitForAgyIdle({ sendKeys, capture, ready }),
+      });
+      specs.push(
+        agyModeScenario("mode-idle-plan", "Idle footer under --mode plan", ["--mode", "plan"], agyFooterRe("plan")),
+        agyModeScenario(
+          "mode-idle-accept-edits",
+          "Idle footer under --mode accept-edits",
+          ["--mode", "accept-edits"],
+          agyFooterRe("accept-edits"),
+        ),
+        agyModeScenario(
+          "mode-idle-skip-permissions",
+          "Idle footer under --dangerously-skip-permissions: the model without a mode label",
+          ["--dangerously-skip-permissions"],
+          AGY_UNLABELLED_FOOTER_RE,
+        ),
+        agyModeScenario(
+          "mode-idle-plan-skip-permissions",
+          "Idle footer under --mode plan --dangerously-skip-permissions: labelled plan although approvals are skipped",
+          ["--mode", "plan", "--dangerously-skip-permissions"],
+          agyFooterRe("plan"),
+        ),
+        agyModeScenario(
+          "mode-idle-accept-edits-narrow50",
+          "Idle accept-edits footer at 50 columns: the whole right part is left out",
+          ["--mode", "accept-edits"],
+          /Accept-edits mode:[\s\S]*\n\? for shortcuts[ \t]*$/m,
+          50,
+        ),
+      );
+
       specs.push(
         agyAnsiScenario(
           "idle-ansi",
@@ -5735,6 +5791,29 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
           kind: "nav_key_stability",
           navStepIndices: [0, 1, 2],
         },
+      });
+
+      // Shift+Tab permission-mode cycle on an idle session started with the skip flag. No prompt is ever sent.
+      specs.push({
+        agent: "agy",
+        scenario: "mode-cycle-skip-permissions",
+        description:
+          "Idle Shift+Tab cycle under --dangerously-skip-permissions: no label -> accept-edits -> plan -> no label (session-only --settings workspace trust; zero tokens)",
+        captureMode: "safe",
+        isolatedConfig: false,
+        argv: ["agy", "--settings", '{"trustedWorkspaces":["__CWD__"]}', "--dangerously-skip-permissions"],
+        prepareInitial: async ({ sendKeys, capture }) =>
+          waitForAgyIdle({ sendKeys, capture, ready: AGY_UNLABELLED_FOOTER_RE }),
+        initialExpectedStatus: "idle",
+        initialExpectedDialog: false,
+        actions: [agyFooterRe("accept-edits"), agyFooterRe("plan"), AGY_UNLABELLED_FOOTER_RE].map((waitFor, index) => ({
+          label: `after-shift-tab-${index + 1}`,
+          keys: ["shift+tab"],
+          expectedStatus: /** @type {const} */ ("idle"),
+          expectedDialog: false,
+          waitFor,
+          settleMs: 600,
+        })),
       });
 
       if (includePrompts) {

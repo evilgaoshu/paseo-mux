@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "mode-idle-accept-edits-narrow50",
+  "description": "Idle accept-edits footer at 50 columns: the whole right part is left out",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 50,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}",
+    "--mode",
+    "accept-edits"
+  ],
+  "capturedAt": "2027-01-02T05:10:04.827Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "0a4e7321262ef8c83b067955e1b73aa75b7909d47c386b8d8db74e152b3883f3"
+}

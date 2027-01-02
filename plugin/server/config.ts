@@ -17,6 +17,8 @@ import type { MuxHarnessSession } from "./session.js";
 import { evaluateBusyVerdict } from "./busy-verdict.js";
 import {
   configureCapabilitiesOf,
+  formatObservedModelDisplay,
+  formatThinkingOptionLabel,
   isIdleAgentStatus,
   readIdleScreenConfig,
   readIdleScreenMode,
@@ -28,7 +30,9 @@ import {
   validateConfigureChanges,
   withTimeout,
 } from "./config-capabilities.js";
-import { MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, PARKED_CHANGE_TEXT, ScreenModeEvidence, settleModeSwitch, switchableModes } from "./config-mode.js";
+import {
+  MODE_CHANGE_TEXT, MODEL_CHANGE_TEXT, PARKED_CHANGE_TEXT, processModeOf, ScreenModeEvidence, settleModeSwitch, switchableModes,
+} from "./config-mode.js";
 import { applyTerminalOverlayFromRejection, terminalOverlayBlockMessage } from "./slash-commands.js";
 import { MUX_ORIGIN_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { remoteHostOf } from "../shared/remote.js";
@@ -56,30 +60,6 @@ export interface ModelCacheOptions {
 const DEFAULT_FALLBACK_MODEL_LABEL = "Configured default";
 const ATTACH_ONLY_FALLBACK_MODEL_LABEL = "Attach existing terminal pane only";
 const MAX_OBSERVED_RUNTIME_MODELS = 64;
-
-const THINKING_LABEL_MAP: Readonly<Record<string, string>> = {
-  off: "Off",
-  none: "None",
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra",
-  max: "Max",
-  ultra: "Ultra",
-};
-
-function formatThinkingOptionLabel(level: string): string {
-  return THINKING_LABEL_MAP[level.toLowerCase()] ?? level;
-}
-
-function formatObservedModelDisplay(modelId: string): { label: string; description?: string } {
-  const slash = modelId.lastIndexOf("/");
-  if (slash > 0 && slash < modelId.length - 1) {
-    return { label: modelId.slice(slash + 1), description: modelId.slice(0, slash) };
-  }
-  return { label: modelId };
-}
 
 /** Install-wide model list from the most recent successful config read of any session. */
 export class ModelCache {
@@ -580,7 +560,10 @@ export class ConfigController {
   async refreshScreenConfigIfIdle(agent: AgentInfo, generation: number, options?: { force?: boolean; opening?: boolean }): Promise<void> {
     const { session } = this;
     const { state } = session;
-    const wanted = () => screenStandIns(state.snapshot); // asked again after every await
+    const wanted = () => screenStandIns(state.snapshot, this.adapter, state.process); // asked again after every await
+    // What the process proves holds whatever the agent is doing.
+    const proof = processModeOf(this.adapter, state.process);
+    if (state.outcome === "active" && proof.kind === "mode") this.adoptIdleScreenMode(proof.mode);
     if (
       (!this.adapter.parseScreenConfig && !this.adapter.parseScreenMode) || supportsLiveReadConfig(this.adapter) ||
       state.outcome !== "active" || state.terminalOverlay !== "closed" || state.admitting || state.configuring ||
@@ -589,11 +572,12 @@ export class ConfigController {
       (!options?.force && session.now() - this.lastScreenConfigAt < SCREEN_CONFIG_REFRESH_MS)
     ) return;
     if (!options?.opening) this.lastScreenConfigAt = session.now();
-    const mode = wanted().mode
+    const seen = wanted().mode
       ? await readIdleScreenMode({ adapter: this.adapter, paneId: state.paneId, request: session.deps.request, signal: session.signal })
       : null;
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring || state.tracker.activeTurn !== null) return;
-    if (mode !== null && wanted().mode) this.adoptIdleScreenMode(mode);
+    const mode = seen && wanted().mode ? this.screenMode.afterScreen(seen) : undefined;
+    if (mode !== undefined) this.adoptIdleScreenMode(mode, true);
     if (!this.adapter.parseScreenConfig || !wanted().model) return;
     await this.ensureCatalogLoaded();
     if (!session.current(generation) || state.outcome !== "active" || state.admitting || state.configuring) return;
@@ -696,9 +680,10 @@ export class ConfigController {
     this.publish(true);
   }
 
-  /** Also what a resume launched in place of a skipped mode. Before the first message only the screen names the mode. Paseo clears a thinking level that is left out, so the launch choice goes along. */
-  adoptIdleScreenMode(mode: string): void {
-    this.screenMode.record(mode, this.session.state.snapshot);
+  /** Also what the process proves or a resume launched instead. Paseo clears a thinking level left out, so the known one goes along. */
+  adoptIdleScreenMode(mode: string | null, onScreen = false): void {
+    if (mode === null) this.initialMode = undefined;
+    this.screenMode.record(mode, this.session.state.snapshot, onScreen);
     this.selection = { ...(this.selection ?? { model: this.initialModel ?? null, thinkingLevel: this.initialThinkingOption ?? null }), mode };
     this.publish(false, undefined, { authoritative: this.publishedAuthoritative });
   }

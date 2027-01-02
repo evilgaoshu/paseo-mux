@@ -2032,6 +2032,51 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-idle-plan",
+      "screenFile": "agy/mode-idle-plan.screen.txt",
+      "metaFile": "agy/mode-idle-plan.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-idle-accept-edits",
+      "screenFile": "agy/mode-idle-accept-edits.screen.txt",
+      "metaFile": "agy/mode-idle-accept-edits.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-idle-skip-permissions",
+      "screenFile": "agy/mode-idle-skip-permissions.screen.txt",
+      "metaFile": "agy/mode-idle-skip-permissions.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-idle-plan-skip-permissions",
+      "screenFile": "agy/mode-idle-plan-skip-permissions.screen.txt",
+      "metaFile": "agy/mode-idle-plan-skip-permissions.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-idle-accept-edits-narrow50",
+      "screenFile": "agy/mode-idle-accept-edits-narrow50.screen.txt",
+      "metaFile": "agy/mode-idle-accept-edits-narrow50.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
     }
   ],
   "sequences": [
@@ -2216,12 +2261,19 @@
       "metaFile": "codex/image-chip-working-30x20.meta.json",
       "stepCount": 3,
       "cliVersion": "codex-cli 0.180.0"
+    },
+    {
+      "agent": "agy",
+      "scenario": "mode-cycle-skip-permissions",
+      "metaFile": "agy/mode-cycle-skip-permissions.meta.json",
+      "stepCount": 4,
+      "cliVersion": "1.6.7"
     }
   ],
   "cliVersions": {
     "claude": "2.1.358 (Claude Code)",
     "codex": "codex-cli 0.180.0",
-    "agy": "1.6.4",
+    "agy": "1.6.7",
     "pi": "1.10.0"
   },
   "errors": []
