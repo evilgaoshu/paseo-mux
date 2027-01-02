@@ -2,7 +2,7 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
-## Unreleased
+## 0.6.6 (2027-01-01)
 
 ### Features
 
@@ -30,6 +30,11 @@ All notable changes to `paseo-mux` are documented in this file.
 - Pi with the input companion: `/compact`, with or without instructions, now compacts the conversation instead of reaching the model as text. While Pi is working it ends the current turn first, as in the terminal. A message sent during the compaction waits in Pi's queue and is sent once it ends; before, Pi dropped it although Mux reported it as sent (#693).
 - tmux and Rex: the chat now shows as running while a command typed from Paseo works, such as `/compact` in Pi. Mux could take the half-typed command on the screen for work, and Paseo then showed the chat as idle while the next message was refused with `Agent is already working`.
 - Pi without the input companion, also on another host: a message that starts with `!` is no longer typed into Pi, which would have run it as a shell command. Mux refuses it with nothing sent, as for the other agents. A message that ends with `\` or with `@` and a file name is refused too: Enter would start a new line or pick a file there, and the text would stay unsent while Mux reported it as sent.
+
+### Known issues
+
+- Paseo 0.23.0 or later with accounts limited to some projects: an account that may manage the daemon, which Mux requires, still sees every terminal pane with its folder, title and last reply, can restart the agent in it, and can list the saved sessions of any folder (#732). If all your devices use an account with full access, you are not affected.
+- Pi with the input companion: commands registered by Pi extensions are not run when sent from Paseo. Their text goes to the model as an ordinary message, although Mux reports it as sent. Run these in the terminal (#693).
 
 ## 0.6.5 (2026-12-31)
 
