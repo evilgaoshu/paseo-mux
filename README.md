@@ -69,8 +69,8 @@ paseo plugin remove paseo-mux     # also removes the hooks, caches and Pi compan
 The install command above uses the release reviewed for the [Paseo plugin registry](https://paseo.sh/plugins/evilgaoshu/paseo-mux), pinned to its exact commit. To install from git instead, pin a release tag; without `--ref`, Paseo installs whatever is on `main`:
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.5
-paseo plugin update paseo-mux --ref v0.6.5     # move a git install to another tag
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.6
+paseo plugin update paseo-mux --ref v0.6.6     # move a git install to another tag
 ```
 
 </details>

@@ -69,8 +69,8 @@ paseo plugin remove paseo-mux     # 同时清理它安装的 Hook、缓存和 Pi
 上面的安装命令使用 [Paseo 插件仓库](https://paseo.sh/plugins/evilgaoshu/paseo-mux) 审核过的版本，并锁定到对应的 commit。如果要从 git 安装，请固定到某个发布 tag；不加 `--ref` 时，Paseo 会安装 `main` 分支当前的代码：
 
 ```bash
-paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.5
-paseo plugin update paseo-mux --ref v0.6.5     # 将 git 安装切换到另一个 tag
+paseo plugin install git:evilgaoshu/paseo-mux:plugin --ref v0.6.6
+paseo plugin update paseo-mux --ref v0.6.6     # 将 git 安装切换到另一个 tag
 ```
 
 </details>
