@@ -56,6 +56,13 @@ export interface ConfigureContext {
 export type ScreenMode =
   | { readonly kind: "mode"; readonly mode: string }
   | { readonly kind: "working" }
+  /** `unlabelled`: an idle input box whose footer is there in full and names no mode, so an earlier label is gone. */
+  | { readonly kind: "unknown"; readonly unlabelled?: true };
+
+/** What a live process's arguments prove about its permission mode. Arguments that cannot be read are `unknown`, never `none`. */
+export type ProcessMode =
+  | { readonly kind: "mode"; readonly mode: string }
+  | { readonly kind: "none" }
   | { readonly kind: "unknown" };
 
 /**
@@ -74,6 +81,10 @@ export type ModeSwitchResult =
 export interface ModeSwitchSupport {
   /** Optional: read-only parser of the permission mode shown on a visible idle screen (text without styling). */
   parseScreenMode?(plainScreen: string): ScreenMode;
+  /** Optional, pure: a mode the live process itself proves. It outranks the screen and the launch choice. */
+  processPermissionMode?(process: PaneProcessInfo): ProcessMode;
+  /** `false` when the transcript never records a mode, so the screen may name it in a chat that has messages. */
+  readonly transcriptRecordsMode?: false;
   /**
    * Optional: change the permission mode of a running idle session through its TUI. Local panes only, one guarded key at
    * a time; never enters or passes a mode that skips approvals; success is only what the terminal shows afterwards.

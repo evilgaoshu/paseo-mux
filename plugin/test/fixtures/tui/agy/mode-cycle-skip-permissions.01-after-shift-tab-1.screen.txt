@@ -1,0 +1,11 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.7
+     ▀▀▀▀▀▀       user@example.test (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini Helium (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                       accept-edits · Gemini Helium · low

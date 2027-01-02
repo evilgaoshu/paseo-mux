@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "mode-idle-skip-permissions",
+  "description": "Idle footer under --dangerously-skip-permissions: the model without a mode label",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": false,
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}",
+    "--dangerously-skip-permissions"
+  ],
+  "capturedAt": "2027-01-02T05:09:58.410Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "26a86f23b90d93234c779944c034e2a09e45bdd6908087f1c5d2923df87cc36d"
+}

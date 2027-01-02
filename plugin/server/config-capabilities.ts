@@ -2,7 +2,9 @@ import type { ProviderConfigChanges } from "@getpaseo/plugin/server/provider";
 import { MUX_BACKEND_OPTION, NATIVE_DEFAULT_MODEL } from "../shared/model.js";
 import { PaneReadResultSchema, type AgentInfo } from "./backend/protocol.js";
 import type { BackendRequestFn } from "./backend/pane-backend.js";
-import { validateModeChange } from "./config-mode.js";
+import { processModeOf, validateModeChange } from "./config-mode.js";
+import type { PaneProcessInfo } from "./backend/protocol.js";
+import type { ScreenMode } from "./harness/config-types.js";
 import type { ConfigureTransport, HarnessAdapter, HarnessModel, PermissionModesSpec, TranscriptSnapshot } from "./harness/types.js";
 
 /**
@@ -114,12 +116,18 @@ export function validateConfigureChanges(
 
 /**
  * What the idle screen may still stand in for: nothing once the chat has messages, and never what the transcript records.
- * Records alone are not messages: the transcript a `/clear` starts already has some.
+ * Records alone are not messages: the transcript a `/clear` starts already has some. Where the transcript never records a
+ * mode, the screen names it at any time, unless the process proves one or its arguments cannot be read.
  */
-export function screenStandIns(snapshot: TranscriptSnapshot | null): { mode: boolean; model: boolean } {
+export function screenStandIns(
+  snapshot: TranscriptSnapshot | null,
+  adapter: HarnessAdapter,
+  process: PaneProcessInfo | null,
+): { mode: boolean; model: boolean } {
   const empty = (snapshot?.items.length ?? 0) === 0;
   return {
-    mode: empty && snapshot?.mode === undefined,
+    mode: (empty || adapter.transcriptRecordsMode === false) && snapshot?.mode === undefined &&
+      processModeOf(adapter, process).kind === "none",
     model: empty && snapshot?.model === undefined && snapshot?.thinkingLevel === undefined,
   };
 }
@@ -135,12 +143,9 @@ export async function readIdleScreenConfig(params: {
   return readIdleScreen(params, (text) => params.adapter.parseScreenConfig?.(text, params.models) ?? null, params.adapter.parseScreenConfig);
 }
 
-/** Permission mode shown on the visible idle screen, or `null` when the adapter cannot tell or the read fails. Sends nothing. */
-export async function readIdleScreenMode(params: IdleScreenParams & { adapter: HarnessAdapter }): Promise<string | null> {
-  return readIdleScreen(params, (text) => {
-    const seen = params.adapter.parseScreenMode?.(text);
-    return seen?.kind === "mode" ? seen.mode : null;
-  }, params.adapter.parseScreenMode);
+/** What the visible idle screen says about the permission mode; `null` when it was not read. Sends nothing. */
+export async function readIdleScreenMode(params: IdleScreenParams & { adapter: HarnessAdapter }): Promise<ScreenMode | null> {
+  return readIdleScreen(params, (text) => params.adapter.parseScreenMode?.(text) ?? null, params.adapter.parseScreenMode);
 }
 
 interface IdleScreenParams {
@@ -178,4 +183,28 @@ export function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, parent
     clearTimeout(timer);
     parent.removeEventListener("abort", abort);
   });
+}
+
+const THINKING_LABEL_MAP: Readonly<Record<string, string>> = {
+  off: "Off",
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+export function formatThinkingOptionLabel(level: string): string {
+  return THINKING_LABEL_MAP[level.toLowerCase()] ?? level;
+}
+
+export function formatObservedModelDisplay(modelId: string): { label: string; description?: string } {
+  const slash = modelId.lastIndexOf("/");
+  if (slash > 0 && slash < modelId.length - 1) {
+    return { label: modelId.slice(slash + 1), description: modelId.slice(0, slash) };
+  }
+  return { label: modelId };
 }

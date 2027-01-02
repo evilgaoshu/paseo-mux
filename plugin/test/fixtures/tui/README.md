@@ -70,7 +70,7 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 
 ## Captured ANSI Prompt-Guard Fixtures (`capture-pane -e -p`, Safe Mode — No LLM Calls)
 
-Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`, and Enter is never sent so no LLM calls occur). Claude Code and Codex prompt-box screens are in the next section.
+Captured with `tmux capture-pane -e -p` on `linux` using `tmux 3.5a` at `120x40` against real `agy 1.5.28` using session-only `--settings '{"trustedWorkspaces":["<CWD>"]}'` (never saved to host `settings.json`; Enter is never sent, so no LLM calls). `agy` `mode-*` (1.6.7, `-p`): permission-mode footers, see `.meta.json`.
 
 | Agent | CLI Version | Scenario | Expected Status | `parseInputBox` / `verifyPastedInput` |
 | --- | --- | --- | --- | --- |
