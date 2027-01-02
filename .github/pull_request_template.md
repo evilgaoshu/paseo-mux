@@ -23,7 +23,7 @@ Adapters:
 
 ## Safety invariants touched
 
-<!-- Check every AGENTS.md "Safety invariants" subsection this PR touches. Checking any invariant requires an explanation below of how it is preserved (if a fix must relax one, stop and say so). -->
+<!-- Check every section this PR touches; AGENTS.md lists the files of each, and the full rules are in docs/SAFETY-INVARIANTS.md. Checking a box also says you read that section. Checking any invariant requires an explanation below of how it is preserved (if a fix must relax one, stop and say so). -->
 
 - [ ] `Terminal writes`
 - [ ] `Approvals`
