@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "artifact-review-draft",
+  "description": "Same with an unsent draft: the footer loses its `? for shortcuts` hint",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "explain the plan (typed without Enter)",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-helium-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2027-01-02T11:29:04.121Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "37824071f253cde01a2a134fc13378733bc6303eb6e5cd39048b3f55040bbe14"
+}

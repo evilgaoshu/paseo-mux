@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "artifact-review-idle",
+  "description": "Idle input box after a turn that left an artifact to review",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-helium-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2027-01-02T11:29:04.119Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "d42de8de882ac3a847f4d694d6fa0e3eec49754fcf42e76106750474f614ca96"
+}

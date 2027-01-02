@@ -2077,6 +2077,51 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "artifact-review-idle",
+      "screenFile": "agy/artifact-review-idle.screen.txt",
+      "metaFile": "agy/artifact-review-idle.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "artifact-review-draft",
+      "screenFile": "agy/artifact-review-draft.screen.txt",
+      "metaFile": "agy/artifact-review-draft.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "artifact-review-panel",
+      "screenFile": "agy/artifact-review-panel.screen.txt",
+      "metaFile": "agy/artifact-review-panel.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "artifact-review-panel-narrow",
+      "screenFile": "agy/artifact-review-panel-narrow.screen.txt",
+      "metaFile": "agy/artifact-review-panel-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "agy",
+      "scenario": "artifact-review-narrow",
+      "screenFile": "agy/artifact-review-narrow.screen.txt",
+      "metaFile": "agy/artifact-review-narrow.meta.json",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "cliVersion": "1.6.7"
     }
   ],
   "sequences": [
