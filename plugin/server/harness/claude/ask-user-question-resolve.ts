@@ -12,6 +12,7 @@ import {
 } from "../tui-menu-nav.js";
 import type { ApprovalContext, ConfigTarget, Decision, DecisionRecord, PendingQuestion, ResolveResult } from "../types.js";
 import { isSyntheticQuestionOptionLabel, parseClaudeQuestionDialog, type ParsedClaudeQuestionDialog, type ParsedClaudeQuestionOption } from "./ask-user-question-parse.js";
+import { tickAndSubmit, tickMismatch } from "./ask-user-question-ticks.js";
 import { bindScreenToTranscriptQuestion, readPendingClaudeTranscriptQuestion } from "./ask-user-question-transcript.js";
 
 const MAX_RETAINED_OUTCOMES = 32;
@@ -89,7 +90,18 @@ function matchLiveQuestionOption(
   return { ok: true, target: matched, targetIndex, currentIndex, options: live.options, highlighted };
 }
 
-/** Verified single-choice resolver for Claude Code `AskUserQuestion` dialogs (shared `navigateAndConfirmMenu` loop). */
+/** The one clickable option `label` stands for, or why it is refused; never a default option. */
+function bindSelectedLabel(active: ActiveClaudeQuestion, label: string): BoundClaudeQuestionOption | { readonly code: string; readonly reason: string; readonly message: string } {
+  if (isSyntheticQuestionOptionLabel(label)) return { code: "unsafe_selection", reason: "synthetic_option", message: "Free-text options can only be answered in the terminal." };
+  const matches = active.boundOptions.filter((opt) => opt.fullLabel === label);
+  if (matches.length !== 1) return { code: "invalid_decision", reason: matches.length === 0 ? "unknown_option" : "ambiguous_bound_option", message: "The selected answer does not match any clickable option on this card." };
+  const bound = matches[0]!;
+  if (isSyntheticQuestionOptionLabel(bound.screenLabel)) return { code: "unsafe_selection", reason: "synthetic_option", message: `Option #${bound.index} can only be answered in the terminal.` };
+  if (isOptionLabelTruncated(bound.fullLabel)) return { code: "truncated_dialog", reason: "option_truncated", message: `Option #${bound.index} is truncated; answer in the terminal.` };
+  return bound;
+}
+
+/** Verified resolver for Claude Code `AskUserQuestion` dialogs (shared `navigateAndConfirmMenu` loop). */
 export async function resolveClaudeQuestion(
   config: ClaudeQuestionResolveConfig, state: SessionQuestionState, target: ConfigTarget,
   id: string, decision: Decision, ctx: ApprovalContext, signal?: AbortSignal,
@@ -128,14 +140,17 @@ export async function resolveClaudeQuestion(
   if (decision.answers.length !== 1 || decision.answers[0]!.id !== active.questionId) return reject("invalid_decision", "Answer payload does not match this question card.", { reason: "question_id_mismatch" });
   const given = decision.answers[0]!;
   if (given.customInput !== undefined && given.customInput !== "") return reject("invalid_decision", "Custom free-text answers are not supported for this question card.", { reason: "custom_input_disallowed" });
-  if (given.selectedOptions.length !== 1) return reject("invalid_decision", "Exactly one option must be selected for this question.", { reason: given.selectedOptions.length === 0 ? "missing_selection" : "multiple_selections" });
-  const selectedLabel = given.selectedOptions[0]!;
-  if (isSyntheticQuestionOptionLabel(selectedLabel)) return reject("unsafe_selection", "Free-text options can only be answered in the terminal.", { reason: "synthetic_option" });
-  const boundMatches = active.boundOptions.filter((opt) => opt.fullLabel === selectedLabel);
-  if (boundMatches.length !== 1) return reject("invalid_decision", "The selected answer does not match any clickable option on this card.", { reason: boundMatches.length === 0 ? "unknown_option" : "ambiguous_bound_option" });
-  const boundTarget = boundMatches[0]!;
-  if (isSyntheticQuestionOptionLabel(boundTarget.fullLabel) || isSyntheticQuestionOptionLabel(boundTarget.screenLabel)) return reject("unsafe_selection", `Option #${boundTarget.index} can only be answered in the terminal.`, { reason: "synthetic_option" });
-  if (isOptionLabelTruncated(boundTarget.fullLabel)) return reject("truncated_dialog", `Option #${boundTarget.index} is truncated; answer in the terminal.`, { reason: "option_truncated" });
+  const multiSelect = active.card.questions[0]!.multi;
+  if (given.selectedOptions.length === 0) return reject("invalid_decision", "Select an option for this question.", { reason: "missing_selection" });
+  if (!multiSelect && given.selectedOptions.length !== 1) return reject("invalid_decision", "Exactly one option must be selected for this question.", { reason: "multiple_selections" });
+  const boundTargets: BoundClaudeQuestionOption[] = [];
+  for (const selectedLabel of given.selectedOptions) {
+    const bound = bindSelectedLabel(active, selectedLabel);
+    if ("code" in bound) return reject(bound.code, bound.message, { reason: bound.reason });
+    boundTargets.push(bound);
+  }
+  if (new Set(boundTargets).size !== boundTargets.length) return reject("invalid_decision", "An option was selected twice.", { reason: "duplicate_selection" });
+  const boundTarget = boundTargets[0]!;
 
   const paneId = ctx.pane.paneId();
   if (!paneId) return reject("unavailable", "The terminal pane is no longer available.", { reason: "no_pane_id" });
@@ -169,8 +184,8 @@ export async function resolveClaudeQuestion(
   }
   if (!isStillActive()) return notPending();
 
-  const initialMatch = matchLiveQuestionOption(live, active, boundTarget);
-  if (!initialMatch.ok) {
+  const initialMatch = multiSelect ? tickMismatch(live, active) : matchLiveQuestionOption(live, active, boundTarget);
+  if (initialMatch && !initialMatch.ok) {
     if (initialMatch.code === "dialog_changed") clearIfActive();
     return reject(initialMatch.code, initialMatch.message, { reason: initialMatch.reason });
   }
@@ -201,11 +216,25 @@ export async function resolveClaudeQuestion(
       onPreWriteReject: (code, message, extra) => reject(code, message, extra), onUncertain: uncertain,
     });
 
-  const navResult = await navigateAndConfirmMenu<ParsedClaudeQuestionDialog | null, ParsedClaudeQuestionOption>({
-    initialScreenText: liveScreenText, initialDialog: live, confirmKeys: ["enter"],
+  const menu = {
+    initialScreenText: liveScreenText, initialDialog: live,
     paneId, terminalId: ctx.pane.terminalId, target, request: ctx.pane.request, capabilities: ctx.capabilities,
     signal, sleep: config.sleep, settleDelaysMs: config.navSettleDelaysMs, readProcessInstanceId,
     readScreen: () => readVisibleScreen(ctx, paneId, signal), parseScreen: parseClaudeQuestionDialog,
+    isStillActive, clearIfActive, verifyLiveBlocked, sendGuardedKeys,
+    onPreWriteReject: (code: string, message: string, reason: string) => reject(code, message, { reason }), onUncertain: uncertain,
+    messages: {
+      cancelled: "Question answer was cancelled after navigation started; check the terminal.",
+      cancelledAfterMove: "Question answer was cancelled after moving the terminal cursor; check the terminal.",
+      superseded: "This question changed after navigation started; check the terminal.",
+      supersededAfterMove: "This question changed after moving the terminal cursor; check the terminal.",
+      notBlocked: "Could not confirm the terminal stayed on the same question after navigation; check the terminal.",
+    },
+  };
+  const navResult = multiSelect
+    ? await tickAndSubmit(menu, active, new Set(boundTargets.map((opt) => opt.index)))
+    : await navigateAndConfirmMenu<ParsedClaudeQuestionDialog | null, ParsedClaudeQuestionOption>({
+    ...menu, confirmKeys: ["enter"],
     matchTarget: (dialog) => matchLiveQuestionOption(dialog, active, boundTarget),
     checkStepScreen: ({ nextDialog, expectedNextIdx, expectedNextItem, fromIdx }) => {
       if (!nextDialog || nextDialog.key !== active.key || nextDialog.truncated || nextDialog.optionsKey !== active.optionsKey) {
@@ -224,14 +253,9 @@ export async function resolveClaudeQuestion(
       if (nextIdx === fromIdx) return { status: "pending" };
       return { status: "failed", reason: "nav_wrong_option", message: `The terminal moved to option #${nextSelected.index} instead of option #${expectedNextItem.index}; check the terminal.` };
     },
-    sameItem: sameLiveQuestionOption, isStillActive, clearIfActive, verifyLiveBlocked, sendGuardedKeys,
-    onPreWriteReject: (code, message, reason) => reject(code, message, { reason }), onUncertain: uncertain,
+    sameItem: sameLiveQuestionOption,
     messages: {
-      cancelled: "Question answer was cancelled after navigation started; check the terminal.",
-      cancelledAfterMove: "Question answer was cancelled after moving the terminal cursor; check the terminal.",
-      superseded: "This question changed after navigation started; check the terminal.",
-      supersededAfterMove: "This question changed after moving the terminal cursor; check the terminal.",
-      notBlocked: "Could not confirm the terminal stayed on the same question after navigation; check the terminal.",
+      ...menu.messages,
       notSettled: `Could not confirm the terminal selection moved to option #${boundTarget.index}; check the terminal.`,
       highlightMismatchPreWrite: `Option #${boundTarget.index} is not highlighted in the terminal; answer in the terminal.`,
     },
@@ -242,6 +266,6 @@ export async function resolveClaudeQuestion(
   pushQuestionOutcome(state, outcome);
   state.lastResolvedKey = active.key;
   clearIfActive();
-  approvalsLog.info("screen_resolve_ok", { paneId, adapter: "claude", channel: "screen", requestId: id, action: "answer", optionIndex: boundTarget.index, ...(navResult.result.mode ? { mode: navResult.result.mode } : {}) });
+  approvalsLog.info("screen_resolve_ok", { paneId, adapter: "claude", channel: "screen", requestId: id, action: "answer", ...(multiSelect ? { optionCount: boundTargets.length } : { optionIndex: boundTarget.index }), ...(navResult.result.mode ? { mode: navResult.result.mode } : {}) });
   return { type: "resolved", outcome, mode: navResult.result.mode };
 }

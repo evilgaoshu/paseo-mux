@@ -91,7 +91,7 @@ All four agents have full history with tool calls, **+ New** from Paseo, files, 
 |---|:---:|:---:|:---:|:---:|
 | Images and files | ✅ | ✅ | ✅ | As file paths |
 | Approval cards | ✅ | ✅ | ✅ | In terminal |
-| Question cards | Single-choice | In terminal | Read-only | In terminal |
+| Question cards | Single-choice and multi-select | In terminal | Read-only | In terminal |
 | Sub-agent timelines | ✅ local | ❌ | ✅ local | ❌ |
 | Switch model live | ✅ local | ✅ local | ❌ | 🧩 local |
 | Switch thinking live | ❌ | ❌ | ❌ | 🧩 local |
@@ -147,7 +147,7 @@ Built-in agents live inside Paseo. Mux connects Paseo to agents that live in you
 | Change permission mode mid-chat | ✅ | 🟡 | Mux: local Claude Code started with a permission mode, and local Codex after its first message, while idle; never to Bypass or Full Access |
 | Approve or deny from Paseo | ✅ | ✅ | Mux: Claude Code, Codex, Antigravity, through the terminal's own dialog |
 | Approve without touching the terminal | ✅ | 🪝 | Mux: Claude Code only |
-| Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code single-choice questions that are fully visible; Antigravity shows read-only question cards (answered in the terminal) |
+| Answer the agent's questions | ✅ | 🟡 | Mux: Claude Code single-choice and multi-select questions that are fully visible; Antigravity shows read-only question cards (answered in the terminal) |
 | Paseo tools and MCP servers added by Paseo | ✅ | ❌ | With Mux, the agent uses its own MCP config |
 | **Usage and overview** | | | |
 | Context usage | ✅ | ✅ | |
@@ -187,7 +187,7 @@ The main ones: replies appear message by message, not token by token; Rex has no
 | **`herdr-core`** | A leftover one-line draft is refused only when Mux can tell it from a grey hint: not while the agent is working or draws without color. Anything typed after the check can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#optional-extras). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
+| **Claude Code** | Cut-off and free-text questions, prompts with several questions of which one is multi-select, and multi-select or multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
 | **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | Question screens render as read-only question cards in Paseo (no `Allow once` or `Deny`); quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | Answer questions in the terminal; `/refresh-quota` or **Refresh Antigravity quota** in Command Center for quota |
 | **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#optional-extras), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |

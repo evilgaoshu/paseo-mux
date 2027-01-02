@@ -64,6 +64,9 @@ export interface ParsedClaudeQuestionDialog {
   readonly truncationReason?: "screen_cutoff";
   /** The option list alone is safe to walk with arrows; callers still decide which question shapes they answer. */
   readonly navigable: boolean;
+  /** A complete multi-select list with its Submit row: safe to walk and toggle, wherever its one cursor is. */
+  readonly tickable: boolean;
+  readonly cursorOnSubmitRow: boolean;
   readonly key: string;
   readonly optionsKey: string;
 }
@@ -201,6 +204,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   let truncated = topCutOff;
   let cursorCount = 0;
   let cursorOnSubmitRow = false;
+  let submitRows = 0;
 
   for (let i = bodyStart; i < bodyEnd; i++) {
     const raw = lines[i]!;
@@ -209,6 +213,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
     if (MORE_OPTIONS_RE.test(raw) || SCROLL_OVERFLOW_INDICATOR_RE.test(raw) || TOP_CUT_ROW_RE.test(raw)) { truncated = true; continue; }
     if (SUBMIT_ROW_RE.test(raw)) {
       multiSelect = true;
+      submitRows++;
       if (/^\s*❯/.test(raw)) { cursorCount++; cursorOnSubmitRow = true; }
       continue;
     }
@@ -264,13 +269,24 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
     !multiSelect &&
     !cursorOnSynthetic &&
     realOptions.length >= 2;
+  const freeTextRow = options[options.length - 1]!;
+  const tickable =
+    multiSelect &&
+    !multiQuestion &&
+    submitRows === 1 &&
+    cursorCount === 1 &&
+    !truncated &&
+    options.every((o, idx) => o.index === idx + 1 && o.checked !== undefined) &&
+    // An own answer typed into the last row replaces its label and is ticked; that stays in the terminal.
+    isSyntheticQuestionOptionLabel(freeTextRow.label) && freeTextRow.checked === false &&
+    realOptions.length === options.length - 1 && realOptions.length >= 2 && uniqueRealLabels;
   const optionsKey = hashFields(options.map((o) => [o.index, norm(o.label), o.synthetic, o.checked !== undefined]));
   const key = hashFields(["ask-user-question", norm(header), norm(question), multiQuestion, multiSelect, isSubmitTab, optionsKey]);
 
   return {
     header, question, questionLines, tabs, options, multiQuestion, multiSelect, isSubmitTab,
     highlightedIndex: highlightedOpt?.index ?? null, ambiguousCursor, cursorOnSynthetic,
-    truncated, ...(truncated ? { truncationReason: "screen_cutoff" as const } : {}), navigable, key, optionsKey,
+    truncated, ...(truncated ? { truncationReason: "screen_cutoff" as const } : {}), navigable, tickable, cursorOnSubmitRow, key, optionsKey,
   };
 }
 

@@ -91,7 +91,7 @@ paseo plugin update paseo-mux --ref v0.6.6     # 将 git 安装切换到另一�
 |---|:---:|:---:|:---:|:---:|
 | 图片与文件 | ✅ | ✅ | ✅ | 以文件路径发送 |
 | 审批卡片 | ✅ | ✅ | ✅ | 在终端处理 |
-| 提问卡片 | 单选题 | 在终端处理 | 只读 | 在终端处理 |
+| 提问卡片 | 单选题和多选题 | 在终端处理 | 只读 | 在终端处理 |
 | 子 Agent 时间线 | ✅ 本地 | ❌ | ✅ 本地 | ❌ |
 | 实时切换模型 | ✅ 本地 | ✅ 本地 | ❌ | 🧩 本地 |
 | 实时切换思考强度 | ❌ | ❌ | ❌ | 🧩 本地 |
@@ -147,7 +147,7 @@ Mux 会同时使用检测到的所有后端，从不启动或停止它们。**Ex
 | 对话中途切换权限模式 | ✅ | 🟡 | Mux：启动时指定了权限模式的本地 Claude Code，以及已发送首条消息的本地 Codex，仅限空闲时；不能切换到 Bypass 或 Full Access |
 | 在 Paseo 中批准或拒绝 | ✅ | ✅ | Mux：Claude Code、Codex、Antigravity，通过终端自身的弹窗完成 |
 | 审批时不向终端发送按键 | ✅ | 🪝 | Mux：仅 Claude Code |
-| 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题；Antigravity 显示只读提问卡片（在终端中回答） |
+| 回答 Agent 的提问 | ✅ | 🟡 | Mux：Claude Code 中完整可见的单选题和多选题；Antigravity 显示只读提问卡片（在终端中回答） |
 | Paseo 自带工具及由 Paseo 添加的 MCP 服务器 | ✅ | ❌ | 使用 Mux 时，Agent 使用自己的 MCP 配置 |
 | **用量与总览** | | | |
 | 上下文用量 | ✅ | ✅ | |
@@ -187,7 +187,7 @@ Mux 会向运行中的终端输入内容，所以写入前都会先检查：
 | **`herdr-core`** | 只有能和灰色提示区分开时，才会拦截残留的单行草稿；Agent 正在工作或界面不使用颜色时无法拦截。检查之后再输入的内容仍可能和消息混在一起 | 先清空草稿。[详情](docs/USAGE.md#limits) |
 | **Rex**（Experimental） | 不能在 Paseo 中打开实时终端；Mux 不会启动 Rex；发送过程中在终端打字，内容可能混在一起 | 在 Rex 应用中使用终端。[详情](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | 未安装 Hook 时，同一目录下的多个 Agent 可能匹配到错误的会话 | [安装 Hook](#可选增强)。[详情](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | 多选、显示不完整和自由输入的提问，以及远程面板上的多问题提问，在 Paseo 中只读 | 在终端中回答 |
+| **Claude Code** | 显示不完整和自由输入的提问、包含多选题的多问题提问，以及远程面板上的多选和多问题提问，在 Paseo 中只读 | 在终端中回答 |
 | **Codex** | Codex 在 `tmux` 或 Rex 中使用共享守护进程、带 `--yolo` / `-a never` 启动，或运行在远程主机上时，在 Mux 识别到会话 ID 之前不会显示回复 | 使用 **+ New** 或 `codex --no-daemon`。[详情](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | 提问界面在 Paseo 中显示为只读提问卡片（无 `Allow once` 或 `Deny`）；只在你要求时刷新配额；Hook 需要 `agy >= 1.5.22`，旧版本可能冻结子 Agent；子 Agent 时间线仅限本地且只读（每父会话最多 32 个、每个 200 条 / 2 MiB），`Esc` 不会取消运行中的子 Agent | 在终端中回答提问；配额用 `/refresh-quota` 或命令中心的 **Refresh Antigravity quota** |
 | **Pi** | 在 `tmux` 或 Rex 中未安装 Companion（或会话 Hook）、带 `--no-session` 启动或位于远程面板时：对话中会隐藏历史与回复（消息仍会在 Pi 中运行），且只做基本草稿检查并用 `Esc` 停止 | [安装 Companion](#可选增强)、执行 `/reload` 并从 Mux 重新打开（若带 `--no-session` 启动，请不带该参数重启 Pi）。[详情](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |

@@ -107,7 +107,7 @@ export function matchScreenWithTranscriptQuestion(
   if (pending.questions.length !== 1) return { matched: false, reason: "multi_question_transcript" };
   if (screen.truncated) return { matched: false, reason: "screen_truncated" };
   const q = pending.questions[0]!;
-  if (q.multiSelect || screen.multiSelect || screen.multiQuestion || screen.isSubmitTab) return { matched: false, reason: "unsupported_shape" };
+  if (q.multiSelect !== screen.multiSelect || screen.multiQuestion || screen.isSubmitTab) return { matched: false, reason: "unsupported_shape" };
   if (q.header && norm(screen.header) !== norm(q.header)) return { matched: false, reason: "header_mismatch" };
   if (norm(screen.question) !== norm(q.question)) return { matched: false, reason: "question_mismatch" };
   const optionMismatch = optionMismatchReason(screen, q);

@@ -47,9 +47,9 @@ Captured with `node scripts/capture-tui-fixtures.mjs --agents claude,codex,pi,ag
 | `claude` | `2.1.345` | `approval-bash-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.`) → `["down"]` (`❯ 3.`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake Anthropic API (`127.0.0.1:0`, zero tokens) + `--permission-mode manual` |
 | `claude` | `2.1.345` | `approval-write-nav-deny` | `initial` (`❯ 1. Yes`) → `["down"]` (`❯ 2.` session) → `["down"]` (`❯ 3. No`) → `["up"]` (`❯ 2.`) → `["esc"]` (dismissed, idle `❯`) | Same |
 | `claude` | `2.1.345` | `question-single-nav-answer` | `initial` (`❯ 1. SQLite`) → `down` → `up` → `down` → `enter` (immediate submit, idle `❯`) | Isolated `CLAUDE_CONFIG_DIR` + loopback fake API (zero tokens) |
-| `claude` | `2.1.345` | `question-single-esc` | `initial` (`❯ 1. SQLite`) → `esc` (declined & turn cancelled, idle `❯`) | Same |
-| `claude` | `2.1.345` | `question-single-other-esc` | `initial` (`❯ 1. SQLite`) → `down`×3 (`❯ 4. Type something else`) → `esc` (declined, idle `❯`) | Same |
+| `claude` | `2.1.345` | `question-single-esc`, `question-single-other-esc` | `esc` on option 1, or after `down`×3 on `❯ 4. Type something else` (declined, idle `❯`) | Same |
 | `claude` | `2.1.345` | `question-multi-question-flow` | `initial` (`Database`) → `enter` (`Testing`) → `enter` (`Submit` tab) → `esc` (declined, idle `❯`) | Same |
+| `claude` | `2.1.358` | `question-multi-select-flow`, `-45x20` | `space` → `down`×2 → `space` → `down`×2 (`❯    Submit`) → `enter` (sent, idle `❯`) | Same |
 | `claude` | `2.1.358` | `question-multi-question-flow-{45x24,30x40}` | Phone-size pane: `enter`×3 (Submit page) → `esc`; wrapped tab list, short footers | Same |
 | `claude` | `2.1.353` | `mode-cycle` | `initial` (`⏸ manual mode on`) → `["shift+tab"]` (`accept edits`) → `["shift+tab"]` (`plan mode`) → `["shift+tab"]` (`auto mode`) → `["shift+tab"]` (`manual mode`) | Isolated `CLAUDE_CONFIG_DIR` + placeholder API key + `--permission-mode default` (ANSI, no prompt sent; `linux`, tmux 3.6) |
 | `claude` | `2.1.353` | `mode-cycle-no-auto` | `initial` (`manual mode`) → `accept edits` → `plan mode` → `manual mode` | Same + `permissions.disableAutoMode` |

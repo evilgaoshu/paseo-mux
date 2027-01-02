@@ -343,6 +343,27 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       await waitForReply("reply: after questions");
     }, 120_000);
 
+    it("ticks exactly the chosen options of a multi-select question, then submits them", async () => {
+      const question = (text: string) => [{
+        question: text, header: "Features", multiSelect: true,
+        options: [{ label: "Logging", description: "logs" }, { label: "Metrics, all of them", description: "numbers" }, { label: "Tracing", description: "spans" }],
+      }];
+      // Claude Code may quote an answer that contains a comma.
+      const cases = [
+        ["Which features?", "Logging, Tracing", /"Which features\?"="Logging, Tracing"/],
+        ["Which features now?", "Metrics, all of them", /"Which features now\?"="{1,2}Metrics, all of them"/],
+      ] as const;
+      for (const [text, chosen, result] of cases) {
+        await send(`ask: ${JSON.stringify(question(text))}`);
+        await pick(new RegExp(`^${text.replace("?", "\\?")}`), "Features", chosen);
+        await waitFor("exactly the chosen options to reach the model", async () =>
+          (await sandbox.client.fetchAgentTimeline(agentId)).entries.some(({ item }) =>
+            item.type === "assistant_message" && item.text.startsWith("tool done: ") && result.test(item.text)) ? true : undefined,
+        );
+        await waitForIdle();
+      }
+    }, 120_000);
+
     // Claude Code draws the same dialog on every terminal; only tmux can give this pane another size here.
     it.runIf(backend === "tmux")("answers a multi-question prompt in a phone-size pane", async () => {
       const terminalId = (await overviewRow())!.terminalId!;

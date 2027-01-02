@@ -8,8 +8,11 @@ const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→↑↓]\s*)?\d+[.)]\s+\S/;
 /** Options a short pane has no room for: `+3 more options`, or `↑ 6 more lines · +2 more options` (may be clipped). */
 const HIDDEN_OPTIONS_RE = /^(?:↑\s*\d+\s+more\s+lines?\s*·\s*)?\+\d+\s+more\s+opt\S*$/i;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
+/** A multi-select question: its options have checkboxes, and the cursor can also be on the row below them. */
+const CURSOR_ON_SUBMIT_ROW_RE = /^❯\s{2,}(?:Submit|Next)$/;
+const CHECKBOX_OPTION_RE = /^[↑↓]?\s*\d+\.\s+\[[ ✔xX]\]\s/;
 /** A narrow pane drops `↑/↓ to navigate` first. */
-const TALL_MENU_NAV_FOOTER_RE = /(?:↑\/↓\s+to\s+navigate|\benter\s+to\s+select|\bspace\s+to\s+toggle)\b.*\besc\s+to\s+cancel\b/i;
+const TALL_MENU_NAV_FOOTER_RE = /(?:↑\/↓\s+to\s+navigate|\benter\s+to\s+(?:select|confirm)|\bspace\s+to\s+toggle)\b.*\besc\s+to\s+cancel\b/i;
 const BYPASS_CONFIRM_HEADER_RE = /\brunning in bypass permissions mode\b/i;
 const BYPASS_CONFIRM_OPTION_OR_FOOTER_RE = /\b(?:no,\s*exit|yes,\s*i accept|enter to confirm)\b/i;
 const CLAUDE_TRUST_CURSOR_OPTION_RE = /^❯\s*(?:\d+[.)]\s*)?(?:no,\s*exit|yes,\s*i\s+trust\b)/i;
@@ -88,8 +91,11 @@ function isClaudeWorkspaceTrustPrompt(bottom20Lines: readonly string[]): boolean
  * agent whose dialog copy changed is still treated as blocked rather than idle.
  */
 export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean {
+  const hasCursor =
+    bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) ||
+    (bottomLines.some((line) => CURSOR_ON_SUBMIT_ROW_RE.test(line)) && bottomLines.some((line) => CHECKBOX_OPTION_RE.test(line)));
   return (
-    bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
+    hasCursor &&
     bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line) || HIDDEN_OPTIONS_RE.test(line)).length >= 2
   );
 }

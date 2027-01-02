@@ -21,6 +21,7 @@ import {
   type ClaudeQuestionResolveConfig,
   type SessionQuestionState,
 } from "./ask-user-question-resolve.js";
+import { labelsJoinUnambiguously } from "./ask-user-question-ticks.js";
 import {
   bindScreenToTranscriptQuestion,
   readPendingClaudeTranscriptQuestion,
@@ -179,8 +180,9 @@ export function createClaudeTuiDecisionSupport(
           let transcriptToolUseId: string | null = null;
           let boundOptions: BoundClaudeQuestionOption[] = [];
 
-          // Remote panes have no transcript to bind a tab to, so their multi-question prompts stay read-only.
-          if (!parsed.multiSelect && !(isRemote && parsed.multiQuestion)) {
+          const walkable = parsed.multiSelect ? parsed.tickable : parsed.navigable;
+          // Remote panes have no transcript to check against, so they get cards for a single-choice question only.
+          if (!(isRemote && (parsed.multiQuestion || parsed.multiSelect))) {
             if (!isRemote) {
               const tx =
                 prefetchedTx ??
@@ -192,7 +194,7 @@ export function createClaudeTuiDecisionSupport(
                 state.active.key === parsed.key &&
                 state.active.optionsKey === parsed.optionsKey &&
                 state.active.truncated === parsed.truncated &&
-                parsed.navigable
+                walkable
               ) {
                 // A failed read is `unknown`: preserve the active answerable card when the visible screen is unchanged.
                 const { outcomes, lost } = outcomesAfter(state, cursor);
@@ -206,7 +208,7 @@ export function createClaudeTuiDecisionSupport(
                     question: matched.question.question,
                     header: matched.question.header ?? parsed.header,
                     options: matched.question.options.map((o) => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })),
-                    multi: false,
+                    multi: matched.question.multiSelect,
                   };
                   const candidateBound =
                     visibleReal.length === matched.question.options.length
@@ -217,8 +219,9 @@ export function createClaudeTuiDecisionSupport(
                         }))
                       : [];
                   const allClean =
-                    parsed.navigable &&
+                    walkable &&
                     !parsed.truncated &&
+                    (!matched.question.multiSelect || labelsJoinUnambiguously(candidateBound.map((opt) => opt.fullLabel))) &&
                     candidateBound.length >= 2 &&
                     candidateBound.every(
                       (opt) =>
@@ -235,7 +238,7 @@ export function createClaudeTuiDecisionSupport(
                 }
               }
             } else if (
-              parsed.navigable &&
+              walkable &&
               !parsed.truncated &&
               visibleReal.length >= 2 &&
               visibleReal.every((opt) => !isOptionLabelTruncated(opt.label)) &&

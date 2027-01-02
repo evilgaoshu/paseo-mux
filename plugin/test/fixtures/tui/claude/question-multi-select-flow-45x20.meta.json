@@ -1,0 +1,172 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "question-multi-select-flow-45x20",
+  "description": "Multi-select AskUserQuestion in a phone-size pane: initial -> Space (option 1 ticked) -> Down -> Down -> Space (option 3 ticked) -> Down (free-text row) -> Down (Submit row) -> Enter (sent & idle; zero tokens via loopback fake API)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.8b",
+  "geometry": {
+    "cols": 45,
+    "rows": 20
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2027-01-02T08:09:47.911Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "6a48c6e8b4a23df2aedabbb51910c58b0b0291de7b96f9d438c93ef1b01ad7ba",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/question-multi-select-flow-45x20.00-initial.screen.txt",
+      "screenSha256": "c97ea8cc81485bfaea19951b552a6ae10740fe754ff76eb829e2578369999da9",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-space-1",
+      "keys": [
+        "space"
+      ],
+      "tmuxKeys": [
+        "Space"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.01-after-space-1.screen.txt",
+      "screenSha256": "481f43aa82791b432d83886e242b55e2fc3d13a8b85b1e90dc2e91d9cc33a704",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-down-1",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.02-after-down-1.screen.txt",
+      "screenSha256": "7481c2c9d29db34844b2585b6b6ba5d83425c258b8aece8de4db46f791c041d3",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-down-2",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.03-after-down-2.screen.txt",
+      "screenSha256": "43beda84458d8d1bec9d3438bc1fc4b2312ffa45142ff375743c97f595ba1cac",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 4,
+      "label": "after-space-3",
+      "keys": [
+        "space"
+      ],
+      "tmuxKeys": [
+        "Space"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.04-after-space-3.screen.txt",
+      "screenSha256": "c584066914d10fa44f8b077685766c2f239aeb6af4216dac4571c4fc8e00b3a1",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 5,
+      "label": "after-down-other",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.05-after-down-other.screen.txt",
+      "screenSha256": "a0538bf187afaa17169fa54d89fb15e6dcbc82518afac8cf97396edb833876d5",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 6,
+      "label": "after-down-submit",
+      "keys": [
+        "down"
+      ],
+      "tmuxKeys": [
+        "Down"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.06-after-down-submit.screen.txt",
+      "screenSha256": "7bfd049771b58a7794e59fec86e15911a60ef4aadb60e616037309c13bf8d42d",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 7,
+      "label": "after-enter",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-select-flow-45x20.07-after-enter.screen.txt",
+      "screenSha256": "9e303ee35b9b552b0463784230c5f4ef39b29803822f3a7b1dd8238bca5638a1",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

@@ -2300,6 +2300,20 @@
       "metaFile": "claude/question-multi-question-flow-30x40.meta.json",
       "stepCount": 5,
       "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-select-flow",
+      "metaFile": "claude/question-multi-select-flow.meta.json",
+      "stepCount": 8,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-select-flow-45x20",
+      "metaFile": "claude/question-multi-select-flow-45x20.meta.json",
+      "stepCount": 8,
+      "cliVersion": "2.1.358 (Claude Code)"
     }
   ],
   "cliVersions": {

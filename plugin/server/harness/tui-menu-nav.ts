@@ -54,6 +54,8 @@ export interface NavigateAndConfirmMenuParams<TDialog, TItem> {
   readonly initialScreenText: string;
   readonly initialDialog: TDialog;
   readonly confirmKeys: readonly string[];
+  /** Keys of the same decision were sent before this call: live state is verified before its first key too, and every failure is `uncertain`. */
+  readonly continued?: boolean;
   readonly paneId: string;
   readonly terminalId: string;
   readonly target: ConfigTarget;
@@ -259,9 +261,11 @@ export async function navigateAndConfirmMenu<TDialog, TItem>(
   let liveScreenText = params.initialScreenText;
   let live = params.initialDialog;
 
+  let anyKeySent = params.continued === true;
   const initialMatch = params.matchTarget(live);
   if (!initialMatch.ok) {
     if (initialMatch.code === "dialog_changed") params.clearIfActive();
+    if (anyKeySent) return failUncertain(`nav_${initialMatch.reason}`, initialMatch.message);
     return { ok: false, response: params.onPreWriteReject(initialMatch.code, initialMatch.message, initialMatch.reason) };
   }
 
@@ -269,10 +273,10 @@ export async function navigateAndConfirmMenu<TDialog, TItem>(
   let currentOptions = initialMatch.options;
   const totalSteps = Math.abs(initialMatch.targetIndex - currentIndex);
   if (totalSteps > maxSteps) {
+    if (anyKeySent) return failUncertain("nav_steps_exceeded", "Too many terminal option steps to navigate safely; check the terminal.");
     return { ok: false, response: params.onPreWriteReject("unsafe_selection", "Too many terminal option steps to navigate safely; decide in the terminal.", "nav_steps_exceeded") };
   }
 
-  let anyKeySent = false;
   const dir = initialMatch.targetIndex > currentIndex ? "down" : "up";
   const stepDelta = initialMatch.targetIndex > currentIndex ? 1 : -1;
 
@@ -299,7 +303,7 @@ export async function navigateAndConfirmMenu<TDialog, TItem>(
     const fromIdx = currentIndex;
     const expectedNextIdx = fromIdx + stepDelta;
     const expectedNextOpt = currentOptions[expectedNextIdx];
-    if (!expectedNextOpt) {
+    if (expectedNextOpt === undefined) {
       return anyKeySent
         ? failUncertain("nav_index_missing", "Terminal option list changed during navigation; check the terminal.")
         : { ok: false, response: params.onPreWriteReject("unsafe_selection", "Could not safely navigate the terminal options; decide in the terminal.", "nav_index_missing") };

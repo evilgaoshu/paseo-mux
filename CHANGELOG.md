@@ -7,6 +7,7 @@ All notable changes to `paseo-mux` are documented in this file.
 ### Features
 
 - Closing a pane from its details is calmer and clearer. The **Danger zone** heading is gone, and the confirmation now says what closing will do: whether an agent is still working or waiting for your answer, what stops, what happens to the tab, and whether you can resume the conversation from **+ New**. Its button is now **Close pane**. The confirming buttons, **Restart** included, ignore presses for half a second after they appear, so a double tap cannot confirm.
+- Claude Code: a multi-select question can now be answered from Paseo on local panes. Tick the options on the card; Mux ticks exactly those in the terminal, one at a time and checking the screen after each, and then submits. If anything else changes on the way, it stops without submitting and asks you to look at the terminal. Multi-select questions inside a prompt with several questions, and your own typed answers, still need the terminal (#566).
 
 ### Fixes
 
