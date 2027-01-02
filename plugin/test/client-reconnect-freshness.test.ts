@@ -1216,7 +1216,7 @@ describe("Stale UI gating on PaneRow and PaneSheet", () => {
       tree.rerender(renderSheet(true));
 
       const confirmCloseBtn = tree.root.find(
-        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close",
+        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close pane",
       );
       const cancelBtn = tree.root.find(
         (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Cancel",
@@ -1234,7 +1234,7 @@ describe("Stale UI gating on PaneRow and PaneSheet", () => {
         (cancelBtn.props.onPress as () => void)();
       });
       expect(
-        tree.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close"),
+        tree.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Cancel"),
       ).toHaveLength(0);
     } finally {
       tree.unmount();

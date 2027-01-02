@@ -232,6 +232,19 @@ function textContent(node: unknown): string {
   return "";
 }
 
+/** The pane sheet's in-place close / restart confirmations: an alert card, found by its title. */
+function confirmCards(tree: unknown, title: string): ElementNode[] {
+  return collectElements(
+    tree,
+    (el) =>
+      el.type === "View" &&
+      el.props?.accessibilityRole === "alert" &&
+      collectElements(el, (child) => child.type === "Text" && textContent(child) === title).length > 0,
+  );
+}
+
+const buttonLabels = (node: unknown): unknown[] => collectElements(node, (el) => el.type === Button).map((b) => b.props?.label);
+
 function piAgent(id = "hc:t1", extra: Partial<OverviewAgent> = {}): OverviewAgent {
   return overviewAgentSchema.parse({
     terminalId: id,
@@ -379,7 +392,7 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     // Pressing the disabled trigger does not open confirm or start a second restart.
     (restartBtn!.props!.onPress as () => void)();
     const afterPressTree = await renderPaneSheet({ item });
-    expect(collectElements(afterPressTree, (el) => el.type === Banner && el.props?.tone === "danger")).toEqual([]);
+    expect(confirmCards(afterPressTree, "Restart Pi session?")).toEqual([]);
     expect(mockRestartMutation.mutate).not.toHaveBeenCalled();
 
     // Now simulate starting a restart from the open sheet: confirm opens when idle, then becomes guarded while pending.
@@ -393,9 +406,9 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     // Confirm banner open while in-flight -> destructive Restart button disabled & guarded against re-entry.
     mockRestartMutation.isPending = true;
     const pendingConfirmTree = await renderPaneSheet({ item });
-    const confirmBanner = collectElements(pendingConfirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0];
-    expect(confirmBanner).toBeDefined();
-    const confirmButtons = collectElements(confirmBanner!.props?.action, (el) => el.type === Button);
+    const confirmCard = confirmCards(pendingConfirmTree, "Restart Pi session?")[0];
+    expect(confirmCard).toBeDefined();
+    const confirmButtons = collectElements(confirmCard, (el) => el.type === Button);
     const confirmRestartBtn = confirmButtons.find((b) => b.props?.label === "Restarting…");
     expect(confirmRestartBtn?.props).toMatchObject({ kind: "destructive", disabled: true });
     (confirmRestartBtn!.props!.onPress as () => void)();
@@ -404,10 +417,7 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     // When not pending, pressing confirm calls restart.mutate once.
     mockRestartMutation.isPending = false;
     const readyConfirmTree = await renderPaneSheet({ item });
-    const readyButtons = collectElements(
-      collectElements(readyConfirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0]!.props?.action,
-      (el) => el.type === Button,
-    );
+    const readyButtons = collectElements(confirmCards(readyConfirmTree, "Restart Pi session?")[0], (el) => el.type === Button);
     (readyButtons.find((b) => b.props?.label === "Restart")!.props!.onPress as () => void)();
     expect(mockRestartMutation.mutate).toHaveBeenCalledOnce();
   });
@@ -431,8 +441,7 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     )[0]!;
     (restartBtn.props!.onPress as () => void)();
     const confirmTree = await renderPaneSheet({ item: flatItem(boundAgent), navigation, onChanged, onClose });
-    const confirmBanner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger")[0]!;
-    const confirmBtn = collectElements(confirmBanner.props?.action, (el) => el.type === Button).find(
+    const confirmBtn = collectElements(confirmTree, (el) => el.type === Button).find(
       (b) => b.props?.label === "Restart",
     )!;
     (confirmBtn.props!.onPress as () => void)();
@@ -1110,20 +1119,20 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     const closeTrigger = collectElements(initialTree, (el) => el.type === Button && el.props?.label === "Close pane")[0];
     expect(closeTrigger?.props).toMatchObject({ kind: "outline", disabled: false });
 
-    // First click only reveals the danger confirmation banner (never closes immediately).
+    // First click only reveals the confirmation (never closes immediately).
     (closeTrigger!.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+    expect(mockCloseRpc).not.toHaveBeenCalled();
 
     const confirmTree = await renderPaneSheet({ item });
-    expect(collectElements(confirmTree, (el) => el.type === Button && el.props?.label === "Close pane")).toEqual([]);
-    const banner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Dev shell?")[0];
-    expect(banner).toBeDefined();
-    expect(textContent(banner)).toContain("terminates the terminal process");
+    const card = confirmCards(confirmTree, "Close Dev shell?")[0];
+    expect(card).toBeDefined();
+    expect(textContent(card)).toContain("Pi will quit. The tab closes too if this is its last pane.");
     // No linked chats -> no archive checkbox.
-    expect(collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")).toEqual([]);
+    expect(collectElements(card, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")).toEqual([]);
 
-    const buttons = collectElements(banner!.props?.action, (el) => el.type === Button);
-    const confirmBtn = buttons.find((b) => b.props?.label === "Close");
+    const buttons = collectElements(card, (el) => el.type === Button);
+    const confirmBtn = buttons.find((b) => b.props?.label === "Close pane");
     const cancelBtn = buttons.find((b) => b.props?.label === "Cancel");
     expect(confirmBtn?.props).toMatchObject({ kind: "destructive", disabled: false });
     expect(cancelBtn?.props).toMatchObject({ kind: "outline", disabled: false });
@@ -1144,7 +1153,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     mockCloseMutation.mutate.mockClear();
     (cancelBtn!.props!.onPress as () => void)();
     const afterCancelTree = await renderPaneSheet({ item });
-    expect(collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Close Dev shell?")).toEqual([]);
+    expect(confirmCards(afterCancelTree, "Close Dev shell?")).toEqual([]);
     expect(collectElements(afterCancelTree, (el) => el.type === Button && el.props?.label === "Close pane")).toHaveLength(1);
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
   });
@@ -1159,11 +1168,10 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     (closeTrigger.props!.onPress as () => void)();
     const confirmTree = await renderPaneSheet({ item: linkedItem, onClose });
 
-    const banner = collectElements(confirmTree, (el) => el.type === Banner && el.props?.title === "Close API worker?")[0]!;
-    expect(banner).toBeDefined();
-    expect(textContent(banner)).toContain("terminates the terminal process");
+    const card = confirmCards(confirmTree, "Close API worker?")[0]!;
+    expect(card).toBeDefined();
 
-    const checkbox = collectElements(banner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
+    const checkbox = collectElements(card, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0];
     expect(checkbox).toBeDefined();
     expect(checkbox!.props?.accessibilityState).toEqual({ checked: true, disabled: false });
     expect(checkbox!.props?.["aria-checked"]).toBe(true);
@@ -1175,7 +1183,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     expect(textContent(checkbox)).not.toContain("✓");
 
     // Default ON -> confirm passes archiveChat: true.
-    const confirmOn = collectElements(banner.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    const confirmOn = collectElements(card, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
     (confirmOn.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(true);
 
@@ -1183,22 +1191,22 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     mockCloseMutation.mutate.mockClear();
     (checkbox!.props!.onPress as () => void)();
     const toggledTree = await renderPaneSheet({ item: linkedItem, onClose });
-    const toggledBanner = collectElements(toggledTree, (el) => el.type === Banner && el.props?.title === "Close API worker?")[0]!;
-    const toggledCheckbox = collectElements(toggledBanner, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
+    const toggledCard = confirmCards(toggledTree, "Close API worker?")[0]!;
+    const toggledCheckbox = collectElements(toggledCard, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
     expect(toggledCheckbox.props?.accessibilityState).toEqual({ checked: false, disabled: false });
     expect(toggledCheckbox.props?.["aria-checked"]).toBe(false);
     expect(collectElements(toggledCheckbox, (el) => el.type === "Icon")).toEqual([]);
 
-    const confirmOff = collectElements(toggledBanner.props?.action, (el) => el.type === Button && el.props?.label === "Close")[0]!;
+    const confirmOff = collectElements(toggledCard, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
     (confirmOff.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(false);
 
     // Cancel collapses the inline confirmation without mutating.
     mockCloseMutation.mutate.mockClear();
-    const cancelBtn = collectElements(toggledBanner.props?.action, (el) => el.type === Button && el.props?.label === "Cancel")[0]!;
+    const cancelBtn = collectElements(toggledCard, (el) => el.type === Button && el.props?.label === "Cancel")[0]!;
     (cancelBtn.props!.onPress as () => void)();
     const afterCancelTree = await renderPaneSheet({ item: linkedItem, onClose });
-    expect(collectElements(afterCancelTree, (el) => el.type === Banner && el.props?.title === "Close API worker?")).toEqual([]);
+    expect(confirmCards(afterCancelTree, "Close API worker?")).toEqual([]);
     expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
 
     const closeOptions = capturedMutations.find(
@@ -1264,95 +1272,84 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
   });
 });
 
-describe("PaneSheet danger zone separation and compact touch targets (Issue #214)", () => {
+describe("PaneSheet close / restart actions and compact touch targets (Issue #214)", () => {
   const nav = { openAgent: vi.fn(), openWorkspace: vi.fn() };
 
-  it("separates primary actions from destructive actions into a Danger zone section with danger-tinted triggers and omits it for remote panes", async () => {
+  it("keeps the resting sheet to one calm actions row, and a confirmation takes that row's place", async () => {
     const stylesPath = "../client/ui/styles.js";
     const { paletteFor, useStyles: makeStyles } = (await import(stylesPath)) as {
-      paletteFor: (t: typeof theme) => { dangerTint: string; statusDanger: string };
+      paletteFor: (t: typeof theme) => { statusDanger: string };
       useStyles: (t: typeof theme, compact: boolean) => Record<string, Record<string, unknown>>;
     };
     const wideStyles = makeStyles(theme, false);
-    const palette = paletteFor(theme);
+    const item = flatItem(piAgent("hc:t1", { paseoAgentId: "chat-1", duplicateChatIds: ["chat-old"] }));
+    const render = () => renderPaneSheet({ item, navigation: nav, styles: wideStyles });
+    const rows = (tree: unknown) =>
+      collectElements(tree, (el) => el.type === "View" && el.props?.style === wideStyles.actions).map(buttonLabels);
 
-    const item = flatItem(
-      piAgent("hc:t1", {
-        attach: { command: "hc", args: ["attach", "t1"] },
-        attachCommand: "",
-        paseoAgentId: "chat-1",
-        duplicateChatIds: ["chat-old"],
-      }),
+    const tree = await render();
+    expect(textContent(tree)).not.toContain("DANGER ZONE");
+    expect(collectElements(tree, (el) => el.type === "View" && Boolean((el.props?.style as { borderTopWidth?: number } | undefined)?.borderTopWidth))).toEqual([]);
+    // Primary actions and the destructive ones stay in separate rows.
+    expect(rows(tree)).toEqual([["Archive 1 duplicate chat"], ["Restart agent", "Close pane"]]);
+
+    const [restart, close] = ["Restart agent", "Close pane"].map(
+      (label) => collectElements(tree, (el) => el.type === Button && el.props?.label === label)[0]!,
     );
-    const tree = await renderPaneSheet({ item, navigation: nav, styles: wideStyles });
+    expect(restart!.props).not.toHaveProperty("kind");
+    expect(restart!.props?.styles).toBe(wideStyles);
+    // Neutral outline border, danger-coloured text.
+    const closeStyles = close!.props?.styles as Record<string, Record<string, unknown>>;
+    expect(close!.props?.kind).toBe("outline");
+    expect(closeStyles.outline).toBe(wideStyles.outline);
+    expect(closeStyles.secondaryText).toMatchObject({ color: paletteFor(theme).statusDanger });
 
-    // Top-level primary actions container has Open chat, Open in terminal, and Archive duplicate — never Restart or Close pane.
-    const dangerContainer = collectElements(
-      tree,
-      (el) =>
-        el.type === "View" &&
-        collectElements(el, (child) => child.type === "Text" && child.props?.accessibilityRole === "header" && textContent(child) === "DANGER ZONE").length === 1 &&
-        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number",
-    )[0];
-    expect(dangerContainer).toBeDefined();
-    expect(dangerContainer!.props?.style).toMatchObject({
-      borderTopWidth: 1,
-      borderTopColor: palette.dangerTint,
-    });
+    (close!.props!.onPress as () => void)();
+    const closeTree = await render();
+    expect(rows(closeTree)).toEqual([["Archive 1 duplicate chat"]]);
+    expect(buttonLabels(closeTree)).not.toContain("Restart agent");
+    // Wide screens: Cancel, then the confirming button.
+    const closeCard = confirmCards(closeTree, "Close Pi session?")[0];
+    expect(buttonLabels(closeCard)).toEqual(["Cancel", "Close pane"]);
+    (collectElements(closeCard, (el) => el.type === Button && el.props?.label === "Cancel")[0]!.props!.onPress as () => void)();
 
-    const dangerButtons = collectElements(dangerContainer, (el) => el.type === Button);
-    expect(dangerButtons.map((b) => b.props?.label)).toEqual(["Restart agent", "Close pane"]);
-    // Danger triggers receive danger-tinted button styles derived from paletteFor(theme).
-    const restartStyles = dangerButtons[0]!.props?.styles as Record<string, Record<string, unknown>>;
-    const closeStyles = dangerButtons[1]!.props?.styles as Record<string, Record<string, unknown>>;
-    expect(restartStyles.secondary).toMatchObject({ backgroundColor: palette.dangerTint, borderColor: palette.dangerTint });
-    expect(restartStyles.secondaryText).toMatchObject({ color: palette.statusDanger });
-    expect(closeStyles.outline).toMatchObject({ borderColor: palette.statusDanger });
-    expect(closeStyles.secondaryText).toMatchObject({ color: palette.statusDanger });
+    const restartTrigger = collectElements(await render(), (el) => el.type === Button && el.props?.label === "Restart agent")[0]!;
+    (restartTrigger.props!.onPress as () => void)();
+    const restartTree = await render();
+    expect(buttonLabels(restartTree)).not.toContain("Close pane");
+    expect(buttonLabels(confirmCards(restartTree, "Restart Pi session?")[0])).toEqual(["Cancel", "Restart"]);
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+    expect(mockRestartMutation.mutate).not.toHaveBeenCalled();
+  });
 
-    // Primary action container on desktop only shows Archive duplicate (Chat / Terminal live inline on the row).
-    const actionContainers = collectElements(tree, (el) => el.type === "View" && el.props?.style === wideStyles.actions);
-    expect(actionContainers).toHaveLength(2);
-    expect(collectElements(actionContainers[0], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
-      "Archive 1 duplicate chat",
-    ]);
-    expect(collectElements(actionContainers[1], (el) => el.type === Button).map((b) => b.props?.label)).toEqual([
-      "Restart agent",
-      "Close pane",
-    ]);
-
-    // Clicking Close pane renders the confirmation banner inside the danger zone.
-    (dangerButtons[1]!.props!.onPress as () => void)();
-    const confirmTree = await renderPaneSheet({ item, navigation: nav, styles: wideStyles });
-    const confirmDangerZone = collectElements(
-      confirmTree,
-      (el) =>
-        el.type === "View" &&
-        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number" &&
-        textContent(el).includes("DANGER ZONE"),
-    )[0];
-    expect(confirmDangerZone).toBeDefined();
-    expect(
-      collectElements(confirmDangerZone, (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Pi session?"),
-    ).toHaveLength(1);
-
-    // Remote panes show Close pane inside DANGER ZONE (with remote host confirmation copy) and omit Restart agent.
-    resetHooks();
-    const remoteItem = flatItem(piAgent("hc:homelab/t3", { attach: { command: "hc", args: ["attach", "homelab/t3"] }, attachCommand: "", pid: 982 }));
-    const remoteTree = await renderPaneSheet({ item: remoteItem, navigation: nav, styles: wideStyles });
-    expect(textContent(remoteTree)).toContain("DANGER ZONE");
-    const remoteCloseTrigger = collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
-    expect(remoteCloseTrigger).toBeDefined();
-    expect(collectElements(remoteTree, (el) => el.type === Button && el.props?.label === "Restart agent")).toEqual([]);
-    (remoteCloseTrigger.props!.onPress as () => void)();
-    const remoteConfirmTree = await renderPaneSheet({ item: remoteItem, navigation: nav, styles: wideStyles });
-    const remoteConfirmBanner = collectElements(
-      remoteConfirmTree,
-      (el) => el.type === Banner && el.props?.tone === "danger" && el.props?.title === "Close Pi session on homelab?",
-    )[0]!;
-    expect(remoteConfirmBanner).toBeDefined();
-    expect(textContent(remoteConfirmBanner)).toContain("remote host homelab via herdr-core");
-    expect(textContent(remoteConfirmBanner)).toContain("PID 982");
+  it("names a working remote agent, its host and the chat left there, without PID or backend", async () => {
+    const item = flatItem(piAgent("hc:homelab/t3", { status: "working", pid: 982 }));
+    const remoteHosts = makeRemoteHosts(
+      new Map([
+        [
+          "homelab",
+          {
+            kind: "ready",
+            serverId: "srv_homelab",
+            hostLabel: "homelab",
+            target: {
+              serverId: "srv_homelab",
+              muxCapable: true,
+              muxProviders: new Set(["mux-pi"]),
+              boundAgents: boundChats([["hc:t3", "remote-agent-1"]]),
+            },
+          },
+        ],
+      ]),
+    );
+    const tree = await renderPaneSheet({ item, remoteHosts, navigation: nav });
+    expect(buttonLabels(tree)).not.toContain("Restart agent");
+    (collectElements(tree, (el) => el.type === Button && el.props?.label === "Close pane")[0]!.props!.onPress as () => void)();
+    const card = confirmCards(await renderPaneSheet({ item, remoteHosts, navigation: nav }), "Close Pi session on homelab?")[0]!;
+    const text = textContent(card);
+    expect(text).toContain("Pi is still working and will be cut off.");
+    expect(text).toContain("The linked chat on homelab is not archived.");
+    expect(text).not.toMatch(/PID|982|herdr-core|verified/);
   });
 
   it("preserves full-width mobile button geometry (no horizontal danger-zone inset) and >= 44pt touch targets in compact mode", async () => {
@@ -1372,26 +1369,12 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
     );
     const tree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles, compact: true });
 
-    // Danger zone container must not add horizontal padding/margin that would shrink 390px compact buttons below 390 - 64.
-    const dangerContainer = collectElements(
-      tree,
-      (el) =>
-        el.type === "View" &&
-        typeof (el.props?.style as Record<string, unknown> | undefined)?.borderTopWidth === "number" &&
-        textContent(el).includes("DANGER ZONE"),
-    )[0]!;
-    const dzStyle = dangerContainer.props?.style as Record<string, unknown>;
-    expect(dzStyle.paddingHorizontal).toBeUndefined();
-    expect(dzStyle.paddingLeft).toBeUndefined();
-    expect(dzStyle.paddingRight).toBeUndefined();
-    expect(dzStyle.padding).toBeUndefined();
-
-    // Both primary and danger action groups use compact full-width stacked `styles.actions`.
+    // Both primary and destructive action groups use compact full-width stacked `styles.actions`.
     const actionContainers = collectElements(tree, (el) => el.type === "View" && el.props?.style === compactStyles.actions);
     expect(actionContainers).toHaveLength(2);
     expect(compactStyles.actions).toMatchObject({ flexDirection: "column", flexWrap: "nowrap", alignItems: "stretch" });
 
-    // Every button's box style (including danger-tinted overrides) keeps minHeight >= HIT (44pt) in compact mode.
+    // Every button's box style (including the danger-text override) keeps minHeight >= HIT (44pt) in compact mode.
     const buttons = collectElements(tree, (el) => el.type === Button);
     expect(buttons.length).toBeGreaterThanOrEqual(4);
     for (const btn of buttons) {
@@ -1403,7 +1386,14 @@ describe("PaneSheet danger zone separation and compact touch targets (Issue #214
     // PaneSheet inline close confirmation archive checkbox keeps >= HIT (44pt) touch targets in compact mode.
     const closeTrigger = collectElements(tree, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
     (closeTrigger.props!.onPress as () => void)();
-    const confirmTree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles });
+    const confirmTree = await renderPaneSheet({ item, navigation: nav, styles: compactStyles, compact: true });
+    // Stacked full width: the confirming button on top, Cancel at the bottom.
+    const card = confirmCards(confirmTree, "Close Pi session?")[0];
+    expect(buttonLabels(card)).toEqual(["Close pane", "Cancel"]);
+    for (const btn of collectElements(card, (el) => el.type === Button)) {
+      const btnStyles = btn.props?.styles as Record<string, Record<string, unknown>>;
+      expect(Number(btnStyles[btn.props?.kind as string]?.minHeight)).toBeGreaterThanOrEqual(HIT);
+    }
     const closeCheckbox = collectElements(confirmTree, (el) => el.type === "Pressable" && el.props?.accessibilityRole === "checkbox")[0]!;
     const checkboxStyleFn = closeCheckbox.props!.style as (s: { pressed: boolean }) => Array<Record<string, unknown> | false>;
     const checkboxResolved = Object.assign({}, ...checkboxStyleFn({ pressed: false }).filter(Boolean));
@@ -1559,7 +1549,7 @@ describe("PaneSheet close-identity verification UX", () => {
     );
   });
 
-  it("keeps PaneSheet danger-zone confirm banner open on status=unverified, switches to Close anyway with confirmUnverified, and disables it while stale", async () => {
+  it("keeps the PaneSheet confirmation open on status=unverified, switches to Close anyway with confirmUnverified, and disables it while stale", async () => {
     const item = flatItem(
       piAgent("tmux:%14", {
         paneId: "tmux:%14",
@@ -1588,10 +1578,12 @@ describe("PaneSheet close-identity verification UX", () => {
     expect(onClose).not.toHaveBeenCalled();
 
     const unverifiedTree = await renderPaneSheet({ item, onChanged, onClose });
-    const banner = collectElements(unverifiedTree, (el) => el.type === Banner && el.props?.title === "Close Details Pi?")[0];
-    expect(banner).toBeDefined();
-    expect(textContent(banner)).toContain("Could not inspect the live process in this pane.");
-    const buttons = collectElements(banner!.props?.action, (el) => el.type === Button);
+    const card = confirmCards(unverifiedTree, "Couldn't confirm what's running here")[0];
+    expect(card).toBeDefined();
+    expect(textContent(card)).toContain("Could not inspect the live process in this pane.");
+    expect(textContent(card)).toContain("Nothing was closed. Closing now stops whatever is running there.");
+    expect(textContent(card)).not.toContain("will quit");
+    const buttons = collectElements(card, (el) => el.type === Button);
     const closeAnyway = buttons.find((b) => b.props?.label === "Close anyway");
     expect(closeAnyway).toBeDefined();
     (closeAnyway!.props!.onPress as () => void)();
@@ -1615,8 +1607,8 @@ describe("PaneSheet close-identity verification UX", () => {
 
     // While stale, "Close anyway" MUST also be disabled.
     const staleTree = await renderPaneSheet({ item, onChanged, onClose, stale: true });
-    const staleBanner = collectElements(staleTree, (el) => el.type === Banner && el.props?.title === "Close Details Pi?")[0];
-    const disabledCloseAnyway = collectElements(staleBanner!.props?.action, (el) => el.type === Button && el.props?.label === "Close anyway")[0];
+    const staleCard = confirmCards(staleTree, "Couldn't confirm what's running here")[0];
+    const disabledCloseAnyway = collectElements(staleCard, (el) => el.type === Button && el.props?.label === "Close anyway")[0];
     expect(disabledCloseAnyway?.props?.disabled).toBe(true);
   });
 

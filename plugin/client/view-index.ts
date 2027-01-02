@@ -7,6 +7,7 @@ import {
 import {
   bucketOf,
   compareMuxOrder,
+  countTabPanes,
   LOCAL_HOST,
   matchesQuery,
   paneBackend,
@@ -70,8 +71,9 @@ export function indexOverview(workspaces: readonly OverviewWorkspace[]): Overvie
     const ownItems: FlatAgent[] = [];
     for (const tab of workspace.tabs) {
       const tabInfo = { id: tab.tabId, number: tab.number, label: tab.label };
+      const tabPanes = countTabPanes(tab.agents);
       for (const agent of tab.agents) {
-        const flat: FlatAgent = { agent, workspace: ws, tab: tabInfo, tabPanes: tab.agents.length };
+        const flat: FlatAgent = { agent, workspace: ws, tab: tabInfo, tabPanes };
         items.push(flat);
         ownItems.push(flat);
       }

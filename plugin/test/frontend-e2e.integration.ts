@@ -1234,7 +1234,7 @@ esac
     await desktopPage.keyboard.press("Escape");
     await dialog.waitFor({ state: "detached", timeout: 10_000 });
 
-    // 2. Open desktop PaneSheet (`More for ...`), verify Close pane lives inside Danger zone with inline confirmation, and capture screenshot after fade-in settles.
+    // 2. Open desktop PaneSheet (`More for ...`), verify Close pane opens an inline confirmation, and capture screenshots after fade-in settles.
     const moreBtn = desktopPage.locator("button[aria-label^='More for '], [role='button'][aria-label^='More for ']").first();
     await moreBtn.waitFor({ state: "visible", timeout: 10_000 });
     await moreBtn.click();
@@ -1248,10 +1248,11 @@ esac
       async () => {
         // biome-ignore lint/performance/useDomNodeTextContent: Playwright Locator.innerText() reads visible rendered text.
         const text = await paneDialog.innerText();
-        return text.includes("This terminates the terminal process") ? true : undefined;
+        return /^Close .+\?$/m.test(text) && /\bCancel\b/.test(text) ? true : undefined;
       },
       10_000,
     );
+    await desktopPage.screenshot({ path: shot("05-pane-sheet-close-confirm-1280.png") });
     await desktopPage.keyboard.press("Escape");
     await paneDialog.waitFor({ state: "detached", timeout: 10_000 });
   }, 60_000);
@@ -2377,7 +2378,7 @@ esac
     await desktopPage.keyboard.press("Escape");
     await sortDialog.waitFor({ state: "detached", timeout: 10_000 });
 
-    // 3. PaneSheet inline close confirmation checkbox (no inline × button on the row; Close lives under ··· -> Danger zone):
+    // 3. PaneSheet inline close confirmation checkbox (no inline × button on the row; Close lives under ···):
     // open on a pane bound to a Paseo chat so the archive checkbox renders, verify real DOM role='checkbox' + aria-checked toggling,
     // and verify Cancel + Escape dismissal.
     const ov = await call(muxOverviewRpc, {});

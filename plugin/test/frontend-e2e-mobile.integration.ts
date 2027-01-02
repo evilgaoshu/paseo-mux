@@ -929,7 +929,8 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
       expect(closePaneBtnBox!.bottom).toBeLessThanOrEqual(height);
       expect(closePaneBtnBox!.hittable).toBe(true);
       await closePaneBtn.tap();
-      await page.getByText("This terminates the terminal process", { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
+      const closeTitle = page.getByText(/^Close .+\?$/).last();
+      await closeTitle.waitFor({ state: "visible", timeout: 10_000 });
       const confirmCloseBox = await scrollAndMeasureButton(page, "Cancel");
       expect(confirmCloseBox, `${profile.name} PaneSheet inline Close confirmation Cancel button`).not.toBeNull();
       expect(confirmCloseBox!.left).toBeGreaterThanOrEqual(0);
@@ -941,7 +942,7 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
         await page.screenshot({ path: shot(opts.sheetShots.paneSheet) });
       }
       await page.locator("button, [role='button']").filter({ hasText: /^Cancel$/ }).last().tap();
-      await page.getByText("This terminates the terminal process", { exact: false }).first().waitFor({ state: "detached", timeout: 10_000 });
+      await closeTitle.waitFor({ state: "detached", timeout: 10_000 });
       await dismissMobileSheet(page, "Open in terminal");
 
       // 6. Chat page approval card (`[Trust folder]` / `[Deny]`) + Composer `Mux` pill on narrow viewport.

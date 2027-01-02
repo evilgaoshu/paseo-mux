@@ -56,7 +56,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
 3. **`+ New` Backend selector, inline `×` close, & cold-start model/thinking selectors (PR #166, PR #167, PR #178)**:
    - Selecting an existing workspace in `+ New` keeps the `Backend` option (`Auto` / `herdr-core` / `tmux`) available and switchable.
    - The primary button and its summary are pinned: inside the viewport without scrolling, and the body scrolls to the last option above them.
-   - Row overflow `···` opens `PaneSheet`, where `Close pane` under Danger zone exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).
+   - Row overflow `···` opens `PaneSheet`, where `Close pane` exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).
    - `Claude Code (Mux)`, `Codex (Mux)`, and `Antigravity (Mux)` all render non-empty models with thinking levels.
 4. **`390×844` mobile viewport sheet geometry & banner hygiene (PR #177, PR #182)**:
    - `PaneSheet` action buttons span the sheet container width (`width >= 390 - 64`), labels stay centered without overflow or right-drift, and document `scrollWidth <= 390`.

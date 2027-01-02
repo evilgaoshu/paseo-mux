@@ -2,6 +2,12 @@
 
 All notable changes to `paseo-mux` are documented in this file.
 
+## Unreleased
+
+### Features
+
+- Closing a pane from its details is calmer and clearer. The **Danger zone** heading is gone, and the confirmation now says what closing will do: whether an agent is still working or waiting for your answer, what stops, what happens to the tab, and whether you can resume the conversation from **+ New**. Its button is now **Close pane**.
+
 ## 0.6.6 (2027-01-01)
 
 ### Features

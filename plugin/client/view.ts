@@ -74,6 +74,11 @@ export interface FlatAgent {
   tabPanes: number;
 }
 
+/** By pane id: tmux lists a window shared by grouped sessions once per session, so one pane can appear twice in a tab. */
+export function countTabPanes(agents: readonly Pick<OverviewAgent, "paneId">[]): number {
+  return new Set(agents.map((agent) => agent.paneId)).size;
+}
+
 export function flattenOverview(workspaces: readonly OverviewWorkspace[]): FlatAgent[] {
   return workspaces.flatMap((workspace) => workspace.tabs.flatMap((tab) => tab.agents.map((agent): FlatAgent => ({
     agent,
@@ -85,7 +90,7 @@ export function flattenOverview(workspaces: readonly OverviewWorkspace[]): FlatA
       ...(workspace.backend ? { backend: workspace.backend } : {}),
     },
     tab: { id: tab.tabId, number: tab.number, label: tab.label },
-    tabPanes: tab.agents.length,
+    tabPanes: countTabPanes(tab.agents),
   }))));
 }
 

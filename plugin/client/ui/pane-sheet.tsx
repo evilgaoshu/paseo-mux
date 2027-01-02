@@ -252,6 +252,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
       <PaneSheetDangerZone
         agent={agent}
         label={label}
+        tab={item.tab}
+        tabPanes={item.tabPanes}
+        compact={compact}
         remoteMachine={remoteMachine}
         hasRemoteChat={Boolean(actions.remoteAgentId)}
         hasLinkedChats={hasLinkedChats}
