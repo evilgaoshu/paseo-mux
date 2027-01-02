@@ -38,6 +38,11 @@ When a Mux chat enters an error or closed-with-error state, the composer shows a
 
 ## Messages from Paseo are refused
 
+Text left unsent in the terminal input blocks every later message, and Mux never clears it for you. You do not have to go back to the computer:
+
+- On `tmux` and `herdr-core`, tap **Terminal** above the chat input, then submit or clear the text there.
+- On Rex, or if that does not help, open the pane's **⋯** on the Mux screen and choose **Restart agent**. It quits the agent and resumes the same conversation in the same pane, and the unsent text is lost. This works only for a local, idle agent with a saved session. Mux then opens a new chat on that conversation and archives the old one.
+
 | Message | Fix |
 |---|---|
 | The terminal is still starting, so the message was not typed | Nothing was written. `herdr-core` only: it does not type into a young terminal whose output has not settled, and Mux already tried twice. Wait a few seconds and send again. |
@@ -172,7 +177,7 @@ Synchronous Claude hook approvals are enabled by default once optional hooks are
 | `dialog_changed` (`The request changed` / `Card withdrawn: the terminal now shows a different request`, including `The pending hook record no longer matches the live terminal prompt; review the updated card or decide in the terminal.` / `Could not re-verify the pending hook record against the live terminal prompt; decide in the terminal.`) | The live terminal dialog, confirmable scope, or verified hook record backing the card no longer matches (it redrew, changed scope, became ambiguous with another concurrent approval, or moved on). Zero keys were sent; answer the new card or in the terminal. |
 | `already_resolved` / `not_pending` (`No longer waiting for approval` — `The agent is no longer waiting for approval.` / `This approval request is no longer active.`; timeline: `Card withdrawn: this request is no longer waiting for approval`) | The terminal is no longer waiting on this approval request (for example it was already answered or dismissed in the terminal). The card is withdrawn without reporting `The agent changed` or re-reconciling the session. |
 | `identity_mismatch` / `ref_mismatch` / `no_session` / `unknown_request` (`The agent changed` — `The agent changed; decide in the terminal.`; timeline: `Card withdrawn: the agent changed; decide in the terminal`) | The pane's foreground process or native session changed before any key was sent. Mux withdraws the card and reconciles the session; decide in the terminal. |
-| `Answer in the terminal` (`This question can only be answered in the terminal (use Terminal from the chat input).` *(or without `(use Terminal from the chat input)` without terminal attach)*) | Either Antigravity (`agy`) is showing a question prompt (Antigravity question cards are always read-only in Paseo with no **Allow once** or **Deny** actions), or Claude Code's `AskUserQuestion` prompt is multi-select (or includes a multi-select question), cut off/truncated, on a free-text `Type something else` row, a multi-question prompt on a remote pane or on a tab that already has an answer, or could not be uniquely matched to the active local transcript, so the Paseo card stays read-only with zero keys sent. Answer it in the terminal (Claude Code single-choice, fully visible, verified questions can be answered directly from Paseo). |
+| `Answer in the terminal` (`This question can only be answered in the terminal (use Terminal from the chat input).` *(or without `(use Terminal from the chat input)` without terminal attach)*) | Either Antigravity (`agy`) is showing a question prompt (Antigravity question cards are always read-only in Paseo with no **Allow once** or **Deny** actions), or Claude Code's `AskUserQuestion` prompt is multi-select (or includes a multi-select question), cut off/truncated, on a free-text `Type something else` row, on a tab of a multi-question prompt that already has an answer, or could not be uniquely matched to the active local transcript, so the Paseo card stays read-only with zero keys sent. Answer it in the terminal (Claude Code single-choice, fully visible, verified questions can be answered directly from Paseo). |
 
 ## Session hook missing or outdated
 
@@ -332,7 +337,7 @@ The **Terminal** button (and **Open in terminal** inside **⋯** details) runs t
 
 ## Remote host chats can't attach
 
-Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label. Rex (Experimental) lists local panes only; a chat bound to a remote Rex pane (`rex:<host>/block:…`) from an older version reports the pane as gone.
+Cross-host chat attach for remote `herdr-core` (`hc:<machine>/…`) panes requires a Paseo daemon with `paseo-mux` running on the remote machine and matched by an explicit **remote host alias** or exact host label. Rex (Experimental) lists local panes only; a chat bound to a remote Rex pane (`rex:<host>/block:…`) from an older version opens read-only (`Remote pane cannot be validated locally`).
 
 | Message | Fix |
 |---|---|

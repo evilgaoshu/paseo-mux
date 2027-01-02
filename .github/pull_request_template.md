@@ -29,6 +29,7 @@ Adapters:
 - [ ] `Approvals`
 - [ ] `Answering questions via screen`
 - [ ] `Switching the permission mode of a running session`
+- [ ] `Sending Claude Code's queued messages now ("Send now")`
 - [ ] `Identity and dedup`
 - [ ] None
 

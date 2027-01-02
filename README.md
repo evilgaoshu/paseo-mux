@@ -177,7 +177,7 @@ Mux types into live terminals, so it checks before it writes:
 
 ## Known limitations
 
-The main ones: replies appear message by message, not token by token; Rex has no live terminal in Paseo; attachments do not work on remote panes; and some Codex and Pi sessions hide their replies until Mux knows the session.
+The main ones: replies appear message by message, not token by token; Rex has no live terminal in Paseo; chats on remote panes need Paseo with this plugin on that host; and some Codex and Pi sessions hide their replies until Mux knows the session.
 
 <details>
 <summary><strong>All limitations and what to do about them</strong></summary>
@@ -187,13 +187,13 @@ The main ones: replies appear message by message, not token by token; Rex has no
 | **`herdr-core`** | A leftover one-line draft is refused only when Mux can tell it from a grey hint: not while the agent is working or draws without color. Anything typed after the check can mix with the message | Clear the draft first. [Limits](docs/USAGE.md#limits) |
 | **Rex** (Experimental) | No live terminal in Paseo; Mux never starts Rex; typing mid-send can mix with the message | Use the Rex app for the terminal. [More](docs/TROUBLESHOOTING.md#terminal--open-in-terminal-is-missing) |
 | **`tmux`** | Several agents in one folder can be matched to the wrong session without hooks | [Install hooks](#optional-extras). [More](docs/TROUBLESHOOTING.md#session-hook-missing-or-outdated) |
-| **Claude Code** | Multi-select, cut-off and free-text questions, and multi-question prompts on remote panes, are read-only in Paseo | Answer them in the terminal |
-| **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex, runs with `--yolo` / `-a never`, or is on a remote host, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
+| **Claude Code** | Multi-select, cut-off and free-text questions are read-only in Paseo | Answer them in the terminal |
+| **Codex** | Replies stay hidden when Codex uses its shared daemon in `tmux` or Rex or runs with `--yolo` / `-a never`, until Mux learns the session ID | Use **+ New** or `codex --no-daemon`. [More](docs/TROUBLESHOOTING.md#codex-replies-are-hidden-in-this-chat) |
 | **Antigravity** | Question screens render as read-only question cards in Paseo (no `Allow once` or `Deny`); quota refreshes only when you ask; hooks need `agy >= 1.5.22` because older versions can freeze subagents; sub-agent timelines are read-only, local-only, capped (32 per parent, 200 items / 2 MiB), and `Esc` leaves running sub-agents alive | Answer questions in the terminal; `/refresh-quota` or **Refresh Antigravity quota** in Command Center for quota |
-| **Pi** | Without the companion (or session hook) in `tmux` or Rex, with `--no-session`, or on a remote pane: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#optional-extras), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
+| **Pi** | Without the companion (or session hook) in `tmux` or Rex, or with `--no-session`: history and replies stay hidden in Chat (messages still run in Pi), with basic draft checks only and `Esc` for Stop | [Install the companion](#optional-extras), run `/reload`, and reopen from Mux (for `--no-session`, restart Pi without it). [More](docs/TROUBLESHOOTING.md#pi-history-and-replies-are-hidden-in-this-chat) |
 | **Approvals** | Allow is left out when the dialog is cut off, unrecognised, or has no one-time option. If the screen changes first, nothing is sent | Answer in the terminal, or tap **Deny**. [More](docs/TROUBLESHOOTING.md#allow-or-deny-was-refused) |
-| **Attachments** | Images, files and text only, and not on remote panes | Send other assets as a file path |
-| **Remote panes** (`herdr-core`) | Chat needs Paseo with this plugin on the remote host; no **+ New** or Restart from here; first history takes about 5 s | Use **Map host**. [More](docs/USAGE.md#remote-hosts-herdr-core) |
+| **Attachments** | Images, files and text only | Send other assets as a file path |
+| **Remote panes** (`herdr-core`) | Chat needs Paseo with this plugin on the remote host, then works like a local chat there; no **+ New** or Restart from here; first history takes about 5 s | Use **Map host**. [More](docs/USAGE.md#remote-hosts-herdr-core) |
 
 </details>
 
