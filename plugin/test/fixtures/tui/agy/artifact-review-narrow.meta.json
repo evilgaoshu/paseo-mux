@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "artifact-review-narrow",
+  "description": "Idle input box with an artifact to review in a 60x24 terminal",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 60,
+    "rows": 24
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-helium-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2027-01-02T11:29:04.123Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "d3ecf7edf1ef624aaacf6c7b55282e33602c2bdbeecd13ad53598b0dd0b77bdc"
+}

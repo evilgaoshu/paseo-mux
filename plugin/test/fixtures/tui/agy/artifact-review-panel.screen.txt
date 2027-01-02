@@ -1,0 +1,26 @@
+
+      ▄▀▀▄        Antigravity CLI 1.6.7
+     ▀▀▀▀▀▀       user@example.test (Antigravity Starter Quota)
+    ▀▀▀▀▀▀▀▀      Gemini Helium (Low)
+   ▄▀▀    ▀▀▄     /tmp/pmx-workspace
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Create an implementation plan artifact (implementation_plan.md) containing one sentence: rename foo to bar. Set
+  RequestFeedback to true on it so that I can review it. Do nothing else, do not run commands, then end your turn with
+  one short sentence.
+
+● Edited 1 file (implementation_plan.md) (ctrl+o to expand)
+
+  I created ~/.gemini/antigravity-cli/brain/6fb6f9c6-7f8a-47ee-b056-47730f0d6206/implementation_plan.md for your
+  review—please reply or inspect it with /artifact.
+                                                                                        1 artifact · /artifact to review
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Action required (1 left)
+› □ new implementation_plan.md   open  approve reject
+
+Keyboard: ↑/↓ navigate  y/n approve/reject  shift+a approve all  p preview  ctrl+g open in editor  esc done
+
+                                                                                      accept-edits · Gemini Helium · low
