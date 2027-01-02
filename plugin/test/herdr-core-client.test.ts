@@ -2961,6 +2961,92 @@ describe("sign-in blocked reports (OSC 7501 blocked/auth)", () => {
   });
 });
 
+describe("artifact-review blocked reports (#761)", () => {
+  const review = { app: "antigravity", kind: "permission", msg: "Approve plan", state: "blocked" };
+  const screenOf = (scenario: string) => loadStaticTuiFixture("agy", scenario).screen;
+  const term = (address: string, over: Record<string, unknown> = {}) => ({
+    address,
+    pid: 700,
+    cwd: "/repo",
+    state: "live",
+    turn: 1,
+    reported: true,
+    labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+    status: review,
+    foreground: { pid: 701, name: "agy", argv: ["agy"], cwd: "/repo" },
+    ...over,
+  });
+  const open = () =>
+    createHerdrCoreClient({ socketPath: fake.socketPath, home: tempDir, env: {}, snapshotCacheTtlMs: 0 });
+
+  it("shows the agent idle only while the screen proves the input box idle", async () => {
+    let current = term("t60");
+    let screen: string | null = screenOf("artifact-review-idle");
+    let reads = 0;
+    fake
+      .on("terminal.get", () => current)
+      .on("terminal.read", () => {
+        reads++;
+        if (screen === null) throw { kind: "internal", message: "read failed" };
+        return { text: screen, complete: true, how: "screen" };
+      });
+    const client = open();
+    const get = async (target = "hc:t60") =>
+      AgentInfoResultSchema.parse(await client.request("agent.get", { target })).agent;
+    try {
+      for (const scenario of ["artifact-review-idle", "artifact-review-draft", "artifact-review-narrow"]) {
+        screen = screenOf(scenario);
+        const agent = await get();
+        expect(agent, scenario).toMatchObject({ agent_status: "idle", review_pending: true, interactive_ready: true, completion_seq: 1 });
+        expect(agent.blocked_on).toBeUndefined();
+      }
+      for (const scenario of [null, "artifact-review-panel", "approval-command", "question-single-select", "working"]) {
+        screen = scenario === null ? null : screenOf(scenario);
+        const agent = await get();
+        expect(agent, String(scenario)).toMatchObject({ agent_status: "blocked", blocked_on: "approval" });
+        expect(agent.review_pending).toBeUndefined();
+      }
+      // Reports that are not (only) the review one are never read from the screen, nor are remote panes.
+      screen = screenOf("artifact-review-idle");
+      reads = 0;
+      current = term("t60", { status: { ...review, msg: "Approve Bash: ls" } });
+      expect((await get()).agent_status).toBe("blocked");
+      current = term("t60", { records: { other: { ...review, msg: "Approve Bash: ls" } } });
+      expect((await get()).agent_status).toBe("blocked");
+      current = term("box/t60");
+      expect((await get("hc:box/t60")).agent_status).toBe("blocked");
+      expect(reads).toBe(0);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("looks again without a daemon event when the report came before the finished screen", async () => {
+    let screen = screenOf("working");
+    fake
+      .on("events.subscribe", () => ({ seq: 1, terminals: [term("t61")] }))
+      .on("terminal.read", () => ({ text: screen, complete: true, how: "screen" }));
+    const client = open();
+    const sub = client.subscribe([{ type: "pane.agent_status_changed", pane_id: "hc:t61" }]);
+    const statuses: unknown[] = [];
+    const pump = (async () => {
+      for await (const event of sub) {
+        if (event.event === "pane.agent_status_changed") statuses.push((event.data as { agent_status: string }).agent_status);
+      }
+    })();
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(statuses).toEqual([]);
+      screen = screenOf("artifact-review-idle");
+      await vi.waitFor(() => expect(statuses).toEqual(["idle"]), { timeout: 3_000 });
+    } finally {
+      sub.close();
+      await pump;
+      client.dispose();
+    }
+  });
+});
+
 describe("named OSC 7501 status records", () => {
   function codexTerm(address: string, over: Record<string, unknown> = {}) {
     return {

@@ -105,6 +105,15 @@ export function extractProgramStatusRecordsMap(raw: unknown): Map<string, Record
   return out;
 }
 
+/** Every status record in the payload, also several without an `id`. */
+export function listProgramStatuses(raw: unknown): RexProgramStatus[] {
+  if (Array.isArray(raw)) return raw.flatMap(listProgramStatuses);
+  const obj = asRecord(raw);
+  if (!obj) return [];
+  if (asString(obj.state)) return [extractProgramStatusRecord(obj)];
+  return [obj.root, obj.status, obj.records, obj.record].flatMap(listProgramStatuses);
+}
+
 function extractProgramStatusRecord(obj: Record<string, unknown>): RexProgramStatus {
   const owner = asRecord(obj.owner);
   return {

@@ -9,6 +9,7 @@ import {
   type SubscriptionEventEnvelope,
 } from "../backend/types.js";
 import { createLogger } from "../log.js";
+import { isOnlyReviewBlocked } from "../backend/review-screen.js";
 import { isAuthBlockedReport } from "../backend/screen-blocked.js";
 import { HcAuthRechecks } from "./auth-screen.js";
 import { hcMachineOfAddress, toHcPaneId, toHcWorkspaceId } from "./ids.js";
@@ -19,6 +20,7 @@ import {
   DEFAULT_SPACE_ID,
   detectHcAgentKind,
   effectiveHcStatus,
+  hcReports,
   type HcStatus,
   type HcTerminal,
   mapHcStatusState,
@@ -382,9 +384,10 @@ export class HerdrCoreObserver {
     let wakeQueue: (() => void) | null = null;
     let deliverRecheck: ((addr: string) => void) | null = null;
     const rechecks = new HcAuthRechecks((addr) => deliverRecheck?.(addr));
-    /** A terminal already reporting a sign-in block when listed: probe it once to learn whether it is downgraded. */
+    /** A terminal already reporting a block that its screen may overrule when listed: probe it once to learn whether it does. */
     const checkListed = (t: HcTerminal) => {
-      if (isAuthBlockedReport(effectiveHcStatus(t)) && t.state !== "finished") rechecks.arm(t.address, t.foreground?.pid ?? null, 0);
+      const overrulable = isAuthBlockedReport(effectiveHcStatus(t)) || isOnlyReviewBlocked(hcReports(t));
+      if (overrulable && t.state !== "finished") rechecks.arm(t.address, t.foreground?.pid ?? null, 0);
     };
 
     const destroySocket = () => {
@@ -769,13 +772,15 @@ export class HerdrCoreObserver {
     knownTerminals.set(addr, nextTerm);
 
     const mapped = await this.snapshots.mapTerminal(nextTerm);
-    // Keep probing while downgraded to `working` (or while that cannot be told); any other result stops the timer.
-    if (mapped.authScreen === "in_progress" || (mapped.authScreen === null && rechecks.has(addr))) {
+    // Keep probing while a sign-in is shown as `working`, or a review as `blocked` (or while that cannot be told); any
+    // other result stops the timer.
+    const reviewUnproven = mapped.reviewScreen === "unproven" || mapped.reviewScreen === null;
+    if (mapped.authScreen === "in_progress" || (mapped.authScreen === null && rechecks.has(addr)) || reviewUnproven) {
       rechecks.arm(addr, nextTerm.foreground?.pid ?? null);
     } else {
       rechecks.cancel(addr);
     }
-    if (recheck && mapped.authScreen === null) return [];
+    if (recheck && (mapped.authScreen === null || mapped.reviewScreen === null)) return [];
     const prevKind = prev ? detectHcAgentKind(prev, buildProcessInfo(prev, null), this.config.getProbes()) : null;
     // The emitted status can differ from the raw report (screen-read dialogs), so compare with the last emitted one.
     const prevStatus: AgentStatus =
@@ -808,7 +813,9 @@ export class HerdrCoreObserver {
         : nextStatus !== classified.status
           ? nextStatus === "blocked" && nextTerm.reported !== true
             ? "screen_blocked"
-            : "osc_auth_in_progress"
+            : mapped.reviewScreen === "idle"
+              ? "osc_review_pending"
+              : "osc_auth_in_progress"
           : classified.rule;
       statusLog.debug(
         "hc_status_classified",

@@ -19,6 +19,7 @@ import {
   type ParsedInputBox,
 } from "./prompt-guards.js";
 import {
+  isReviewPending,
   readVisibleScreen,
   refuseOccupant,
   sameRows,
@@ -64,6 +65,11 @@ export interface TuiPromptOptions {
   readonly pasteTextOver?: number;
   /** The TUI draws its cursor as an inverse cell, also over the first character of its grey suggestion. */
   readonly drawnCursor?: boolean;
+  /**
+   * The agent can sit idle while it still reports `blocked` (`review_pending`). `herdr-core` refuses `agent.prompt`
+   * then, so the text goes through the split path: pasted, verified on screen, and sent with a guarded Enter.
+   */
+  readonly reportsBlockedForReview?: boolean;
   /** Optional adapter-supplied detector for non-blocking interactive TUI panels (even when the composer box stays visible). */
   readonly detectPanelMarker?: (screenText: string) => boolean;
   /** See `HarnessAdapter.panelNeedsStyledRead`. */
@@ -281,13 +287,18 @@ export function createTuiPromptSupport(
       const caps = ctx.capabilities?.(target.paneId);
       const completionInput = opensCompletion(text, ctx);
       const supportsSplitVerify = Boolean(caps?.ansiScreenRead && caps.guardedWrite !== "none");
-      const supportsSlashSplitVerify = Boolean(caps && caps.guardedWrite !== "none" && completionInput);
       const isSteer = ctx.delivery === "steer";
+      const mayBeReviewPending = options.reportsBlockedForReview === true && !supportsSplitVerify && !isSteer;
+      const supportsPlainSplitVerify = Boolean(
+        caps &&
+          caps.guardedWrite !== "none" &&
+          (completionInput || (mayBeReviewPending && (await isReviewPending(ctx.request, target.paneId, ctx.signal)))),
+      );
       const hasAttachments = ctx.hasPastedAttachments === true;
       // Mid-turn `steer` runs while the TUI is actively streaming/animating spinners above the input box,
       // so full-screen-hash `pane.guarded_send_keys` causes false `screen_changed` refusals; route steer
       // through (a) + (b) + `agent.prompt({ allowWorking: true, expected_pid })` instead.
-      const usesSplitVerify = (supportsSplitVerify || supportsSlashSplitVerify) && !isSteer;
+      const usesSplitVerify = (supportsSplitVerify || supportsPlainSplitVerify) && !isSteer;
 
       if (ctx.signal.aborted) {
         return hasAttachments

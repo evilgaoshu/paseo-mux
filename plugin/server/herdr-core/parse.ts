@@ -114,6 +114,12 @@ export function effectiveHcStatus(term: HcTerminal | null | undefined): HcStatus
   return term?.status;
 }
 
+/** Every OSC 7501 report of the terminal: the root one and the named records. */
+export function hcReports(term: HcTerminal): (HcStatus | null | undefined)[] {
+  const records = term.records;
+  return [term.status, ...(records && typeof records === "object" && !Array.isArray(records) ? Object.values(records) : [])];
+}
+
 export interface HcSpaceDoc {
   id: string;
   name?: string;

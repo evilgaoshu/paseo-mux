@@ -36,6 +36,8 @@ export interface RexBlockInspectState {
   agentSession: AgentSessionInfo | null;
   /** What the screen showed for a sign-in `blocked` report (unset when not probed). Kept with a preserved state. */
   authScreen?: AuthScreen;
+  /** The screen proved the input box idle under an artifact-review `blocked` report. Kept with a preserved state. */
+  reviewPending?: boolean;
   /** A source of `agentSession` could not be read. */
   sessionUnreadable?: boolean;
   /** True when `proc` or `progStatus` was preserved from a prior read after a transient probe failure. */

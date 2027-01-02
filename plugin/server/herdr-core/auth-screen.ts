@@ -2,6 +2,18 @@ import { classifyAuthScreen, type AuthScreen } from "../backend/screen-blocked.j
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { HerdrCoreRpc } from "./rpc.js";
 
+/** The visible screen as plain text; `null` when it could not be read or is empty (unknown). */
+export async function readHcPlainScreen(rpc: HerdrCoreRpc, addr: string, timeoutMs: number): Promise<string | null> {
+  try {
+    const reply = (await rpc.rpcCall("terminal.read", { terminal: addr, lines: 0 }, timeoutMs)) as {
+      text?: string;
+    } | null;
+    return typeof reply?.text === "string" && reply.text ? stripAnsi(reply.text) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Screen check for a sign-in `blocked` report; `null` when the screen could not be read (unknown). */
 export async function probeHcAuthScreen(
   rpc: HerdrCoreRpc,
@@ -9,14 +21,8 @@ export async function probeHcAuthScreen(
   agentKind: string,
   timeoutMs: number,
 ): Promise<AuthScreen | null> {
-  try {
-    const reply = (await rpc.rpcCall("terminal.read", { terminal: addr, lines: 0 }, timeoutMs)) as {
-      text?: string;
-    } | null;
-    return typeof reply?.text === "string" && reply.text ? classifyAuthScreen(agentKind, stripAnsi(reply.text)) : null;
-  } catch {
-    return null;
-  }
+  const screen = await readHcPlainScreen(rpc, addr, timeoutMs);
+  return screen === null ? null : classifyAuthScreen(agentKind, screen);
 }
 
 const AUTH_RECHECK_MS = 1_000;
@@ -24,8 +30,9 @@ const AUTH_RECHECK_MS = 1_000;
 const AUTH_RECHECK_LIMIT = 60;
 
 /**
- * Re-probe timers for terminals shown as `working` only because their screen says a sign-in is running: the screen can
- * turn into a login menu while the OSC 7501 status, and so the event stream, stays unchanged.
+ * Re-probe timers for terminals whose screen can change what their OSC 7501 status means while that status, and so the
+ * event stream, stays unchanged: shown as `working` only because the screen says a sign-in is running (a login menu may
+ * follow), or as `blocked` on an artifact to review because the screen did not prove the input box idle yet.
  */
 export class HcAuthRechecks {
   private readonly entries = new Map<string, { pid: number | null; left: number; timer?: NodeJS.Timeout }>();

@@ -7,6 +7,7 @@ import {
   isScreenBlockedCandidateKind,
   type AuthScreen,
 } from "../backend/screen-blocked.js";
+import { checkReviewScreen, isOnlyReviewBlocked, REVIEW_REPORT_KIND } from "../backend/review-screen.js";
 import { stripAnsi } from "../backend/shell-quote.js";
 import type { RequestOptions } from "../backend/types.js";
 import { isPlainShellForeground } from "../shell.js";
@@ -25,6 +26,7 @@ import {
 import {
   classifyRexProgramStatus,
   extractProgramStatusRecordsMap,
+  listProgramStatuses,
   parseProcessPayload,
   parseProgramStatusPayload,
 } from "./parse-inspect.js";
@@ -73,7 +75,9 @@ export function buildInspectedBlock(
   const classified =
     state.authScreen === "in_progress" && rawClassified.status === "blocked"
       ? { status: "working" as const, rule: "osc_auth_in_progress" }
-      : rawClassified;
+      : state.reviewPending && rawClassified.status === "blocked"
+        ? { status: "idle" as const, rule: "osc_review_pending" }
+        : rawClassified;
   const status: AgentStatus = classified.status;
 
   const persistedName = rexBlockLabelName(block.label, block.id);
@@ -157,6 +161,7 @@ export function buildInspectedBlock(
           ? { blocked_unconfirmed: true }
           : {}),
         ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),
+        ...(classified.rule === "osc_review_pending" ? { review_pending: true } : {}),
         launch_pending: false,
         interactive_ready: status === "idle" || status === "done",
       }
@@ -196,6 +201,22 @@ async function probeRexAuthScreen(
 ): Promise<AuthScreen> {
   const content = await captureRexViaFormat(transport, block, { format: "text", unwrap: false }, options);
   return content === null ? "unconfirmed" : classifyAuthScreen(agentKind, stripAnsi(content));
+}
+
+/** Whether the block's only `blocked` report is an artifact to review and its screen proves the input box idle. */
+export async function isRexReviewPending(
+  transport: RexTransport,
+  block: RawRexBlock,
+  agentKind: string | null,
+  programStatusRaw: unknown,
+  options: RequestOptions,
+): Promise<boolean> {
+  if (agentKind !== REVIEW_REPORT_KIND || !isOnlyReviewBlocked(listProgramStatuses(programStatusRaw))) return false;
+  const screen = await checkReviewScreen(async () => {
+    const content = await captureRexViaFormat(transport, block, { format: "text", unwrap: false }, options);
+    return content === null ? null : stripAnsi(content);
+  });
+  return screen === "idle";
 }
 
 /**
@@ -296,6 +317,11 @@ export async function inspectRexBlock(
     : agentKind !== null && !proc.foreground_unknown && isScreenBlockedCandidateKind(agentKind) && isAuthBlockedReport(progStatus)
       ? await probeRexAuthScreen(transport, block, agentKind, options)
       : undefined;
+  const reviewPending = stale
+    ? prevState?.reviewPending
+    : progStatusRes.status === "ok" && !proc.foreground_unknown
+      ? await isRexReviewPending(transport, block, agentKind, progStatusRes.value, options)
+      : undefined;
   let sessionUnreadable = false;
   const agentSession = agentKind
     ? await resolveBlockSessionRef(config, block, agentKind, proc, () => { sessionUnreadable = true; })
@@ -309,6 +335,7 @@ export async function inspectRexBlock(
     agentKind,
     agentSession,
     authScreen,
+    reviewPending,
     sessionUnreadable,
     stale,
     consecutiveFailures: failures,
