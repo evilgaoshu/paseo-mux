@@ -35,6 +35,7 @@ All notable changes to `paseo-mux` are documented in this file.
 
 - Paseo 0.23.0 or later with accounts limited to some projects: an account that may manage the daemon, which Mux requires, still sees every terminal pane with its folder, title and last reply, can restart the agent in it, and can list the saved sessions of any folder (#732). If all your devices use an account with full access, you are not affected.
 - Pi with the input companion: commands registered by Pi extensions are not run when sent from Paseo. Their text goes to the model as an ordinary message, although Mux reports it as sent. Run these in the terminal (#693).
+- Codex on `herdr-core`: a draft in the terminal whose first row is empty may not be noticed. A message sent from Paseo is then added to it, and both are sent together.
 
 ## 0.6.5 (2026-12-31)
 
