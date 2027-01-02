@@ -54,6 +54,11 @@ export const AgentInfoSchema = z.object({
    * one sample does not prove it is waiting for the user.
    */
   blocked_unconfirmed: z.boolean().optional(),
+  /**
+   * True when the agent reports `blocked` only for an artifact that waits for review, while the screen proved its input
+   * box idle (`agent_status` is `idle` then). A backend that goes by the report alone still refuses `agent.prompt`.
+   */
+  review_pending: z.boolean().optional(),
   /** Set only while `agent_status` is `blocked`, from the agent's own report or a positively recognised screen. */
   blocked_on: blockedOnSchema.optional(),
   workspace_id: z.string(),

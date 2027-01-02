@@ -91,6 +91,16 @@ function errorText(error: unknown): string {
 /** Why the pre-write occupant check refused to write: `process_changed` when the foreground process is no longer `target.pid`. */
 export type OccupantCheckFailure = { readonly code: "process_changed" | "unavailable"; readonly message: string };
 
+/** Whether the agent is idle with an artifact to review (`review_pending`); a failed read counts as no. */
+export async function isReviewPending(request: BackendRequestFn, paneId: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    const parsed = AgentInfoResultSchema.safeParse(await request("agent.get", { target: paneId }, { signal }));
+    return parsed.success && parsed.data.agent.review_pending === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Re-verifies the bound occupant immediately before writing text on ANSI-capable split-verify backends (both
  * the split path and the `agent.prompt` fallback used for steer / unrecognised boxes): the pane must still host

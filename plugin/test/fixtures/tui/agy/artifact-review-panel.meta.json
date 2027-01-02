@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "agent": "agy",
+  "scenario": "artifact-review-panel",
+  "description": "`/artifact` panel open below the empty input box: `y` approves, `n` rejects",
+  "expectedStatus": "idle",
+  "expectedDialog": false,
+  "captureMode": "prompts",
+  "isolatedConfig": false,
+  "auth": "google_oauth",
+  "cliVersion": "1.6.7",
+  "tmuxVersion": "tmux 3.6",
+  "geometry": {
+    "cols": 120,
+    "rows": 40
+  },
+  "input": "/artifact + Enter",
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "agy",
+    "--model",
+    "gemini-helium-low",
+    "--mode",
+    "accept-edits",
+    "--settings",
+    "{\"trustedWorkspaces\":[\"<CWD>\"]}"
+  ],
+  "capturedAt": "2027-01-02T11:29:04.122Z",
+  "platform": "linux",
+  "paneDead": false,
+  "redactions": [
+    "email",
+    "temp_cwd"
+  ],
+  "screenSha256": "f72a444f461d06968cd528a8b4196836982948d3270184f26f8e1cc5a3ce9456"
+}

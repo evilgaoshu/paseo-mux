@@ -6,6 +6,7 @@ import {
   isScreenBlockedCandidateKind,
   type AuthScreen,
 } from "../backend/screen-blocked.js";
+import { checkReviewScreen, isOnlyReviewBlocked, REVIEW_REPORT_KIND, type ReviewScreen } from "../backend/review-screen.js";
 import { blockedOnOfReport } from "../backend/osc-status.js";
 import { rollupStatus, stripAnsi } from "../backend/shell-quote.js";
 import { mapConcurrent, raceAbort } from "../backend/async.js";
@@ -48,6 +49,7 @@ import {
   type HcSpaceDoc,
   type HcTerminal,
   type HerdrCoreSnapshot,
+  hcReports,
   isRawHcHashId,
   mapHcStatusState,
   parseHcWhereLabel,
@@ -55,7 +57,7 @@ import {
 } from "./parse.js";
 import type { HcAddressState, HerdrCoreConfig } from "./core.js";
 import type { HerdrCoreRpc } from "./rpc.js";
-import { probeHcAuthScreen } from "./auth-screen.js";
+import { probeHcAuthScreen, readHcPlainScreen } from "./auth-screen.js";
 
 /** Bounded concurrency when mapping terminals during a full snapshot (matches `tmux/snapshot.ts`). */
 const SNAPSHOT_TERMINAL_CONCURRENCY = 8;
@@ -519,7 +521,7 @@ export class HerdrCoreSnapshots {
 
   async mapTerminal(
     term: HcTerminal,
-  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null }> {
+  ): Promise<{ pane: PaneInfo; agent: AgentInfo | null; authScreen?: AuthScreen | null; reviewScreen?: ReviewScreen }> {
     const paneId = toHcPaneId(term.address);
     const machine = hcMachineOfAddress(term.address);
     const spaceId = term.labels?.["herdr.space"]?.trim() || DEFAULT_SPACE_ID;
@@ -534,6 +536,7 @@ export class HerdrCoreSnapshots {
     const effectiveStatus = effectiveHcStatus(term);
     let status: AgentStatus = agentKind !== null ? mapHcStatusState(effectiveStatus) : "unknown";
     let authScreen: AuthScreen | null | undefined;
+    let reviewScreen: ReviewScreen | undefined;
     if (
       agentKind !== null &&
       status === "unknown" &&
@@ -557,6 +560,17 @@ export class HerdrCoreSnapshots {
       // CLIs report `blocked`/`auth` while verifying saved credentials by themselves (`⣷ Signing in...`).
       authScreen = await probeHcAuthScreen(this.rpc, term.address, agentKind, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS);
       if (authScreen === "in_progress") status = "working";
+    } else if (
+      agentKind === REVIEW_REPORT_KIND &&
+      isOnlyReviewBlocked(hcReports(term)) &&
+      term.state !== "finished" &&
+      !isRemote &&
+      !proc.foreground_unknown
+    ) {
+      reviewScreen = await checkReviewScreen(() =>
+        readHcPlainScreen(this.rpc, term.address, UNREPORTED_SCREEN_PROBE_TIMEOUT_MS),
+      );
+      if (reviewScreen === "idle") status = "idle";
     }
     const turn = typeof term.turn === "number" && Number.isSafeInteger(term.turn) && term.turn >= 0 ? term.turn : 0;
 
@@ -642,6 +656,7 @@ export class HerdrCoreSnapshots {
             ? { blocked_unconfirmed: true }
             : {}),
           ...(status === "blocked" && blockedOn ? { blocked_on: blockedOn } : {}),
+          ...(reviewScreen === "idle" ? { review_pending: true } : {}),
           workspace_id: workspaceId,
           tab_id: tabId,
           pane_id: paneId,
@@ -683,7 +698,12 @@ export class HerdrCoreSnapshots {
           }
         : null;
 
-    return { pane, agent, ...(authScreen !== undefined ? { authScreen } : {}) };
+    return {
+      pane,
+      agent,
+      ...(authScreen !== undefined ? { authScreen } : {}),
+      ...(reviewScreen !== undefined ? { reviewScreen } : {}),
+    };
   }
 
   async fetchLiveTerminals(options: RequestOptions): Promise<HcTerminal[]> {

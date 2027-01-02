@@ -4500,6 +4500,99 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           interact: cfg.captureStep,
         });
 
+        /**
+         * Opt-in live `agy` session whose turn ended with an artifact waiting for review (#761): one LLM prompt, shared by
+         * every scenario below. The artifact is never approved or rejected.
+         * @param {string} scenario
+         * @param {string} description
+         * @param {{ cols?: number; rows?: number; input?: string }} cfg
+         * @param {(ctx: InteractContext) => Promise<string | null>} interact
+         * @returns {ScenarioSpec}
+         */
+        const agyArtifactScenario = (scenario, description, cfg, interact) => ({
+          agent: "agy",
+          scenario,
+          description,
+          expectedStatus: "idle",
+          expectedDialog: false,
+          captureMode: "prompts",
+          isolatedConfig: false,
+          auth: "google_oauth",
+          ...cfg,
+          argv: ["agy", "--model", "gemini-helium-low", "--mode", "accept-edits", "--settings", '{"trustedWorkspaces":["__CWD__"]}'],
+          sessionGroup: "agy-artifact-review",
+          prepareSession: async ({ sendText, sendKeys, sleep, capture }) => {
+            if ((await waitForAgyIdle({ sendKeys, capture })) === null) return false;
+            await sendText(
+              "Create an implementation plan artifact (implementation_plan.md) containing one sentence: rename foo to bar. Set RequestFeedback to true on it so that I can review it. Do nothing else, do not run commands, then end your turn with one short sentence.",
+            );
+            await sleep(200);
+            await sendKeys(["Enter"]);
+            return (await waitForDialog(capture, /\/artifact to review[\s\S]*\n\? for shortcuts/, 60_000)) !== null;
+          },
+          interact,
+        });
+        specs.push(
+          agyArtifactScenario("artifact-review-idle", "Idle input box after a turn that left an artifact to review", {}, ({ capture }) =>
+            capture(),
+          ),
+          agyArtifactScenario(
+            "artifact-review-draft",
+            "Same with an unsent draft: the footer loses its `? for shortcuts` hint",
+            { input: "explain the plan (typed without Enter)" },
+            async ({ sendText, sendKeys, sleep, capture }) => {
+              await sendText("explain the plan");
+              await sleep(400);
+              const screen = await capture();
+              await sendKeys(Array.from({ length: 16 }, () => "BSpace"));
+              await sleep(400);
+              return screen;
+            },
+          ),
+          agyArtifactScenario(
+            "artifact-review-panel",
+            "`/artifact` panel open below the empty input box: `y` approves, `n` rejects",
+            { input: "/artifact + Enter" },
+            async ({ sendText, sendKeys, sleep, capture }) => {
+              await sendText("/artifact");
+              await sleep(600);
+              await sendKeys(["Enter"]);
+              await sleep(1500);
+              const screen = await capture();
+              await sendKeys(["Escape"]);
+              await sleep(600);
+              return /approve\/reject/.test(screen) ? screen : null;
+            },
+          ),
+          agyArtifactScenario(
+            "artifact-review-panel-narrow",
+            "`/artifact` panel in a 60x24 terminal",
+            { cols: 60, rows: 24, input: "/artifact + Enter" },
+            async ({ sendText, sendKeys, sleep, capture, resizeWindow }) => {
+              await resizeWindow(60, 24);
+              await sleep(600);
+              await sendText("/artifact");
+              await sleep(600);
+              await sendKeys(["Enter"]);
+              await sleep(1500);
+              const screen = await capture();
+              await sendKeys(["Escape"]);
+              await sleep(600);
+              return /approve\/reject/.test(screen) ? screen : null;
+            },
+          ),
+          agyArtifactScenario(
+            "artifact-review-narrow",
+            "Idle input box with an artifact to review in a 60x24 terminal",
+            { cols: 60, rows: 24 },
+            async ({ resizeWindow, sleep, capture }) => {
+              await resizeWindow(60, 24);
+              await sleep(800);
+              return capture();
+            },
+          ),
+        );
+
         const agySingleQuestionPrompt =
           'Use your interactive question tool to ask me 1 single-select question before doing anything else. Question: "Which database should we use for local storage?" Options: "SQLite" (Lightweight embedded single-file database), "PostgreSQL" (Full-featured relational database server), "DuckDB" (In-process analytical SQL database). Do not answer it yourself.';
         const agySingleQuestionWait =

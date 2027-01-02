@@ -64,6 +64,7 @@ Most regressions so far broke one of these. If a fix needs to relax one, stop an
 - Re-check the live foreground process right before writing and pass `expected_pid`. Never use a cached process table or snapshot for this check; `cached: true` is for the overview and dedup.
 - Do not type into a bare shell, but `sh -c …` and wrapper scripts are legitimate agent launches. Use `isPlainShellForeground` (`server/shell.ts`), not "the leader is a shell".
 - Delivery is `accepted`, `rejected`, `written_not_submitted` or `uncertain`. Report `rejected` / `not_written` only if no byte was written. Never resend the other outcomes, and never turn a thrown error after the first write into `not_written`.
+- A `blocked` report is overruled to `idle` only for Antigravity's artifact review (`server/backend/review-screen.ts`, #761): local pane, its only `blocked` report, and a fresh screen that positively shows an idle input box. Anything else stays `blocked`. Never send to such a terminal with `terminal.send` `force: true`, which pastes and presses Enter in one step; use the split path with a guarded Enter.
 - `clientMessageId` dedup must keep `not_written` retryable and everything else not (`test/prompt-idempotency.test.ts`).
 
 **Approvals**

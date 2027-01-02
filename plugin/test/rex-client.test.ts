@@ -67,6 +67,7 @@ import { createTmuxClient, TMUX_FIELD_SEP } from "../server/tmux/client.js";
 import { defaultResolveTty } from "../server/herdr-core/parse.js";
 import { TurnTracker, type TurnEffect } from "../server/turns.js";
 import { main as runInstallHooks } from "../scripts/install-tmux-hooks.mjs";
+import { loadStaticTuiFixture } from "./support/tui-replay.js";
 import { createFixtureExecRex, hasRecordedRexFixtures, loadRexFixtureBundle } from "./fixtures/rex/replay.js";
 
 function runHookScript(scriptPath: string, env: NodeJS.ProcessEnv, stdinPayload: string): Promise<void> {
@@ -3726,6 +3727,110 @@ describe.runIf(hasRecordedRexFixtures())("RexClient (recorded golden fixtures re
         PaneReadResultSchema.parse(await client.request("pane.read", { pane_id: firstPane.pane_id }));
       }
       expect(handle.unmatchedCalls).toEqual([]);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe("Rex artifact-review blocked reports (#761)", () => {
+  const review = { app: "antigravity", state: "blocked", kind: "permission", msg: "Approve plan" };
+  const screenOf = (scenario: string) => loadStaticTuiFixture("agy", scenario).screen;
+
+  function reviewRex() {
+    const state = {
+      screen: screenOf("artifact-review-idle") as string | null,
+      typed: null as string | null,
+      records: [review] as Record<string, unknown>[],
+      failing: null as string | null,
+      writes: [] as string[],
+    };
+    const client = createRexClient({
+      home: dir,
+      hookStateDir: join(dir, "review-rex-hooks"),
+      env: {},
+      localCacheTtlMs: 0,
+      promptEnterDelayMs: 0,
+      readProcArgv: async () => ["agy"],
+      readProcTty: async () => "/dev/pts/8",
+      execRex: async (args) => {
+        const rest = args[0] === "--autostart=false" ? args.slice(1) : args;
+        const json = (value: unknown) => ({ stdout: JSON.stringify(value), stderr: "" });
+        if (rest[0] === "version") return json({ rex_version: "1.0.1" });
+        if (rest[0] === "ls") return json({ sessions: [{ session_id: "session:s-1", label: "Work" }] });
+        if (rest[0] === "window") return json({ windows: [{ window_id: "window:w-1", label: "Main", active: true }] });
+        if (rest[1] === "ls") {
+          const block = { block_id: "block:b-1", window_id: "window:w-1", creator_name: "com.superlogical.terminal" };
+          return json({ blocks: [{ ...block, label: "agy" }] });
+        }
+        if (rest[0] === "send-key") {
+          state.writes.push("enter");
+          return json({});
+        }
+        if (rest[0] === "api") {
+          state.writes.push("text");
+          if (state.typed !== null) state.screen = state.typed;
+          return json({});
+        }
+        const method = rest[rest.indexOf("-b") + 2]!;
+        if (method === state.failing) throw new Error(`${method} failed`);
+        if (method === "pwd") return json("file://host/repo");
+        if (method === "title") return json({ title: "agy" });
+        if (method === "process") {
+          const foreground = { pid: 9001, name: "agy", argv0: "agy", argv: ["agy"], cwd: "/repo" };
+          return json({ child: { pid: 9000, name: "bash" }, foreground });
+        }
+        if (method === "program_status") return json({ records: state.records });
+        if (method === "format") {
+          if (state.screen === null) throw new Error("format failed");
+          return json({ eof: true, content: state.screen });
+        }
+        return json({});
+      },
+    });
+    const agent = async () => AgentListResultSchema.parse(await client.request("agent.list")).agents[0]!;
+    return { state, client, agent };
+  }
+
+  it("shows the agent idle only while the screen proves the input box idle", async () => {
+    const { state, client, agent } = reviewRex();
+    try {
+      for (const scenario of ["artifact-review-idle", "artifact-review-draft"]) {
+        state.screen = screenOf(scenario);
+        expect(await agent(), scenario).toMatchObject({ agent_status: "idle", review_pending: true });
+      }
+      state.failing = "program_status";
+      expect((await agent()).agent_status).toBe("idle");
+      state.failing = null;
+      for (const scenario of [null, "artifact-review-panel", "approval-command", "working"]) {
+        state.screen = scenario === null ? null : screenOf(scenario);
+        expect(await agent(), String(scenario)).toMatchObject({ agent_status: "blocked", blocked_on: "approval" });
+      }
+      state.screen = screenOf("artifact-review-idle");
+      state.records = [review, { ...review, msg: "Approve Bash: ls" }];
+      expect((await agent()).agent_status).toBe("blocked");
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("sends a message, and holds Enter back when the panel opened after the text was typed", async () => {
+    const { state, client } = reviewRex();
+    const prompt = () => client.request("agent.prompt", { target: "rex:block:b-1", text: "explain the plan", expected_pid: 9001 });
+    try {
+      state.typed = screenOf("artifact-review-draft");
+      await prompt();
+      expect(state.writes).toEqual(["text", "enter"]);
+
+      state.writes = [];
+      state.screen = screenOf("artifact-review-idle");
+      state.typed = screenOf("artifact-review-panel");
+      await expect(prompt()).rejects.toMatchObject({ code: "written_not_submitted" });
+      expect(state.writes).toEqual(["text"]);
+
+      state.writes = [];
+      await expect(prompt()).rejects.toMatchObject({ code: "agent_blocked" });
+      expect(state.writes).toEqual([]);
     } finally {
       client.dispose();
     }

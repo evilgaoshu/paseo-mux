@@ -3513,7 +3513,8 @@ describe("herdr-core slash autocomplete substitution guard (Item 4c) and detectP
       },
     );
     expect(nonSlashRes).toEqual({ type: "accepted" });
-    expect(nonSlashCalls).toEqual(["pane.read", "agent.prompt"]);
+    // `agent.get`: is an artifact waiting for review (#761)? An unanswered question counts as no.
+    expect(nonSlashCalls).toEqual(["agent.get", "pane.read", "agent.prompt"]);
 
     // 2. Slash command when guardedWrite === "none" falls back to agent.prompt.
     const noGuardCalls: string[] = [];

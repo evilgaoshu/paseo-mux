@@ -10,6 +10,8 @@ All notable changes to `paseo-mux` are documented in this file.
 
 ### Fixes
 
+- **Antigravity: a turn that leaves an artifact to review no longer blocks the chat (#761).** `agy` 1.6.7 then reports that it waits for approval although its input box is free, so on `herdr-core` and Rex the chat stayed blocked, showed a card with only **Deny**, and refused messages until you went back to the terminal. Mux now looks at the screen: when it proves the input box idle, the chat is ready and your message is delivered. Real approvals, and remote `herdr-core` panes, behave as before. Review the artifact with `/artifact` in the terminal; while that panel is open the chat still shows as waiting. tmux was not affected.
+- **Antigravity: a message from Paseo can no longer approve an artifact while the `/artifact` panel is open in the terminal (#761).** The panel leaves an empty input box above it, so Mux typed the message into the panel, where `y` approves and `n` rejects. Mux now refuses the message with nothing typed, as it does for any open panel, and offers **Close panel**.
 - **Antigravity chats no longer show "Plan mode" for sessions in another mode after a reload, reopen or bind (#754).** A session whose `agy` process was started with `--dangerously-skip-permissions` shows **Full access**, also while it is working. Otherwise Mux reads `plan`, `accept-edits` or `auto` from the idle footer, in chats with history too, and follows a switch made in the terminal. "Request review" mode has no label on screen, so such a session still shows Paseo's first entry. Display only: Mux sends no key and does not switch `agy`'s mode.
 
 ## 0.6.6 (2027-01-01)

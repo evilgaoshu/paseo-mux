@@ -10,6 +10,7 @@ import { blockCallJson, blockCallJsonResult, blockCallPwdResult, enrichLocalProc
 import {
   detectRexAgentKind,
   inspectRexBlock,
+  isRexReviewPending,
   type InspectedRexBlock,
   type RexBlockInspectDeps,
 } from "./block-inspect.js";
@@ -193,7 +194,10 @@ export class RexInspector {
     return proc;
   }
 
-  /** Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. */
+  /**
+   * Live, uncached foreground process and OSC 7501 status check performed immediately before prompt writes. An artifact
+   * to review counts as idle only on a fresh look at the screen, also with our own text already in the input box.
+   */
   async inspectLiveForeground(
     block: RawRexBlock,
     options: RequestOptions,
@@ -211,7 +215,10 @@ export class RexInspector {
     const progStatus = parseProgramStatusPayload(progStatusRaw);
     const probes = this.config.getProbes();
     const agentKind = detectRexAgentKind(proc, progStatus?.app, probes);
-    const status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+    let status: AgentStatus = agentKind !== null ? mapRexProgramStatus(progStatus) : "unknown";
+    if (status === "blocked" && !proc.foreground_unknown) {
+      if (await isRexReviewPending(this.transport, block, agentKind, progStatusRaw, options)) status = "idle";
+    }
     return { proc, agentKind, status };
   }
 

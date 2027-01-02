@@ -298,6 +298,7 @@ export const agyAdapter: AgyAdapter = {
     label: "Antigravity",
     nativeKind: "agy",
     detectPanelMarker: hasAgyPanelMarker,
+    reportsBlockedForReview: true,
   }),
   classifyBlockedScreen: createBlockedScreenClassifier(hasAgyQuestionDialogOnScreen),
   interruptKeys: ["esc"],

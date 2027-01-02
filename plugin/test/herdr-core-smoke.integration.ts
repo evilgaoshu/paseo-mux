@@ -21,6 +21,7 @@ import {
 } from "../server/backend/protocol.js";
 import type { SubscriptionEventEnvelope } from "../server/backend/types.js";
 import { createAgentProbeTable } from "../server/backend/agent-probes.js";
+import { agyAdapter } from "../server/harness/agy/adapter.js";
 import { claudeAdapter } from "../server/harness/claude/adapter.js";
 import { codexAdapter } from "../server/harness/codex/adapter.js";
 import { resolveHerdrCoreSocketPath } from "../server/herdr-core/transport.js";
@@ -642,6 +643,75 @@ describe.skipIf(!hasHerdrCore)("HerdrCoreClient real herdr-core integration smok
     await client.request("pane.send_text", { pane_id: paneId, text: "d" });
     expect(await waitForOutput(read, "typed reply")).toContain("\u276f\u00a0run the sample tests");
     expect((await claudeAdapter.checkPromptInput!(target, "/clear", ctx))?.message).toContain("already has a draft");
+    await client.request("pane.close", { pane_id: paneId });
+  }, 30_000);
+
+  it("sends to an Antigravity agent that reports blocked for an artifact to review, though terminal.send refuses it (#761)", async () => {
+    const script = join(workDir, "artifact-review.mjs");
+    await writeFile(
+      script,
+      [
+        'process.stdin.setRawMode(true);',
+        'const w = (s) => process.stdout.write(s);',
+        'const rule = "\\u2500".repeat(80);',
+        'const status = "accept-edits \\u00b7 Gemini Helium \\u00b7 low";',
+        'const report = (s) => w("\\x1b]7501;app=antigravity:state=" + s + "\\x1b\\\\");',
+        'const draw = (reply) => w(["\\x1b[2J\\x1b[H" + reply, "", "     1 artifact \\u00b7 /artifact to review", rule, "> " + input, rule, (input ? "" : "? for shortcuts") + "     " + status].join("\\r\\n"));',
+        'let input = "";',
+        'process.stdin.on("data", (data) => {',
+        '  input += data.toString().replace(/\\x1b\\[20[01]~|\\x1b\\[[IO]/g, "");',
+        '  if (!input.includes("\\r")) return draw("typing");',
+        '  const got = input; input = "";',
+        '  report("working"); draw("received " + JSON.stringify(got));',
+        '});',
+        // `msg` is base64: "Approve plan".
+        'report("blocked:kind=permission:msg=QXBwcm92ZSBwbGFu"); draw("turn over");',
+      ].join("\n"),
+      "utf8",
+    );
+    const created = await client.request("workspace.create", { cwd: workDir, label: "review" });
+    const paneId = WorkspaceCreatedResultSchema.parse(created).root_pane.pane_id;
+    await client.request("pane.send_text", { pane_id: paneId, text: `exec ./node-bin ${script}` });
+    await client.request("pane.send_keys", { pane_id: paneId, keys: ["enter"] });
+    const agentClient = createHerdrCoreClient({
+      home: homeDir,
+      env: hcEnv,
+      session: HC_SESSION,
+      hookStateDir,
+      snapshotCacheTtlMs: 0,
+      probes: createAgentProbeTable([{ kind: "agy", appHints: ["antigravity"], isProcess: () => false }]),
+    });
+    const read = async () =>
+      PaneReadResultSchema.parse(await agentClient.request("pane.read", { pane_id: paneId, source: "visible" })).read.text;
+    try {
+      await waitForOutput(read, "turn over");
+      let pid = 0;
+      await vi.waitFor(
+        async () => {
+          const info = PaneProcessInfoResultSchema.parse(await client.request("pane.process_info", { pane_id: paneId })).process_info;
+          expect(JSON.stringify(info.foreground_processes)).toContain(script);
+          pid = info.foreground_process_group_id ?? 0;
+          expect(pid).toBeGreaterThan(0);
+        },
+        { timeout: 8_000, interval: 100 },
+      );
+      const { agent } = await agentClient.request("agent.get", { target: paneId });
+      expect(agent).toMatchObject({ agent: "agy", agent_status: "idle", review_pending: true });
+      await expect(agentClient.request("agent.prompt", { target: paneId, text: "refused" })).rejects.toMatchObject({
+        code: "agent_blocked",
+      });
+
+      const target = { pid, ref: null, instanceId: "review", paneId, terminalId: paneId, agentKind: "agy" };
+      const ctx = {
+        request: agentClient.request.bind(agentClient),
+        signal: new AbortController().signal,
+        capabilities: (id?: string) => agentClient.capabilities(id),
+      };
+      expect(await agyAdapter.submitPrompt(target, "explain the plan", ctx)).toEqual({ type: "accepted" });
+      expect(await waitForOutput(read, "received")).toContain('received "explain the plan\\r"');
+    } finally {
+      agentClient.dispose();
+    }
     await client.request("pane.close", { pane_id: paneId });
   }, 30_000);
 
