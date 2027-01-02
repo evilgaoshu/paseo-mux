@@ -1,35 +1,21 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxPaneCloseRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
-import { backendLabel, backendOf, errorMessage, paneCloseToast } from "../helpers.js";
+import { paneCloseCopy } from "../helpers-close-copy.js";
+import { tapClock, tappedTooSoon } from "../helpers-pane-actions.js";
+import { errorMessage, paneCloseToast } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
 import { useMarkPaneSeen } from "./hooks.js";
-import { Banner, Button } from "./primitives.js";
+import { Button } from "./primitives.js";
 import { paletteFor, SPACE, type Navigation, type Styles, type Theme, type WebPressableState } from "./styles.js";
 
-const CLOSE_PANE_WARNING =
-  "This terminates the terminal process running in this pane and closes the tab if it is the last pane in the tab.";
-const CLOSE_PANE_UNVERIFIED_FOLLOWUP =
-  "Confirm again only if you are sure you still want to terminate this pane.";
 const DEFAULT_STALE_ACTION_REASON =
   "Overview is reconnecting — wait for fresh data before restarting or closing this pane.";
-
-function closePaneWarningText(
-  agent: FlatAgent["agent"],
-  remoteMachine: string | null,
-  hasRemoteChat: boolean,
-): string {
-  if (!remoteMachine) return CLOSE_PANE_WARNING;
-  const backend = backendLabel(backendOf(agent));
-  const pidText = agent.pid ? ` (PID ${agent.pid})` : "";
-  const base = `This terminates the process${pidText} on remote host ${remoteMachine} via ${backend} (verified live before closing) and closes the tab if it is the last pane.`;
-  return hasRemoteChat ? `${base} Linked chats on ${remoteMachine}'s Paseo host are not archived.` : base;
-}
 
 type ClosePaneInput = boolean | { archiveChat: boolean; confirmUnverified?: boolean };
 
@@ -74,8 +60,9 @@ export function useRestartAgent(terminalId: string, navigation: Navigation, onCh
 export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, onClose: () => void) {
   const toast = useToast();
   const closeRpc = useRpc(muxPaneCloseRpc);
-  const [unverifiedReason, setUnverifiedReason] = useState<string | null>(null);
-  const clearUnverified = useCallback(() => setUnverifiedReason(null), []);
+  // `at` is when `Close anyway` took the place of `Close pane` (see `tappedTooSoon`).
+  const [unverified, setUnverified] = useState<{ reason: string; at: number } | null>(null);
+  const clearUnverified = useCallback(() => setUnverified(null), []);
   const closeMutationKey = useMemo(() => ["mux", "close", agent.terminalId] as const, [agent.terminalId]);
   const closePane = useMutation({
     mutationKey: closeMutationKey,
@@ -92,10 +79,10 @@ export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, o
     },
     onSuccess: (result) => {
       if (result.closed === false && result.status === "unverified") {
-        setUnverifiedReason(result.reason?.trim() || "Couldn't verify the live process running in this pane.");
+        setUnverified({ reason: result.reason?.trim() || "Couldn't verify the live process running in this pane.", at: tapClock() });
         return;
       }
-      setUnverifiedReason(null);
+      setUnverified(null);
       onChanged();
       onClose();
       const notice = paneCloseToast(result);
@@ -105,7 +92,7 @@ export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, o
   });
   const closeInFlight = useIsMutating({ mutationKey: closeMutationKey }) > 0;
   const closing = closePane.isPending || closeInFlight;
-  return { closePane, closing, unverifiedReason, clearUnverified };
+  return { closePane, closing, unverifiedReason: unverified?.reason ?? null, unverifiedAt: unverified?.at ?? 0, clearUnverified };
 }
 
 function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }: {
@@ -146,13 +133,39 @@ function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }
   );
 }
 
+/** An in-place confirmation that takes over the actions row: text over the full width, the buttons under it. */
+function ConfirmCard({ title, confirm, cancel, compact, styles, children }: {
+  title: string;
+  confirm: ReactNode;
+  cancel: ReactNode;
+  compact: boolean;
+  styles: Styles;
+  children: ReactNode;
+}) {
+  return (
+    <View accessibilityRole="alert" style={[styles.card, { padding: SPACE.lg, gap: SPACE.md }]}>
+      <View style={styles.stackTight}>
+        <Text style={styles.h2}>{title}</Text>
+        {children}
+      </View>
+      {/* Stacked on a phone with Cancel at the bottom; on a wide screen the confirming button is rightmost. */}
+      <View style={[styles.actions, !compact && { justifyContent: "flex-end" }]}>
+        {compact ? <>{confirm}{cancel}</> : <>{cancel}{confirm}</>}
+      </View>
+    </View>
+  );
+}
+
 export function PaneSheetDangerZone({
-  agent, label, remoteMachine, hasRemoteChat, hasLinkedChats, archiveLinkedLabel, hasPiCompanion,
+  agent, label, tab, tabPanes, compact, remoteMachine, hasRemoteChat, hasLinkedChats, archiveLinkedLabel, hasPiCompanion,
   degraded, readOnly, canRestart, canClosePane, busy, stale, staleReason,
-  restart, restarting, closePane, closing, unverifiedReason, clearUnverified, theme, styles,
+  restart, restarting, closePane, closing, unverifiedReason, unverifiedAt, clearUnverified, theme, styles,
 }: {
   agent: FlatAgent["agent"];
   label: string;
+  tab: FlatAgent["tab"];
+  tabPanes: number;
+  compact: boolean;
   remoteMachine: string | null;
   hasRemoteChat: boolean;
   hasLinkedChats: boolean;
@@ -170,6 +183,7 @@ export function PaneSheetDangerZone({
   closePane: ReturnType<typeof useClosePane>["closePane"];
   closing: boolean;
   unverifiedReason: string | null;
+  unverifiedAt: number;
   clearUnverified(): void;
   theme: Theme;
   styles: Styles;
@@ -177,160 +191,132 @@ export function PaneSheetDangerZone({
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [archiveChat, setArchiveChat] = useState(true);
+  const cardOpenedAt = useRef(0);
 
   const awaitingUnverifiedConfirm = unverifiedReason !== null;
   const effectiveStaleReason = stale ? (staleReason || DEFAULT_STALE_ACTION_REASON) : null;
   const confirmingClose = canClosePane && confirmClose;
-  const showRestartTrigger = canRestart && !confirmRestart;
-  const showCloseTrigger = canClosePane && !confirmingClose;
-  const hasDangerActions = showRestartTrigger || showCloseTrigger;
-  const hasDangerZone = hasDangerActions || confirmRestart || confirmingClose;
+  // A confirmation takes the place of the whole actions row.
+  const showActions = !confirmRestart && !confirmingClose && (canRestart || canClosePane);
 
   const palette = paletteFor(theme);
-  const dangerZoneStyle = useMemo(
-    () => ({
-      borderTopWidth: 1,
-      borderTopColor: palette.dangerTint,
-      paddingTop: SPACE.md,
-      marginTop: SPACE.xs,
-      gap: SPACE.sm,
-    }),
-    [palette.dangerTint],
+  const closeTriggerStyles = useMemo<Styles>(
+    () => ({ ...styles, secondaryText: { ...styles.secondaryText, color: palette.statusDanger } }),
+    [styles, palette.statusDanger],
   );
-  const dangerLabelStyle = useMemo(
-    () => [styles.label, { color: palette.statusDanger }],
-    [styles.label, palette.statusDanger],
-  );
-  const dangerButtonStyles = useMemo<Styles>(
-    () => ({
-      ...styles,
-      secondary: {
-        ...styles.secondary,
-        backgroundColor: palette.dangerTint,
-        borderColor: palette.dangerTint,
-      },
-      outline: {
-        ...styles.outline,
-        backgroundColor: "transparent",
-        borderColor: palette.statusDanger,
-      },
-      secondaryText: {
-        ...styles.secondaryText,
-        color: palette.statusDanger,
-      },
-    }),
-    [styles, palette.dangerTint, palette.statusDanger],
+  const bodyStyle = useMemo(() => [styles.muted, { lineHeight: 19 }], [styles.muted]);
+  const warningStyle = useMemo(
+    () => [...bodyStyle, { color: theme.colors.foreground, fontWeight: "500" as const }],
+    [bodyStyle, theme.colors.foreground],
   );
 
-  if (!hasDangerZone) return null;
+  if (!showActions && !confirmRestart && !confirmingClose) return null;
 
-  const closeConfirmTitle = remoteMachine ? `Close ${label} on ${remoteMachine}?` : `Close ${label}?`;
-  const closeConfirmWarning = closePaneWarningText(agent, remoteMachine, hasRemoteChat);
+  const closeCopy = paneCloseCopy({ agent, label, tab, tabPanes, remoteMachine, hasRemoteChat, unverifiedReason });
 
   return (
-    <View style={dangerZoneStyle}>
-      <Text style={dangerLabelStyle} accessibilityRole="header">DANGER ZONE</Text>
+    <View style={styles.stack}>
       {effectiveStaleReason ? (
         <Text style={styles.muted} selectable>{effectiveStaleReason}</Text>
       ) : null}
-      {hasDangerActions ? (
+      {showActions ? (
         <View style={styles.actions}>
-          {showRestartTrigger ? (
+          {canRestart ? (
             <Button
               label={restarting ? "Restarting…" : !hasPiCompanion && readOnly ? "Restart to enable input" : !hasPiCompanion && degraded ? "Restart to enable companion" : "Restart agent"}
               disabled={busy || stale}
               onPress={() => {
                 if (restarting || stale) return;
+                cardOpenedAt.current = tapClock();
                 setConfirmClose(false);
                 setConfirmRestart(true);
               }}
-              styles={dangerButtonStyles}
+              styles={styles}
             />
           ) : null}
-          {showCloseTrigger ? (
+          {canClosePane ? (
             <Button
               kind="outline"
               label={closing ? "Closing…" : "Close pane"}
               disabled={busy || stale}
               onPress={() => {
                 if (busy || stale) return;
+                cardOpenedAt.current = tapClock();
                 clearUnverified();
                 setConfirmRestart(false);
                 setArchiveChat(true);
                 setConfirmClose(true);
               }}
-              styles={dangerButtonStyles}
+              styles={closeTriggerStyles}
             />
           ) : null}
         </View>
       ) : null}
 
       {confirmRestart ? (
-        <Banner tone="danger" title={`Restart ${label}?`} styles={styles} theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={restarting ? "Restarting…" : "Restart"}
-                disabled={restarting || stale}
-                onPress={() => {
-                  if (restarting || stale) return;
-                  restart.mutate({ agent, label });
-                }}
-                styles={styles}
-              />
-              <Button kind="outline" label="Cancel" disabled={restarting} onPress={() => setConfirmRestart(false)} styles={styles} />
-            </>
+        <ConfirmCard
+          title={`Restart ${label}?`}
+          compact={compact}
+          styles={styles}
+          confirm={(
+            <Button
+              kind="destructive"
+              label={restarting ? "Restarting…" : "Restart"}
+              disabled={restarting || stale}
+              onPress={() => {
+                if (restarting || stale || tappedTooSoon(cardOpenedAt.current)) return;
+                restart.mutate({ agent, label });
+              }}
+              styles={styles}
+            />
           )}
+          cancel={<Button kind="outline" label="Cancel" disabled={restarting} onPress={() => setConfirmRestart(false)} styles={styles} />}
         >
-          {`${agent.harness ?? "The agent"} quits and resumes this same conversation in the same pane. Anything typed in its terminal but not sent is lost.`}
-        </Banner>
+          <Text style={bodyStyle} selectable>
+            {`${agent.harness ?? "The agent"} quits and resumes this same conversation in the same pane. Anything typed in its terminal but not sent is lost.`}
+          </Text>
+        </ConfirmCard>
       ) : null}
 
       {confirmingClose ? (
-        <Banner
-          tone="danger"
-          title={closeConfirmTitle}
+        <ConfirmCard
+          title={closeCopy.title}
+          compact={compact}
           styles={styles}
-          theme={theme}
-          action={(
-            <>
-              <Button
-                kind="destructive"
-                label={closing ? "Closing…" : awaitingUnverifiedConfirm ? "Close anyway" : "Close"}
-                disabled={busy || stale}
-                onPress={() => {
-                  if (busy || stale) return;
-                  const shouldArchive = hasLinkedChats && archiveChat;
-                  if (awaitingUnverifiedConfirm) {
-                    closePane.mutate({ archiveChat: shouldArchive, confirmUnverified: true });
-                  } else {
-                    closePane.mutate(shouldArchive);
-                  }
-                }}
-                styles={styles}
-              />
-              <Button
-                kind="outline"
-                label="Cancel"
-                disabled={closing}
-                onPress={() => {
-                  clearUnverified();
-                  setConfirmClose(false);
-                }}
-                styles={styles}
-              />
-            </>
+          confirm={(
+            <Button
+              kind="destructive"
+              label={closing ? "Closing…" : awaitingUnverifiedConfirm ? "Close anyway" : "Close pane"}
+              disabled={busy || stale}
+              onPress={() => {
+                if (busy || stale || tappedTooSoon(Math.max(cardOpenedAt.current, unverifiedAt))) return;
+                const shouldArchive = hasLinkedChats && archiveChat;
+                if (awaitingUnverifiedConfirm) {
+                  closePane.mutate({ archiveChat: shouldArchive, confirmUnverified: true });
+                } else {
+                  closePane.mutate(shouldArchive);
+                }
+              }}
+              styles={styles}
+            />
+          )}
+          cancel={(
+            <Button
+              kind="outline"
+              label="Cancel"
+              disabled={closing}
+              onPress={() => {
+                clearUnverified();
+                setConfirmClose(false);
+              }}
+              styles={styles}
+            />
           )}
         >
-          <Text style={styles.muted} selectable>
-            {closeConfirmWarning}
-          </Text>
-          {awaitingUnverifiedConfirm ? (
-            <Text style={styles.muted} selectable>
-              {`${unverifiedReason} ${CLOSE_PANE_UNVERIFIED_FOLLOWUP}`}
-            </Text>
-          ) : null}
+          {closeCopy.warning ? <Text style={warningStyle} selectable>{closeCopy.warning}</Text> : null}
+          {closeCopy.body.map((line) => (
+            <Text key={line} style={bodyStyle} selectable>{line}</Text>
+          ))}
           {hasLinkedChats ? (
             <ClosePaneArchiveCheckbox
               checked={archiveChat}
@@ -340,7 +326,7 @@ export function PaneSheetDangerZone({
               styles={styles}
             />
           ) : null}
-        </Banner>
+        </ConfirmCard>
       ) : null}
     </View>
   );

@@ -1,4 +1,22 @@
-/** Pure helpers for duplicate-chat archiving and pane-close toast messages. */
+/** Pure helpers for duplicate-chat archiving, the close / restart confirm buttons and pane-close toast messages. */
+
+/**
+ * How long a confirming button ignores presses after it appears. It can appear under the finger that just pressed the
+ * trigger, so the second half of a double tap would confirm something the user has not read.
+ */
+export const CONFIRM_TAP_GUARD_MS = 500;
+
+/** Monotonic where the platform has it (browsers and React Native do). */
+export function tapClock(): number {
+  // Typed by hand: the client's type libraries declare no `performance`.
+  const { performance } = globalThis as { performance?: { now(): number } };
+  return performance ? performance.now() : Date.now();
+}
+
+/** Either direction counts as elapsed, so a wall clock that is set back cannot hold the button. */
+export function tappedTooSoon(shownAt: number, now = tapClock()): boolean {
+  return Math.abs(now - shownAt) < CONFIRM_TAP_GUARD_MS;
+}
 
 /**
  * Chats to archive for a row's "Archive duplicate chats" action: the server's duplicate list

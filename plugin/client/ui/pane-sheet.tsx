@@ -116,7 +116,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
   const details = useMemo(() => orderDetailLines(detailLines(item, Date.now() + skewMs)), [item, skewMs]);
 
   const { restart, restarting } = useRestartAgent(agent.terminalId, navigation, onChanged, onClose);
-  const { closePane, closing, unverifiedReason, clearUnverified } = useClosePane(agent, onChanged, onClose);
+  const { closePane, closing, unverifiedReason, unverifiedAt, clearUnverified } = useClosePane(agent, onChanged, onClose);
 
   const duplicates = duplicateChatsToArchive(agent);
   const hasLinkedChats = !remoteMachine && (Boolean(agent.paseoAgentId) || duplicates.length > 0);
@@ -252,6 +252,9 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
       <PaneSheetDangerZone
         agent={agent}
         label={label}
+        tab={item.tab}
+        tabPanes={item.tabPanes}
+        compact={compact}
         remoteMachine={remoteMachine}
         hasRemoteChat={Boolean(actions.remoteAgentId)}
         hasLinkedChats={hasLinkedChats}
@@ -269,6 +272,7 @@ function PaneSheetBody({ item, skewMs, companion, remoteHosts, compact, stale, s
         closePane={closePane}
         closing={closing}
         unverifiedReason={unverifiedReason}
+        unverifiedAt={unverifiedAt}
         clearUnverified={clearUnverified}
         theme={theme}
         styles={styles}

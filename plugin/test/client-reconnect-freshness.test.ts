@@ -1216,7 +1216,7 @@ describe("Stale UI gating on PaneRow and PaneSheet", () => {
       tree.rerender(renderSheet(true));
 
       const confirmCloseBtn = tree.root.find(
-        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close",
+        (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close pane",
       );
       const cancelBtn = tree.root.find(
         (node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Cancel",
@@ -1224,17 +1224,20 @@ describe("Stale UI gating on PaneRow and PaneSheet", () => {
       expect(confirmCloseBtn.props.disabled).toBe(true);
       expect(cancelBtn.props.disabled).toBeFalsy();
 
+      // Past the double-tap guard, so that only the stale guard can refuse.
+      const later = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
       act(() => {
         (confirmCloseBtn.props.onPress as () => void)();
       });
       expect(mockRpcSpy).not.toHaveBeenCalled();
+      later.mockRestore();
 
       // Cancel still dismisses the confirmation.
       act(() => {
         (cancelBtn.props.onPress as () => void)();
       });
       expect(
-        tree.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Close"),
+        tree.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props?.accessibilityLabel === "Cancel"),
       ).toHaveLength(0);
     } finally {
       tree.unmount();
@@ -1286,10 +1289,13 @@ describe("Stale UI gating on PaneRow and PaneSheet", () => {
       expect(confirmRestartBtn.props.disabled).toBe(true);
       expect(cancelBtn.props.disabled).toBeFalsy();
 
+      // Past the double-tap guard, so that only the stale guard can refuse.
+      const later = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
       act(() => {
         (confirmRestartBtn.props.onPress as () => void)();
       });
       expect(mockRpcSpy).not.toHaveBeenCalled();
+      later.mockRestore();
 
       act(() => {
         (cancelBtn.props.onPress as () => void)();

@@ -56,7 +56,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
 3. **`+ New` Backend selector, inline `×` close, & cold-start model/thinking selectors (PR #166, PR #167, PR #178)**:
    - Selecting an existing workspace in `+ New` keeps the `Backend` option (`Auto` / `herdr-core` / `tmux`) available and switchable.
    - The primary button and its summary are pinned: inside the viewport without scrolling, and the body scrolls to the last option above them.
-   - Row overflow `···` opens `PaneSheet`, where `Close pane` under Danger zone exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).
+   - Row overflow `···` opens `PaneSheet`, where `Close pane` exposes the inline confirmation and linked-chat archive checkbox (no inline `×` on the row).
    - `Claude Code (Mux)`, `Codex (Mux)`, and `Antigravity (Mux)` all render non-empty models with thinking levels.
 4. **`390×844` mobile viewport sheet geometry & banner hygiene (PR #177, PR #182)**:
    - `PaneSheet` action buttons span the sheet container width (`width >= 390 - 64`), labels stay centered without overflow or right-drift, and document `scrollWidth <= 390`.
@@ -65,6 +65,7 @@ Gating assertions rely strictly on DOM state and `boundingBox()` geometry across
    - Overview `Needs you` banner, single-row `Status` filter chip row (`FilterSheet` for `Host` + `Backend`), header actions, and compact row `⋯` buttons stay within viewport with zero horizontal overflow (`scrollWidth <= viewportWidth`).
    - `BackendsSheet`, `NewSheet` (primary button pinned inside the viewport without scrolling, last option reachable above it), and `PaneSheet` (including in-sheet `Close pane` confirmation; compact rows hide inline `×` and move close confirmation into `PaneSheet`) fit within mobile screen height.
    - Chat approval card (`[Trust folder]` / `[Deny]` on workspace-trust prompts, including `360px`-width non-truncation checks) and Composer `Mux` + `Queued (1)` pills (driven via deterministic zero-token `fake-claude.cjs` held turn + steer) are clickable on narrow viewports without overflow.
+   - A double tap on `Close pane`, stacked under `Restart agent`, lands on the confirming button that takes its place, and closes nothing (a disposable pane; no `mux.pane.close` RPC).
    - Touch scrolling and mobile `Refresh` toolbar button dispatch fresh `mux.overview` WebSocket RPCs and reflect live pane changes. (Note: `react-native-web` stubs `RefreshControl` as a plain `<View>` discarding `onRefresh`, so native pull-to-refresh only runs on iOS `UIRefreshControl` / Android `SwipeRefreshLayout`; RN-level `RefreshControl.props.onRefresh` wiring is unit-tested in `test/client-overview.test.ts`.)
 6. **Desktop (`1440×900`) + Mobile (`393×852`, touch) dual-context concurrent sync (Issue #192 — `test/frontend-e2e-mobile.integration.ts`)**:
    - **Live approval sync**: Mobile taps `[Trust folder]` on a live PTY-replayed `trust-prompt-allow` approval prompt -> real tmux pane receives `Down` + `Enter` and advances to idle -> BOTH Mobile and Desktop clear the live approval card and sidebar blocked badge in real time.
