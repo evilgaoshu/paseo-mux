@@ -184,14 +184,9 @@ function bindSubmitPage(screen: ParsedClaudeQuestionDialog, pending: PendingTran
   if (screen.tabs.some((tab) => !tab.answered)) return fail("unanswered_tab");
   const labels = screen.options.map((opt) => opt.label);
   if (labels.length !== 2 || labels[0] !== SUBMIT_ANSWERS_LABEL || labels[1] !== CANCEL_ANSWERS_LABEL) return fail("submit_options_mismatch");
-  if (screen.questionLines.length !== questions.length) return fail("submit_summary_mismatch");
-  const summary: string[] = [];
-  for (const [i, q] of questions.entries()) {
-    const line = screen.questionLines[i]!;
-    const answers = q.options.filter((opt) => norm(line) === norm(`${q.header}:${opt.label}`));
-    if (answers.length !== 1) return fail("submit_summary_mismatch");
-    summary.push(`- ${q.header}: ${answers[0]!.label}`);
-  }
+  const answers = readSubmitSummary(screen.questionLines, questions);
+  if (!answers) return fail("submit_summary_mismatch");
+  const summary = questions.map((q, i) => `- ${q.header}: ${answers[i]!}`);
   return {
     matched: true,
     questionId: `${toolUseId}#submit`,
@@ -202,4 +197,20 @@ function bindSubmitPage(screen: ParsedClaudeQuestionDialog, pending: PendingTran
       multiSelect: false,
     },
   };
+}
+
+/**
+ * The listed option chosen for each question, from the summary rows. A narrow pane wraps a row anywhere, so the rows are
+ * read as one text, and only a single complete reading of it counts.
+ */
+function readSubmitSummary(rows: readonly string[], questions: readonly TranscriptAskQuestion[]): string[] | null {
+  let readings: Array<{ rest: string; labels: string[] }> = [{ rest: norm(rows.join("")), labels: [] }];
+  for (const q of questions) {
+    readings = readings.flatMap(({ rest, labels }) => q.options.flatMap(({ label }) => {
+      const row = norm(`${q.header}:${label}`);
+      return rest.startsWith(row) ? [{ rest: rest.slice(row.length), labels: [...labels, label] }] : [];
+    }));
+  }
+  const complete = readings.filter(({ rest }) => rest === "");
+  return complete.length === 1 ? complete[0]!.labels : null;
 }

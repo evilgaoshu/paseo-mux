@@ -11,6 +11,8 @@ All notable changes to `paseo-mux` are documented in this file.
 ### Fixes
 
 - **Antigravity chats no longer show "Plan mode" for sessions in another mode after a reload, reopen or bind (#754).** A session whose `agy` process was started with `--dangerously-skip-permissions` shows **Full access**, also while it is working. Otherwise Mux reads `plan`, `accept-edits` or `auto` from the idle footer, in chats with history too, and follows a switch made in the terminal. "Request review" mode has no label on screen, so such a session still shows Paseo's first entry. Display only: Mux sends no key and does not switch `agy`'s mode.
+- Claude Code: questions are now recognised in a narrow or short terminal, such as one sized for a phone. There Claude Code shortens the key hints, wraps the list of questions and cuts off the top, and Mux showed a **Deny**-only card or nothing at all, also on the last **Submit answers** step. A question that is only partly visible still shows a read-only card.
+- Claude Code: after you answer a question, a terminal that is still waiting 4 seconds later gets a card again. Before, a next step that Mux did not recognise stayed hidden, and the chat looked as if it was working (#566).
 
 ## 0.6.6 (2027-01-01)
 

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "question-submit-short",
+  "description": "Submit page of a 3-question AskUserQuestion in a 47x11 pane: the top is cut off (`↑ N more lines`), a wrapped rest of the tab list leads, and the footer is `enter to select · esc to cancel` (loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.8b",
+  "geometry": {
+    "cols": 47,
+    "rows": 11
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2027-01-02T08:02:28.923Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "f6f376c040cd6b805534aaa15c561a70e6df6d24d0365623bcfe603f15d8a10d"
+}

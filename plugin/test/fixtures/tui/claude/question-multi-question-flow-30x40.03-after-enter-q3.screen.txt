@@ -1,0 +1,38 @@
+
+           Claude Code
+ ▐▛███▛█   v2.1.358
+▝▜██████▀  Opus 5.6
+ ▝▝   ▝▝   API Usage Billing
+           /…/pmx-workspace
+
+
+❯ ask
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+──────────────────────────────
+  Ask  Database ✔
+   Test runner ✔
+   Deployment ✔   Submit
+
+  Database:     SQLite
+  Test runner:  Vitest
+  Deployment:
+  Managed container service
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  esc to cancel

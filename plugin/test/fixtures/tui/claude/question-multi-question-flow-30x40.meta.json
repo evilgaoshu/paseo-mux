@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "kind": "sequence",
+  "agent": "claude",
+  "scenario": "question-multi-question-flow-30x40",
+  "description": "The 3-question AskUserQuestion flow in a phone-size 30x40 pane (`esc to cancel` alone, tab list on 3 rows, each Submit answer on its own row): initial -> Enter -> Enter -> Enter (Submit page) -> Esc (zero tokens via loopback fake API)",
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.8b",
+  "geometry": {
+    "cols": 30,
+    "rows": 40
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2027-01-02T08:01:46.243Z",
+  "platform": "darwin",
+  "redactions": [
+    "temp_cwd"
+  ],
+  "sequenceSha256": "6feab475c947763d041e1532a669f0bc1433bdf6e8eb9937d7291d0c71ff4860",
+  "steps": [
+    {
+      "index": 0,
+      "label": "initial",
+      "keys": null,
+      "tmuxKeys": null,
+      "screenFile": "claude/question-multi-question-flow-30x40.00-initial.screen.txt",
+      "screenSha256": "3f139e5c3b22ca6b7b4c43f0db8bb71942b1886afaf0e6a4f8cd33477cb9c329",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 1,
+      "label": "after-enter-q1",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-question-flow-30x40.01-after-enter-q1.screen.txt",
+      "screenSha256": "739472a87351a99f0b58110f779c421753e1454a3a85ec4bb735d440c01d81b4",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 2,
+      "label": "after-enter-q2",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-question-flow-30x40.02-after-enter-q2.screen.txt",
+      "screenSha256": "75681374171902217a1b00eb14052b11742ebb430539a094bbce779fce57cde2",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 3,
+      "label": "after-enter-q3",
+      "keys": [
+        "enter"
+      ],
+      "tmuxKeys": [
+        "Enter"
+      ],
+      "screenFile": "claude/question-multi-question-flow-30x40.03-after-enter-q3.screen.txt",
+      "screenSha256": "f723466fe9e9ae5d5cb1d45a61ed4df29b74de31d7ae8f9b2ff658c7fbf6373a",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    },
+    {
+      "index": 4,
+      "label": "after-esc",
+      "keys": [
+        "esc"
+      ],
+      "tmuxKeys": [
+        "Escape"
+      ],
+      "screenFile": "claude/question-multi-question-flow-30x40.04-after-esc.screen.txt",
+      "screenSha256": "1a01739b0c93864e56180eecb7507bb27d80b7d0a279743ef1611928869ff667",
+      "expectedStatus": "idle",
+      "expectedDialog": false,
+      "paneDead": false,
+      "redactions": [
+        "temp_cwd"
+      ]
+    }
+  ]
+}

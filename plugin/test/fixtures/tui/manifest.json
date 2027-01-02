@@ -2077,6 +2077,24 @@
       "expectedStatus": "idle",
       "expectedDialog": false,
       "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-submit-short",
+      "screenFile": "claude/question-submit-short.screen.txt",
+      "metaFile": "claude/question-submit-short.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-overflow-narrow",
+      "screenFile": "claude/question-overflow-narrow.screen.txt",
+      "metaFile": "claude/question-overflow-narrow.meta.json",
+      "expectedStatus": "blocked",
+      "expectedDialog": false,
+      "cliVersion": "2.1.358 (Claude Code)"
     }
   ],
   "sequences": [
@@ -2268,6 +2286,20 @@
       "metaFile": "agy/mode-cycle-skip-permissions.meta.json",
       "stepCount": 4,
       "cliVersion": "1.6.7"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-question-flow-45x24",
+      "metaFile": "claude/question-multi-question-flow-45x24.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.358 (Claude Code)"
+    },
+    {
+      "agent": "claude",
+      "scenario": "question-multi-question-flow-30x40",
+      "metaFile": "claude/question-multi-question-flow-30x40.meta.json",
+      "stepCount": 5,
+      "cliVersion": "2.1.358 (Claude Code)"
     }
   ],
   "cliVersions": {

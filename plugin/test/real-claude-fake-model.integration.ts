@@ -309,18 +309,19 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect(existsSync(join(workDir, "denied.txt"))).toBe(false);
     }, 90_000);
 
+    const pick = async (card: RegExp, header: string, label: string) => {
+      const shown = await waitFor(`question card ${card}`, async () =>
+        (await snapshot())?.pendingPermissions?.find((p) => p.kind === "question" && card.test(p.title ?? "")),
+      );
+      await new Promise((r) => setTimeout(r, 1_000));
+      await sandbox.client.respondToPermission(agentId, shown.id, { behavior: "allow", updatedInput: { answers: { [header]: label } } });
+    };
+
     it("answers a multi-question prompt one question at a time, and submits only on the last card", async () => {
       const questions = [
         { question: "Which database?", header: "Database", multiSelect: false, options: [{ label: "SQLite", description: "file" }, { label: "PostgreSQL", description: "server" }] },
         { question: "Which test runner?", header: "Testing", multiSelect: false, options: [{ label: "Vitest", description: "fast" }, { label: "Node test", description: "built in" }] },
       ];
-      const pick = async (card: RegExp, header: string, label: string) => {
-        const shown = await waitFor(`question card ${card}`, async () =>
-          (await snapshot())?.pendingPermissions?.find((p) => p.kind === "question" && card.test(p.title ?? "")),
-        );
-        await new Promise((r) => setTimeout(r, 1_000));
-        await sandbox.client.respondToPermission(agentId, shown.id, { behavior: "allow", updatedInput: { answers: { [header]: label } } });
-      };
 
       await send(`ask: ${JSON.stringify(questions)}`);
       await pick(/^\(1\/2\) Which database/, "Database", "PostgreSQL");
@@ -340,6 +341,30 @@ describe.each<RealBackend>(["tmux", "herdr-core", "rex"])("real Claude Code with
       expect((await snapshot())?.pendingPermissions ?? []).toEqual([]);
       await send("after questions");
       await waitForReply("reply: after questions");
+    }, 120_000);
+
+    // Claude Code draws the same dialog on every terminal; only tmux can give this pane another size here.
+    it.runIf(backend === "tmux")("answers a multi-question prompt in a phone-size pane", async () => {
+      const terminalId = (await overviewRow())!.terminalId!;
+      const options = (a: string, b: string) => [{ label: a, description: "first" }, { label: b, description: "second" }];
+      const questions = [
+        { question: "Which store?", header: "Database", multiSelect: false, options: options("SQLite", "PostgreSQL") },
+        { question: "Which runner?", header: "Test runner", multiSelect: false, options: options("Vitest", "Node test") },
+        { question: "Which host?", header: "Deployment", multiSelect: false, options: options("Container", "Own server") },
+      ];
+      onTestFinished(() => sandbox.resizeTmuxPane(terminalId, 120, 40));
+      await sandbox.resizeTmuxPane(terminalId, 40, 24);
+
+      await send(`ask: ${JSON.stringify(questions)}`);
+      await pick(/^\(1\/3\) Which store/, "Database", "PostgreSQL");
+      await pick(/^\(2\/3\) Which runner/, "Test runner", "Vitest");
+      await pick(/^\(3\/3\) Which host/, "Deployment", "Own server");
+      await pick(/Database: PostgreSQL\n- Test runner: Vitest\n- Deployment: Own server/, "Submit", "Submit answers");
+      await waitFor("the answers to reach the model", async () =>
+        (await sandbox.client.fetchAgentTimeline(agentId)).entries.some(({ item }) =>
+          item.type === "assistant_message" && /^tool done: .*PostgreSQL.*Vitest.*Own server/s.test(item.text)) ? true : undefined,
+      );
+      await waitForIdle();
     }, 120_000);
 
     it("Stop ends a running turn, and the next message works", async () => {

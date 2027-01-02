@@ -7,6 +7,18 @@ const SINGLE_QUESTION_HEADER_RE = /^\s*Ask\s+·\s+(\S.*)$/;
 const MULTI_QUESTION_HEADER_RE = /^\s*Ask\s{2,}(.+?)\s{2,}Submit\s*$/;
 const QUESTION_FOOTER_RE =
   /^\s*↑\/↓\s+to\s+navigate\s*·\s*(?:←\/→\s+to\s+switch\s*·\s*)?(?:enter\s+to\s+select|space\s+to\s+toggle|enter\s+to\s+submit(?:\s*·\s*ctrl[+-]g\s+to\s+edit\s+in\s+[^\s·│\n](?:[^·│\n]*[^\s·│\n])?)?)\s*·\s*esc\s+to\s+cancel\s*$/i;
+/**
+ * Claude Code drops key hints from the left, and then wraps what is left, when the pane is too narrow for the footer
+ * above (a phone-size pane shows `enter to select · esc to cancel`). Other panels use these short forms too, so one
+ * only counts together with the question's own head or rows. Matched against the whitespace-collapsed footer.
+ */
+const SHORT_QUESTION_FOOTER_RE =
+  /^(?:↑\/↓ to navigate · )?(?:←\/→ to switch · )?(?:(?:enter to (?:select|submit|confirm)|space to toggle) · )?(?:ctrl[+-]g to edit in [^·]+ · )?esc to cancel$/i;
+const MAX_FOOTER_ROWS = 3;
+/** Rows the tab list may wrap onto in a narrow pane; a blank row ends it. */
+const MAX_TAB_ROWS = 5;
+/** Above the footer of a dialog taller than its pane: `↑ 2 more lines`, with hidden options `… · +1 more option` (may be clipped). */
+const TOP_CUT_ROW_RE = /^\s*↑\s*\d+\s+more\s+lines?(\s*·\s*\+\d+\s+more\s+opt\S*)?\s*$/i;
 const NUMBERED_OPTION_RE = /^\s*(?:([❯↑↓])\s*)?(\d+)\.\s+(.*)$/;
 const CHECKBOX_PREFIX_RE = /^\[([ ✔xX])\]\s+(.*)$/;
 const SUBMIT_ROW_RE = /^\s*(?:(❯)\s*)?Submit\s*$/;
@@ -64,6 +76,38 @@ export function isSyntheticQuestionOptionLabel(label: string): boolean {
   return SYNTHETIC_OPTION_RE.test(label.replace(/\s+/g, " ").trim());
 }
 
+const collapse = (value: string): string => value.replace(/\s+/g, " ").trim();
+
+interface FooterSpan { readonly start: number; readonly end: number; readonly text: string; readonly short: boolean; }
+
+/** The dialog's footer, as one line, near the bottom of the screen; `short` marks a narrow-pane form of it. */
+function findQuestionFooter(lines: readonly string[]): FooterSpan | null {
+  const lowest = Math.max(0, lines.length - 6);
+  for (let end = lines.length - 1; end >= lowest; end--) {
+    if (QUESTION_FOOTER_RE.test(lines[end]!)) return { start: end, end, text: lines[end]!, short: false };
+  }
+  // Longest first, so a footer whose last row is a whole `esc to cancel` keeps the rows above it.
+  for (let end = lines.length - 1; end >= lowest; end--) {
+    for (let start = Math.max(0, end - MAX_FOOTER_ROWS + 1); start <= end; start++) {
+      const rows = lines.slice(start, end + 1);
+      const text = collapse(rows.join(" "));
+      if (rows.every((row) => row.trim() !== "") && SHORT_QUESTION_FOOTER_RE.test(text)) return { start, end, text, short: true };
+    }
+  }
+  return null;
+}
+
+/** The tab list from row `start` on as one line, and its last row. */
+function joinTabRows(lines: readonly string[], start: number, end: number): { text: string; last: number } {
+  let text = lines[start]!;
+  let last = start;
+  while (!/\sSubmit$/.test(text) && last + 1 < Math.min(end, start + MAX_TAB_ROWS) && lines[last + 1]!.trim() !== "") {
+    last++;
+    text = `${text}   ${lines[last]!.trim()}`;
+  }
+  return { text, last };
+}
+
 function parseQuestionTabs(tabRow: string): ParsedClaudeQuestionTab[] {
   return tabRow.trim().split(/\s{2,}/).map((cell) => {
     const answered = /\s✔$/.test(cell);
@@ -89,12 +133,10 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === "") lines.pop();
   if (lines.length === 0) return null;
 
-  let footerIdx = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
-    if (QUESTION_FOOTER_RE.test(lines[i]!)) { footerIdx = i; break; }
-  }
-  if (footerIdx < 0) return null;
-  for (let i = footerIdx + 1; i < lines.length; i++) {
+  const footer = findQuestionFooter(lines);
+  if (!footer) return null;
+  const footerIdx = footer.start;
+  for (let i = footer.end + 1; i < lines.length; i++) {
     const trailing = lines[i]!;
     if (HORIZONTAL_RULE_RE.test(trailing) || NUMBERED_OPTION_RE.test(trailing) || ESC_OR_AMEND_RE.test(trailing)) return null;
   }
@@ -115,9 +157,10 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
       const candidate = lines[i]!;
       if (candidate.trim().length === 0) continue;
       const single = SINGLE_QUESTION_HEADER_RE.exec(candidate);
-      const multi = single ? null : MULTI_QUESTION_HEADER_RE.exec(candidate);
+      const head = joinTabRows(lines, i, footerIdx);
+      const multi = single ? null : MULTI_QUESTION_HEADER_RE.exec(head.text);
       if (!single && !multi) return null;
-      headerIdx = i;
+      headerIdx = single ? i : head.last;
       multiQuestion = multi !== null;
       header = (single ? single[1] : multi![1])!.trim();
       if (multi) tabs = parseQuestionTabs(header);
@@ -126,11 +169,11 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
     if (headerIdx < 0) return null;
   } else {
     const preFooter = lines.slice(Math.max(0, footerIdx - 3), footerIdx);
-    const hasUpwardScrollOff = preFooter.some((l) => SCROLL_OVERFLOW_INDICATOR_RE.test(l) && UPWARD_SCROLL_RE.test(l));
+    const hasUpwardScrollOff = preFooter.some((l) => TOP_CUT_ROW_RE.test(l) || (SCROLL_OVERFLOW_INDICATOR_RE.test(l) && UPWARD_SCROLL_RE.test(l)));
     if (!hasUpwardScrollOff) return null;
     topCutOff = true;
     header = "Question";
-    multiQuestion = SWITCH_TABS_FOOTER_RE.test(lines[footerIdx]!);
+    multiQuestion = SWITCH_TABS_FOOTER_RE.test(footer.text);
   }
 
   const bodyStart = headerIdx >= 0 ? headerIdx + 1 : 0;
@@ -148,7 +191,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   const regionText = lines.slice(bodyStart).join("\n");
   if (APPROVAL_AMEND_RE.test(regionText) || TRUST_DIALOG_RE.test(regionText)) return null;
 
-  const footerLine = footerIdx >= 0 ? lines[footerIdx]! : "";
+  const footerLine = footer.text;
   if (SWITCH_TABS_FOOTER_RE.test(footerLine)) multiQuestion = true;
   let multiSelect = MULTI_SELECT_FOOTER_RE.test(footerLine);
   const editorEditActive = EDITOR_EDIT_FOOTER_RE.test(footerLine);
@@ -163,7 +206,7 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
     const raw = lines[i]!;
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    if (MORE_OPTIONS_RE.test(raw) || SCROLL_OVERFLOW_INDICATOR_RE.test(raw)) { truncated = true; continue; }
+    if (MORE_OPTIONS_RE.test(raw) || SCROLL_OVERFLOW_INDICATOR_RE.test(raw) || TOP_CUT_ROW_RE.test(raw)) { truncated = true; continue; }
     if (SUBMIT_ROW_RE.test(raw)) {
       multiSelect = true;
       if (/^\s*❯/.test(raw)) { cursorCount++; cursorOnSubmitRow = true; }
@@ -193,7 +236,17 @@ export function parseClaudeQuestionDialog(screenText: string): ParsedClaudeQuest
   if (options.length === 0) return null;
   if (topCutOff && !options.some((opt) => opt.synthetic) && !questionLines.length) return null;
 
-  const isSubmitTab = multiQuestion && options.some((o) => /^submit answers$/i.test(o.label)) && options.some((o) => /^cancel$/i.test(o.label));
+  const submitPair = options.some((o) => /^submit answers$/i.test(o.label)) && options.some((o) => /^cancel$/i.test(o.label));
+  // Without the head, a short footer proves nothing: the rows must be ones that only this dialog has.
+  // An own answer typed into a multi-select question replaces the free-text label, but leaves the ticks and the Submit row.
+  const body = lines.slice(0, footerIdx);
+  const ownRows =
+    submitPair ||
+    options.some((opt) => opt.synthetic) ||
+    (options.every((opt) => opt.checked !== undefined) && body.some((l) => SUBMIT_ROW_RE.test(l))) ||
+    body.some((l) => TOP_CUT_ROW_RE.exec(l)?.[1]);
+  if (topCutOff && footer.short && !ownRows) return null;
+  const isSubmitTab = (multiQuestion || topCutOff) && submitPair;
   const question = questionLines.join(" ").trim() || (isSubmitTab ? "Submit answers" : header);
   const highlightedOpt = cursorCount === 1 && !cursorOnSubmitRow ? options.find((o) => o.highlighted) ?? null : null;
   const ambiguousCursor = cursorCount > 1;

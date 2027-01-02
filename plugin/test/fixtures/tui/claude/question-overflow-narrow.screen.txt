@@ -1,0 +1,12 @@
+  │ and read replicas while keeping
+  │ zero-downtime backwards compatibility
+  │ with running workers?
+  ❯ 1. Expand and contract
+       Add nullable columns first, backfill
+       rows in batches, and drop the
+       legacy columns last
+  ↓ 2. Shadow table
+       Mirror writes into a clean table and
+       swap the names inside a brief lock
+ ↑ 5 more lines · +1 more option
+  enter to select · esc to cancel

@@ -3,9 +3,13 @@ import { stripAnsi } from "./shell-quote.js";
 import { APPROVAL_PROMPT_TITLE_RE, HORIZONTAL_RULE_RE } from "./approval-anchor.js";
 import { withoutTypedDraft } from "./typed-draft.js";
 
-const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→]\s*)?\d+[.)]\s+\S/;
+/** `↑`/`↓` instead of a cursor: the first or last visible option of a list that scrolls in a short pane. */
+const NUMBERED_OPTION_RE = /^(?:[❯›>▶➤→↑↓]\s*)?\d+[.)]\s+\S/;
+/** Options a short pane has no room for: `+3 more options`, or `↑ 6 more lines · +2 more options` (may be clipped). */
+const HIDDEN_OPTIONS_RE = /^(?:↑\s*\d+\s+more\s+lines?\s*·\s*)?\+\d+\s+more\s+opt\S*$/i;
 const CURSOR_ON_NUMBERED_OPTION_RE = /^[❯›>▶➤→]\s*\d+[.)]\s+\S/;
-const TALL_MENU_NAV_FOOTER_RE = /↑\/↓\s+to\s+navigate\b.*\besc\s+to\s+cancel\b/i;
+/** A narrow pane drops `↑/↓ to navigate` first. */
+const TALL_MENU_NAV_FOOTER_RE = /(?:↑\/↓\s+to\s+navigate|\benter\s+to\s+select|\bspace\s+to\s+toggle)\b.*\besc\s+to\s+cancel\b/i;
 const BYPASS_CONFIRM_HEADER_RE = /\brunning in bypass permissions mode\b/i;
 const BYPASS_CONFIRM_OPTION_OR_FOOTER_RE = /\b(?:no,\s*exit|yes,\s*i accept|enter to confirm)\b/i;
 const CLAUDE_TRUST_CURSOR_OPTION_RE = /^❯\s*(?:\d+[.)]\s*)?(?:no,\s*exit|yes,\s*i\s+trust\b)/i;
@@ -86,7 +90,7 @@ function isClaudeWorkspaceTrustPrompt(bottom20Lines: readonly string[]): boolean
 export function looksLikeSelectionMenu(bottomLines: readonly string[]): boolean {
   return (
     bottomLines.some((line) => CURSOR_ON_NUMBERED_OPTION_RE.test(line)) &&
-    bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line)).length >= 2
+    bottomLines.filter((line) => NUMBERED_OPTION_RE.test(line) || HIDDEN_OPTIONS_RE.test(line)).length >= 2
   );
 }
 

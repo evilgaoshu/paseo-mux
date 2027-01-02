@@ -29,7 +29,14 @@ import {
 
 interface TrackedSessionQuestionState extends SessionQuestionState {
   lastResolvedToolUseId: string | null;
+  lastResolvedAt: number;
 }
+
+/**
+ * How long after an answer the answered dialog, or a screen nobody recognises, is taken for the old dialog closing. After
+ * that the terminal really is waiting: hiding it any longer leaves the chat "working" with no card and no hint.
+ */
+export const ANSWERED_DIALOG_SETTLE_MS = 4_000;
 
 function clearResolvedSuppression(state: TrackedSessionQuestionState): void {
   state.lastResolvedKey = null;
@@ -80,6 +87,7 @@ export function createClaudeTuiDecisionSupport(
   options: Omit<TuiApprovalOptions, "label" | "harness">,
 ): Pick<HarnessAdapter, "snapshotApprovals" | "resolveApproval"> {
   const sleep = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
   const approvalSupport = createTuiApprovalSupport({ ...options, label: "Claude Code", harness: "claude" });
   const resolveConfig: ClaudeQuestionResolveConfig = {
     sleep,
@@ -102,6 +110,7 @@ export function createClaudeTuiDecisionSupport(
         active: null,
         lastResolvedKey: null,
         lastResolvedToolUseId: null,
+        lastResolvedAt: 0,
         hadApprovalActive: false,
         approvalCursor: null,
         outcomes: [],
@@ -129,10 +138,11 @@ export function createClaudeTuiDecisionSupport(
           return { pending: [state.active.card], outcomes, cursor: state.seq, lost };
         }
         const parsed = screen !== null ? parseClaudeQuestionDialog(screen) : null;
+        const settling = state.lastResolvedKey !== null && now() - state.lastResolvedAt < ANSWERED_DIALOG_SETTLE_MS;
         if (parsed) {
           const isRemote = remoteHostOf(paneId) !== null;
           let prefetchedTx: TranscriptAskReadResult | null = null;
-          if (state.lastResolvedKey !== null && parsed.key === state.lastResolvedKey) {
+          if (settling && parsed.key === state.lastResolvedKey) {
             let isNewLocalQuestion = false;
             if (!isRemote && state.lastResolvedToolUseId !== null) {
               prefetchedTx = await readPendingClaudeTranscriptQuestion({ paneId, ref: target.ref, cwd: ctx.cwd, host: ctx.host, signal });
@@ -283,7 +293,7 @@ export function createClaudeTuiDecisionSupport(
 
         // Question dialog just closed after a confirmed Paseo answer while `status` is still settling from `blocked`:
         // suppress blind approval fallback unless a recognised approval dialog is actually on screen.
-        if (state.lastResolvedKey !== null) {
+        if (settling) {
           state.active = null;
           const nextApproval = screen !== null ? parseDialog(screen, "Claude Code", "claude") : null;
           if (!nextApproval || nextApproval.key === null) {
@@ -315,6 +325,7 @@ export function createClaudeTuiDecisionSupport(
         const result = await resolveClaudeQuestion(resolveConfig, state, target, id, decision, ctx, signal);
         if (result.type === "resolved" && activeKey !== null && state.lastResolvedKey === activeKey) {
           state.lastResolvedToolUseId = activeToolUseId;
+          state.lastResolvedAt = now();
         }
         return result;
       }

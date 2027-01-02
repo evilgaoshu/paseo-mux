@@ -34,6 +34,7 @@ export interface MockRigOptions {
   terminalId?: string;
   cwd?: string;
   host?: { home: string; env: Record<string, string | undefined> };
+  now?: () => number;
   onReadScreen?: () => string;
   onGuardedSend?: (keys: readonly string[], params: Record<string, unknown>) => unknown;
 }
@@ -51,6 +52,7 @@ export function makeRig(opts: MockRigOptions) {
   };
   const support = createClaudeTuiDecisionSupport({
     sleep: async () => {},
+    ...(opts.now ? { now: opts.now } : {}),
     navSettleDelaysMs: [1, 1],
     readProcessInstanceId,
   });

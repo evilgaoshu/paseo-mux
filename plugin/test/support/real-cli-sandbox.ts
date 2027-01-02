@@ -80,6 +80,8 @@ export interface RealCliSandbox {
   pressEnter(terminalId: string): Promise<void>;
   /** Type one line into the pane and press Enter, as a person at the terminal would. */
   typeLine(terminalId: string, text: string): Promise<void>;
+  /** Give a tmux pane, alone in its window, another size, as attaching from a phone does. */
+  resizeTmuxPane(terminalId: string, cols: number, rows: number): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -290,7 +292,10 @@ export async function startRealCliSandbox(options: {
       await new Promise((r) => setTimeout(r, 500));
       await pressEnter(terminalId);
     };
-    return { root, home, client, readScreen, pressEnter, typeLine, stop };
+    const resizeTmuxPane = async (terminalId: string, cols: number, rows: number): Promise<void> => {
+      await run("tmux", ["resize-window", "-t", terminalId.slice(terminalId.indexOf(":") + 1), "-x", String(cols), "-y", String(rows)]);
+    };
+    return { root, home, client, readScreen, pressEnter, typeLine, resizeTmuxPane, stop };
   } catch (error) {
     await stop().catch(() => {});
     throw error;

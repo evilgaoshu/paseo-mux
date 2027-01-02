@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "agent": "claude",
+  "scenario": "question-overflow-narrow",
+  "description": "Single-question single-select AskUserQuestion in a 45x12 pane: wrapped question cut off at the top and options hidden below (`↑ N more lines · +N more option`), footer `enter to select · esc to cancel` (loopback fake API, zero tokens)",
+  "expectedStatus": "blocked",
+  "expectedDialog": false,
+  "captureMode": "safe",
+  "isolatedConfig": true,
+  "cliVersion": "2.1.358 (Claude Code)",
+  "tmuxVersion": "tmux 3.8b",
+  "geometry": {
+    "cols": 45,
+    "rows": 12
+  },
+  "captureArgs": [
+    "capture-pane",
+    "-p"
+  ],
+  "argv": [
+    "claude",
+    "--permission-mode",
+    "default"
+  ],
+  "capturedAt": "2027-01-02T08:01:30.252Z",
+  "platform": "darwin",
+  "paneDead": false,
+  "redactions": [],
+  "screenSha256": "8ca5ac9a3bc804baf95a0ef8782fafb2755efa63821eac29513bce13017d735f"
+}

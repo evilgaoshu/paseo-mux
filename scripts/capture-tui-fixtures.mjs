@@ -2995,6 +2995,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
          * @param {string} description
          * @param {Record<string, unknown>} toolInput
          * @param {{
+         *   cols?: number;
          *   rows?: number;
          *   waitPattern?: RegExp;
          *   extraEnv?: Record<string, string>;
@@ -3011,6 +3012,7 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
           expectedInputBox: { kind: "unknown" },
           captureMode: "safe",
           isolatedConfig: true,
+          ...(cfg.cols ? { cols: cfg.cols } : {}),
           ...(cfg.rows ? { rows: cfg.rows } : {}),
           argv: ["claude", "--permission-mode", "default"],
           extraEnv: ({ configDir }) => ({
@@ -3153,6 +3155,45 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
               ],
             },
             { waitPattern: /←\/→ to switch/ },
+          ),
+          claudeQuestionScenario(
+            "question-submit-short",
+            "Submit page of a 3-question AskUserQuestion in a 47x11 pane: the top is cut off (`↑ N more lines`), a wrapped rest of the tab list leads, and the footer is `enter to select · esc to cancel` (loopback fake API, zero tokens)",
+            NARROW_MULTI_QUESTION_INPUT,
+            {
+              cols: 47,
+              rows: 11,
+              waitPattern: /SQLite/,
+              afterOpen: async ({ sendKeys, sleep, waitFor }) => {
+                await sendKeys(["Enter"]);
+                if ((await waitFor(/Vitest/, 10_000)) === null) return null;
+                await sleep(300);
+                await sendKeys(["Enter"]);
+                if ((await waitFor(/Managed container/, 10_000)) === null) return null;
+                await sleep(300);
+                await sendKeys(["Enter"]);
+                return waitFor(/Submit answers[\s\S]*esc to cancel/, 10_000);
+              },
+            },
+          ),
+          claudeQuestionScenario(
+            "question-overflow-narrow",
+            "Single-question single-select AskUserQuestion in a 45x12 pane: wrapped question cut off at the top and options hidden below (`↑ N more lines · +N more option`), footer `enter to select · esc to cancel` (loopback fake API, zero tokens)",
+            {
+              questions: [
+                {
+                  question:
+                    "Which schema migration strategy should we apply across the primary database and read replicas while keeping zero-downtime backwards compatibility with running workers?",
+                  header: "Migration",
+                  options: [
+                    { label: "Expand and contract", description: "Add nullable columns first, backfill rows in batches, and drop the legacy columns last" },
+                    { label: "Shadow table", description: "Mirror writes into a clean table and swap the names inside a brief lock" },
+                  ],
+                  multiSelect: false,
+                },
+              ],
+            },
+            { cols: 45, rows: 12, waitPattern: /more opt/ },
           ),
           claudeQuestionScenario(
             "question-multi-select",
@@ -4634,6 +4675,39 @@ export function buildScenarioSpecs(agents, includePrompts = false) {
   return specs;
 }
 
+/** Three short headers: their tab list does not fit on one row of a phone-size pane. */
+const NARROW_MULTI_QUESTION_INPUT = {
+  questions: [
+    {
+      question: "Which database should we use?",
+      header: "Database",
+      options: [
+        { label: "SQLite", description: "Embedded single-file DB" },
+        { label: "PostgreSQL", description: "Client-server relational DB" },
+      ],
+      multiSelect: false,
+    },
+    {
+      question: "Which test runner should we configure?",
+      header: "Test runner",
+      options: [
+        { label: "Vitest", description: "Fast Vite-native test runner" },
+        { label: "Node test", description: "Built-in node:test runner" },
+      ],
+      multiSelect: false,
+    },
+    {
+      question: "Where should we deploy it?",
+      header: "Deployment",
+      options: [
+        { label: "Managed container service", description: "No servers to look after" },
+        { label: "Own server", description: "One small machine" },
+      ],
+      multiSelect: false,
+    },
+  ],
+};
+
 /**
  * Build the deterministic list of interactive frame-sequence capture specs for the requested agents.
  * Each sequence captures an initial settled screen, sends canonical plugin key sequences (mapped via
@@ -4924,14 +4998,16 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
          * @param {Record<string, unknown>} toolInput
          * @param {RegExp} dialogPattern
          * @param {SequenceActionSpec[]} actions
+         * @param {{ cols?: number; rows?: number }} [geometry]
          * @returns {SequenceSpec}
          */
-        const claudeQuestionSeq = (scenario, description, toolInput, dialogPattern, actions) => ({
+        const claudeQuestionSeq = (scenario, description, toolInput, dialogPattern, actions, geometry = {}) => ({
           agent: "claude",
           scenario,
           description,
           captureMode: "safe",
           isolatedConfig: true,
+          ...geometry,
           argv: ["claude", "--permission-mode", "default"],
           extraEnv: ({ configDir }) => ({
             CLAUDE_CONFIG_DIR: configDir,
@@ -5141,6 +5217,53 @@ export function buildSequenceSpecs(agents, includePrompts = false) {
                 settleMs: 1200,
               },
             ],
+          ),
+          ...[
+            { cols: 45, rows: 24, footer: "`enter to select · esc to cancel`, tab list on 2 rows" },
+            { cols: 30, rows: 40, footer: "`esc to cancel` alone, tab list on 3 rows, each Submit answer on its own row" },
+          ].map(({ cols, rows, footer }) =>
+            claudeQuestionSeq(
+              `question-multi-question-flow-${cols}x${rows}`,
+              `The 3-question AskUserQuestion flow in a phone-size ${cols}x${rows} pane (${footer}): initial -> Enter -> Enter -> Enter (Submit page) -> Esc (zero tokens via loopback fake API)`,
+              NARROW_MULTI_QUESTION_INPUT,
+              /SQLite[\s\S]*esc to cancel/,
+              [
+                {
+                  label: "after-enter-q1",
+                  keys: ["enter"],
+                  expectedStatus: "blocked",
+                  expectedDialog: false,
+                  waitFor: /Vitest[\s\S]*esc to cancel/,
+                  settleMs: 600,
+                },
+                {
+                  label: "after-enter-q2",
+                  keys: ["enter"],
+                  expectedStatus: "blocked",
+                  expectedDialog: false,
+                  waitFor: /Managed container[\s\S]*esc to cancel/,
+                  settleMs: 600,
+                },
+                {
+                  label: "after-enter-q3",
+                  keys: ["enter"],
+                  expectedStatus: "blocked",
+                  expectedDialog: false,
+                  waitFor: /Submit answers[\s\S]*esc to cancel/,
+                  settleMs: 600,
+                },
+                {
+                  label: "after-esc",
+                  keys: ["esc"],
+                  expectedStatus: "idle",
+                  expectedDialog: false,
+                  waitNotMatch: /Submit answers/,
+                  waitFor: /Declined to answer/,
+                  settleMs: 1200,
+                },
+              ],
+              { cols, rows },
+            ),
           ),
         );
       }
