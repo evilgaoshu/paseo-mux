@@ -238,7 +238,7 @@ Common stdin fields across all 6 events:
 
 ### 6.1 Architectural Principles & Hard Constraints
 
-Any extension of structured channels to Codex or Antigravity MUST preserve all invariants in `AGENTS.md` and `docs/ARCHITECTURE.md`:
+Any extension of structured channels to Codex or Antigravity MUST preserve all invariants in `AGENTS.md`, `docs/SAFETY-INVARIANTS.md` and `docs/ARCHITECTURE.md`:
 
 1. **Core neutrality (`plugin/test/core-is-neutral.test.ts`)**: `index.server.ts`, `server/*.ts` (except `uninstall-cleanup.ts`), `server/harness/{types,resolve,jsonl-tail,process-identity,tui-approvals}.ts`, and `server/harness/kit/*.ts` must contain zero imports from `server/harness/{pi,claude,codex,agy}` and zero agent-name string literals.
 2. **Backend separation (`plugin/test/core-is-neutral.test.ts`)**: `server/{backend,herdr-core,rex,tmux}/` must never import `server/harness/*`, directly or transitively. Backends receive agent capabilities only through the neutral `AgentProbeTable` (`server/backend/agent-probes.ts`) populated at wiring time (`server/harness/registry.ts`).
