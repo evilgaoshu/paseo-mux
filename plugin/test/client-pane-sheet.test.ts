@@ -47,6 +47,13 @@ function depsChanged(prev: readonly unknown[] | undefined, next: readonly unknow
   return next.some((v, i) => !Object.is(v, prev[i]));
 }
 
+/** `performance.now()` as the tests see it. */
+let clock = 0;
+/** Lets the time pass during which a confirming button that just appeared ignores presses. */
+function waitOutTapGuard(): void {
+  clock += 500;
+}
+
 function resetHooks(): void {
   stateSlots = [];
   stateCursor = 0;
@@ -81,6 +88,11 @@ vi.mock("react", async () => {
         stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx] as T) : next;
       };
       return [stateSlots[idx] as T, setState] as const;
+    },
+    useRef: <T,>(init: T) => {
+      const idx = stateCursor++;
+      if (!(idx in stateSlots)) stateSlots[idx] = { current: init };
+      return stateSlots[idx] as { current: T };
     },
     useMemo: <T,>(fn: () => T) => fn(),
     useCallback: <T,>(fn: T) => fn,
@@ -339,6 +351,8 @@ async function renderPaneSheet(props: {
 beforeEach(() => {
   vi.clearAllMocks();
   resetHooks();
+  clock = 1_000;
+  vi.spyOn(performance, "now").mockImplementation(() => clock);
   mockInstallCompanion = { isPending: false, mutate: vi.fn() };
   mockRestartMutation = { isPending: false, error: null, mutate: vi.fn() };
   mockCloseMutation = { isPending: false, error: null, mutate: vi.fn() };
@@ -411,6 +425,7 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     const confirmButtons = collectElements(confirmCard, (el) => el.type === Button);
     const confirmRestartBtn = confirmButtons.find((b) => b.props?.label === "Restarting…");
     expect(confirmRestartBtn?.props).toMatchObject({ kind: "destructive", disabled: true });
+    waitOutTapGuard();
     (confirmRestartBtn!.props!.onPress as () => void)();
     expect(mockRestartMutation.mutate).not.toHaveBeenCalled();
 
@@ -444,6 +459,7 @@ describe("PaneSheet restart error toast and re-entry guard", () => {
     const confirmBtn = collectElements(confirmTree, (el) => el.type === Button).find(
       (b) => b.props?.label === "Restart",
     )!;
+    waitOutTapGuard();
     (confirmBtn.props!.onPress as () => void)();
     expect(mockRestartMutation.mutate).toHaveBeenCalledOnce();
     const capturedTarget = mockRestartMutation.mutate.mock.calls[0]![0];
@@ -1138,6 +1154,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
     expect(cancelBtn?.props).toMatchObject({ kind: "outline", disabled: false });
 
     // Confirm invokes closePane.mutate(false), and mutationFn calls mux.pane.close with archiveChat: false.
+    waitOutTapGuard();
     (confirmBtn!.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledOnce();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(false);
@@ -1184,6 +1201,7 @@ describe("PaneSheet close pane confirmation, archive toggle, and mutation guards
 
     // Default ON -> confirm passes archiveChat: true.
     const confirmOn = collectElements(card, (el) => el.type === Button && el.props?.label === "Close pane")[0]!;
+    waitOutTapGuard();
     (confirmOn.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith(true);
 
@@ -1497,6 +1515,62 @@ describe("PaneSheet close / restart actions and compact touch targets (Issue #21
   });
 });
 
+describe("PaneSheet confirm buttons ignore the tail of a double tap", () => {
+  const press = (tree: unknown, label: string) =>
+    (collectElements(tree, (el) => el.type === Button && el.props?.label === label)[0]!.props!.onPress as () => void)();
+
+  it("refuses Close pane and Restart right after their card opened, while Cancel always works", async () => {
+    const item = flatItem(piAgent("tmux:%20", { paneId: "tmux:%20" }));
+    for (const [trigger, confirm, mutate] of [
+      ["Close pane", "Close pane", mockCloseMutation.mutate],
+      ["Restart agent", "Restart", mockRestartMutation.mutate],
+    ] as const) {
+      press(await renderPaneSheet({ item }), trigger);
+      const tree = await renderPaneSheet({ item });
+      press(tree, confirm);
+      clock += 499;
+      press(tree, confirm);
+      expect(mutate).not.toHaveBeenCalled();
+      clock += 1;
+      press(tree, confirm);
+      expect(mutate).toHaveBeenCalledOnce();
+
+      // Cancel needs no wait, and a card opened again starts its own time.
+      press(tree, "Cancel");
+      press(await renderPaneSheet({ item }), trigger);
+      press(await renderPaneSheet({ item }), "Cancel");
+      const restingTree = await renderPaneSheet({ item });
+      expect(buttonLabels(restingTree)).toContain(trigger);
+      press(restingTree, trigger);
+      press(await renderPaneSheet({ item }), confirm);
+      expect(mutate).toHaveBeenCalledOnce();
+      press(await renderPaneSheet({ item }), "Cancel");
+    }
+  });
+
+  it("starts over when Close anyway takes the place of Close pane", async () => {
+    const item = flatItem(piAgent("tmux:%21", { paneId: "tmux:%21" }));
+    press(await renderPaneSheet({ item }), "Close pane");
+    await renderPaneSheet({ item });
+    waitOutTapGuard();
+    const options = capturedMutations.find((opts) => Array.isArray(opts.mutationKey) && opts.mutationKey[1] === "close")!;
+    (options.onSuccess as (res: unknown) => void)({ closed: false, status: "unverified", reason: "Unreadable.", archived: [], archiveFailures: [] });
+
+    const tree = await renderPaneSheet({ item });
+    press(tree, "Close anyway");
+    expect(mockCloseMutation.mutate).not.toHaveBeenCalled();
+    waitOutTapGuard();
+    press(tree, "Close anyway");
+    expect(mockCloseMutation.mutate).toHaveBeenCalledWith({ archiveChat: false, confirmUnverified: true });
+  });
+
+  it("does not let a clock that is set back hold the button", async () => {
+    const path = "../client/helpers-pane-actions.js";
+    const { tappedTooSoon } = (await import(path)) as { tappedTooSoon(shownAt: number, now: number): boolean };
+    expect([tappedTooSoon(10_000, 10_000), tappedTooSoon(10_000, 9_900), tappedTooSoon(10_000, 1_000)]).toEqual([true, true, false]);
+  });
+});
+
 describe("PaneSheet close-identity verification UX", () => {
   const closeIdentity = {
     plain: false,
@@ -1586,6 +1660,7 @@ describe("PaneSheet close-identity verification UX", () => {
     const buttons = collectElements(card, (el) => el.type === Button);
     const closeAnyway = buttons.find((b) => b.props?.label === "Close anyway");
     expect(closeAnyway).toBeDefined();
+    waitOutTapGuard();
     (closeAnyway!.props!.onPress as () => void)();
     expect(mockCloseMutation.mutate).toHaveBeenCalledWith({ archiveChat: false, confirmUnverified: true });
 

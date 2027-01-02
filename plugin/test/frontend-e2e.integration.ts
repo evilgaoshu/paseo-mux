@@ -1643,6 +1643,8 @@ esac
     await paneDialog.getByText("Restart E2E Steer Claude?", { exact: false }).first().waitFor({ state: "visible", timeout: 10_000 });
     const confirmRestartBtn = paneDialog.locator("button, [role='button']").filter({ hasText: /^Restart$/ }).last();
     await confirmRestartBtn.waitFor({ state: "visible", timeout: 10_000 });
+    // A confirm button ignores presses for a moment after its card opens (the tail of a double click).
+    await desktopPage.waitForTimeout(600);
     await confirmRestartBtn.click();
 
     // Wait for old process to exit via SIGTERM and a new process to start with `--resume <sessionIdBefore>`.

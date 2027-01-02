@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -6,6 +6,7 @@ import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { muxAgentRestartRpc, muxChatReadyRpc, muxPaneCloseRpc } from "../../shared/rpc.js";
 import { bindMuxChat } from "../actions.js";
 import { paneCloseCopy } from "../helpers-close-copy.js";
+import { tapClock, tappedTooSoon } from "../helpers-pane-actions.js";
 import { errorMessage, paneCloseToast } from "../helpers.js";
 import type { FlatAgent } from "../view.js";
 import { isFocusOutlineSuppressed, recordBlurEvent, recordFocusEvent } from "./focus-visible.js";
@@ -59,8 +60,9 @@ export function useRestartAgent(terminalId: string, navigation: Navigation, onCh
 export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, onClose: () => void) {
   const toast = useToast();
   const closeRpc = useRpc(muxPaneCloseRpc);
-  const [unverifiedReason, setUnverifiedReason] = useState<string | null>(null);
-  const clearUnverified = useCallback(() => setUnverifiedReason(null), []);
+  // `at` is when `Close anyway` took the place of `Close pane` (see `tappedTooSoon`).
+  const [unverified, setUnverified] = useState<{ reason: string; at: number } | null>(null);
+  const clearUnverified = useCallback(() => setUnverified(null), []);
   const closeMutationKey = useMemo(() => ["mux", "close", agent.terminalId] as const, [agent.terminalId]);
   const closePane = useMutation({
     mutationKey: closeMutationKey,
@@ -77,10 +79,10 @@ export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, o
     },
     onSuccess: (result) => {
       if (result.closed === false && result.status === "unverified") {
-        setUnverifiedReason(result.reason?.trim() || "Couldn't verify the live process running in this pane.");
+        setUnverified({ reason: result.reason?.trim() || "Couldn't verify the live process running in this pane.", at: tapClock() });
         return;
       }
-      setUnverifiedReason(null);
+      setUnverified(null);
       onChanged();
       onClose();
       const notice = paneCloseToast(result);
@@ -90,7 +92,7 @@ export function useClosePane(agent: FlatAgent["agent"], onChanged: () => void, o
   });
   const closeInFlight = useIsMutating({ mutationKey: closeMutationKey }) > 0;
   const closing = closePane.isPending || closeInFlight;
-  return { closePane, closing, unverifiedReason, clearUnverified };
+  return { closePane, closing, unverifiedReason: unverified?.reason ?? null, unverifiedAt: unverified?.at ?? 0, clearUnverified };
 }
 
 function ClosePaneArchiveCheckbox({ checked, disabled, label, onToggle, styles }: {
@@ -157,7 +159,7 @@ function ConfirmCard({ title, confirm, cancel, compact, styles, children }: {
 export function PaneSheetDangerZone({
   agent, label, tab, tabPanes, compact, remoteMachine, hasRemoteChat, hasLinkedChats, archiveLinkedLabel, hasPiCompanion,
   degraded, readOnly, canRestart, canClosePane, busy, stale, staleReason,
-  restart, restarting, closePane, closing, unverifiedReason, clearUnverified, theme, styles,
+  restart, restarting, closePane, closing, unverifiedReason, unverifiedAt, clearUnverified, theme, styles,
 }: {
   agent: FlatAgent["agent"];
   label: string;
@@ -181,6 +183,7 @@ export function PaneSheetDangerZone({
   closePane: ReturnType<typeof useClosePane>["closePane"];
   closing: boolean;
   unverifiedReason: string | null;
+  unverifiedAt: number;
   clearUnverified(): void;
   theme: Theme;
   styles: Styles;
@@ -188,6 +191,7 @@ export function PaneSheetDangerZone({
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [archiveChat, setArchiveChat] = useState(true);
+  const cardOpenedAt = useRef(0);
 
   const awaitingUnverifiedConfirm = unverifiedReason !== null;
   const effectiveStaleReason = stale ? (staleReason || DEFAULT_STALE_ACTION_REASON) : null;
@@ -223,6 +227,7 @@ export function PaneSheetDangerZone({
               disabled={busy || stale}
               onPress={() => {
                 if (restarting || stale) return;
+                cardOpenedAt.current = tapClock();
                 setConfirmClose(false);
                 setConfirmRestart(true);
               }}
@@ -236,6 +241,7 @@ export function PaneSheetDangerZone({
               disabled={busy || stale}
               onPress={() => {
                 if (busy || stale) return;
+                cardOpenedAt.current = tapClock();
                 clearUnverified();
                 setConfirmRestart(false);
                 setArchiveChat(true);
@@ -258,7 +264,7 @@ export function PaneSheetDangerZone({
               label={restarting ? "Restarting…" : "Restart"}
               disabled={restarting || stale}
               onPress={() => {
-                if (restarting || stale) return;
+                if (restarting || stale || tappedTooSoon(cardOpenedAt.current)) return;
                 restart.mutate({ agent, label });
               }}
               styles={styles}
@@ -283,7 +289,7 @@ export function PaneSheetDangerZone({
               label={closing ? "Closing…" : awaitingUnverifiedConfirm ? "Close anyway" : "Close pane"}
               disabled={busy || stale}
               onPress={() => {
-                if (busy || stale) return;
+                if (busy || stale || tappedTooSoon(Math.max(cardOpenedAt.current, unverifiedAt))) return;
                 const shouldArchive = hasLinkedChats && archiveChat;
                 if (awaitingUnverifiedConfirm) {
                   closePane.mutate({ archiveChat: shouldArchive, confirmUnverified: true });

@@ -1997,6 +1997,66 @@ describe.skipIf(!runnable)("Mobile viewports (iPhone 15 Pro + Pixel 7) & Desktop
     }
   }, 180_000);
 
+  it("leaves the pane open when a double tap on the stacked `Close pane` lands on the confirming button", async () => {
+    // A disposable pane: if the tap guard ever breaks, this one really closes.
+    const pane = await call(muxPaneCreateRpc, { workspaceId: tmuxWorkspaceId });
+    const tmuxPane = pane.terminalId.slice("tmux:".length);
+    const context = await browser!.newContext({
+      viewport: IPHONE_15_PRO.viewport,
+      deviceScaleFactor: IPHONE_15_PRO.deviceScaleFactor,
+      isMobile: true,
+      hasTouch: true,
+    });
+    try {
+      await tmux(["select-pane", "-t", tmuxPane, "-T", "E2E Double Tap"]);
+      await tmux(["send-keys", "-t", tmuxPane, `cd "${workDir}" && "${join(binDir, "claude")}"`, "Enter"]);
+      // A restartable agent: `Restart agent` is stacked above `Close pane`, which is what makes the two spots overlap.
+      await waitFor(
+        "disposable fake-claude pane to be restartable",
+        async () => {
+          const overview = await call(muxOverviewRpc, {});
+          const agent = overview.workspaces.flatMap((w) => w.tabs.flatMap((t) => t.agents)).find((a) => a.terminalId === pane.terminalId);
+          return agent?.canRestart && agent.status === "idle" ? true : undefined;
+        },
+        25_000,
+      );
+      const { page, wsCounter } = await preparePage(context, origin, browserLogs, "mobile-double-tap");
+      await approvePluginIfPrompted(page);
+      // Earlier tests may have left every agent idle, and that section starts collapsed: no row is visible yet.
+      await openMuxOverview(page, "Idle");
+      const idleToggle = page.locator("button[aria-label^='Idle,'], [role='button'][aria-label^='Idle,']").first();
+      await idleToggle.waitFor({ state: "visible", timeout: 15_000 });
+      if ((await idleToggle.getAttribute("aria-expanded")) !== "true") await idleToggle.tap();
+      const more = page.locator("[aria-label='More for E2E Double Tap']").first();
+      await more.scrollIntoViewIfNeeded();
+      await more.tap();
+
+      const button = (name: RegExp) => page.locator("button, [role='button']").filter({ hasText: name }).last();
+      await button(/^Restart agent$/).waitFor({ state: "visible", timeout: 10_000 });
+      const trigger = button(/^Close pane$/);
+      await (await trigger.elementHandle())!.waitForElementState("stable");
+      await trigger.scrollIntoViewIfNeeded();
+      await page.waitForTimeout(300);
+      const triggerBox = (await trigger.boundingBox())!;
+      const x = triggerBox.x + triggerBox.width / 2;
+      const y = triggerBox.y + triggerBox.height * 0.8;
+      await page.touchscreen.tap(x, y);
+      await page.touchscreen.tap(x, y);
+
+      await page.waitForTimeout(1_000);
+      expect(wsCounter.count("mux.pane.close")).toBe(0);
+      expect((await tmux(["list-panes", "-a", "-F", "#{pane_id}"])).stdout.split("\n")).toContain(tmuxPane);
+      // The confirmation is open, and its button is under the tapped point: without that the second tap proves nothing.
+      const confirmBox = (await button(/^Close pane$/).boundingBox())!;
+      expect(y).toBeGreaterThan(confirmBox.y);
+      expect(y).toBeLessThan(confirmBox.y + confirmBox.height);
+      await button(/^Cancel$/).tap();
+    } finally {
+      await context.close().catch(() => {});
+      await tmux(["kill-pane", "-t", tmuxPane]).catch(() => {});
+    }
+  }, 90_000);
+
   it("logged zero uncaught page errors or plugin runtime/schema failures across all mobile & dual-context sessions", async () => {
     browserLogs.assertClean();
     assertPluginLogsClean(await client.getPluginLogs(PLUGIN_ID));
